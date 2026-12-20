@@ -989,6 +989,11 @@ impl Registry {
                     handler: primitives::pcone,
                 },
                 Command {
+                    name: "wedge",
+                    bind: None,
+                    handler: primitives::wedge,
+                },
+                Command {
                     name: "cylinder",
                     bind: None,
                     handler: surfaces::cylinder,

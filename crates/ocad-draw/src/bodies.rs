@@ -692,6 +692,187 @@ pub fn torus_body(major: f64, minor: f64) -> Result<Body, String> {
     Ok(finish(b, vec![face]))
 }
 
+/// A six-faced wedge (trapezoidal hexahedron or collapsed triangular
+/// prism): YMin is the rectangle `[xmin,xmax] x [zmin,zmax]`, YMax the
+/// rectangle `[x2min,x2max] x [z2min,z2max]`. The edges register in the
+/// reference `explode E` order and coincident YMax corners merge, so the
+/// `ltx = 0` form collapses to the reference triangular prism.
+#[allow(clippy::too_many_arguments)]
+pub fn wedge_body(
+    xmin: f64,
+    ymin: f64,
+    zmin: f64,
+    z2min: f64,
+    x2min: f64,
+    xmax: f64,
+    ymax: f64,
+    zmax: f64,
+    z2max: f64,
+    x2max: f64,
+) -> Result<Body, String> {
+    let values = [
+        xmin, ymin, zmin, z2min, x2min, xmax, ymax, zmax, z2max, x2max,
+    ];
+    if !values.iter().all(|v| v.is_finite()) {
+        return Err("wedge: non-finite parameters".to_string());
+    }
+    let corners = [
+        Point3::new(xmin, ymin, zmin),
+        Point3::new(xmin, ymin, zmax),
+        Point3::new(x2min, ymax, z2min),
+        Point3::new(x2min, ymax, z2max),
+        Point3::new(xmax, ymin, zmin),
+        Point3::new(xmax, ymin, zmax),
+        Point3::new(x2max, ymax, z2min),
+        Point3::new(x2max, ymax, z2max),
+    ];
+    let mut builder = BodyBuilder::new();
+    let mut logical = [VertexId(0); 8];
+    let mut point_to_id: Vec<(Point3<f64>, VertexId)> = Vec::new();
+    for (index, corner) in corners.iter().enumerate() {
+        if let Some((_, id)) = point_to_id
+            .iter()
+            .find(|(point, _)| (*point - *corner).norm() <= 1.0e-9)
+        {
+            logical[index] = *id;
+        } else {
+            let id = builder.add_vertex(*corner);
+            point_to_id.push((*corner, id));
+            logical[index] = id;
+        }
+    }
+    let mut edge_map: std::collections::BTreeMap<
+        (u32, u32),
+        (ocad_topo::EdgeId, VertexId, VertexId),
+    > = std::collections::BTreeMap::new();
+    let t = t();
+    let order = [
+        (0usize, 1usize),
+        (1, 3),
+        (2, 3),
+        (0, 2),
+        (4, 5),
+        (5, 7),
+        (6, 7),
+        (4, 6),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
+    ];
+    for (a, b_corner) in order {
+        let va = logical[a];
+        let vb = logical[b_corner];
+        if va == vb {
+            continue;
+        }
+        let key = if va.0 < vb.0 {
+            (va.0, vb.0)
+        } else {
+            (vb.0, va.0)
+        };
+        if edge_map.contains_key(&key) {
+            continue;
+        }
+        let p0 = builder.peek().point(va).map_err(|e| e.to_string())?;
+        let p1 = builder.peek().point(vb).map_err(|e| e.to_string())?;
+        let delta = p1 - p0;
+        let length = delta.norm();
+        if length <= 1.0e-12 {
+            continue;
+        }
+        let line =
+            Line3::try_new(p0, delta / length).map_err(|e| format!("wedge edge line: {e}"))?;
+        let edge = builder
+            .add_edge(Curve3::Line(line), (0.0, length), va, vb, &t)
+            .map_err(|e| format!("wedge edge: {e}"))?;
+        edge_map.insert(key, (edge, va, vb));
+    }
+    let solid_centroid: Vector3<f64> = point_to_id
+        .iter()
+        .map(|(point, _)| point.coords)
+        .sum::<Vector3<f64>>()
+        / point_to_id.len() as f64;
+    let face_cycles: [&[usize]; 6] = [
+        &[0, 1, 3, 2],
+        &[4, 5, 7, 6],
+        &[0, 1, 5, 4],
+        &[2, 3, 7, 6],
+        &[0, 4, 6, 2],
+        &[1, 5, 7, 3],
+    ];
+    let mut faces = Vec::new();
+    for raw in face_cycles {
+        let mut cycle: Vec<VertexId> = Vec::new();
+        for &corner in raw {
+            let id = logical[corner];
+            if cycle.last() != Some(&id) {
+                cycle.push(id);
+            }
+        }
+        if cycle.len() >= 2 && cycle.first() == cycle.last() {
+            cycle.pop();
+        }
+        if cycle.len() < 3 {
+            continue;
+        }
+        let points: Vec<Point3<f64>> = cycle
+            .iter()
+            .map(|id| builder.peek().point(*id).map_err(|e| e.to_string()))
+            .collect::<Result<_, _>>()?;
+        let mut normal = Vector3::zeros();
+        let face_centroid: Vector3<f64> =
+            points.iter().map(|p| p.coords).sum::<Vector3<f64>>() / points.len() as f64;
+        for i in 0..points.len() {
+            let a = points[i].coords - face_centroid;
+            let b = points[(i + 1) % points.len()].coords - face_centroid;
+            normal += a.cross(&b);
+        }
+        let norm = normal.norm();
+        if !norm.is_finite() || norm <= 1.0e-12 {
+            continue;
+        }
+        normal /= norm;
+        if normal.dot(&(face_centroid - solid_centroid)) < 0.0 {
+            cycle.reverse();
+            normal = -normal;
+        }
+        let p0 = builder.peek().point(cycle[0]).map_err(|e| e.to_string())?;
+        let p1 = builder.peek().point(cycle[1]).map_err(|e| e.to_string())?;
+        let u_raw = p1 - p0;
+        let u_dir = (u_raw - normal * u_raw.dot(&normal))
+            .try_normalize(1.0e-12)
+            .ok_or("wedge face frame is degenerate")?;
+        let v_dir = normal.cross(&u_dir);
+        let plane = Plane::try_new(p0, u_dir, v_dir).map_err(|e| format!("wedge face: {e}"))?;
+        let mut uses = Vec::with_capacity(cycle.len());
+        for i in 0..cycle.len() {
+            let a = cycle[i];
+            let b_vertex = cycle[(i + 1) % cycle.len()];
+            let key = if a.0 < b_vertex.0 {
+                (a.0, b_vertex.0)
+            } else {
+                (b_vertex.0, a.0)
+            };
+            let (edge, start, end) = *edge_map.get(&key).ok_or("wedge face edge missing")?;
+            let sense = if start == a && end == b_vertex {
+                Sense::Forward
+            } else {
+                Sense::Reversed
+            };
+            uses.push(EdgeUse { edge, sense });
+        }
+        let face = builder
+            .add_face(Surface::Plane(plane), true, vec![Loop { uses }], &t)
+            .map_err(|e| format!("wedge face: {e}"))?;
+        faces.push(face);
+    }
+    if faces.is_empty() {
+        return Err("wedge: degenerate shape".to_string());
+    }
+    Ok(finish(builder, faces))
+}
+
 pub fn cone_body(cx: f64, cy: f64, r1: f64, r2: f64, z0: f64, z1: f64) -> Result<Body, String> {
     if r1 <= 0.0 || r2 < 0.0 {
         return Err(

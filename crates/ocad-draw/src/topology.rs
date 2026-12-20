@@ -292,16 +292,23 @@ pub fn polyline(session: &mut Session, args: &[String]) -> Result<String, String
         points.push(Point3::new(xyz[0], xyz[1], xyz[2]));
     }
     let mut body = Body::new();
-    let mut prev = body.add_vertex(points[0]);
+    let first = body.add_vertex(points[0]);
+    let mut prev = first;
     for pair in points.windows(2) {
         let delta = pair[1] - pair[0];
         let length = delta.norm();
-        let next = body.add_vertex(pair[1]);
-        if length > 1.0e-12 {
-            let line =
-                Line3::try_new(pair[0], delta / length).map_err(|e| format!("Error: {e}"))?;
-            body.add_edge(prev, next, Curve3::Line(line), (0.0, length), t().linear);
+        if length <= 1.0e-12 {
+            continue;
         }
+        // A point landing on the first vertex closes the polygon: the
+        // reference reuses the first vertex and adds the closing edge.
+        let next = if (pair[1] - points[0]).norm() <= t().linear {
+            first
+        } else {
+            body.add_vertex(pair[1])
+        };
+        let line = Line3::try_new(pair[0], delta / length).map_err(|e| format!("Error: {e}"))?;
+        body.add_edge(prev, next, Curve3::Line(line), (0.0, length), t().linear);
         prev = next;
     }
     session.set_shape(&args[0], body);
@@ -1770,6 +1777,39 @@ mod tests {
 
     /// Vertex/edge/polyline feed mkplane and prism with shared topology;
     /// a wire base sweeps into faces and compound merges shapes.
+    /// A repeated closing point reuses the first vertex so mkplane can sew
+    /// the wire into a closed loop.
+    #[test]
+    fn polyline_repeated_first_point_closes_the_wire() {
+        let mut s = Session::new();
+        polyline(
+            &mut s,
+            &[
+                "w".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "1".into(),
+                "0".into(),
+                "0".into(),
+                "1".into(),
+                "1".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+            ],
+        )
+        .unwrap();
+        let wire = s.shape("w").unwrap();
+        assert_eq!(wire.topo().len_vertices(), 3);
+        assert_eq!(wire.topo().len_edges(), 3);
+        mkplane(&mut s, &["f".into(), "w".into()]).unwrap();
+        let face = s.shape("f").unwrap();
+        assert_eq!(face.topo().len_faces(), 1);
+        assert_eq!(face.topo().len_edges(), 3);
+    }
+
     #[test]
     fn vertex_edge_polyline_prism_and_compound() {
         let mut s = Session::new();

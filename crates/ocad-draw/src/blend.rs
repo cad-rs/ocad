@@ -6,12 +6,15 @@
 //! requests outside that engine's scope fall back to the right-angle
 //! corner-block cut and fuse construction.
 
-use nalgebra::{Matrix3, Vector3};
+use nalgebra::{Matrix3, Point3, Vector3};
 
-use ocad_brep::{Body, Curve3};
+use ocad_brep::{Body, Curve3, Surface};
+use ocad_build::BodyBuilder;
+use ocad_geom::{Line3, Plane};
 use ocad_modeling::{BoolError, BoolOp, boolean_with_builder};
+use ocad_topo::{EdgeId, EdgeUse, Loop, Sense, VertexId};
 
-use crate::bodies::{box_body, cylinder_body};
+use crate::bodies::{cylinder_body, finish};
 use crate::session::{Session, real};
 
 fn find_target_edge(body: &Body, edge_shape: &Body) -> Option<ocad_topo::EdgeId> {
@@ -20,19 +23,60 @@ fn find_target_edge(body: &Body, edge_shape: &Body) -> Option<ocad_topo::EdgeId>
     let p0 = source.curve.point(source_range.0).ok()?;
     let p1 = source.curve.point(source_range.1).ok()?;
     let topo = body.topo();
+    let matches_endpoints = |a: &Point3<f64>, b: &Point3<f64>| {
+        ((*a - p0).norm() <= 1.0e-6 && (*b - p1).norm() <= 1.0e-6)
+            || ((*a - p1).norm() <= 1.0e-6 && (*b - p0).norm() <= 1.0e-6)
+    };
     for i in 0..topo.len_edges() as u32 {
         let id = ocad_topo::EdgeId(i);
         let g = body.edge(id).ok()?;
         let (Ok(a), Ok(b)) = (g.curve.point(g.range.0), g.curve.point(g.range.1)) else {
             continue;
         };
-        if ((a - p0).norm() <= 1.0e-6 && (b - p1).norm() <= 1.0e-6)
-            || ((a - p1).norm() <= 1.0e-6 && (b - p0).norm() <= 1.0e-6)
-        {
+        if matches_endpoints(&a, &b) {
             return Some(id);
         }
     }
-    None
+    // A previous blend in the same command may trim the selected edge to a
+    // sub-segment on the same support line; match that residual segment.
+    let delta = p1 - p0;
+    let length = delta.norm();
+    if length <= 1.0e-9 {
+        return None;
+    }
+    let direction = delta / length;
+    let mut best: Option<(f64, ocad_topo::EdgeId)> = None;
+    for i in 0..topo.len_edges() as u32 {
+        let id = ocad_topo::EdgeId(i);
+        let Ok(g) = body.edge(id) else {
+            continue;
+        };
+        let Curve3::Line(line) = &g.curve else {
+            continue;
+        };
+        if line.derivative().dot(&direction).abs() < 1.0 - 1.0e-7 {
+            continue;
+        }
+        let a = line.point(g.range.0);
+        let b = line.point(g.range.1);
+        let tol = 1.0e-6 * length.max(1.0);
+        let distance = |point: Point3<f64>| (point - p0).cross(&direction).norm();
+        if distance(a) > tol || distance(b) > tol {
+            continue;
+        }
+        let sa = (a - p0).dot(&direction);
+        let sb = (b - p0).dot(&direction);
+        let (lo, hi) = (sa.min(sb), sa.max(sb));
+        if lo < -tol || hi > length + tol || hi - lo <= tol {
+            continue;
+        }
+        let overlap = hi - lo;
+        if best.is_none_or(|(best_overlap, _)| overlap > best_overlap) {
+            best = Some((overlap, id));
+        }
+    }
+    let _ = source_range;
+    best.map(|(_, id)| id)
 }
 
 fn face_center(body: &Body, face: ocad_topo::FaceId) -> Option<Vector3<f64>> {
@@ -115,33 +159,45 @@ fn make_fillet_tool(body: &Body, edge: ocad_topo::EdgeId, radius: f64) -> Result
     }
     let n1 = normals[0];
     let n2 = normals[1];
-    if n1.dot(&n2).abs() > 1.0e-6 {
-        return Err("blend: only right-angle planar edges are supported".to_string());
-    }
     let u1 = inward[0];
     let u2 = inward[1];
-    if u1.dot(&u2).abs() > 1.0e-6 {
-        return Err("blend: non-orthogonal face interior directions".to_string());
+    let cos_beta = u1.dot(&u2).clamp(-1.0, 1.0);
+    let beta = cos_beta.acos();
+    let half = 0.5 * beta;
+    if half <= 1.0e-7 || (std::f64::consts::FRAC_PI_2 - half) <= 1.0e-7 {
+        return Err("blend: degenerate dihedral angle".to_string());
     }
-
-    // Corner block [0, r] along both face interiors, full edge length.
-    let mut axis_x = u2;
-    let mut axis_y = u1;
-    if axis_x.cross(&axis_y).dot(&t) < 0.0 {
-        std::mem::swap(&mut axis_x, &mut axis_y);
+    let (sin_half, tan_half) = (half.sin(), half.tan());
+    if sin_half <= 1.0e-12 || tan_half <= 1.0e-12 {
+        return Err("blend: degenerate dihedral angle".to_string());
     }
-    let rotation = Matrix3::from_columns(&[axis_x, axis_y, t]);
-    let local_block = box_body([0.0, 0.0, 0.0], [radius, radius, length]);
-    let block_shift = ocad_math::Rigid3::new(rotation, p0.coords);
-    let corner_block = ocad_build::transformed_body(&local_block, &block_shift);
+    let bisector = (u1 + u2)
+        .try_normalize(1.0e-9)
+        .ok_or("blend: opposite face interiors")?;
+    let tangent_distance = radius / tan_half;
+    let center = p0 + bisector * (radius / sin_half);
+    let tangent1 = p0 + u1 * tangent_distance;
+    let tangent2 = p0 + u2 * tangent_distance;
 
-    // Tangent cylinder: axis offset by r along both inward face directions.
-    let center0 = p0 + radius * (u1 + u2);
+    // The corner prism is the kite [edge point, tangent point, center,
+    // tangent point] extruded along the edge; the tangent cylinder around
+    // the center trims it for the convex edge and fills it for the
+    // concave one.
+    let corner_vertices = [p0, tangent1, center, tangent2];
+    let sweep = p1 - p0;
+    let top_vertices = [
+        Point3::from(p0.coords + sweep),
+        Point3::from(tangent1.coords + sweep),
+        Point3::from(center.coords + sweep),
+        Point3::from(tangent2.coords + sweep),
+    ];
+    let corner_block = quad_prism_body(corner_vertices, top_vertices)?;
+
     let x_dir = u2;
     let y_dir = t.cross(&x_dir).normalize();
     let cyl_rotation = Matrix3::from_columns(&[x_dir, y_dir, t]);
     let local_cyl = cylinder_body(0.0, 0.0, radius, 0.0, length);
-    let cyl_shift = ocad_math::Rigid3::new(cyl_rotation, center0.coords);
+    let cyl_shift = ocad_math::Rigid3::new(cyl_rotation, center.coords);
     let cylinder = ocad_build::transformed_body(&local_cyl, &cyl_shift);
 
     let concavity = n2.dot(&u1);
@@ -149,9 +205,6 @@ fn make_fillet_tool(body: &Body, edge: ocad_topo::EdgeId, radius: f64) -> Result
     let concave = concavity > 1.0e-6 && other > 1.0e-6;
     let tol = crate::bodies::t();
     let fused = if concave {
-        // A reentrant corner adds the block region outside the tangent
-        // cylinder: build the corner filler as block minus cylinder and
-        // fuse it into the body.
         let filler = boolean_with_builder(BoolOp::Cut, &corner_block, &cylinder, &tol)
             .map_err(|e: BoolError| format!("blend: {e}"))?;
         boolean_with_builder(BoolOp::Fuse, body, &filler, &tol)
@@ -163,9 +216,123 @@ fn make_fillet_tool(body: &Body, edge: ocad_topo::EdgeId, radius: f64) -> Result
             .map_err(|e: BoolError| format!("blend: {e}"))?
     };
     let options = ocad_healing::HealingOptions::new(tol);
-    Ok(ocad_healing::unify_same_domain(&fused, &options)
+    let unified = ocad_healing::unify_same_domain(&fused, &options)
+        .ok()
         .map(|repair| repair.body)
-        .unwrap_or(fused))
+        .filter(|body| body.topo().len_faces() > 0)
+        .unwrap_or_else(|| fused.clone());
+    if unified.topo().len_faces() == 0 {
+        return Err("blend: boolean tool lost the result material".to_string());
+    }
+    Ok(unified)
+}
+
+fn quad_prism_body(bottom: [Point3<f64>; 4], top: [Point3<f64>; 4]) -> Result<Body, String> {
+    let mut builder = BodyBuilder::new();
+    let mut ids = [VertexId(0); 8];
+    for (index, point) in bottom.iter().chain(top.iter()).enumerate() {
+        ids[index] = builder.add_vertex(*point);
+    }
+    let points: Vec<Point3<f64>> = bottom.iter().chain(top.iter()).copied().collect();
+    let cycles: [[usize; 4]; 6] = [
+        [0, 1, 2, 3],
+        [4, 5, 6, 7],
+        [0, 1, 5, 4],
+        [1, 2, 6, 5],
+        [2, 3, 7, 6],
+        [3, 0, 4, 7],
+    ];
+    let mut edges: std::collections::BTreeMap<(u32, u32), (EdgeId, VertexId, VertexId)> =
+        std::collections::BTreeMap::new();
+    let tolerances = crate::bodies::t();
+    for cycle in cycles {
+        for i in 0..4 {
+            let a = ids[cycle[i]];
+            let b = ids[cycle[(i + 1) % 4]];
+            if a == b {
+                continue;
+            }
+            let key = if a.0 < b.0 { (a.0, b.0) } else { (b.0, a.0) };
+            if edges.contains_key(&key) {
+                continue;
+            }
+            let p0 = points[cycle[i]];
+            let p1 = points[cycle[(i + 1) % 4]];
+            let delta = p1 - p0;
+            let length = delta.norm();
+            if length <= 1.0e-12 {
+                return Err("blend: degenerate corner prism edge".to_string());
+            }
+            let line = Line3::try_new(p0, delta / length)
+                .map_err(|e| format!("blend: corner prism edge: {e}"))?;
+            let edge = builder
+                .add_edge(Curve3::Line(line), (0.0, length), a, b, &tolerances)
+                .map_err(|e| format!("blend: corner prism edge: {e}"))?;
+            edges.insert(key, (edge, a, b));
+        }
+    }
+    let solid_centroid: Vector3<f64> = points
+        .iter()
+        .map(|point| point.coords)
+        .sum::<Vector3<f64>>()
+        / points.len() as f64;
+    let mut faces = Vec::new();
+    for cycle in cycles {
+        let mut ring = cycle.to_vec();
+        let face_points: Vec<Point3<f64>> = ring.iter().map(|&index| points[index]).collect();
+        let mut normal = Vector3::zeros();
+        let face_centroid: Vector3<f64> = face_points
+            .iter()
+            .map(|point| point.coords)
+            .sum::<Vector3<f64>>()
+            / 4.0;
+        for i in 0..4 {
+            let a = face_points[i].coords - face_centroid;
+            let b = face_points[(i + 1) % 4].coords - face_centroid;
+            normal += a.cross(&b);
+        }
+        let norm = normal.norm();
+        if !norm.is_finite() || norm <= 1.0e-12 {
+            return Err("blend: degenerate corner prism face".to_string());
+        }
+        normal /= norm;
+        if normal.dot(&(face_centroid - solid_centroid)) < 0.0 {
+            ring.reverse();
+            normal = -normal;
+        }
+        let p0 = face_points[0];
+        let p1 = face_points[1];
+        let u_raw = p1 - p0;
+        let u_dir = (u_raw - normal * u_raw.dot(&normal))
+            .try_normalize(1.0e-12)
+            .ok_or("blend: degenerate corner prism frame")?;
+        let v_dir = normal.cross(&u_dir);
+        let plane = Plane::try_new(p0, u_dir, v_dir)
+            .map_err(|e| format!("blend: corner prism plane: {e}"))?;
+        let mut uses = Vec::with_capacity(4);
+        for i in 0..4 {
+            let a = ids[ring[i]];
+            let b = ids[ring[(i + 1) % 4]];
+            let key = if a.0 < b.0 { (a.0, b.0) } else { (b.0, a.0) };
+            let (edge, start, end) = *edges.get(&key).ok_or("blend: corner prism edge missing")?;
+            let sense = if start == a && end == b {
+                Sense::Forward
+            } else {
+                Sense::Reversed
+            };
+            uses.push(EdgeUse { edge, sense });
+        }
+        let face = builder
+            .add_face(
+                Surface::Plane(plane),
+                true,
+                vec![Loop { uses }],
+                &tolerances,
+            )
+            .map_err(|e| format!("blend: corner prism face: {e}"))?;
+        faces.push(face);
+    }
+    Ok(finish(builder, faces))
 }
 
 pub fn blend(session: &mut Session, args: &[String]) -> Result<String, String> {
@@ -221,4 +388,110 @@ pub fn blend(session: &mut Session, args: &[String]) -> Result<String, String> {
     }
     session.set_shape(&args[0], result);
     Ok(String::new())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::shapes::explode;
+
+    /// Filleting a straight edge between non-right-angle planar faces:
+    /// the reference area for the seven-number wedge with an oblique edge.
+    #[test]
+    fn oblique_planar_edge_fillet_matches_reference_area() {
+        let mut s = Session::new();
+        crate::primitives::wedge(
+            &mut s,
+            &[
+                "s".into(),
+                "40".into(),
+                "100".into(),
+                "100".into(),
+                "20".into(),
+                "20".into(),
+                "70".into(),
+                "70".into(),
+            ],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &["result".into(), "s".into(), "10".into(), "s_5".into()],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!((area - 31032.9).abs() < 0.5, "area {area}");
+    }
+
+    /// Sequential blends on adjacent box edges select the residual trimmed
+    /// segment on the original support line after the first blend.
+    #[test]
+    fn sequential_blend_matches_trimmed_edges_on_the_support_line() {
+        let mut s = Session::new();
+        crate::commands::box_cmd(&mut s, &["s".into(), "5".into(), "5".into(), "5".into()])
+            .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &[
+                "result".into(),
+                "s".into(),
+                "1".into(),
+                "s_6".into(),
+                "0.5".into(),
+                "s_10".into(),
+            ],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 146.393).abs() < 146.393 * 1.0e-2,
+            "area {area} vs reference 146.393"
+        );
+    }
+
+    /// The pyramid edge fillet exercises an acute dihedral angle on a
+    /// non-rectangular wedge body.
+    #[test]
+    fn pyramid_edge_fillet_matches_reference_area() {
+        let mut s = Session::new();
+        crate::primitives::wedge(
+            &mut s,
+            &[
+                "s".into(),
+                "10".into(),
+                "7".into(),
+                "10".into(),
+                "5".into(),
+                "5".into(),
+                "5".into(),
+                "5".into(),
+            ],
+        )
+        .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &["result".into(), "s".into(), "5".into(), "s_2".into()],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 27107.8).abs() < 27107.8 * 1.0e-2,
+            "area {area} vs reference 27107.8"
+        );
+    }
 }

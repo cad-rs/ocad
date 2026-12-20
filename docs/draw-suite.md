@@ -161,3 +161,25 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   平面-柱/锥直边、环面/球面楔棱边等）；多选或二次选择重定位 20；属性/有效性
   16（含 blend 后 `explode` 边序与参考差异导致的二次选择）；`pipe`/`revol`
   轮廓环 11；布尔几何无束缚 9；非直角平面棱边 5；其它 3。
+
+
+## 7. 2026-12-20 第三轮: 多边形闭合、`wedge` 与任意二面角平面棱边
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **多边形闭合** (`topology.rs::polyline`): 末点落到首点容差内时复用首顶点并建闭合边，
+  零长段跳过；参考 `MakePolygon` 的首点复用语义。`mkplane`/`revol` 的 H6–H9 与
+  I1–I8 不再报 `loop 0 is not connected`；I1–I8 进入命令跳过（`pipe` 尚未注册）。
+- **`wedge` 原语** (`bodies.rs::wedge_body`, `primitives.rs::wedge`): 支持 6/9 数值
+  参数与 15/18 带平面轴参数；六面体/退化三棱柱/金字塔的顶点、边序、面积、体积与
+  DRAWEXE 探针一致；单测锁定 all/ltx=0/金字塔三种拓扑。
+- **任意二面角平面棱边圆角** (`blend.rs`): 以滚动球截面 (`r/sin(θ/2)` 球心、
+  `r/tan(θ/2)` 切点、`bisector`) 构造风筝棱柱与切圆柱工具，凸/凹沿用既有切/填符号；
+  参考 cadrs `fillet.rs:900-940`。F6 与 V1 通过，非直角失败清零；端部仍走布尔
+  相交，金字塔端部面积在参考 1% 容差内。
+- **顺序选边残段重匹配** (`blend.rs::find_target_edge`): 精确端点匹配失败后，沿
+  同一支撑直线匹配被前序混合裁短的残段（端点落在原线段容差内、平行、取最大
+  重叠）。P9/K6/V9 通过。
+- **结果**: 第二轮 44 ok / 173 failed / 9 skipped -> 本轮 **53 ok / 161 failed /
+  12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1)。新增通过
+  `A5`–`A8`、`F6`、`V1`、`K6`、`P9`、`V9`；`wedge` 命令阻塞清零。
