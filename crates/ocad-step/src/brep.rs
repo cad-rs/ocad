@@ -2972,6 +2972,56 @@ fn offset_surface_sides(
             let left = loose_line_side(point(u_lo, v_lo)?, point(u_lo, v_hi)?)?;
             Some([bottom, right, top, left])
         }
+        Surface::Revolution(revolution) => {
+            let surface_normal = |v: f64| -> Option<Vector3<f64>> {
+                let du = revolution.u_derivative(0.0, v).ok()?;
+                let dv = revolution.v_derivative(0.0, v).ok()?;
+                let normal = du.cross(&dv);
+                let unit = normal.try_normalize(1e-12)?;
+                Some(unit)
+            };
+            let mid = 0.5 * (v_lo + v_hi);
+            let tangent = revolution.basis.derivative(mid).ok()?;
+            let ref_dir = surface_normal(mid)?.cross(&tangent).try_normalize(1e-12)?;
+            for v in [v_lo, mid, v_hi] {
+                let expected = surface_normal(v)?;
+                let actual = revolution
+                    .basis
+                    .derivative(v)
+                    .ok()?
+                    .cross(&ref_dir)
+                    .try_normalize(1e-12)?;
+                if expected.dot(&actual) < 0.999 {
+                    return None;
+                }
+            }
+            let profile = Curve3::Offset(Box::new(OffsetCurve3 {
+                basis: revolution.basis.clone(),
+                distance: total_distance,
+                ref_dir,
+            }));
+            let latitude = |v: f64| -> Option<(Curve3, (f64, f64))> {
+                let p = point(0.0, v)?;
+                let axial = (p - revolution.origin).dot(&revolution.dir);
+                let center = revolution.origin + revolution.dir * axial;
+                let radial = p - center;
+                let radius = radial.norm();
+                let xdir = radial.try_normalize(1e-12)?;
+                let ydir = revolution.dir.cross(&xdir).try_normalize(1e-12)?;
+                loose_arc_side(center, xdir, ydir, radius, u_lo, u_hi)
+            };
+            let bottom = latitude(v_lo)?;
+            let top = latitude(v_hi)?;
+            let right = (
+                profile.transformed(&revolution_rigid(revolution.origin, revolution.dir, u_hi)),
+                (v_lo, v_hi),
+            );
+            let left = (
+                profile.transformed(&revolution_rigid(revolution.origin, revolution.dir, u_lo)),
+                (v_lo, v_hi),
+            );
+            Some([bottom, right, top, left])
+        }
         _ => None,
     }
 }
@@ -8654,11 +8704,18 @@ ENDSEC;\nEND-ISO-10303-21;\n";
 #23=CONICAL_SURFACE('',#4,1.,0.7853981633974483);\n\
 #24=RECTANGULAR_TRIMMED_SURFACE('',#23,0.,1.5707963267948966,0.,1.,.T.,.T.);\n\
 #25=OFFSET_SURFACE('',#24,0.25,.F.);\n\
-#30=GEOMETRIC_SET('',(#7,#10,#13,#16,#22,#25));\n\
+#26=CARTESIAN_POINT('',(2.,0.,0.));\n\
+#27=VECTOR('',#2,1.);\n\
+#28=LINE('',#26,#27);\n\
+#29=AXIS1_PLACEMENT('',#1,#2);\n\
+#31=SURFACE_OF_REVOLUTION('',#28,#29);\n\
+#32=RECTANGULAR_TRIMMED_SURFACE('',#31,0.,1.5707963267948966,0.,3.,.T.,.T.);\n\
+#33=OFFSET_SURFACE('',#32,0.5,.F.);\n\
+#30=GEOMETRIC_SET('',(#7,#10,#13,#16,#22,#25,#33));\n\
 ENDSEC;\nEND-ISO-10303-21;\n";
         let body = loose_body_from_text(text, 30);
-        assert_eq!(body.topo().len_faces(), 6);
-        assert_eq!(body.topo().len_edges(), 24);
+        assert_eq!(body.topo().len_faces(), 7);
+        assert_eq!(body.topo().len_edges(), 28);
         let t = Tolerances::spike();
         let area = |index: u32| {
             ocad_topoalgo::measure::face_area(
@@ -8683,8 +8740,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert!((area(4) - 2.0).abs() < 1e-9, "{}", area(4));
         assert!(area(5) > 0.0, "{}", area(5));
         let back = roundtrip_loose(&body);
-        assert_eq!(back.topo().len_faces(), 6);
-        assert_eq!(back.topo().len_edges(), 24);
+        assert_eq!(back.topo().len_faces(), 7);
+        assert_eq!(back.topo().len_edges(), 28);
     }
 
     #[test]
