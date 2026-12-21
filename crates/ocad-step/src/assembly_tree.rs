@@ -64,6 +64,7 @@ fn build_definition(
         .map(|mapped| StepPart {
             labels: file.body_labels(&mapped.source),
             groups: file.body_groups(&mapped.source),
+            source: Some(mapped.source),
             body: mapped.body,
             name: String::new(),
             colour: None,

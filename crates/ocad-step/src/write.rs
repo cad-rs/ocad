@@ -182,6 +182,9 @@ pub struct StepPart {
     pub labels: crate::source::BodyLabels,
     /// Optional named topology groups with description/tag payloads.
     pub groups: Vec<crate::source::BodyGroup>,
+    /// Optional STEP provenance of the body topology; semantic writers use
+    /// it to rewrite original entity references to the emitted topology.
+    pub source: Option<crate::source::BodySource>,
 }
 
 impl<'a> From<&'a Body> for StepPart {
@@ -193,6 +196,7 @@ impl<'a> From<&'a Body> for StepPart {
             transparency: None,
             labels: crate::source::BodyLabels::default(),
             groups: Vec::new(),
+            source: None,
         }
     }
 }
@@ -207,6 +211,12 @@ impl StepPart {
     /// Attaches named topology groups to this part.
     pub fn with_groups(mut self, groups: Vec<crate::source::BodyGroup>) -> Self {
         self.groups = groups;
+        self
+    }
+
+    /// Attaches the source STEP provenance of the body topology.
+    pub fn with_source(mut self, source: crate::source::BodySource) -> Self {
+        self.source = Some(source);
         self
     }
 }
@@ -229,6 +239,8 @@ pub struct WrittenTopology {
     pub shells: Vec<u64>,
     /// Solid item id per `SolidId`.
     pub solids: Vec<u64>,
+    /// Original body provenance when the part carried one.
+    pub source: Option<crate::source::BodySource>,
 }
 
 impl WrittenTopology {
@@ -260,6 +272,9 @@ pub struct WrittenStep {
     pub root_definition: u64,
     /// Written root product-definition shape id.
     pub root_definition_shape: u64,
+    /// Source product-definition/share key -> written product-definition
+    /// shape id.
+    pub product_shapes: std::collections::BTreeMap<u64, u64>,
 }
 
 /// One assembly node: a named product, its own geometry, and the children
@@ -328,6 +343,9 @@ pub enum WriteError {
     /// Native tessellated export could not tessellate a body.
     #[error("tessellation failed in STEP export: {0}")]
     Tessellation(String),
+    /// Reading bodies from a source model failed during export.
+    #[error("body construction failed in STEP export: {0}")]
+    Import(String),
 }
 
 /// Writes bodies as a deterministic STEP exchange file.
@@ -399,14 +417,96 @@ pub fn write_parts_with_pmi(
     }
     let base = crate::pmi_write::model_max_id(pmi);
     let geometry = write_parts_with_topology_at(parts, options, base)?;
+    let pairs: Vec<(&crate::source::BodySource, &WrittenTopology)> =
+        sources.iter().zip(&geometry.bodies).collect();
     let mut model = pmi.clone();
+    remap_pmi_to_written(&mut model, &pairs, None, &geometry);
+    crate::pmi_write::write_pmi_step_with_external(&model, options, &geometry.entities)
+}
+
+/// Writes the geometry carried by a mapped file together with its PMI model
+/// into one STEP document. Flat files use their first product definition;
+/// assembly files write the full product tree. Product-definition-shape
+/// links are remapped per definition and every PMI attachment is rewritten
+/// to the emitted body topology ids.
+pub fn write_mapped_pmi_step(
+    file: &crate::geom::MappedFile,
+    t: &ocad_math::Tolerances,
+    options: &StepWriteOptions,
+) -> Result<String, WriteError> {
+    let root = if !file.assembly().occurrences.is_empty() {
+        crate::assembly_tree::assembly_product_tree(file, t)
+            .map_err(|error| WriteError::Import(error.to_string()))?
+            .ok_or(WriteError::Invalid("assembly root"))?
+    } else {
+        let product = file
+            .assembly()
+            .products
+            .first()
+            .ok_or(WriteError::Invalid("product definition"))?;
+        let parts = file
+            .definition_bodies_with_sources(product.definition, t)
+            .map_err(|error| WriteError::Import(error.to_string()))?
+            .into_iter()
+            .map(|mapped| StepPart {
+                labels: file.body_labels(&mapped.source),
+                groups: file.body_groups(&mapped.source),
+                source: Some(mapped.source),
+                body: mapped.body,
+                name: String::new(),
+                colour: None,
+                transparency: None,
+            })
+            .collect::<Vec<_>>();
+        if parts.is_empty() {
+            return Err(WriteError::NoBodies);
+        }
+        let mut root = StepProduct::from_parts(
+            if product.name.is_empty() {
+                options.product_name.clone()
+            } else {
+                product.name.clone()
+            },
+            parts,
+        );
+        root.share_key = Some(product.definition);
+        root
+    };
+    let base = crate::pmi_write::model_max_id(&file.pmi);
+    let geometry = write_assembly_with_topology_at(&root, options, base)?;
+    let pairs: Vec<(&crate::source::BodySource, &WrittenTopology)> = geometry
+        .bodies
+        .iter()
+        .filter_map(|topology| topology.source.as_ref().map(|source| (source, topology)))
+        .collect();
+    let mut model = file.pmi.clone();
+    remap_pmi_to_written(
+        &mut model,
+        &pairs,
+        Some(&file.assembly().product_definition_shapes),
+        &geometry,
+    );
+    crate::pmi_write::write_pmi_step_with_external(&model, options, &geometry.entities)
+}
+
+fn remap_pmi_to_written(
+    model: &mut crate::pmi::PmiModel,
+    pairs: &[(&crate::source::BodySource, &WrittenTopology)],
+    pds_map: Option<&std::collections::BTreeMap<u64, u64>>,
+    geometry: &WrittenStep,
+) {
     for shape_aspect in &mut model.shape_aspects {
-        if shape_aspect.of_shape.is_some() {
-            shape_aspect.of_shape = Some(geometry.root_definition_shape);
+        if let Some(original) = shape_aspect.of_shape {
+            let mapped = pds_map
+                .and_then(|map| map.get(&original))
+                .and_then(|definition| geometry.product_shapes.get(definition))
+                .copied()
+                .unwrap_or(geometry.root_definition_shape);
+            shape_aspect.of_shape = Some(mapped);
         }
     }
     let remap = |id: &mut u64| {
-        for (source, topology) in sources.iter().zip(&geometry.bodies) {
+        for (source, topology) in pairs {
             if let Some(entity) = source.find(*id)
                 && let Some(written) = topology.step_id(entity)
             {
@@ -443,7 +543,6 @@ pub fn write_parts_with_pmi(
             remap(item);
         }
     }
-    crate::pmi_write::write_pmi_step_with_external(&model, options, &geometry.entities)
 }
 
 /// Writes a product tree as a deterministic STEP file.
@@ -500,6 +599,7 @@ fn write_assembly_with_topology_at(
         return Err(WriteError::NoBodies);
     }
     let bodies = std::mem::take(&mut ctx.topologies);
+    let product_shapes = std::mem::take(&mut ctx.product_shapes);
     let (text, entities) = ctx.finish()?;
     Ok(WrittenStep {
         text,
@@ -507,6 +607,7 @@ fn write_assembly_with_topology_at(
         entities,
         root_definition: written_root.definition,
         root_definition_shape: written_root.definition_shape,
+        product_shapes,
     })
 }
 
@@ -587,6 +688,8 @@ struct Context {
     occurrence_count: usize,
     /// Written topology maps of each part body.
     topologies: Vec<WrittenTopology>,
+    /// Source definition/share key -> written product-definition shape id.
+    product_shapes: std::collections::BTreeMap<u64, u64>,
 }
 
 impl Context {
@@ -633,6 +736,7 @@ impl Context {
             written: BTreeMap::new(),
             occurrence_count: 0,
             topologies: Vec::new(),
+            product_shapes: std::collections::BTreeMap::new(),
         })
     }
 
@@ -674,7 +778,7 @@ impl Context {
                     BodyWriter::new(&mut self.builder, self.context_2d, self.options.schema);
                 let items = writer.write_body(&part.body, &part.name, &part.labels)?;
                 writer.write_groups(&part.groups)?;
-                let topology = writer.written_topology(&items)?;
+                let topology = writer.written_topology(&items, part.source.as_ref())?;
                 (items, Some(topology))
             };
             if let Some(topology) = topology {
@@ -746,6 +850,9 @@ impl Context {
         let shape = self
             .builder
             .add(format!("PRODUCT_DEFINITION_SHAPE('','',#{definition})"));
+        if let Some(source_definition) = product.share_key {
+            self.product_shapes.insert(source_definition, shape);
+        }
         self.builder.add(format!(
             "SHAPE_DEFINITION_REPRESENTATION(#{shape},#{representation})"
         ));
@@ -1540,7 +1647,11 @@ impl<'a> BodyWriter<'a> {
     /// bounded faces become `CURVE_BOUNDED_SURFACE` items, free edges
     /// trimmed curves and isolated vertices points inside one
     /// `GEOMETRIC_SET` / `GEOMETRIC_CURVE_SET`.
-    fn written_topology(&self, items: &[(u64, bool)]) -> Result<WrittenTopology, WriteError> {
+    fn written_topology(
+        &self,
+        items: &[(u64, bool)],
+        source: Option<&crate::source::BodySource>,
+    ) -> Result<WrittenTopology, WriteError> {
         let shells = self
             .shell_refs
             .iter()
@@ -1558,6 +1669,7 @@ impl<'a> BodyWriter<'a> {
             faces: self.face_ids.clone(),
             shells,
             solids: self.solid_ids.clone(),
+            source: source.cloned(),
         })
     }
 
@@ -3570,6 +3682,7 @@ mod tests {
             transparency: None,
             labels: Default::default(),
             groups: Default::default(),
+            source: None,
         };
         let text = write_parts(&[part], &StepWriteOptions::default()).unwrap();
         let mut driver = Driver::new();
@@ -3618,6 +3731,7 @@ mod tests {
             transparency: None,
             labels: Default::default(),
             groups: Default::default(),
+            source: None,
         };
         assert_eq!(
             write_parts(&[part], &StepWriteOptions::default()),
@@ -3631,6 +3745,7 @@ mod tests {
             transparency: Some(1.5),
             labels: Default::default(),
             groups: Default::default(),
+            source: None,
         };
         assert_eq!(
             write_parts(&[part], &StepWriteOptions::default()),
@@ -3644,6 +3759,7 @@ mod tests {
             transparency: Some(0.5),
             labels: Default::default(),
             groups: Default::default(),
+            source: None,
         };
         assert_eq!(
             write_parts(&[part], &StepWriteOptions::default()),
@@ -3661,6 +3777,7 @@ mod tests {
             transparency: Some(0.4),
             labels: Default::default(),
             groups: Default::default(),
+            source: None,
         };
         let text = write_parts(&[part], &StepWriteOptions::default()).unwrap();
         assert!(text.contains("SURFACE_STYLE_TRANSPARENT("));
@@ -4500,6 +4617,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 transparency: None,
                 labels: Default::default(),
                 groups: Default::default(),
+                source: None,
             }],
             children: vec![StepOccurrence {
                 child: StepProduct {
@@ -4512,6 +4630,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                         transparency: None,
                         labels: Default::default(),
                         groups: Default::default(),
+                        source: None,
                     }],
                     children: Vec::new(),
                 },
@@ -4559,6 +4678,60 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
         assert!((xs[0] - 0.0).abs() < 1e-9, "base min x {}", xs[0]);
         assert!((xs[1] - 7.0).abs() < 1e-9, "child min x {}", xs[1]);
+    }
+
+    #[test]
+    fn assembly_topology_maps_each_source_definition_to_its_product_shape() {
+        let base = box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
+        let post = box_solid([2.0, 0.0, 0.0], 2.0, 2.0, 2.0).unwrap();
+        let root = StepProduct {
+            name: "root".to_string(),
+            share_key: Some(1),
+            parts: vec![StepPart::from(&base)],
+            children: vec![StepOccurrence {
+                child: StepProduct {
+                    name: "post".to_string(),
+                    share_key: Some(7),
+                    parts: vec![StepPart::from(&post)],
+                    children: Vec::new(),
+                },
+                transform: Rigid3::new(
+                    nalgebra::Matrix3::identity(),
+                    nalgebra::Vector3::new(5.0, 0.0, 0.0),
+                ),
+                scale: 1.0,
+                name: String::new(),
+            }],
+        };
+        let written = write_assembly_with_topology(&root, &StepWriteOptions::default()).unwrap();
+        assert_eq!(
+            written.product_shapes.get(&1),
+            Some(&written.root_definition_shape)
+        );
+        let child_shape = *written
+            .product_shapes
+            .get(&7)
+            .expect("child product definition shape");
+        assert_ne!(child_shape, written.root_definition_shape);
+        let mut driver = Driver::new();
+        let mut mapper = GeometryMapper::new();
+        driver.feed(written.text.as_bytes(), &mut mapper).unwrap();
+        driver.finish(&mut mapper).unwrap();
+        let file = mapper.finalize().unwrap();
+        let child_entity = file
+            .entities
+            .get(&child_shape)
+            .expect("written child product definition shape");
+        let definition = child_entity
+            .params
+            .iter()
+            .filter_map(|param| match param {
+                crate::parser::Param::Reference(id) => Some(*id),
+                _ => None,
+            })
+            .next_back()
+            .expect("child definition reference");
+        assert_ne!(definition, written.root_definition);
     }
 
     #[test]
