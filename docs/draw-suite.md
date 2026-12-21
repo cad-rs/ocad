@@ -1107,3 +1107,24 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   X1、Y6）；开放壳/多曲棱网络（P3、P7、I4、R1、V2、V4）；闭曲棱非局部拓扑与
   交互（U2）；旋转曲面奇异极点/复杂轮廓（H8、H9、Q6、X4、Y4）；TODO 期望面积
   为 0 的不完整参考测试（Q3、Q8、U7、W7、Y7）。
+
+## 54. 2026-12-21 第五十轮: 奇异极点法向兜底与光滑链中点向外行走
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **奇异法向兜底** (`crates/ocad-modeling/src/blend.rs::circle_face_normal`):
+  对锥面顶点/球面极点处退化的 du×dv，按解析几何给出极限法向（锥面按
+  母线方向与周向切向叉积并按参数域符号定向；球面按径向）；投影法向求解器在
+  锥面 v 接近 0 时改用单侧 v 差分法向导数，对应参考 `BlendFunc::ComputeNormal`
+  退化法向兜底思路。
+- **中点向外行走** (`try_blend_smooth_chain`): 链截面求解改为先从中间样本
+  求种子，再向前后两个方向携带 uvs 续解（与 `try_blend_open_curved_edge`
+  已有行走方式一致），避免从链端点奇异/退化处直接冷启动；闭合单群末样本
+  仍复制首截面参数 1.0。
+- **测试**: 新增 `cone_apex_normal_uses_generator_limit` 锁定锥顶极限法向；
+  `ocad-modeling --lib` 81→82 passed，`ocad-draw --lib blend` 58 passed。
+- **结果**: 上一片 199 ok / 22 failed / 1 skipped / stock_divergence=4 ->
+  本轮 **199 ok / 22 failed / 1 skipped** (command=0 data=1 viewer=0;
+  corrected profile 下 `stock_divergence=4`: C8、D1、J6、J8)，语料计数无变化、
+  无回归；`H8`/`H9` 的建模失败从“退化接触法向”推进到端点截面不收敛（顶点端
+  面法向截面在锥顶退化，仍需参考端部/顶点补片处理），其余 22 失败分类同上一片。

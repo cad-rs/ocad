@@ -12368,8 +12368,26 @@ fn surface_partials_extended(
 }
 
 fn circle_face_normal(surface: &Surface, orient_sign: f64, uv: (f64, f64)) -> Option<Vector3<f64>> {
-    let (_, du, dv) = surface_partials_extended(surface, uv.0, uv.1).ok()?;
-    let normal = du.cross(&dv).try_normalize(1.0e-9)?;
+    let (point, du, dv) = surface_partials_extended(surface, uv.0, uv.1).ok()?;
+    let normal = if let Some(normal) = du.cross(&dv).try_normalize(1.0e-9) {
+        normal
+    } else {
+        match surface {
+            Surface::Cone(cone) => {
+                let sin_u = ocad_math::deterministic::sin(uv.0);
+                let cos_u = ocad_math::deterministic::cos(uv.0);
+                let radial = cone.x_dir() * cos_u + cone.y_dir() * sin_u;
+                let tangent = cone.x_dir() * (-sin_u) + cone.y_dir() * cos_u;
+                let slope = ocad_math::deterministic::tan(cone.semi_angle());
+                let generator = cone.axis() + radial * slope;
+                let raw = tangent.cross(&generator);
+                let signed = if slope * uv.1 >= 0.0 { raw } else { -raw };
+                signed.try_normalize(1.0e-9)?
+            }
+            Surface::Sphere(sphere) => (point - sphere.center()).try_normalize(1.0e-9)?,
+            _ => return None,
+        }
+    };
     Some(if orient_sign >= 0.0 { normal } else { -normal })
 }
 
@@ -12568,14 +12586,21 @@ fn solve_section_ball(
                 } else {
                     (uv.0, uv.1 - step)
                 };
-                match (
-                    circle_face_normal(surface, sign, plus),
-                    circle_face_normal(surface, sign, minus),
-                ) {
-                    (Some(np), Some(nm)) => (np - nm) / (2.0 * step),
-                    (Some(np), None) => (np - normal) / step,
-                    (None, Some(nm)) => (normal - nm) / step,
-                    (None, None) => Vector3::zeros(),
+                if !along_u && uv.1 - step < 0.0 && matches!(surface, Surface::Cone(_)) {
+                    match circle_face_normal(surface, sign, plus) {
+                        Some(np) => (np - normal) / step,
+                        None => Vector3::zeros(),
+                    }
+                } else {
+                    match (
+                        circle_face_normal(surface, sign, plus),
+                        circle_face_normal(surface, sign, minus),
+                    ) {
+                        (Some(np), Some(nm)) => (np - nm) / (2.0 * step),
+                        (Some(np), None) => (np - normal) / step,
+                        (None, Some(nm)) => (normal - nm) / step,
+                        (None, None) => Vector3::zeros(),
+                    }
                 }
             };
             let raw_norm = raw_projected.norm();
@@ -24368,16 +24393,15 @@ fn try_blend_smooth_chain(
             boundary_sample_indices.push(plan.len().saturating_sub(1));
             cumulative += seg_lengths[local];
         }
-        let mut sections: Vec<CurvedSectionBall> = Vec::with_capacity(plan.len());
-        let mut params: Vec<f64> = Vec::with_capacity(plan.len());
-        let mut continuation: Option<[(f64, f64); 2]> = None;
-        let last_plan_index = plan.len().saturating_sub(1);
-        for (plan_index, &(local, curve_t, s)) in plan.iter().enumerate() {
-            if single_closed_group && plan_index == last_plan_index && !sections.is_empty() {
-                sections.push(sections[0].clone());
-                params.push(1.0);
-                continue;
-            }
+        let solve_count = if single_closed_group && plan.len() > 1 {
+            plan.len() - 1
+        } else {
+            plan.len()
+        };
+        let solve_plan = |plan_index: usize,
+                          guess: Option<[(f64, f64); 2]>|
+         -> Result<CurvedSectionBall, BlendError> {
+            let (local, curve_t, _) = plan[plan_index];
             let edge = chain[ga + local].edge;
             let geometry = body.edge(edge).map_err(|_| BlendError::Missing)?;
             let point = geometry
@@ -24398,32 +24422,60 @@ fn try_blend_smooth_chain(
                         .map_err(|_| BlendError::Missing)?,
                 ])
             };
-            let seed = continuation.unwrap_or(plain_seed()?);
-            let solution = match solve_section_ball(
-                &surfaces,
-                orient_sign,
-                k_ball,
-                seed,
-                point,
-                tangent,
-                radius,
-                tol,
-            ) {
-                Ok(solution) => solution,
-                Err(_) => solve_section_ball(
+            let attempt = |seed: [(f64, f64); 2]| {
+                solve_section_ball(
                     &surfaces,
                     orient_sign,
                     k_ball,
-                    plain_seed()?,
+                    seed,
                     point,
                     tangent,
                     radius,
                     tol,
-                )?,
+                )
             };
-            continuation = Some(solution.uvs);
-            sections.push(solution);
-            params.push(s);
+            match guess {
+                Some(seed) => match attempt(seed) {
+                    Ok(solution) => Ok(solution),
+                    Err(_) => attempt(plain_seed()?),
+                },
+                None => attempt(plain_seed()?),
+            }
+        };
+        let mut slots: Vec<Option<CurvedSectionBall>> = vec![None; solve_count];
+        if solve_count < 2 {
+            return Ok(None);
+        }
+        let middle = solve_count / 2;
+        let middle_solution = solve_plan(middle, None)?;
+        let mut continuation = middle_solution.uvs;
+        slots[middle] = Some(middle_solution);
+        for plan_index in (0..middle).rev() {
+            let solution = solve_plan(plan_index, Some(continuation))?;
+            continuation = solution.uvs;
+            slots[plan_index] = Some(solution);
+        }
+        continuation = slots[middle].as_ref().ok_or(BlendError::Missing)?.uvs;
+        for plan_index in (middle + 1)..solve_count {
+            let solution = solve_plan(plan_index, Some(continuation))?;
+            continuation = solution.uvs;
+            slots[plan_index] = Some(solution);
+        }
+        let mut sections: Vec<CurvedSectionBall> = Vec::with_capacity(plan.len());
+        let mut params: Vec<f64> = Vec::with_capacity(plan.len());
+        for (plan_index, (_, _, s)) in plan.iter().enumerate() {
+            if single_closed_group && plan_index == plan.len() - 1 {
+                sections.push(
+                    slots
+                        .first()
+                        .and_then(|slot| slot.clone())
+                        .ok_or(BlendError::Missing)?,
+                );
+                params.push(1.0);
+            } else {
+                sections.push(slots[plan_index].clone().ok_or(BlendError::Missing)?);
+                params.push(*s);
+            }
         }
         if sections.len() < 2 || sections.len() != params.len() {
             return Ok(None);
@@ -34563,6 +34615,29 @@ mod hole_rim_tests {
             (got_asymmetric - (original - removed_asymmetric)).abs() < 1e-6,
             "sphere-torus asymmetric chamfer vol={got_asymmetric} expected={}",
             original - removed_asymmetric
+        );
+    }
+
+    #[test]
+    fn cone_apex_normal_uses_generator_limit() {
+        let cone = Cone::try_new(
+            Point3::origin(),
+            Vector3::new(0.0, 0.0, -1.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, -1.0, 0.0),
+            std::f64::consts::FRAC_PI_4,
+        )
+        .unwrap();
+        let normal = circle_face_normal(
+            &Surface::Cone(cone),
+            1.0,
+            (std::f64::consts::FRAC_PI_2, 0.0),
+        )
+        .unwrap();
+        let expected = Vector3::new(0.0, -1.0, 1.0).normalize();
+        assert!(
+            (normal - expected).norm() < 1.0e-9,
+            "cone apex normal={normal:?} expected={expected:?}"
         );
     }
 }
