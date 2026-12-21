@@ -93,6 +93,12 @@ fn collect_refs(param: &Param, out: &mut Vec<u64>) {
     }
 }
 
+/// Per-group view of one complex entity instance.
+pub(crate) struct ComplexView<'a> {
+    /// Group keyword, group parameters and schema entity.
+    pub groups: Vec<(&'a str, &'a [Param], &'a SchemaEntity)>,
+}
+
 /// Evaluates one WHERE rule expression against one simple entity instance.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate(
@@ -102,7 +108,7 @@ pub(crate) fn evaluate(
     entity_id: u64,
     entity: &SchemaEntity,
     params: &[Param],
-    complex_types: &[&str],
+    complex: Option<&ComplexView<'_>>,
     expression: &str,
 ) -> Outcome {
     let tokens = tokenize(expression);
@@ -120,7 +126,7 @@ pub(crate) fn evaluate(
         entity_id,
         entity,
         params,
-        complex_types,
+        complex,
         vars: std::collections::BTreeMap::new(),
     };
     match ctx.eval(&ast) {
@@ -664,7 +670,7 @@ struct Ctx<'a> {
     entity_id: u64,
     entity: &'a SchemaEntity,
     params: &'a [Param],
-    complex_types: &'a [&'a str],
+    complex: Option<&'a ComplexView<'a>>,
     vars: std::collections::BTreeMap<String, Value>,
 }
 
@@ -728,7 +734,7 @@ impl Ctx<'_> {
                         entity_id: self.entity_id,
                         entity: self.entity,
                         params: self.params,
-                        complex_types: self.complex_types,
+                        complex: self.complex,
                         vars,
                     };
                     match ctx.eval(predicate) {
@@ -958,13 +964,13 @@ impl Ctx<'_> {
     }
 
     fn self_type_names(&self) -> Vec<Value> {
-        let names: Vec<String> = if self.complex_types.is_empty() {
-            vec![self.entity.name.to_string()]
-        } else {
-            self.complex_types
+        let names: Vec<String> = match self.complex {
+            Some(complex) if !complex.groups.is_empty() => complex
+                .groups
                 .iter()
-                .map(|name| name.to_ascii_lowercase())
-                .collect()
+                .map(|(name, _, _)| name.to_ascii_lowercase())
+                .collect(),
+            _ => vec![self.entity.name.to_string()],
         };
         let mut out = Vec::new();
         for name in names {
@@ -1010,27 +1016,7 @@ impl Ctx<'_> {
         let mut value = if let Some(value) = self.vars.get(first) {
             value.clone()
         } else {
-            let Some(attr) = self
-                .entity
-                .attributes
-                .iter()
-                .find(|attr| attr.name == first.as_str())
-            else {
-                return Value::Unknown;
-            };
-            if attr.derived {
-                return Value::Derived;
-            }
-            let index = self
-                .entity
-                .attributes
-                .iter()
-                .position(|a| a.name == first.as_str())
-                .unwrap_or(usize::MAX);
-            if index >= self.params.len() {
-                return Value::Unset;
-            }
-            param_value(&self.params[index])
+            self.attr_value(first)
         };
         for name in &names[1..] {
             value = match value {
@@ -1049,6 +1035,32 @@ impl Ctx<'_> {
             };
         }
         value
+    }
+
+    fn attr_value(&self, name: &str) -> Value {
+        if let Some(complex) = self.complex {
+            for (_, params, entity) in &complex.groups {
+                if let Some(index) = entity.own_attributes.iter().position(|a| a.name == name) {
+                    return params.get(index).map(param_value).unwrap_or(Value::Unset);
+                }
+            }
+        }
+        let Some(attr) = self.entity.attributes.iter().find(|attr| attr.name == name) else {
+            return Value::Unknown;
+        };
+        if attr.derived {
+            return Value::Derived;
+        }
+        let index = self
+            .entity
+            .attributes
+            .iter()
+            .position(|a| a.name == name)
+            .unwrap_or(usize::MAX);
+        if index >= self.params.len() {
+            return Value::Unset;
+        }
+        param_value(&self.params[index])
     }
 
     fn ref_attr(&self, target: u64, name: &str) -> Value {
@@ -1197,7 +1209,7 @@ mod tests {
                 2,
                 entity,
                 params,
-                &[],
+                None,
                 "sizeof(get_shape_aspects(self)) = 1"
             ),
             Outcome::True
@@ -1223,7 +1235,7 @@ mod tests {
                 1,
                 entity,
                 params,
-                &[],
+                None,
                 "true xor false"
             ),
             Outcome::True
@@ -1236,7 +1248,7 @@ mod tests {
                 1,
                 entity,
                 params,
-                &[],
+                None,
                 "sizeof(bag_to_set([1,1,2])) = 2"
             ),
             Outcome::True
@@ -1249,7 +1261,7 @@ mod tests {
                 1,
                 entity,
                 params,
-                &[],
+                None,
                 "sizeof([1,2,3] - [2]) = 2"
             ),
             Outcome::True
@@ -1262,7 +1274,7 @@ mod tests {
                 1,
                 entity,
                 params,
-                &[],
+                None,
                 "sizeof([1,2] * [2,3]) = 1"
             ),
             Outcome::True

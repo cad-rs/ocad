@@ -372,7 +372,7 @@ pub fn validate_schema(file: &MappedFile, schema: &Schema) -> SchemaValidationRe
                 *id,
                 schema_entity,
                 &entity.params,
-                &[],
+                None,
                 rule.expression,
             ) {
                 where_eval::Outcome::True => where_rules_evaluated += 1,
@@ -393,7 +393,16 @@ pub fn validate_schema(file: &MappedFile, schema: &Schema) -> SchemaValidationRe
         }
     }
     for (id, groups) in &file.complex_groups {
-        let complex_types: Vec<&str> = groups.iter().map(|(keyword, _)| keyword.as_str()).collect();
+        let view = where_eval::ComplexView {
+            groups: groups
+                .iter()
+                .filter_map(|(keyword, params)| {
+                    schema
+                        .entity(keyword)
+                        .map(|entity| (keyword.as_str(), params.as_slice(), entity))
+                })
+                .collect(),
+        };
         for (keyword, params) in groups {
             let Some(schema_entity) = schema.entity(keyword) else {
                 continue;
@@ -406,7 +415,7 @@ pub fn validate_schema(file: &MappedFile, schema: &Schema) -> SchemaValidationRe
                     *id,
                     schema_entity,
                     params,
-                    &complex_types,
+                    Some(&view),
                     rule.expression,
                 ) {
                     where_eval::Outcome::True => where_rules_evaluated += 1,
