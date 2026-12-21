@@ -27992,6 +27992,63 @@ fn refine_curve_contact(
     })
 }
 
+fn rail_plane_root_unchecked(
+    rail: &Curve3,
+    rail_range: (f64, f64),
+    plane_normal: Vector3<f64>,
+    plane_origin: Point3<f64>,
+    near_s: f64,
+    tol: f64,
+) -> Option<(f64, Point3<f64>)> {
+    let distance_at = |s: f64| -> Option<f64> {
+        let point = rail.point(s).ok()?;
+        Some((point - plane_origin).dot(&plane_normal))
+    };
+    let near = distance_at(near_s)?;
+    let root_s = if near.abs() <= 10.0 * tol {
+        near_s
+    } else {
+        const SAMPLES: usize = 96;
+        let lo = rail_range.0.min(rail_range.1);
+        let hi = rail_range.0.max(rail_range.1);
+        let mut best: Option<(f64, f64, f64)> = None;
+        let mut previous_s = lo;
+        let mut previous = distance_at(lo)?;
+        for index in 1..=SAMPLES {
+            let s = lo + (hi - lo) * index as f64 / SAMPLES as f64;
+            let value = distance_at(s)?;
+            if previous == 0.0 || value == 0.0 || previous.signum() != value.signum() {
+                let proximity = (previous_s - near_s).abs().min((s - near_s).abs());
+                if best.is_none_or(|(best_prox, _, _)| proximity < best_prox) {
+                    best = Some((proximity, previous_s, s));
+                }
+            }
+            previous_s = s;
+            previous = value;
+        }
+        let (_, mut low, mut high) = best?;
+        let mut low_value = distance_at(low)?;
+        for _ in 0..70 {
+            let mid = 0.5 * (low + high);
+            let mid_value = distance_at(mid)?;
+            if mid_value.abs() <= 1.0e-12 * tol.max(1.0) {
+                low = mid;
+                high = mid;
+                break;
+            }
+            if low_value.signum() == mid_value.signum() {
+                low = mid;
+                low_value = mid_value;
+            } else {
+                high = mid;
+            }
+        }
+        0.5 * (low + high)
+    };
+    let point = rail.point(root_s).ok()?;
+    Some((root_s, point))
+}
+
 fn try_blend_open_curved_general(
     body: &Body,
     edges: &[EdgeId],
@@ -28010,7 +28067,7 @@ fn try_blend_open_curved_general(
     }
     let edge = *selected.iter().next().ok_or(BlendError::Missing)?;
     let geometry = body.edge(edge).map_err(|_| BlendError::Missing)?;
-    if geometry.degenerated || matches!(geometry.curve, Curve3::Line(_)) {
+    if geometry.degenerated {
         return Ok(None);
     }
     let start_v = body.topo().edge_start(edge).ok_or(BlendError::Missing)?;
@@ -28090,6 +28147,11 @@ fn try_blend_open_curved_general(
             .surface
             .clone(),
     ];
+    if matches!(geometry.curve, Curve3::Line(_))
+        && !surfaces.iter().any(|s| matches!(s, Surface::Cone(_)))
+    {
+        return Ok(None);
+    }
     let mid_point = geometry
         .curve
         .point(0.5 * (t_start + t_end))
@@ -28351,6 +28413,7 @@ fn try_blend_open_curved_general(
         roots: [[f64; 2]; 2],
         side_params: [[f64; 2]; 2],
         contacts: [[Point3<f64>; 2]; 2],
+        singular: [[bool; 2]; 2],
     }
     let attempt = |margin: f64| -> Result<Option<GeneralAttempt>, BlendError> {
         let u_lo = -margin;
@@ -28372,6 +28435,13 @@ fn try_blend_open_curved_general(
                 let fraction = index as f64 / steps as f64;
                 params.push(1.0 + (u_hi - 1.0) * fraction);
             }
+        }
+        // A cone generator section degenerates at the apex; stop the
+        // stations just short of it.
+        if matches!(geometry.curve, Curve3::Line(_))
+            && surfaces.iter().any(|s| matches!(s, Surface::Cone(_)))
+        {
+            params.retain(|parameter| *parameter >= 0.02);
         }
         let middle = params
             .iter()
@@ -28409,9 +28479,14 @@ fn try_blend_open_curved_general(
         let mut roots = [[0.0f64; 2]; 2];
         let mut side_params = [[0.0f64; 2]; 2];
         let mut contacts = [[Point3::origin(); 2]; 2];
+        let mut singular = [[false; 2]; 2];
         for end_index in 0..2 {
             let end = &ends[end_index];
-            let near_s = if end_index == 0 { 0.0 } else { 1.0 };
+            let near_s = if end_index == 0 {
+                0.0f64.max(domain.0.min(domain.1))
+            } else {
+                1.0f64.min(domain.0.max(domain.1))
+            };
             for side in 0..2 {
                 let side_edge = if side == 0 {
                     end.fan_edges[0]
@@ -28419,18 +28494,47 @@ fn try_blend_open_curved_general(
                     *end.fan_edges.last().ok_or(BlendError::Missing)?
                 };
                 let side_geometry = body.edge(side_edge).map_err(|_| BlendError::Missing)?;
+                let mut singular_here = false;
                 let solved = match &end.kind {
-                    OpenCurvedEndKind::Plane { normal, origin } => solve_curved_end_root(
-                        &rails[side],
-                        domain,
-                        &side_geometry.curve,
-                        side_geometry.range,
-                        *normal,
-                        *origin,
-                        near_s,
-                        4.0 * radius,
-                        tol,
-                    ),
+                    OpenCurvedEndKind::Plane { normal, origin } => {
+                        let direct = solve_curved_end_root(
+                            &rails[side],
+                            domain,
+                            &side_geometry.curve,
+                            side_geometry.range,
+                            *normal,
+                            *origin,
+                            near_s,
+                            4.0 * radius,
+                            tol,
+                        );
+                        match direct {
+                            Some(result) => Some(result),
+                            None => {
+                                // At a cone apex the rail meets the third
+                                // plane on the opposite generator, away from
+                                // the side edge, which stays untrimmed.
+                                let apex_cone = matches!(&surfaces[side], Surface::Cone(cone) if (cone.apex() - end.vertex_point).norm() <= 10.0 * tol);
+                                if apex_cone {
+                                    if let Some((root_s, point)) = rail_plane_root_unchecked(
+                                        &rails[side],
+                                        domain,
+                                        *normal,
+                                        *origin,
+                                        near_s,
+                                        tol,
+                                    ) {
+                                        singular_here = true;
+                                        Some((root_s, 0.0, point))
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            }
+                        }
+                    }
                     OpenCurvedEndKind::Free | OpenCurvedEndKind::Fan => {
                         let Some((old_t, other_t)) = edge_vertex_parameters(
                             &side_geometry.curve,
@@ -28456,22 +28560,28 @@ fn try_blend_open_curved_general(
                 let Some((root_s, side_t, _)) = solved else {
                     return Ok(None);
                 };
-                let refined = refine_curve_contact(
-                    &rails[side],
-                    domain,
-                    &side_geometry.curve,
-                    side_geometry.range,
-                    root_s,
-                    side_t,
-                    tol,
-                );
-                let Some((root_s, side_t, _)) = refined else {
-                    return Ok(None);
+                let (root_s, side_t) = if singular_here {
+                    (root_s, side_t)
+                } else {
+                    let refined = refine_curve_contact(
+                        &rails[side],
+                        domain,
+                        &side_geometry.curve,
+                        side_geometry.range,
+                        root_s,
+                        side_t,
+                        tol,
+                    );
+                    let Some((root_s, side_t, _)) = refined else {
+                        return Ok(None);
+                    };
+                    (root_s, side_t)
                 };
                 let contact = rails[side].point(root_s).map_err(|_| BlendError::Missing)?;
                 roots[end_index][side] = root_s;
                 side_params[end_index][side] = side_t;
                 contacts[end_index][side] = contact;
+                singular[end_index][side] = singular_here;
             }
         }
         if !(roots[0][0] < roots[1][0] && roots[0][1] < roots[1][1]) {
@@ -28485,6 +28595,7 @@ fn try_blend_open_curved_general(
             roots,
             side_params,
             contacts,
+            singular,
         }))
     };
     let mut margins = vec![0.0];
@@ -28514,6 +28625,7 @@ fn try_blend_open_curved_general(
         roots,
         side_params,
         contacts,
+        singular,
     }) = chosen
     else {
         return Ok(None);
@@ -28618,7 +28730,13 @@ fn try_blend_open_curved_general(
     }
 
     let mut builder = BodyBuilder::new();
-    let removed_vertices: BTreeSet<VertexId> = [start_v, end_v].into_iter().collect();
+    let mut removed_vertices: BTreeSet<VertexId> = BTreeSet::new();
+    if !singular[0].iter().any(|flag| *flag) {
+        removed_vertices.insert(start_v);
+    }
+    if !singular[1].iter().any(|flag| *flag) {
+        removed_vertices.insert(end_v);
+    }
     let mut vertex_map: Vec<Option<VertexId>> = vec![None; body.topo().len_vertices()];
     for (index, slot) in vertex_map.iter_mut().enumerate() {
         let vertex = VertexId(index as u32);
@@ -28695,11 +28813,54 @@ fn try_blend_open_curved_general(
         }
         end_boundary_edges.push(geoms);
     }
-
+    let mut end_closures: Vec<[Option<LoopEdgeGeom>; 2]> = Vec::with_capacity(2);
+    for end_index in 0..2 {
+        let mut closures: [Option<LoopEdgeGeom>; 2] = [None, None];
+        for side in 0..2 {
+            if !singular[end_index][side] {
+                continue;
+            }
+            let old_vertex =
+                vertex_map[ends[end_index].vertex.0 as usize].ok_or(BlendError::Missing)?;
+            let start_point = ends[end_index].vertex_point;
+            let end_point = contacts[end_index][side];
+            let Some(curve) = uniform_interpolating_curve(&[start_point, end_point]) else {
+                return Ok(None);
+            };
+            // The kept vertex joins the rail root along the adjacent face.
+            let edge_id = builder
+                .add_edge(
+                    curve.clone(),
+                    (0.0, 1.0),
+                    old_vertex,
+                    contact_vertices[end_index][side],
+                    t,
+                )
+                .map_err(map_build_error)?;
+            closures[side] = Some(LoopEdgeGeom {
+                edge: edge_id,
+                start: old_vertex,
+                end: contact_vertices[end_index][side],
+                curve,
+                range: (0.0, 1.0),
+            });
+        }
+        end_closures.push(closures);
+    }
     let mut trim_entries: BTreeMap<(EdgeId, VertexId), (f64, VertexId)> = BTreeMap::new();
     for end_index in 0..2 {
         let end = &ends[end_index];
         for (index, &fan_edge) in end.fan_edges.iter().enumerate() {
+            let side_flag = if index == 0 {
+                Some(singular[end_index][0])
+            } else if index + 1 == end.fan_edges.len() {
+                Some(singular[end_index][1])
+            } else {
+                None
+            };
+            if side_flag == Some(true) {
+                continue;
+            }
             if trim_entries
                 .insert(
                     (fan_edge, end.vertex),
@@ -28722,14 +28883,20 @@ fn try_blend_open_curved_general(
             continue;
         }
         let geometry = body.edge(old_edge).map_err(|_| BlendError::Missing)?;
-        if geometry.degenerated {
-            continue;
-        }
         let old_start = body
             .topo()
             .edge_start(old_edge)
             .ok_or(BlendError::Missing)?;
         let old_end = body.topo().edge_end(old_edge).ok_or(BlendError::Missing)?;
+        if geometry.degenerated {
+            let new_start = vertex_map[old_start.0 as usize].ok_or(BlendError::Missing)?;
+            *slot = Some(
+                builder
+                    .add_degenerated_edge(new_start, t)
+                    .map_err(map_build_error)?,
+            );
+            continue;
+        }
         let old_start_point = body.point(old_start).map_err(|_| BlendError::Missing)?;
         let old_end_point = body.point(old_end).map_err(|_| BlendError::Missing)?;
         let curve_start_point = geometry
@@ -28817,7 +28984,19 @@ fn try_blend_open_curved_general(
                     }
                     let edge_prev = end.fan_edges[fan_index];
                     let edge_next = end.fan_edges[fan_index + 1];
-                    let some_boundary = end_boundary_edges[end_index][fan_index].edge;
+                    let boundary = &end_boundary_edges[end_index][fan_index];
+                    let mut path: Vec<(EdgeId, Sense)> = Vec::new();
+                    if fan_index == 0
+                        && let Some(closure) = &end_closures[end_index][0]
+                    {
+                        path.push((closure.edge, Sense::Forward));
+                    }
+                    path.push((boundary.edge, Sense::Forward));
+                    if fan_index + 2 == end.fan_edges.len()
+                        && let Some(closure) = &end_closures[end_index][1]
+                    {
+                        path.push((closure.edge, Sense::Reversed));
+                    }
                     let mut inserted = false;
                     for use_index in 0..n_uses {
                         let edge_use = &old_loop.uses[use_index];
@@ -28834,12 +29013,57 @@ fn try_blend_open_curved_general(
                         if directed_end != Some(end.vertex) {
                             continue;
                         }
-                        let sense = if edge_use.edge == edge_prev {
+                        let forward = edge_use.edge == edge_prev;
+                        if forward {
+                            for &(path_edge, sense) in &path {
+                                insertions.push((use_index, path_edge, sense));
+                            }
+                        } else {
+                            for &(path_edge, sense) in path.iter().rev() {
+                                insertions.push((use_index, path_edge, sense.flipped()));
+                            }
+                        }
+                        inserted = true;
+                        break;
+                    }
+                    if !inserted {
+                        return Ok(None);
+                    }
+                }
+                for side in 0..2 {
+                    if !singular[end_index][side] || face != adjacent[side] {
+                        continue;
+                    }
+                    let Some(closure) = &end_closures[end_index][side] else {
+                        return Ok(None);
+                    };
+                    let fan_edge = if side == 0 {
+                        end.fan_edges[0]
+                    } else {
+                        *end.fan_edges.last().ok_or(BlendError::Missing)?
+                    };
+                    let mut inserted = false;
+                    for use_index in 0..n_uses {
+                        let edge_use = &old_loop.uses[use_index];
+                        if edge_use.edge != edge && edge_use.edge != fan_edge {
+                            continue;
+                        }
+                        let old_edge_start = body.topo().edge_start(edge_use.edge);
+                        let old_edge_end = body.topo().edge_end(edge_use.edge);
+                        let directed_end = if edge_use.sense.is_forward() {
+                            old_edge_end
+                        } else {
+                            old_edge_start
+                        };
+                        if directed_end != Some(end.vertex) {
+                            continue;
+                        }
+                        let sense = if edge_use.edge == fan_edge {
                             Sense::Forward
                         } else {
                             Sense::Reversed
                         };
-                        insertions.push((use_index, some_boundary, sense));
+                        insertions.push((use_index, closure.edge, sense));
                         inserted = true;
                         break;
                     }

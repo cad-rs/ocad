@@ -1367,3 +1367,31 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   stock_divergence=5: C8、D1、J6、J8、X4)，diff 2 个 fail→ok、无回归。
   剩余 9 失败: 非局部/复杂交互（U2、Q6）；奇异锥顶（H8、H9）；TODO 期望面积 0
   不完整参考测试（Q3、Q8、U7、W7、Y7）。
+
+## 63. 2026-12-22 第六十轮: 圆锥母线直线棱奇异锥顶端点圆角
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **圆锥母线进入通用滚动球条带** (`crates/ocad-modeling/src/blend.rs::try_blend_open_curved_general`):
+  相邻面含 `Surface::Cone` 的直线棱允许进入通用条带路径（其余直线棱仍由既有
+  developable 路径处理）；Line+Cone 时条带站点从锥顶后 `0.02` 开始，避开锥顶
+  截面方程退化。
+- **奇异锥顶平面端点** (`rail_plane_root_unchecked`):
+  当平面第三面端点处的轨线-侧棱根求解失败、该侧为圆锥面且端点位于锥顶时，
+  直接求轨线与第三面平面的交点（落在圆锥另一条母线上）并标记 singular；保留
+  锥顶旧顶点，生成锥顶→轨道根的闭合母线边，插入邻接圆锥面环与第三面环路径
+  （闭合边+端弧），同时不裁剪 singular 侧边；`edge_map` 对锥顶退化棱按保留
+  顶点重建退化边。
+- **修复/验证**: `H8` fail→ok（`revol` 270° 锥台轮廓，选中母线 s_4 半径10，
+  轨道点 V1/V2/V3/V4 与参考探针一致，结果面积 555367 对比参考 555352，差值
+  0.0027%，checkshape 有效）。参考脚本自身带 `TODO OCC22817 ... faulty_1 to
+  faulty_2` 标记；本实现未复刻其非常规面扩展，而是保持有效闭合流形。
+- **测试**: `ocad-draw --lib blend` 新增
+  `singular_cone_apex_generator_fillet_matches_reference_area`，68→69 passed；
+  `ocad-modeling --lib` 117 passed；clippy、fmt、layers、`cargo test --workspace`
+  通过。
+- **结果**: 上一片 211 ok / 9 failed / 1 skipped / stock_divergence=5 ->
+  本轮 **212 ok / 8 failed / 1 skipped** (command=0 data=1 viewer=0;
+  stock_divergence=5: C8、D1、J6、J8、X4)，diff 1 个 fail→ok、无回归。
+  剩余 8 失败: 非局部/复杂交互（U2、Q6）；奇异锥顶三棱网络（H9）；TODO 期望
+  面积 0 不完整参考测试（Q3、Q8、U7、W7、Y7）。

@@ -4214,4 +4214,54 @@ mod tests {
             assert!(check.contains("valid"), "checkshape={check}");
         }
     }
+
+    /// A straight cone generator ending at the apex: the rolling ball strip
+    /// starts where its rail crosses the end plane on the opposite generator.
+    #[test]
+    fn singular_cone_apex_generator_fillet_matches_reference_area() {
+        let mut s = Session::new();
+        let mut args: Vec<String> = vec!["w".into()];
+        for value in [
+            "0", "0", "25", "20", "0", "5", "5", "0", "5", "5", "0", "-5", "20", "0", "-5", "0",
+            "0", "-25", "0", "0", "25",
+        ] {
+            args.push(value.into());
+        }
+        crate::topology::polyline(&mut s, &args).unwrap();
+        crate::topology::mkplane(&mut s, &["w".into(), "w".into()]).unwrap();
+        crate::revol::revol(
+            &mut s,
+            &[
+                "s".into(),
+                "w".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "1".into(),
+                "270".into(),
+            ],
+        )
+        .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &["result".into(), "s".into(), "10".into(), "s_4".into()],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area = shell_surface_area(&body);
+        assert!(
+            (area - 555352.0).abs() < 555352.0 * 1.0e-2,
+            "singular cone apex generator: area={area} expected 555352"
+        );
+        let check = crate::checks::checkshape(&mut s, &["result".into()]).unwrap();
+        assert!(check.contains("valid"), "checkshape={check}");
+    }
 }
