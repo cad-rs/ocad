@@ -32,6 +32,8 @@ pub enum DocumentDomain {
     Kinematics,
     /// Representation mapping records.
     Mapping,
+    /// Geometric validation property records.
+    Validation,
 }
 
 /// Writes a preserved STEP document: the header records from the file when
@@ -471,6 +473,11 @@ fn domain_entities(
         DocumentDomain::Mapping => {
             crate::mapping_write::mapping_entities_with_external(&file.mappings, options, external)
         }
+        DocumentDomain::Validation => crate::validation_write::validation_entities_with_external(
+            &file.validation,
+            options,
+            external,
+        ),
     }
 }
 

@@ -44,6 +44,8 @@ pub mod tessellated_write;
 #[cfg(test)]
 mod test_support;
 pub mod units;
+pub mod validation;
+pub mod validation_write;
 pub mod wireframe2d;
 pub mod write;
 
@@ -175,6 +177,11 @@ pub use stats::CountingSink;
 pub use style_write::{write_style_step, write_style_step_with_external};
 pub use tessellated_write::{write_tessellated_step, write_tessellated_step_with_external};
 pub use units::FileUnits;
+pub use validation::{
+    ValidationItemRecord, ValidationModel, ValidationPropertyRecord, ValidationQuantity,
+    ValidationTarget,
+};
+pub use validation_write::{write_validation_step, write_validation_step_with_external};
 pub use wireframe2d::Wireframe2DGeometry;
 pub use write::{
     StepOccurrence, StepPart, StepProduct, StepSchema, StepWriteOptions, WriteError, WrittenStep,

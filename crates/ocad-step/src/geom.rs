@@ -1797,6 +1797,9 @@ pub struct MappedFile {
     pub fea: FeaModel,
     /// Kinematics schema records, extracted at finalize; see [`crate::kinematics`].
     pub kinematics: KinematicsModel,
+    /// Geometric validation properties, extracted at finalize; see
+    /// [`crate::validation`].
+    pub validation: crate::validation::ValidationModel,
     /// Every raw DATA-section entity by id, including unnamed/unmapped
     /// records and complex instances (flattened parameters; group slices
     /// stay in the complex-groups table).
@@ -1988,6 +1991,7 @@ impl GeometryMapper {
         crate::feature::extract_features(&self.instances, &mut self.file);
         crate::fea::extract_fea(&self.instances, &mut self.file);
         crate::kinematics::extract_kinematics(&self.instances, &mut self.file);
+        crate::validation::extract_validation(&self.instances, &mut self.file);
         self.file.entities = self.instances;
         Ok(self.file)
     }

@@ -89,10 +89,14 @@ fn group_arity(group: &str) -> Option<usize> {
         | "global_unit_assigned_context"
         | "global_uncertainty_assigned_context"
         | "representation_item"
-        | "qualified_representation_item" => Some(1),
+        | "qualified_representation_item"
+        | "derived_unit"
+        | "cartesian_point" => Some(1),
+        "derived_unit_element" => Some(2),
         "si_unit" | "conversion_based_unit" | "measure_with_unit" | "representation_context" => {
             Some(2)
         }
+        "representation" | "shape_representation" => Some(3),
         "uncertainty_measure_with_unit" => Some(4),
         _ => None,
     }
