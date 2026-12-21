@@ -1395,3 +1395,34 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   stock_divergence=5: C8、D1、J6、J8、X4)，diff 1 个 fail→ok、无回归。
   剩余 8 失败: 非局部/复杂交互（U2、Q6）；奇异锥顶三棱网络（H9）；TODO 期望
   面积 0 不完整参考测试（Q3、Q8、U7、W7、Y7）。
+
+## 64. 2026-12-22 第六十一轮: 奇异锥顶三棱角网络
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **通用角点条带的锥顶奇异端点** (`crates/ocad-modeling/src/blend.rs::build_generic_corner_strip`):
+  相邻面含 `Surface::Cone` 的直线棱若自由端点在锥顶，条带站点过滤距自由端点
+  `0.02` 内的站点并按过滤后的参数重新定位角点起始站点，避免截面方程在锥顶
+  退化；直接轨线-侧棱根求解失败且该侧为圆锥面时，调用 `rail_plane_root_unchecked`
+  求轨线与第三面平面交点（落在另一条母线方向），由 `GenericCornerStripData`
+  以 `free_singular` 标记。
+- **三棱角奇异侧的处理** (`try_blend_trihedral_corner`):
+  `free_singular` 侧跳过侧棱裁剪并保留锥顶旧顶点，以
+  `uniform_interpolating_curve` 生成锥顶→轨道根的闭合边，插入邻接面环；第三
+  面环路径插入闭合边与端弧（按相邻侧方向），其余侧棱仍按原三棱角流程裁剪。
+  新增 `rail_line_curve_extension_contact`：非平面第三面的直线条带分支中，当
+  轨线与侧棱有限段无交时会沿侧棱延长线搜索最近接触点（H9 的内圆柱侧棱需从
+  顶点向外延长到圆角接触点）。
+- **修复/验证**: `H9` fail→ok（`revol` 270° 锥台轮廓，选中 s_4 母线、s_2 顶圆
+  弧与 s_7 径向棱半径10；参考 DRAW 探针确认 11 面/17V/29E，包含锥顶闭合边、
+  第三面端弧、圆角条带与角点面；结果面积 531795.5 对比参考 531771，差值
+  0.0046%，checkshape 有效）。
+- **测试**: `ocad-draw --lib blend` 新增
+  `singular_cone_apex_trihedral_corner_matches_reference_area`（H9 面积与
+  checkshape），69→70 passed；`ocad-modeling --lib` 118 passed；clippy、fmt、
+  layers、`cargo test --workspace` 通过。
+- **结果**: 上一片 212 ok / 8 failed / 1 skipped / stock_divergence=5 ->
+  本轮 **213 ok / 7 failed / 1 skipped** (command=0 data=1 viewer=0;
+  stock_divergence=5: C8、D1、J6、J8、X4)，diff 1 个 fail→ok、无回归。
+  剩余 7 失败: 非局部/复杂交互（U2、Q6）；TODO 期望面积 0 不完整参考测试
+  （Q3、Q8、U7、W7、Y7）。

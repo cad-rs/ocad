@@ -12896,6 +12896,76 @@ fn rail_edge_contact(
     None
 }
 
+fn rail_line_curve_extension_contact(
+    curve: &Curve3,
+    vertex_t: f64,
+    other_t: f64,
+    rail_origin: Point3<f64>,
+    rail_dir: Vector3<f64>,
+    reach: f64,
+    tol: f64,
+) -> Option<(f64, Point3<f64>)> {
+    let speed = curve.derivative(vertex_t).ok()?.norm().max(1.0e-12);
+    let direction = (vertex_t - other_t).signum();
+    let max_dt = reach.max(tol) / speed;
+    if direction == 0.0 || !max_dt.is_finite() || max_dt <= 0.0 {
+        return None;
+    }
+    let distance_sq = |t: f64| -> Option<f64> {
+        let (point, _) = curve_eval_extended(curve, (vertex_t, other_t), t).ok()?;
+        let delta = point - rail_origin;
+        let perpendicular = delta - rail_dir * delta.dot(&rail_dir);
+        Some(perpendicular.norm_squared())
+    };
+    const STEPS: usize = 96;
+    let mut best_index = 0usize;
+    let mut best_value = distance_sq(vertex_t)?;
+    for index in 1..=STEPS {
+        let t = vertex_t + direction * max_dt * index as f64 / STEPS as f64;
+        let value = distance_sq(t)?;
+        if value < best_value {
+            best_value = value;
+            best_index = index;
+        }
+    }
+    let step = max_dt / STEPS as f64;
+    let bound = |index: isize| -> f64 {
+        let clamped = index.clamp(0, STEPS as isize) as f64;
+        vertex_t + direction * step * clamped
+    };
+    let mut low = bound(best_index as isize - 1);
+    let mut high = bound(best_index as isize + 1);
+    if low > high {
+        std::mem::swap(&mut low, &mut high);
+    }
+    let ratio = 0.5 * (5.0_f64.sqrt() - 1.0);
+    let mut c = high - ratio * (high - low);
+    let mut d = low + ratio * (high - low);
+    let mut fc = distance_sq(c)?;
+    let mut fd = distance_sq(d)?;
+    for _ in 0..70 {
+        if fc < fd {
+            high = d;
+            d = c;
+            fd = fc;
+            c = high - ratio * (high - low);
+            fc = distance_sq(c)?;
+        } else {
+            low = c;
+            c = d;
+            fc = fd;
+            d = low + ratio * (high - low);
+            fd = distance_sq(d)?;
+        }
+    }
+    let t = 0.5 * (low + high);
+    if distance_sq(t)?.sqrt() > 10.0 * tol {
+        return None;
+    }
+    let (point, _) = curve_eval_extended(curve, (vertex_t, other_t), t).ok()?;
+    Some((t, point))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cylinder_surface_arc(
     axis_point: Point3<f64>,
@@ -14602,6 +14672,7 @@ struct GenericCornerSide {
 struct GenericCornerStripData {
     strip: CornerStrip,
     free_contacts: [Point3<f64>; 2],
+    free_singular: [bool; 2],
 }
 
 fn solve_generic_corner_ball(
@@ -14840,8 +14911,12 @@ fn build_generic_corner_strip(
     let core_params: Vec<f64> = (0..=STATIONS)
         .map(|index| min_u + (max_u - min_u) * index as f64 / STATIONS as f64)
         .collect();
-    let corner_index = if corner_u < free_u { 0usize } else { STATIONS };
     let free_direction = if free_u > corner_u { 1.0 } else { -1.0 };
+    let singular_apex_free = matches!(curve, Curve3::Line(_))
+        && surfaces.iter().any(|surface| match surface {
+            Surface::Cone(cone) => (cone.apex() - free_point).norm() <= 10.0 * tol,
+            _ => false,
+        });
     let plane_normal = third_plane.0;
     let attempt = |margin: f64| -> Result<Option<GenericCornerStripData>, BlendError> {
         let mut params = Vec::new();
@@ -14863,6 +14938,18 @@ fn build_generic_corner_strip(
         } else {
             params.extend(core_params.iter().copied());
         }
+        if singular_apex_free {
+            if free_u < corner_u {
+                params.retain(|parameter| *parameter >= free_u + 0.02);
+            } else {
+                params.retain(|parameter| *parameter <= free_u - 0.02);
+            }
+        }
+        let corner_index = if corner_u < free_u {
+            0usize
+        } else {
+            params.len() - 1
+        };
         let mut slots: Vec<Option<CurvedSectionBall>> = vec![None; params.len()];
         slots[corner_index] = Some(CurvedSectionBall {
             center: corner_center,
@@ -14921,20 +15008,59 @@ fn build_generic_corner_strip(
             .ok_or(BlendError::Missing)?;
         let (surface, rails) = curved_strip_surface(&sections, &params, radius, tol)?;
         let domain = (params[0], params[params.len() - 1]);
+        let near_s = if singular_apex_free {
+            if free_u < corner_u {
+                domain.0.min(domain.1)
+            } else {
+                domain.0.max(domain.1)
+            }
+        } else {
+            free_u
+        };
         let mut roots = [0.0f64; 2];
         let mut free_contacts = [Point3::origin(); 2];
+        let mut free_singular = [false; 2];
         for side in 0..2 {
-            let Some((root_s, _, contact)) = solve_curved_end_root(
+            let direct = solve_curved_end_root(
                 &rails[side],
                 domain,
                 &sides[side].curve,
                 sides[side].range,
                 plane_normal,
                 free_point,
-                free_u,
+                near_s,
                 4.0 * radius,
                 tol,
-            ) else {
+            );
+            let solved = match direct {
+                Some(result) => Some(result),
+                None => {
+                    // At a cone apex the rail meets the third face on the
+                    // opposite side of the cone, away from the side edge.
+                    let apex_cone = matches!(
+                        &surfaces[side],
+                        Surface::Cone(cone)
+                            if (cone.apex() - free_point).norm() <= 10.0 * tol
+                    );
+                    if apex_cone {
+                        rail_plane_root_unchecked(
+                            &rails[side],
+                            domain,
+                            plane_normal,
+                            free_point,
+                            near_s,
+                            tol,
+                        )
+                        .map(|(root_s, point)| {
+                            free_singular[side] = true;
+                            (root_s, 0.0, point)
+                        })
+                    } else {
+                        None
+                    }
+                }
+            };
+            let Some((root_s, _, contact)) = solved else {
                 return Ok(None);
             };
             if (root_s - u_cut) * (free_u - corner_u) <= 0.0 {
@@ -15011,6 +15137,7 @@ fn build_generic_corner_strip(
                 face_sense,
             },
             free_contacts,
+            free_singular,
         }))
     };
     let mut margins = vec![0.0];
@@ -15048,6 +15175,7 @@ struct TrihedralCornerEdge {
     selected_sense: [Sense; 2],
     contacts: [[Point3<f64>; 2]; 2],
     free_kinds: [TrihedralCornerContactKind; 2],
+    free_singular: [bool; 2],
     free_trims: Vec<(EdgeId, f64, usize)>,
     side_edges: [Option<EdgeId>; 2],
     third_face: FaceId,
@@ -22628,6 +22756,7 @@ fn try_blend_trihedral_corner(
         }
         let mut line_rails: Option<(Point3<f64>, [Vector3<f64>; 2])> = None;
         let mut generic_meta: Option<(Box<[Surface; 2]>, [f64; 2], bool)> = None;
+        let mut free_singular = [false; 2];
         let (edge_t, mut strip_opt) = match kind {
             PrelimKind::Line {
                 p0,
@@ -22903,6 +23032,7 @@ fn try_blend_trihedral_corner(
                 return Ok(None);
             };
             contacts[free_end] = data.free_contacts;
+            free_singular = data.free_singular;
             strip_opt = Some(data.strip);
         }
         let strip = strip_opt.ok_or(BlendError::Missing)?;
@@ -22923,6 +23053,17 @@ fn try_blend_trihedral_corner(
                             let rail_origin = Point3::from(p0.coords + rails[face_index]);
                             let Some((_, point)) =
                                 rail_edge_contact(curve, old_t, other_t, rail_origin, edge_t, tol)
+                                    .or_else(|| {
+                                        rail_line_curve_extension_contact(
+                                            curve,
+                                            old_t,
+                                            other_t,
+                                            rail_origin,
+                                            edge_t,
+                                            4.0 * radius,
+                                            tol,
+                                        )
+                                    })
                             else {
                                 return Ok(None);
                             };
@@ -22956,6 +23097,9 @@ fn try_blend_trihedral_corner(
         let mut free_trims = Vec::new();
         let mut free_kinds = [TrihedralCornerContactKind::Trimmed; 2];
         for face_index in 0..2 {
+            if free_singular[face_index] {
+                continue;
+            }
             let (incident, old_t, other_t, curve_end_pt) =
                 side_local[face_index].ok_or(BlendError::Missing)?;
             let curve = &side_generic[face_index]
@@ -22997,6 +23141,7 @@ fn try_blend_trihedral_corner(
             selected_sense,
             contacts,
             free_kinds,
+            free_singular,
             free_trims,
             side_edges,
             third_face: third,
@@ -23011,10 +23156,11 @@ fn try_blend_trihedral_corner(
     let mut skipped_vertices: BTreeSet<VertexId> = BTreeSet::new();
     skipped_vertices.insert(corner_vertex);
     for data in &edge_data {
-        if data
-            .free_kinds
-            .iter()
-            .all(|kind| *kind == TrihedralCornerContactKind::Trimmed)
+        if !data.free_singular.iter().any(|flag| *flag)
+            && data
+                .free_kinds
+                .iter()
+                .all(|kind| *kind == TrihedralCornerContactKind::Trimmed)
         {
             skipped_vertices.insert(data.free_vertex);
         }
@@ -23146,6 +23292,36 @@ fn try_blend_trihedral_corner(
                     )
                     .map_err(map_build_error)?,
             );
+        }
+    }
+    let mut free_closures: Vec<[Option<LoopEdgeGeom>; 2]> = vec![[None, None]; edge_data.len()];
+    for (edge_index, data) in edge_data.iter().enumerate() {
+        if !data.free_singular.iter().any(|flag| *flag) {
+            continue;
+        }
+        let old_vertex = vertex_map[data.free_vertex.0 as usize].ok_or(BlendError::Missing)?;
+        let start_point = body
+            .point(data.free_vertex)
+            .map_err(|_| BlendError::Missing)?;
+        for side in 0..2 {
+            if !data.free_singular[side] {
+                continue;
+            }
+            let end_point = data.contacts[data.free_end][side];
+            let end_vertex = contact_vertices[edge_index][data.free_end][side];
+            let Some(curve) = uniform_interpolating_curve(&[start_point, end_point]) else {
+                return Ok(None);
+            };
+            let edge_id = builder
+                .add_edge(curve.clone(), (0.0, 1.0), old_vertex, end_vertex, t)
+                .map_err(map_build_error)?;
+            free_closures[edge_index][side] = Some(LoopEdgeGeom {
+                edge: edge_id,
+                start: old_vertex,
+                end: end_vertex,
+                curve,
+                range: (0.0, 1.0),
+            });
         }
     }
     let mut trim_entries: BTreeMap<(EdgeId, VertexId), (f64, VertexId)> = BTreeMap::new();
@@ -23576,6 +23752,46 @@ fn try_blend_trihedral_corner(
                     }
                 }
             }
+            for (edge_index, data) in edge_data.iter().enumerate() {
+                for (side, closure_slot) in free_closures[edge_index].iter().enumerate() {
+                    if face != data.adjacency[side] || !data.free_singular[side] {
+                        continue;
+                    }
+                    let side_edge = data.side_edges[side].ok_or(BlendError::Missing)?;
+                    let closure = closure_slot.as_ref().ok_or(BlendError::Missing)?;
+                    let mut inserted = false;
+                    for index in 0..n_uses {
+                        let edge_use = &old_loop.uses[index];
+                        if collapsed_edges.contains(&edge_use.edge) {
+                            continue;
+                        }
+                        if edge_use.edge != data.edge && edge_use.edge != side_edge {
+                            continue;
+                        }
+                        let edge_start = body.topo().edge_start(edge_use.edge);
+                        let edge_end = body.topo().edge_end(edge_use.edge);
+                        let directed_end = if edge_use.sense.is_forward() {
+                            edge_end
+                        } else {
+                            edge_start
+                        };
+                        if directed_end != Some(data.free_vertex) {
+                            continue;
+                        }
+                        let sense = if edge_use.edge == side_edge {
+                            Sense::Forward
+                        } else {
+                            Sense::Reversed
+                        };
+                        insertions.push((index, closure.edge, sense));
+                        inserted = true;
+                        break;
+                    }
+                    if !inserted {
+                        return Ok(None);
+                    }
+                }
+            }
             if let (Some(mixed), Some(top_arc)) = (&mixed_toric, &mixed_top_arc) {
                 if face == mixed.opposite_face {
                     let mut inserted = false;
@@ -23689,6 +23905,12 @@ fn try_blend_trihedral_corner(
                     } else {
                         Sense::Reversed
                     };
+                    if data.free_singular[side_prev] {
+                        let closure = free_closures[edge_index][side_prev]
+                            .as_ref()
+                            .ok_or(BlendError::Missing)?;
+                        insertions.push((index, closure.edge, Sense::Forward));
+                    }
                     if data.free_kinds[side_prev] == TrihedralCornerContactKind::Extended {
                         let extension =
                             extension_edges[edge_index][side_prev].ok_or(BlendError::Missing)?;
@@ -23700,6 +23922,12 @@ fn try_blend_trihedral_corner(
                         let extension =
                             extension_edges[edge_index][side_next].ok_or(BlendError::Missing)?;
                         insertions.push((index, extension, Sense::Reversed));
+                    }
+                    if data.free_singular[side_next] {
+                        let closure = free_closures[edge_index][side_next]
+                            .as_ref()
+                            .ok_or(BlendError::Missing)?;
+                        insertions.push((index, closure.edge, Sense::Reversed));
                     }
                 }
             }
