@@ -2,9 +2,10 @@
 //! ocad validity caliber over one stored shape. The reference analyzer runs
 //! a per-status taxonomy; the
 //! ocad caliber checks what the kernel already guarantees elsewhere —
-//! every edge of the shell used exactly twice, and a positive exact
-//! volume — the same closure contract the boolean pipeline's stage 5
-//! enforces. Output texts match the reference contextual dump so the corpus
+//! closed solids use every edge exactly twice, open shells may carry free
+//! boundary edges once (matching the reference analyzer), and the shape
+//! encloses a positive exact volume — the same closure contract the
+//! boolean pipeline's stage 5 enforces. Output texts match the reference contextual dump so the corpus
 //! bad-word rules (`/\bFaulty\b/`) and the `checkfaults` proc read them
 //! unchanged.
 
@@ -27,7 +28,8 @@ pub fn checkshape(session: &mut Session, args: &[String]) -> Result<String, Stri
     } else {
         None
     };
-    // Every edge of the shell used exactly twice (closure).
+    // Solids require closed two-sided edges; open shells legitimately keep
+    // their free boundary edges used once.
     let mut uses: std::collections::BTreeMap<ocad_topo::EdgeId, usize> =
         std::collections::BTreeMap::new();
     if let Some(faces) = shell_uses {
@@ -47,7 +49,14 @@ pub fn checkshape(session: &mut Session, args: &[String]) -> Result<String, Stri
             }
         }
     }
-    if uses.values().any(|&count| count != 2) {
+    let solid_closed = body.topo().len_solids() > 0;
+    if uses.values().any(|&count| {
+        if solid_closed {
+            count != 2
+        } else {
+            count == 0 || count > 2
+        }
+    }) {
         valid = false;
     }
     // Non-zero exact volume (closure together with a measurable enclosed

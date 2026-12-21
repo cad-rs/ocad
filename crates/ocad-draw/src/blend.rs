@@ -3301,4 +3301,170 @@ mod tests {
             "restored two-edge curved corner: area={area} expected 11.5416"
         );
     }
+
+    fn shell_surface_area(body: &ocad_brep::Body) -> f64 {
+        let t = crate::bodies::t();
+        body.topo()
+            .shell_faces(ocad_topo::ShellId(0))
+            .unwrap()
+            .iter()
+            .map(|face_use| ocad_topoalgo::face_area(body, face_use, &t).unwrap())
+            .sum()
+    }
+
+    /// An open shell whose selected edge runs on smoothly through tangent
+    /// neighbours with changing support faces: the fillet propagates along
+    /// the whole four-edge chain between the free boundary corners.
+    #[test]
+    fn restored_open_smooth_chain_free_boundary_matches_reference_area() {
+        let Some(root) = crate::corpus::data_root() else {
+            return;
+        };
+        let path = root.join("brep").join("4_K1(hlacg01).draw");
+        if !path.exists() {
+            return;
+        }
+        let mut s = Session::new();
+        crate::restore::restore(&mut s, &[path.to_string_lossy().into_owned(), "s".into()])
+            .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &[
+                "s".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "1000".into(),
+            ],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &["result".into(), "s".into(), "2.5".into(), "s_6".into()],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area = shell_surface_area(&body);
+        assert!(
+            (area - 1497.77).abs() < 1497.77 * 1.0e-2,
+            "open smooth chain: area={area} expected 1497.77"
+        );
+        let check = crate::checks::checkshape(&mut s, &["result".into()]).unwrap();
+        assert!(check.contains("valid"), "checkshape={check}");
+    }
+
+    /// A closed smooth spine chain crossing two neighbour face pairs: the
+    /// propagated fillet closes the loop with one strip per support pair.
+    #[test]
+    fn restored_closed_smooth_chain_matches_reference_area() {
+        let Some(root) = crate::corpus::data_root() else {
+            return;
+        };
+        let path = root.join("brep").join("4_M1(hlacg04).draw");
+        if !path.exists() {
+            return;
+        }
+        let mut s = Session::new();
+        crate::restore::restore(&mut s, &[path.to_string_lossy().into_owned(), "s".into()])
+            .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &[
+                "s".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "1000".into(),
+            ],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &["result".into(), "s".into(), "11".into(), "s_6".into()],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area = shell_surface_area(&body);
+        assert!(
+            (area - 15530.0).abs() < 15530.0 * 1.0e-2,
+            "closed smooth chain: area={area} expected 15530"
+        );
+        let check = crate::checks::checkshape(&mut s, &["result".into()]).unwrap();
+        assert!(check.contains("valid"), "checkshape={check}");
+    }
+
+    /// A nine-edge open smooth chain whose support faces change at every
+    /// vertex: the chain walker propagates through the smooth vertices and
+    /// trims each neighbour edge at the rail exits.
+    #[test]
+    fn restored_open_smooth_chain_multi_face_matches_reference_area() {
+        let Some(root) = crate::corpus::data_root() else {
+            return;
+        };
+        let path = root.join("brep").join("4_O1(hlacg06).draw");
+        if !path.exists() {
+            return;
+        }
+        let mut s = Session::new();
+        crate::restore::restore(&mut s, &[path.to_string_lossy().into_owned(), "s".into()])
+            .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &[
+                "s".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "1000".into(),
+            ],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &["result".into(), "s".into(), "0.5".into(), "s_25".into()],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area = shell_surface_area(&body);
+        assert!(
+            (area - 2929.37).abs() < 2929.37 * 1.0e-2,
+            "multi-face smooth chain: area={area} expected 2929.37"
+        );
+        let check = crate::checks::checkshape(&mut s, &["result".into()]).unwrap();
+        assert!(check.contains("valid"), "checkshape={check}");
+    }
+
+    /// A restored solid whose circular rim is split into two tangent edges:
+    /// the propagation closes the contour and fillets the whole rim.
+    #[test]
+    fn restored_solid_split_edge_rim_matches_reference_area() {
+        let Some(root) = crate::corpus::data_root() else {
+            return;
+        };
+        let path = root.join("brep").join("CFI_6_i12fhh.rle");
+        if !path.exists() {
+            return;
+        }
+        let mut s = Session::new();
+        crate::restore::restore(&mut s, &[path.to_string_lossy().into_owned(), "s".into()])
+            .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &["result".into(), "s".into(), "2.5".into(), "s_6".into()],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 638.478).abs() < 638.478 * 1.0e-2,
+            "split edge rim: area={area} expected 638.478"
+        );
+        let check = crate::checks::checkshape(&mut s, &["result".into()]).unwrap();
+        assert!(check.contains("valid"), "checkshape={check}");
+    }
 }

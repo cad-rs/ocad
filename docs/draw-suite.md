@@ -948,3 +948,27 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1; corrected profile
   下 `stock_divergence=2` 不变)。新增通过 `O2`；与前一片报告 diff 1 个
   fail→ok，无回归。
+
+## 48. 2026-12-21 第四十四轮: 光滑切线链传播与开放/闭合链圆角
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **光滑链传播** (`blend_smooth_chain`): 按参考的顶点面切向条件从所选曲棱
+  沿 3D 切向连续且其余邻棱切向连续的邻棱双向扩展，记录每段棱的定向支撑
+  面对并在闭合链上循环归组；支撑面对相同的连续段合并为同一滚动球条带，
+  支撑面对切换的段各自生成条带面。
+- **开放/闭合链重建** (`try_blend_smooth_chain`): 多段链按累计弧长统一求解
+  球截面并插值样条条带，生成段间共享端弧与每段轨线/面环替换；支持开口链
+  自由边界端（投影裁剪自由边，按容差吸收自由边与轨线出口的微小偏差）与
+  闭合链（含单一支撑面对整圈接缝弧及跨支撑面对闭合环），并保留壳/实体
+  属性；纯壳 `checkshape` 改为允许自由边界边单次使用，与参考一致。
+- **修复**: `Q9` (1497.77)、`R2` (15530)、`R3` (2923.51)、`R4` (2929.37)、
+  `R5` (2929.37)、`R6` (2941.01)、`U5` (638.478)。
+- **测试**: `ocad-draw --lib blend` 50→54 passed（新增 Q9/R2/R4 开放/闭合链与
+  U5 实体分半圆环链回归，1% 面积容差与 `checkshape` 有效）；`ocad-modeling
+  --lib` 81 passed，`ocad-topoalgo --lib` 92 passed，clippy 与 `cargo xtask
+  layers` 通过。
+- **结果**: 上一片 178 ok / 34 failed / 12 skipped -> 本轮 **185 ok / 27 failed /
+  12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1; corrected profile
+  下 `stock_divergence=2` 不变)。新增通过 Q9、R2、R3、R4、R5、R6、U5；与前一片
+  报告 diff 7 个 fail→ok，无回归。
