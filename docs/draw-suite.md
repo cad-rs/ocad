@@ -643,3 +643,22 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1; corrected profile
   下 `stock_divergence=2` 不变)。新增通过 `S2`、`U1`、`U6`；与前一轮报告 diff
   3 个 fail→ok，无回归。
+
+## 33. 2026-12-21 第二十九轮: 混合凹凸平面三棱角环面角片
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **混合凹凸三棱角** (`try_blend_trihedral_corner`): 直线棱允许凹棱并记录
+  `convex`；当三条共顶点直棱连接三个平面且为两凸一凹时，以凹棱为枢轴、
+  不邻接凹棱的平面为对面，在对面法向平行凹棱轴向的条件下构造主半径
+  `2*radius`、管半径 `radius` 的环面角片；凸棱与凹棱接触点分别取
+  `foot + radius*n` 与 `center - radius*n`，并在对面环中插入环面外赤道圆弧，
+  形成四边角片。
+- **修复**: `B5` 44513.5、`B9` 42198.1、`C4` 89830.3 与参考一致；`C4`
+  的锥面修边环体积校验使用主线 0.277 的锥面环积分手性修正。
+- **测试**: `ocad-draw --lib blend` 28→30 passed（新增 B5 与 B9/C4 回归）；
+  `ocad-topoalgo --lib` 91 passed、`ocad-step --lib` 344 passed。
+- **结果**: 上一片 DRAW 轮次 125 ok / 87 failed / 12 skipped -> 本轮
+  **128 ok / 84 failed / 12 skipped** (command=11: pipe 10 + encoderegularity 1;
+  data=1; corrected profile 下 `stock_divergence=2` 不变)。新增通过 `B5`、`B9`、
+  `C4`；与前一片报告 diff 3 个 fail→ok，无回归。

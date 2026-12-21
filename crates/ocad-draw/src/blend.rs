@@ -1972,4 +1972,98 @@ mod tests {
             "area={area} expected 4237.39"
         );
     }
+
+    /// Three straight planar edges meeting at one vertex with two convex
+    /// edges and one concave edge: the corner patch is a torus tangent to
+    /// the two convex strips and the concave strip.
+    #[test]
+    fn mixed_planar_trihedral_corner_on_cylinder_wedge_matches_reference_area() {
+        let mut s = Session::new();
+        crate::primitives::pcylinder(
+            &mut s,
+            &["s".into(), "50".into(), "100".into(), "270".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &[
+                "result".into(),
+                "s".into(),
+                "10".into(),
+                "s_9".into(),
+                "10".into(),
+                "s_6".into(),
+                "10".into(),
+                "s_5".into(),
+            ],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 44513.5).abs() < 44513.5 * 1.0e-3,
+            "area={area} expected 44513.5"
+        );
+    }
+
+    /// The same mixed planar corner on a rotated conical wedge, and on an
+    /// unrotated frustum whose trimmed lateral cone loop is measured by
+    /// its handedness-aware boundary integral.
+    #[test]
+    fn mixed_planar_trihedral_corner_on_cone_wedge_matches_reference_area() {
+        for (angle, rotate, expected) in [(90.0, true, 42198.1), (270.0, false, 89830.3)] {
+            let mut s = Session::new();
+            crate::primitives::pcone(
+                &mut s,
+                &[
+                    "s".into(),
+                    "90".into(),
+                    "40".into(),
+                    "150".into(),
+                    angle.to_string(),
+                ],
+            )
+            .unwrap();
+            if rotate {
+                crate::transform::trotate(
+                    &mut s,
+                    &[
+                        "s".into(),
+                        "0".into(),
+                        "0".into(),
+                        "0".into(),
+                        "0".into(),
+                        "0".into(),
+                        "1".into(),
+                        "90".into(),
+                    ],
+                )
+                .unwrap();
+            }
+            explode(&mut s, &["s".into(), "E".into()]).unwrap();
+            blend(
+                &mut s,
+                &[
+                    "result".into(),
+                    "s".into(),
+                    "10".into(),
+                    "s_9".into(),
+                    "10".into(),
+                    "s_6".into(),
+                    "10".into(),
+                    "s_5".into(),
+                ],
+            )
+            .unwrap();
+            let body = s.shape("result").unwrap();
+            let area = ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t())
+                .unwrap();
+            assert!(
+                (area - expected).abs() < expected * 1.0e-3,
+                "angle={angle} area={area} expected={expected}"
+            );
+        }
+    }
 }

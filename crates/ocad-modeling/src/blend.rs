@@ -13436,6 +13436,7 @@ fn try_blend_trihedral_corner(
             edge_t: Vector3<f64>,
             rails: [Vector3<f64>; 2],
             cap0: Vector3<f64>,
+            convex: bool,
         },
         Circle {
             circle: Circle3,
@@ -13513,11 +13514,8 @@ fn try_blend_trihedral_corner(
                 } else {
                     return Ok(None);
                 };
-                if !convex {
-                    return Ok(None);
-                }
                 let outward = [info0.outward, info1.outward];
-                let k = -radius;
+                let k = if convex { -radius } else { radius };
                 let faces = [info0, info1];
                 let (cap0, rails) = solve_developable_center(edge_t, &faces, k, p_start, tol)?;
                 let r1_len = (rails[0] - cap0).norm();
@@ -13539,6 +13537,7 @@ fn try_blend_trihedral_corner(
                         edge_t,
                         rails,
                         cap0,
+                        convex,
                     },
                 });
             }
@@ -13753,7 +13752,198 @@ fn try_blend_trihedral_corner(
         })
         .collect();
     let corner_point = body.point(corner_vertex).map_err(|_| BlendError::Missing)?;
-    let center = if plane_indices.len() == 3 {
+
+    struct MixedToricCorner {
+        opposite_face: FaceId,
+        torus: Torus,
+        torus_axis: Vector3<f64>,
+        top_center: Point3<f64>,
+        top_contacts: [Point3<f64>; 2],
+        convex_indices: [usize; 2],
+        arc_centers: Vec<Point3<f64>>,
+        contacts: Vec<[Point3<f64>; 2]>,
+    }
+
+    struct MixedTopArc {
+        edge: EdgeId,
+        start: VertexId,
+        end: VertexId,
+        curve: Curve3,
+        range: (f64, f64),
+    }
+
+    let mixed_toric = {
+        let mut has_concave = false;
+        let mut all_lines = true;
+        for p in &prelim {
+            match &p.kind {
+                PrelimKind::Line { convex, .. } => {
+                    if !*convex {
+                        has_concave = true;
+                    }
+                }
+                _ => all_lines = false,
+            }
+        }
+        if !has_concave {
+            None
+        } else {
+            if !all_lines {
+                return Ok(None);
+            }
+            let concave_indices: Vec<usize> = prelim
+                .iter()
+                .enumerate()
+                .filter_map(|(index, p)| {
+                    matches!(&p.kind, PrelimKind::Line { convex: false, .. }).then_some(index)
+                })
+                .collect();
+            if concave_indices.len() != 1
+                || corner_surfaces
+                    .iter()
+                    .any(|surface| !matches!(surface, CornerFaceSurface::Plane { .. }))
+            {
+                return Ok(None);
+            }
+            let pivot_index = concave_indices[0];
+            let mut face_normals: BTreeMap<FaceId, Vector3<f64>> = BTreeMap::new();
+            for (index, &face) in corner_faces.iter().enumerate() {
+                let CornerFaceSurface::Plane { normal } = corner_surfaces[index] else {
+                    return Ok(None);
+                };
+                face_normals.insert(face, normal);
+            }
+            let pivot_adj = prelim[pivot_index].adjacency;
+            let Some(opposite_face) = corner_faces
+                .iter()
+                .copied()
+                .find(|face| !pivot_adj.contains(face))
+            else {
+                return Ok(None);
+            };
+            let torus_axis = *face_normals
+                .get(&opposite_face)
+                .ok_or(BlendError::Missing)?;
+            let PrelimKind::Line {
+                p0,
+                edge_t,
+                cap0,
+                convex: false,
+                ..
+            } = &prelim[pivot_index].kind
+            else {
+                return Ok(None);
+            };
+            let edge_t = *edge_t;
+            let axis_point = Point3::from(p0.coords + cap0);
+            let denom = edge_t.dot(&torus_axis);
+            if denom.abs() < 1.0 - 1.0e-6 {
+                return Ok(None);
+            }
+            let shift = (-radius - (axis_point - corner_point).dot(&torus_axis)) / denom;
+            let torus_center = Point3::from(axis_point.coords + edge_t * shift);
+            let major = 2.0 * radius;
+            let convex_indices: Vec<usize> = (0..prelim.len())
+                .filter(|&index| index != pivot_index)
+                .collect();
+            if convex_indices.len() != 2 {
+                return Ok(None);
+            }
+            let mut arc_centers = vec![Point3::origin(); prelim.len()];
+            let mut contacts = vec![[Point3::origin(); 2]; prelim.len()];
+            let mut top_contacts = [Point3::origin(); 2];
+            let mut x_dir = None;
+            for (convex_position, &index) in convex_indices.iter().enumerate() {
+                let p = &prelim[index];
+                if !p.adjacency.contains(&opposite_face) {
+                    return Ok(None);
+                }
+                let PrelimKind::Line {
+                    p0,
+                    edge_t,
+                    cap0,
+                    convex: true,
+                    ..
+                } = &p.kind
+                else {
+                    return Ok(None);
+                };
+                let strip_point = Point3::from(p0.coords + cap0);
+                let along = (torus_center - strip_point).dot(edge_t);
+                let foot = Point3::from(strip_point.coords + edge_t * along);
+                let radial = foot - torus_center;
+                if (radial.norm() - major).abs() > 100.0 * tol
+                    || radial.dot(&torus_axis).abs() > 100.0 * tol
+                {
+                    return Ok(None);
+                }
+                if x_dir.is_none() {
+                    x_dir = radial.try_normalize(1.0e-9);
+                }
+                arc_centers[index] = foot;
+                let mut edge_contacts = [Point3::origin(); 2];
+                for (side, &face) in p.adjacency.iter().enumerate() {
+                    let normal = *face_normals.get(&face).ok_or(BlendError::Missing)?;
+                    let contact = Point3::from(foot.coords + normal * radius);
+                    if (contact - corner_point).dot(&normal).abs() > 100.0 * tol {
+                        return Ok(None);
+                    }
+                    edge_contacts[side] = contact;
+                    if face == opposite_face {
+                        top_contacts[convex_position] = contact;
+                    }
+                }
+                contacts[index] = edge_contacts;
+            }
+            let mut pivot_contacts = [Point3::origin(); 2];
+            for (side, &pivot_face) in pivot_adj.iter().enumerate() {
+                let normal = *face_normals.get(&pivot_face).ok_or(BlendError::Missing)?;
+                let contact = Point3::from(torus_center.coords - normal * radius);
+                if (contact - corner_point).dot(&normal).abs() > 100.0 * tol {
+                    return Ok(None);
+                }
+                let shared =
+                    contacts.iter().enumerate().any(|(index, pair)| {
+                        index != pivot_index
+                            && prelim[index].adjacency.iter().enumerate().any(
+                                |(other_side, &face)| {
+                                    face == pivot_face
+                                        && (pair[other_side] - contact).norm() <= 100.0 * tol
+                                },
+                            )
+                    });
+                if !shared {
+                    return Ok(None);
+                }
+                pivot_contacts[side] = contact;
+            }
+            contacts[pivot_index] = pivot_contacts;
+            arc_centers[pivot_index] = torus_center;
+            let x_dir = x_dir.ok_or(BlendError::Missing)?;
+            let y_dir = torus_axis
+                .cross(&x_dir)
+                .try_normalize(1.0e-9)
+                .ok_or_else(|| {
+                    BlendError::Degenerate("degenerate corner torus frame".to_string())
+                })?;
+            let torus = Torus::try_new(torus_center, x_dir, y_dir, torus_axis, major, radius)
+                .map_err(|_| BlendError::Degenerate("degenerate corner torus".to_string()))?;
+            Some(MixedToricCorner {
+                opposite_face,
+                torus,
+                torus_axis,
+                top_center: Point3::from(torus_center.coords + torus_axis * radius),
+                top_contacts,
+                convex_indices: [convex_indices[0], convex_indices[1]],
+                arc_centers,
+                contacts,
+            })
+        }
+    };
+
+    let center = if let Some(mixed) = &mixed_toric {
+        mixed.torus.center()
+    } else if plane_indices.len() == 3 {
         let mut system = nalgebra::Matrix3::zeros();
         let mut rhs = nalgebra::Vector3::zeros();
         for (row, &index) in plane_indices.iter().enumerate() {
@@ -13861,20 +14051,22 @@ fn try_blend_trihedral_corner(
         return Ok(None);
     };
     let mut corner_contacts: BTreeMap<FaceId, Point3<f64>> = BTreeMap::new();
-    for (index, &face) in corner_faces.iter().enumerate() {
-        let Some(normal) = corner_surfaces[index].outward_at(center) else {
-            return Ok(None);
-        };
-        let contact = Point3::from(center.coords + normal * radius);
-        if !corner_surfaces[index].contains(contact, corner_point, tol) {
-            return Ok(None);
+    if mixed_toric.is_none() {
+        for (index, &face) in corner_faces.iter().enumerate() {
+            let Some(normal) = corner_surfaces[index].outward_at(center) else {
+                return Ok(None);
+            };
+            let contact = Point3::from(center.coords + normal * radius);
+            if !corner_surfaces[index].contains(contact, corner_point, tol) {
+                return Ok(None);
+            }
+            corner_contacts.insert(face, contact);
         }
-        corner_contacts.insert(face, contact);
     }
 
     let mut collapsed_edges: BTreeSet<EdgeId> = BTreeSet::new();
     let mut edge_data: Vec<TrihedralCornerEdge> = Vec::with_capacity(3);
-    for p in prelim {
+    for (prelim_index, p) in prelim.into_iter().enumerate() {
         let Preliminary {
             edge,
             start_v,
@@ -13909,10 +14101,14 @@ fn try_blend_trihedral_corner(
             selected_sense[side] = sense;
         }
         let mut contacts = [[Point3::origin(); 2]; 2];
-        for side in 0..2 {
-            contacts[corner_end][side] = *corner_contacts
-                .get(&adjacency[side])
-                .ok_or(BlendError::Missing)?;
+        if let Some(mixed) = &mixed_toric {
+            contacts[corner_end] = mixed.contacts[prelim_index];
+        } else {
+            for side in 0..2 {
+                contacts[corner_end][side] = *corner_contacts
+                    .get(&adjacency[side])
+                    .ok_or(BlendError::Missing)?;
+            }
         }
         let mut line_rails: Option<(Point3<f64>, [Vector3<f64>; 2])> = None;
         let (edge_t, strip) = match kind {
@@ -13921,6 +14117,7 @@ fn try_blend_trihedral_corner(
                 edge_t,
                 rails,
                 cap0,
+                convex,
             } => {
                 let c0_line = Point3::from(p0.coords + cap0);
                 let d1 = (rails[0] - cap0)
@@ -13946,7 +14143,7 @@ fn try_blend_trihedral_corner(
                     return Ok(None);
                 }
                 let arc_in_surface = if y_arc.dot(&y_cyl) > 0.0 { 1.0 } else { -1.0 };
-                if (center - c0_line).cross(&edge_t).norm() > 100.0 * tol {
+                if mixed_toric.is_none() && (center - c0_line).cross(&edge_t).norm() > 100.0 * tol {
                     return Ok(None);
                 }
                 line_rails = Some((p0, rails));
@@ -13959,7 +14156,7 @@ fn try_blend_trihedral_corner(
                         y_arc,
                         angle,
                         arc_in_surface,
-                        face_sense: true,
+                        face_sense: convex,
                     },
                 )
             }
@@ -14256,16 +14453,39 @@ fn try_blend_trihedral_corner(
         let tolerance = body.vertex_tolerance(vertex).unwrap_or(t.linear);
         *slot = Some(builder.add_vertex_with_tolerance(point, tolerance));
     }
-    let mut corner_vertices = Vec::with_capacity(3);
-    for &face in &corner_faces {
-        let point = *corner_contacts.get(&face).ok_or(BlendError::Missing)?;
-        corner_vertices.push(builder.add_vertex_with_tolerance(point, t.linear));
+    let mut corner_vertices = Vec::new();
+    if mixed_toric.is_none() {
+        corner_vertices.reserve(3);
+        for &face in &corner_faces {
+            let point = *corner_contacts.get(&face).ok_or(BlendError::Missing)?;
+            corner_vertices.push(builder.add_vertex_with_tolerance(point, t.linear));
+        }
     }
+    let mut mixed_contact_vertices: Vec<(Point3<f64>, VertexId)> = Vec::new();
     let mut contact_vertices = vec![[[VertexId(0); 2]; 2]; edge_data.len()];
     for (edge_index, data) in edge_data.iter().enumerate() {
         for (end_index, end_slots) in contact_vertices[edge_index].iter_mut().enumerate() {
             for (face_index, slot) in end_slots.iter_mut().enumerate() {
                 if end_index == data.corner_end {
+                    if mixed_toric.is_some() {
+                        let point = data.contacts[end_index][face_index];
+                        let mut reused = None;
+                        for &(candidate, vertex) in &mixed_contact_vertices {
+                            if (candidate - point).norm() <= 10.0 * tol {
+                                reused = Some(vertex);
+                                break;
+                            }
+                        }
+                        *slot = match reused {
+                            Some(vertex) => vertex,
+                            None => {
+                                let vertex = builder.add_vertex_with_tolerance(point, t.linear);
+                                mixed_contact_vertices.push((point, vertex));
+                                vertex
+                            }
+                        };
+                        continue;
+                    }
                     let corner_index = corner_faces
                         .iter()
                         .position(|&face| face == data.adjacency[face_index])
@@ -14535,11 +14755,15 @@ fn try_blend_trihedral_corner(
             let p_start = data.contacts[end_index][0];
             let p_end = data.contacts[end_index][1];
             let (curve, range) = if end_index == data.corner_end {
+                let arc_center = match &mixed_toric {
+                    Some(mixed) => mixed.arc_centers[edge_index],
+                    None => center,
+                };
                 let normal = match &data.strip {
                     CornerStrip::Cylinder { .. } => data.edge_t,
                     CornerStrip::Torus { .. } => {
-                        let Some(normal) = (p_start - center)
-                            .cross(&(p_end - center))
+                        let Some(normal) = (p_start - arc_center)
+                            .cross(&(p_end - arc_center))
                             .try_normalize(1.0e-9)
                         else {
                             return Ok(None);
@@ -14547,8 +14771,15 @@ fn try_blend_trihedral_corner(
                         normal
                     }
                 };
-                let (curve, range) =
-                    circle_arc_between(center, radius, normal, p_start, p_end, corner_point, tol)?;
+                let (curve, range) = circle_arc_between(
+                    arc_center,
+                    radius,
+                    normal,
+                    p_start,
+                    p_end,
+                    corner_point,
+                    tol,
+                )?;
                 corner_curves[edge_index] = Some((curve.clone(), range));
                 (curve, range)
             } else {
@@ -14620,6 +14851,39 @@ fn try_blend_trihedral_corner(
                 .map_err(map_build_error)?;
         }
     }
+    let mut mixed_top_arc: Option<MixedTopArc> = None;
+    if let Some(mixed) = &mixed_toric {
+        let mut endpoints = Vec::with_capacity(2);
+        for (position, &edge_index) in mixed.convex_indices.iter().enumerate() {
+            let data = &edge_data[edge_index];
+            let side = data
+                .adjacency
+                .iter()
+                .position(|&face| face == mixed.opposite_face)
+                .ok_or(BlendError::Missing)?;
+            let vertex = contact_vertices[edge_index][data.corner_end][side];
+            endpoints.push((mixed.top_contacts[position], vertex));
+        }
+        let (curve, range) = circle_arc_between(
+            mixed.top_center,
+            mixed.torus.major_radius(),
+            mixed.torus_axis,
+            endpoints[0].0,
+            endpoints[1].0,
+            corner_point,
+            tol,
+        )?;
+        let edge = builder
+            .add_edge(curve.clone(), range, endpoints[0].1, endpoints[1].1, t)
+            .map_err(map_build_error)?;
+        mixed_top_arc = Some(MixedTopArc {
+            edge,
+            start: endpoints[0].1,
+            end: endpoints[1].1,
+            curve,
+            range,
+        });
+    }
     let mut free_arc_sense: Vec<Option<Sense>> = vec![None; edge_data.len()];
     let mut face_map: Vec<Option<FaceId>> = vec![None; body.topo().len_faces()];
     for (i, slot) in face_map.iter_mut().enumerate() {
@@ -14688,6 +14952,56 @@ fn try_blend_trihedral_corner(
                         let at = (index + n_uses - 1) % n_uses;
                         insertions.push((at, extension, Sense::Forward));
                     } else {
+                        return Ok(None);
+                    }
+                }
+            }
+            if let (Some(mixed), Some(top_arc)) = (&mixed_toric, &mixed_top_arc) {
+                if face == mixed.opposite_face {
+                    let mut inserted = false;
+                    for index in 0..n_uses {
+                        let edge_use = &old_loop.uses[index];
+                        if collapsed_edges.contains(&edge_use.edge) {
+                            continue;
+                        }
+                        let Some(edge_index) =
+                            edge_data.iter().position(|data| data.edge == edge_use.edge)
+                        else {
+                            continue;
+                        };
+                        let data = &edge_data[edge_index];
+                        let edge_start = body.topo().edge_start(edge_use.edge);
+                        let edge_end = body.topo().edge_end(edge_use.edge);
+                        let directed_end = if edge_use.sense.is_forward() {
+                            edge_end
+                        } else {
+                            edge_start
+                        };
+                        if directed_end != Some(corner_vertex) {
+                            continue;
+                        }
+                        let side = if data.adjacency[0] == face {
+                            0usize
+                        } else if data.adjacency[1] == face {
+                            1usize
+                        } else {
+                            continue;
+                        };
+                        let from_vertex = contact_vertices[edge_index][data.corner_end][side];
+                        let sense = if top_arc.start == from_vertex && top_arc.end != from_vertex {
+                            Sense::Forward
+                        } else if top_arc.end == from_vertex && top_arc.start != from_vertex {
+                            Sense::Reversed
+                        } else {
+                            return Ok(None);
+                        };
+                        if inserted {
+                            return Ok(None);
+                        }
+                        inserted = true;
+                        insertions.push((index, top_arc.edge, sense));
+                    }
+                    if !inserted {
                         return Ok(None);
                     }
                 }
@@ -14819,134 +15133,253 @@ fn try_blend_trihedral_corner(
         }
         *slot = Some(new_face);
     }
-    let corner_q: Vec<Point3<f64>> = corner_faces
-        .iter()
-        .map(|face| {
-            corner_contacts
-                .get(face)
-                .copied()
-                .ok_or(BlendError::Missing)
-        })
-        .collect::<Result<_, _>>()?;
-    let x = (corner_q[0] - center)
-        .try_normalize(1.0e-9)
-        .ok_or_else(|| BlendError::Degenerate("degenerate corner sphere frame".to_string()))?;
-    let v = corner_q[1] - center;
-    let y_raw = v - x * v.dot(&x);
-    let y = y_raw
-        .try_normalize(1.0e-9)
-        .ok_or_else(|| BlendError::Degenerate("degenerate corner sphere frame".to_string()))?;
-    let z = x.cross(&y);
-    let sphere = Sphere::try_new(center, x, y, z, radius)
-        .map_err(|_| BlendError::Degenerate("degenerate corner sphere".to_string()))?;
-    let mut remaining: Vec<(EdgeId, usize, usize, Sense)> = Vec::new();
-    for (edge_index, data) in edge_data.iter().enumerate() {
-        let fa = corner_faces
-            .iter()
-            .position(|&face| face == data.adjacency[0])
-            .ok_or(BlendError::Missing)?;
-        let fb = corner_faces
-            .iter()
-            .position(|&face| face == data.adjacency[1])
-            .ok_or(BlendError::Missing)?;
-        remaining.push((
-            arc_edges[edge_index][data.corner_end],
-            fa,
-            fb,
-            Sense::Forward,
-        ));
-    }
-    let first = remaining.remove(0);
-    let mut cycle = vec![first];
-    let first_start = first.1;
-    let mut current_end = first.2;
-    while !remaining.is_empty() {
-        let Some(position) = remaining
-            .iter()
-            .position(|item| item.1 == current_end || item.2 == current_end)
-        else {
-            return Ok(None);
-        };
-        let mut item = remaining.remove(position);
-        if item.2 == current_end {
-            std::mem::swap(&mut item.1, &mut item.2);
-            item.3 = item.3.flipped();
-        }
-        current_end = item.2;
-        cycle.push(item);
-    }
-    if current_end != first_start {
-        return Ok(None);
-    }
-    let mut loop_uses: Vec<EdgeUse> = cycle
-        .iter()
-        .map(|&(edge, _, _, sense)| EdgeUse { edge, sense })
-        .collect();
-    let mut sample_points = Vec::new();
-    for edge_use in &loop_uses {
-        let edge_index = edge_data
+    let mut corner_arc_sense: Vec<Option<Sense>> = vec![None; edge_data.len()];
+    let corner_face = if let Some(mixed) = &mixed_toric {
+        let top_arc = mixed_top_arc.as_ref().ok_or(BlendError::Missing)?;
+        let mut remaining: Vec<(EdgeId, VertexId, VertexId)> = edge_data
             .iter()
             .enumerate()
-            .find_map(|(index, data)| {
-                (arc_edges[index][data.corner_end] == edge_use.edge).then_some(index)
+            .map(|(edge_index, data)| {
+                (
+                    arc_edges[edge_index][data.corner_end],
+                    contact_vertices[edge_index][data.corner_end][0],
+                    contact_vertices[edge_index][data.corner_end][1],
+                )
             })
-            .ok_or(BlendError::Missing)?;
-        let (curve, range) = corner_curves[edge_index]
-            .as_ref()
-            .ok_or(BlendError::Missing)?;
-        let (t0, t1) = if edge_use.sense.is_forward() {
-            *range
-        } else {
-            (range.1, range.0)
-        };
-        const SAMPLES: usize = 8;
-        for k in 0..=SAMPLES {
-            let parameter = t0 + (t1 - t0) * k as f64 / SAMPLES as f64;
-            sample_points.push(curve.point(parameter).map_err(|_| BlendError::Missing)?);
+            .collect();
+        remaining.push((top_arc.edge, top_arc.start, top_arc.end));
+        let first = remaining.remove(0);
+        let mut cycle = vec![(first.0, first.1, first.2, Sense::Forward)];
+        let first_start = first.1;
+        let mut current_end = first.2;
+        while !remaining.is_empty() {
+            let Some(position) = remaining
+                .iter()
+                .position(|item| item.1 == current_end || item.2 == current_end)
+            else {
+                return Ok(None);
+            };
+            let mut item = remaining.remove(position);
+            let sense = if item.1 == current_end {
+                Sense::Forward
+            } else {
+                std::mem::swap(&mut item.1, &mut item.2);
+                Sense::Reversed
+            };
+            current_end = item.2;
+            cycle.push((item.0, item.1, item.2, sense));
         }
-    }
-    if sample_points.len() < 3 {
-        return Ok(None);
-    }
-    let base = sample_points[0];
-    let mut area = Vector3::zeros();
-    let mut centroid = Vector3::zeros();
-    for i in 0..sample_points.len() {
-        let a = sample_points[i] - base;
-        let b = sample_points[(i + 1) % sample_points.len()] - base;
-        area += a.cross(&b);
-        centroid += sample_points[i].coords;
-    }
-    centroid /= sample_points.len() as f64;
-    let desired = (centroid - center.coords)
-        .try_normalize(1.0e-9)
-        .ok_or_else(|| BlendError::Degenerate("degenerate corner sphere loop".to_string()))?;
-    if area.dot(&desired) < 0.0 {
-        loop_uses.reverse();
-        for edge_use in &mut loop_uses {
-            edge_use.sense = edge_use.sense.flipped();
-        }
-    }
-    let mut corner_arc_sense: Vec<Option<Sense>> = vec![None; edge_data.len()];
-    for edge_use in &loop_uses {
-        let Some(edge_index) = edge_data.iter().enumerate().find_map(|(index, data)| {
-            (arc_edges[index][data.corner_end] == edge_use.edge).then_some(index)
-        }) else {
+        if current_end != first_start {
             return Ok(None);
-        };
-        corner_arc_sense[edge_index] = Some(edge_use.sense);
-    }
-    if corner_arc_sense.iter().any(Option::is_none) {
-        return Ok(None);
-    }
-    let sphere_face = builder
-        .add_face(
-            Surface::Sphere(sphere),
-            true,
-            vec![Loop { uses: loop_uses }],
-            t,
-        )
-        .map_err(map_build_error)?;
+        }
+        let mut loop_uses: Vec<EdgeUse> = cycle
+            .iter()
+            .map(|&(edge, _, _, sense)| EdgeUse { edge, sense })
+            .collect();
+        let mut sample_points = Vec::new();
+        for edge_use in &loop_uses {
+            let (curve, range) = if edge_use.edge == top_arc.edge {
+                (&top_arc.curve, &top_arc.range)
+            } else {
+                let edge_index = edge_data
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, data)| {
+                        (arc_edges[index][data.corner_end] == edge_use.edge).then_some(index)
+                    })
+                    .ok_or(BlendError::Missing)?;
+                let (curve, range) = corner_curves[edge_index]
+                    .as_ref()
+                    .ok_or(BlendError::Missing)?;
+                (curve, range)
+            };
+            let (t0, t1) = if edge_use.sense.is_forward() {
+                *range
+            } else {
+                (range.1, range.0)
+            };
+            const SAMPLES: usize = 8;
+            for k in 0..=SAMPLES {
+                let parameter = t0 + (t1 - t0) * k as f64 / SAMPLES as f64;
+                sample_points.push(curve.point(parameter).map_err(|_| BlendError::Missing)?);
+            }
+        }
+        if sample_points.len() < 3 {
+            return Ok(None);
+        }
+        let base = sample_points[0];
+        let mut area = Vector3::zeros();
+        let mut centroid = Vector3::zeros();
+        for i in 0..sample_points.len() {
+            let a = sample_points[i] - base;
+            let b = sample_points[(i + 1) % sample_points.len()] - base;
+            area += a.cross(&b);
+            centroid += sample_points[i].coords;
+        }
+        centroid /= sample_points.len() as f64;
+        let centroid_point = Point3::from(centroid);
+        let rel = centroid_point - mixed.torus.center();
+        let axial = rel.dot(&mixed.torus_axis);
+        let radial = rel - mixed.torus_axis * axial;
+        let rho = radial.norm();
+        if rho <= tol {
+            return Ok(None);
+        }
+        let tube_center =
+            Point3::from(mixed.torus.center().coords + radial * (mixed.torus.major_radius() / rho));
+        let desired = (centroid_point - tube_center)
+            .try_normalize(1.0e-9)
+            .ok_or_else(|| BlendError::Degenerate("degenerate corner torus loop".to_string()))?;
+        if area.dot(&desired) < 0.0 {
+            loop_uses.reverse();
+            for edge_use in &mut loop_uses {
+                edge_use.sense = edge_use.sense.flipped();
+            }
+        }
+        for edge_use in &loop_uses {
+            if let Some(edge_index) = edge_data.iter().enumerate().find_map(|(index, data)| {
+                (arc_edges[index][data.corner_end] == edge_use.edge).then_some(index)
+            }) {
+                corner_arc_sense[edge_index] = Some(edge_use.sense);
+            }
+        }
+        builder
+            .add_face(
+                Surface::Torus(mixed.torus.clone()),
+                true,
+                vec![Loop { uses: loop_uses }],
+                t,
+            )
+            .map_err(map_build_error)?
+    } else {
+        let corner_q: Vec<Point3<f64>> = corner_faces
+            .iter()
+            .map(|face| {
+                corner_contacts
+                    .get(face)
+                    .copied()
+                    .ok_or(BlendError::Missing)
+            })
+            .collect::<Result<_, _>>()?;
+        let x = (corner_q[0] - center)
+            .try_normalize(1.0e-9)
+            .ok_or_else(|| BlendError::Degenerate("degenerate corner sphere frame".to_string()))?;
+        let v = corner_q[1] - center;
+        let y_raw = v - x * v.dot(&x);
+        let y = y_raw
+            .try_normalize(1.0e-9)
+            .ok_or_else(|| BlendError::Degenerate("degenerate corner sphere frame".to_string()))?;
+        let z = x.cross(&y);
+        let sphere = Sphere::try_new(center, x, y, z, radius)
+            .map_err(|_| BlendError::Degenerate("degenerate corner sphere".to_string()))?;
+        let mut remaining: Vec<(EdgeId, usize, usize, Sense)> = Vec::new();
+        for (edge_index, data) in edge_data.iter().enumerate() {
+            let fa = corner_faces
+                .iter()
+                .position(|&face| face == data.adjacency[0])
+                .ok_or(BlendError::Missing)?;
+            let fb = corner_faces
+                .iter()
+                .position(|&face| face == data.adjacency[1])
+                .ok_or(BlendError::Missing)?;
+            remaining.push((
+                arc_edges[edge_index][data.corner_end],
+                fa,
+                fb,
+                Sense::Forward,
+            ));
+        }
+        let first = remaining.remove(0);
+        let mut cycle = vec![first];
+        let first_start = first.1;
+        let mut current_end = first.2;
+        while !remaining.is_empty() {
+            let Some(position) = remaining
+                .iter()
+                .position(|item| item.1 == current_end || item.2 == current_end)
+            else {
+                return Ok(None);
+            };
+            let mut item = remaining.remove(position);
+            if item.2 == current_end {
+                std::mem::swap(&mut item.1, &mut item.2);
+                item.3 = item.3.flipped();
+            }
+            current_end = item.2;
+            cycle.push(item);
+        }
+        if current_end != first_start {
+            return Ok(None);
+        }
+        let mut loop_uses: Vec<EdgeUse> = cycle
+            .iter()
+            .map(|&(edge, _, _, sense)| EdgeUse { edge, sense })
+            .collect();
+        let mut sample_points = Vec::new();
+        for edge_use in &loop_uses {
+            let edge_index = edge_data
+                .iter()
+                .enumerate()
+                .find_map(|(index, data)| {
+                    (arc_edges[index][data.corner_end] == edge_use.edge).then_some(index)
+                })
+                .ok_or(BlendError::Missing)?;
+            let (curve, range) = corner_curves[edge_index]
+                .as_ref()
+                .ok_or(BlendError::Missing)?;
+            let (t0, t1) = if edge_use.sense.is_forward() {
+                *range
+            } else {
+                (range.1, range.0)
+            };
+            const SAMPLES: usize = 8;
+            for k in 0..=SAMPLES {
+                let parameter = t0 + (t1 - t0) * k as f64 / SAMPLES as f64;
+                sample_points.push(curve.point(parameter).map_err(|_| BlendError::Missing)?);
+            }
+        }
+        if sample_points.len() < 3 {
+            return Ok(None);
+        }
+        let base = sample_points[0];
+        let mut area = Vector3::zeros();
+        let mut centroid = Vector3::zeros();
+        for i in 0..sample_points.len() {
+            let a = sample_points[i] - base;
+            let b = sample_points[(i + 1) % sample_points.len()] - base;
+            area += a.cross(&b);
+            centroid += sample_points[i].coords;
+        }
+        centroid /= sample_points.len() as f64;
+        let desired = (centroid - center.coords)
+            .try_normalize(1.0e-9)
+            .ok_or_else(|| BlendError::Degenerate("degenerate corner sphere loop".to_string()))?;
+        if area.dot(&desired) < 0.0 {
+            loop_uses.reverse();
+            for edge_use in &mut loop_uses {
+                edge_use.sense = edge_use.sense.flipped();
+            }
+        }
+        for edge_use in &loop_uses {
+            let Some(edge_index) = edge_data.iter().enumerate().find_map(|(index, data)| {
+                (arc_edges[index][data.corner_end] == edge_use.edge).then_some(index)
+            }) else {
+                return Ok(None);
+            };
+            corner_arc_sense[edge_index] = Some(edge_use.sense);
+        }
+        if corner_arc_sense.iter().any(Option::is_none) {
+            return Ok(None);
+        }
+        builder
+            .add_face(
+                Surface::Sphere(sphere),
+                true,
+                vec![Loop { uses: loop_uses }],
+                t,
+            )
+            .map_err(map_build_error)?
+    };
     let make_use = |edge: EdgeId, forward: bool| EdgeUse {
         edge,
         sense: if forward {
@@ -15090,7 +15523,7 @@ fn try_blend_trihedral_corner(
         });
     }
     mapped_shell.push(FaceUse {
-        face: sphere_face,
+        face: corner_face,
         sense: Sense::Forward,
     });
     let new_shell = builder
