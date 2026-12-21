@@ -1797,6 +1797,13 @@ pub struct MappedFile {
     pub fea: FeaModel,
     /// Kinematics schema records, extracted at finalize; see [`crate::kinematics`].
     pub kinematics: KinematicsModel,
+    /// Every raw DATA-section entity by id, including unnamed/unmapped
+    /// records and complex instances (flattened parameters; group slices
+    /// stay in the complex-groups table).
+    pub entities: BTreeMap<u64, Entity>,
+    /// Raw HEADER-section records in file order (lowercase keyword and
+    /// parameters).
+    pub header: Vec<(String, Vec<Param>)>,
     /// DATA-section entity count per (lowercase) keyword, complex instances
     /// under their `&`-joined keyword.
     pub counts: BTreeMap<String, u64>,
@@ -1975,6 +1982,7 @@ impl GeometryMapper {
         crate::feature::extract_features(&self.instances, &mut self.file);
         crate::fea::extract_fea(&self.instances, &mut self.file);
         crate::kinematics::extract_kinematics(&self.instances, &mut self.file);
+        self.file.entities = self.instances;
         Ok(self.file)
     }
 
@@ -5907,6 +5915,13 @@ impl GeometryMapper {
 }
 
 impl EntitySink for GeometryMapper {
+    fn header(&mut self, keyword: &str, params: &[Param]) -> Result<(), StepError> {
+        self.file
+            .header
+            .push((keyword.to_string(), params.to_vec()));
+        Ok(())
+    }
+
     fn entity(&mut self, entity: Entity) -> Result<(), StepError> {
         // Phase 1 only: buffer the instance and count it. Resolution happens
         // in `finalize`, so forward references are free during streaming.

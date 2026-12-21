@@ -42,7 +42,7 @@ pub enum Param {
 }
 
 /// One parsed entity instance from the DATA section.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Entity {
     /// `#id`.
     pub id: u64,

@@ -67,6 +67,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         "fea" => cmd_fea(&args[1..]),
         "kinematics" => cmd_kinematics(&args[1..]),
         "write-roundtrip" => cmd_write_roundtrip(&args[1..]),
+        "document-roundtrip" => cmd_document_roundtrip(&args[1..]),
         "mesh" => crate::step_mesh::run(&args[1..]),
         "coverage" => crate::step_coverage::run(&args[1..]),
         other => Err(format!("unknown step-corpus command {other}; {}", usage())),
@@ -74,7 +75,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
 }
 
 fn usage() -> String {
-    "usage: cargo xtask step-corpus <fetch|report|diff|import|pmi|annotation|mapping|geometry|feature|fea|kinematics|write-roundtrip|mesh|coverage> [...]\
+    "usage: cargo xtask step-corpus <fetch|report|diff|import|pmi|annotation|mapping|geometry|feature|fea|kinematics|write-roundtrip|document-roundtrip|mesh|coverage> [...]\
      \n  fetch  [--dir DIR] [--rev REV] [--nist]\
      \n  report [--dir DIR] [--out DIR]\
      \n  diff   --old DIR --new DIR [--out FILE]\
@@ -86,6 +87,7 @@ fn usage() -> String {
      \n  fea    [--dir DIR] [--out FILE] [--filter TEXT] [--nist] [--occt] [--occt-dir DIR]\
      \n  kinematics [--dir DIR] [--out FILE] [--filter TEXT] [--nist] [--occt] [--occt-dir DIR]\
      \n  write-roundtrip [--dir DIR] [--out FILE] [--filter TEXT] [--nist] [--occt] [--occt-dir DIR] [--assembly] [--dump DIR]\
+     \n  document-roundtrip [--dir DIR] [--out FILE] [--filter TEXT] [--nist] [--occt] [--occt-dir DIR]\
      \n  mesh   [--dir DIR] [--out FILE] [--filter TEXT] [--tolerance T] [--tolerances a,b,c] [--nist] [--write-meshes DIR]\n         [--reference-tolerance T] [--ref-dir DIR] [--occt-root DIR] [--refresh-reference] [--no-reference]"
         .into()
 }
@@ -740,6 +742,117 @@ pub(crate) fn corpus_source(
         return Ok(CorpusSource::Nist);
     }
     Ok(CorpusSource::Repo)
+}
+
+/// Checks the preserved raw STEP document path over a corpus: every part is
+/// parsed, written through `write_document`, parsed again, and its header and
+/// complete raw entity table must match.
+fn cmd_document_roundtrip(args: &[String]) -> Result<(), String> {
+    let mut dir = default_dir();
+    let mut out: Option<PathBuf> = None;
+    let mut filter: Option<String> = None;
+    let mut with_nist = false;
+    let mut with_occt = false;
+    let mut occt_dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => dir = PathBuf::from(take_value(args, &mut i, "--dir")?),
+            "--out" => out = Some(PathBuf::from(take_value(args, &mut i, "--out")?)),
+            "--filter" => filter = Some(take_value(args, &mut i, "--filter")?),
+            "--nist" => with_nist = true,
+            "--occt" => with_occt = true,
+            "--occt-dir" => occt_dir = Some(PathBuf::from(take_value(args, &mut i, "--occt-dir")?)),
+            other => return Err(format!("unknown document-roundtrip argument {other}")),
+        }
+        i += 1;
+    }
+    let source = corpus_source(with_nist, with_occt, occt_dir)?;
+    let out_path = out.unwrap_or_else(|| {
+        dir.join("report").join(match &source {
+            CorpusSource::Nist => "document_roundtrip_nist.tsv",
+            CorpusSource::Occt(_) => "document_roundtrip_occt.tsv",
+            CorpusSource::Repo => "document_roundtrip.tsv",
+        })
+    });
+    let parts = corpus_parts(&dir, &source)?;
+    let mut rows = Vec::new();
+    let mut clean = 0usize;
+    let mut failed = 0usize;
+    let mut total_entities = 0usize;
+    let mut total_bytes = 0usize;
+    for part in &parts {
+        if let Some(filter) = &filter {
+            if !part.rel.contains(filter.as_str()) {
+                continue;
+            }
+        }
+        let outcome = document_roundtrip_part(&part.path);
+        match outcome {
+            Ok((entities, bytes)) => {
+                clean += 1;
+                total_entities += entities;
+                total_bytes += bytes;
+                rows.push(format!(
+                    "{}\t{}\t{}\t{}\t",
+                    part.rel, part.kind, entities, bytes
+                ));
+            }
+            Err(error) => {
+                failed += 1;
+                rows.push(format!(
+                    "{}\t{}\t0\t0\t{}",
+                    part.rel,
+                    part.kind,
+                    error.replace(['\t', '\n'], " ")
+                ));
+            }
+        }
+    }
+    fs::create_dir_all(out_path.parent().unwrap_or_else(|| Path::new(".")))
+        .map_err(|e| format!("cannot create report directory: {e}"))?;
+    let mut text = String::from("part\tkind\tentities\tbytes\terror\n");
+    for row in rows {
+        text.push_str(&row);
+        text.push('\n');
+    }
+    fs::write(&out_path, text).map_err(|e| format!("cannot write {}: {e}", out_path.display()))?;
+    println!(
+        "step-corpus document-roundtrip: files={} clean={} failed={} entities={} bytes={}",
+        clean + failed,
+        clean,
+        failed,
+        total_entities,
+        total_bytes
+    );
+    println!("wrote {}", out_path.display());
+    Ok(())
+}
+
+fn document_roundtrip_part(path: &Path) -> Result<(usize, usize), String> {
+    let bytes = fs::read(path).map_err(|e| format!("read: {e}"))?;
+    let parse = |input: &[u8]| -> Result<ocad_step::MappedFile, String> {
+        let mut driver = ocad_step::Driver::new();
+        let mut mapper = ocad_step::GeometryMapper::new();
+        driver
+            .feed(input, &mut mapper)
+            .map_err(|e| format!("parse: {e}"))?;
+        driver
+            .finish(&mut mapper)
+            .map_err(|e| format!("parse: {e}"))?;
+        mapper.finalize().map_err(|e| format!("map: {e}"))
+    };
+    let first = parse(&bytes)?;
+    let written = ocad_step::write_document(&first, &ocad_step::StepWriteOptions::default())
+        .map_err(|e| format!("write: {e}"))?;
+    let second = parse(written.as_bytes())?;
+    if first.header != second.header {
+        return Err("header changed through document round trip".to_string());
+    }
+    if first.entities != second.entities {
+        return Err("raw entity table changed through document round trip".to_string());
+    }
+    Ok((first.entities.len(), written.len()))
 }
 
 fn cmd_import(args: &[String]) -> Result<(), String> {

@@ -17,6 +17,7 @@ pub mod assembly;
 pub mod assembly_tree;
 pub mod brep;
 pub mod csg_write;
+pub mod document;
 pub mod error;
 pub mod fea;
 pub mod fea_mesh;
@@ -70,6 +71,7 @@ pub use brep::{
     swept_disk_solid_body,
 };
 pub use csg_write::{write_csg_step, write_csg_step_with_external};
+pub use document::{raw_entity_bodies, raw_entity_body, write_document};
 pub use error::StepError;
 pub use fea::{
     FeaAnalysisItemRecord, FeaArbitraryCoordinateSystemRecord, FeaBoundaryVariableValueRecord,
