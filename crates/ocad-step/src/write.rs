@@ -239,6 +239,8 @@ pub struct WrittenTopology {
     pub shells: Vec<u64>,
     /// Solid item id per `SolidId`.
     pub solids: Vec<u64>,
+    /// Written surface entity id per face, when the body has faces.
+    pub face_surfaces: Vec<Option<u64>>,
     /// Original body provenance when the part carried one.
     pub source: Option<crate::source::BodySource>,
 }
@@ -488,6 +490,12 @@ pub fn write_mapped_document_step(
             if let (Some(source_id), Some(written)) = (source_id, topology.faces.get(index)) {
                 remap.entry(*source_id).or_insert(*written);
             }
+            if let (Some(Some(source_surface)), Some(Some(written_surface))) = (
+                source.face_surfaces.get(index),
+                topology.face_surfaces.get(index),
+            ) {
+                remap.entry(*source_surface).or_insert(*written_surface);
+            }
         }
         for (index, source_id) in source.shells.iter().enumerate() {
             if let (Some(source_id), Some(written)) = (source_id, topology.shells.get(index)) {
@@ -529,6 +537,7 @@ pub fn write_mapped_document_step(
         crate::document::DocumentDomain::Kinematics,
         crate::document::DocumentDomain::Mapping,
         crate::document::DocumentDomain::Validation,
+        crate::document::DocumentDomain::Style,
     ];
     let mut domain_rows = std::collections::BTreeMap::new();
     for domain in domains {
@@ -1272,6 +1281,7 @@ impl Context {
                     vertex_ids: Vec::new(),
                     edge_ids: Vec::new(),
                     face_ids: Vec::new(),
+                    face_surfaces: Vec::new(),
                     shell_refs: Vec::new(),
                     solid_ids: Vec::new(),
                 };
@@ -1683,6 +1693,7 @@ struct BodyWriter<'a> {
     vertex_ids: Vec<u64>,
     edge_ids: Vec<Option<u64>>,
     face_ids: Vec<u64>,
+    face_surfaces: Vec<Option<u64>>,
     shell_refs: Vec<Option<ShellEntity>>,
     solid_ids: Vec<u64>,
 }
@@ -1708,6 +1719,7 @@ impl<'a> BodyWriter<'a> {
             vertex_ids: Vec::new(),
             edge_ids: Vec::new(),
             face_ids: Vec::new(),
+            face_surfaces: Vec::new(),
             shell_refs: Vec::new(),
             solid_ids: Vec::new(),
         }
@@ -1720,6 +1732,7 @@ impl<'a> BodyWriter<'a> {
         labels: &crate::source::BodyLabels,
     ) -> Result<Vec<(u64, bool)>, WriteError> {
         let topo = body.topo();
+        self.face_surfaces.clear();
         if topo.len_solids() == 0 && topo.len_shells() == 0 {
             return self.write_loose_body(body);
         }
@@ -1748,6 +1761,10 @@ impl<'a> BodyWriter<'a> {
                 .map_err(|_| WriteError::Missing("face geometry"))?;
             surface_ids.push(self.write_face_surface_with_flip(face, false)?);
         }
+        self.face_surfaces = surface_ids
+            .iter()
+            .map(|(surface, _, _)| Some(*surface))
+            .collect();
         let pcurves = self.write_pcurves(body, &surface_ids)?;
         self.edge_ids = Vec::with_capacity(topo.len_edges());
         for index in 0..topo.len_edges() {
@@ -1956,6 +1973,7 @@ impl<'a> BodyWriter<'a> {
             faces: self.face_ids.clone(),
             shells,
             solids: self.solid_ids.clone(),
+            face_surfaces: self.face_surfaces.clone(),
             source: source.cloned(),
         })
     }

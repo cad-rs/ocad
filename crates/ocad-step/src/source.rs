@@ -43,6 +43,8 @@ pub struct BodySource {
     pub edges: Vec<Option<u64>>,
     /// Source entity id per face.
     pub faces: Vec<Option<u64>>,
+    /// Source underlying surface entity id per face.
+    pub face_surfaces: Vec<Option<u64>>,
     /// Source entity id per shell.
     pub shells: Vec<Option<u64>>,
     /// Source entity id per solid.

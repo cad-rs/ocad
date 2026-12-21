@@ -1984,6 +1984,10 @@ fn build_face_groups_body_with_source(
         points: point_sources,
         edges: edge_sources,
         faces: faces.iter().map(|entry| Some(entry.face.id)).collect(),
+        face_surfaces: faces
+            .iter()
+            .map(|entry| (entry.face.surface != 0).then_some(entry.face.surface))
+            .collect(),
         shells: groups.iter().map(|group| group.source_id).collect(),
         solids: solid_id.map(|id| vec![Some(id)]).unwrap_or_default(),
     };
@@ -10688,10 +10692,19 @@ ENDSEC;\nEND-ISO-10303-21;\n",
 #84=DERIVED_UNIT_ELEMENT(#51,3.);\n\
 #85=DERIVED_UNIT((#84));\n\
 #86=PROPERTY_DEFINITION_REPRESENTATION(#80,#83);\n\
+#70=COLOUR_RGB('red',1.,0.,0.);\n\
+#71=FILL_AREA_STYLE_COLOUR('',#70);\n\
+#72=FILL_AREA_STYLE('',(#71));\n\
+#73=SURFACE_STYLE_FILL_AREA(#72);\n\
+#74=SURFACE_SIDE_STYLE('',(#73));\n\
+#75=SURFACE_STYLE_USAGE(.POSITION.,#74);\n\
+#76=PRESENTATION_STYLE_ASSIGNMENT((#75));\n\
+#77=STYLED_ITEM('paint',(#76),#34);\n\
 ",
         );
         let file = parse_text(&text);
         assert_eq!(file.validation.properties.len(), 1);
+        assert_eq!(file.metadata.surface_styles.len(), 1);
         let written = crate::write::write_mapped_document_step(
             &file,
             &Tolerances::spike(),
@@ -10722,6 +10735,16 @@ ENDSEC;\nEND-ISO-10303-21;\n",
         let targets = back.pmi.attachment_targets(&bodies);
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].topology, SourceTopology::Face(FaceId(0)));
+        assert_eq!(back.metadata.surface_styles.len(), 1);
+        assert_eq!(back.metadata.styled_items.len(), 1);
+        let styled_target = back.metadata.styled_items[0].item;
+        assert_ne!(styled_target, 34);
+        assert_eq!(
+            back.entities
+                .get(&styled_target)
+                .map(|entity| entity.keyword.as_str()),
+            Some("advanced_face")
+        );
     }
 
     #[test]
