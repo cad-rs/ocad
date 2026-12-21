@@ -5,8 +5,9 @@
 //! body bridge, and the deterministic body writer (`write`).
 //!
 //! Kernel crate: pure computation (chapter 6, rule 4) — the caller feeds byte
-//! chunks and pulls entities; there is no file I/O here. Layer 3 (EXPRESS
-//! schema-driven entity definitions) remains future work.
+//! chunks and pulls entities; there is no file I/O here. The generated
+//! [`schema`] tables provide AP214/AP242 entity definitions for instance
+//! validation; WHERE rules are counted but not evaluated.
 //!
 //! See docs/requirements.md for the responsibilities of this crate.
 
@@ -39,6 +40,7 @@ pub mod metadata;
 pub mod parser;
 pub mod pmi;
 pub mod pmi_write;
+pub mod schema;
 pub mod source;
 pub mod stats;
 pub mod style_write;
@@ -179,6 +181,11 @@ pub use pmi::{
     ShapeAspectKind, ToleranceKind, ZoneDefinition, ZoneShape,
 };
 pub use pmi_write::{write_pmi_step, write_pmi_step_with_external};
+pub use schema::{
+    Schema, SchemaAttribute, SchemaEntity, SchemaIssue, SchemaIssueKind, SchemaIssueSeverity,
+    SchemaSelectAlternative, SchemaType, SchemaValidationReport, SimpleType, ap214, ap242,
+    schema_for_file, validate_schema, validate_schema_for_file,
+};
 pub use source::{BodyGroup, BodyLabels, BodySource, MappedBody, SourceTopology};
 pub use stats::CountingSink;
 pub use style_write::{write_style_step, write_style_step_with_external};
