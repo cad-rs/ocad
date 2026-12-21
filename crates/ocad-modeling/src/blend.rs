@@ -1364,6 +1364,11 @@ fn blend_dispatch(
     if let Some(result) = try_blend_apex_cone_rim(body, edges, spec, t)? {
         return Ok(result);
     }
+    if edges.len() == 1 {
+        if let Ok(Some(result)) = try_blend_closed_curved_rim_overflow_entry(body, edges, spec, t) {
+            return Ok(result);
+        }
+    }
     if let Some(result) = try_blend_plane_revolved_rims(body, edges, spec, t)? {
         return Ok(result);
     }
@@ -29429,11 +29434,1840 @@ fn try_blend_open_curved_general(
     Ok(Some(result))
 }
 
+struct RimBoundaryEdge {
+    edge: EdgeId,
+    curve: Curve3,
+    range: (f64, f64),
+}
+
+struct RimContactEval {
+    point: Point3<f64>,
+    center: Point3<f64>,
+    point_du: Vector3<f64>,
+    point_dv: Vector3<f64>,
+    center_du: Vector3<f64>,
+    center_dv: Vector3<f64>,
+}
+
+fn rim_contact_eval(
+    surface: &Surface,
+    orient_sign: f64,
+    plane_normal: Vector3<f64>,
+    k: f64,
+    uv: (f64, f64),
+) -> Result<RimContactEval, BlendError> {
+    let (point, point_du, point_dv) = surface_partials_extended(surface, uv.0, uv.1)?;
+    let normal = circle_face_normal(surface, orient_sign, uv)
+        .ok_or_else(|| BlendError::Degenerate("degenerate rim contact normal".to_string()))?;
+    let project = |vector: Vector3<f64>| vector - plane_normal * vector.dot(&plane_normal);
+    let raw_projected = project(normal);
+    let projected_norm = raw_projected
+        .try_normalize(1.0e-9)
+        .ok_or_else(|| BlendError::Degenerate("degenerate rim contact normal".to_string()))?;
+    let normal_derivative = |along_u: bool| -> Vector3<f64> {
+        let step = 1.0e-5 * (1.0 + uv.0.abs().max(uv.1.abs()));
+        let plus = if along_u {
+            (uv.0 + step, uv.1)
+        } else {
+            (uv.0, uv.1 + step)
+        };
+        let minus = if along_u {
+            (uv.0 - step, uv.1)
+        } else {
+            (uv.0, uv.1 - step)
+        };
+        match (
+            circle_face_normal(surface, orient_sign, plus),
+            circle_face_normal(surface, orient_sign, minus),
+        ) {
+            (Some(np), Some(nm)) => (np - nm) / (2.0 * step),
+            (Some(np), None) => (np - normal) / step,
+            (None, Some(nm)) => (normal - nm) / step,
+            (None, None) => Vector3::zeros(),
+        }
+    };
+    let raw_norm = raw_projected.norm();
+    let projected_derivative = |dn: Vector3<f64>| -> Vector3<f64> {
+        if raw_norm <= 1.0e-12 {
+            return Vector3::zeros();
+        }
+        let projected_dn = project(dn);
+        (projected_dn - projected_norm * projected_norm.dot(&projected_dn)) / raw_norm
+    };
+    let center_du = point_du + projected_derivative(normal_derivative(true)) * k;
+    let center_dv = point_dv + projected_derivative(normal_derivative(false)) * k;
+    Ok(RimContactEval {
+        point,
+        center: Point3::from(point.coords + projected_norm * k),
+        point_du,
+        point_dv,
+        center_du,
+        center_dv,
+    })
+}
+
+fn rim_edge_plane_intersection(
+    curve: &Curve3,
+    range: (f64, f64),
+    plane_point: Point3<f64>,
+    plane_normal: Vector3<f64>,
+    near_s: f64,
+    tol: f64,
+) -> Option<(f64, Point3<f64>)> {
+    let lo = range.0.min(range.1);
+    let hi = range.0.max(range.1);
+    if hi <= lo {
+        return None;
+    }
+    let point_at = |s: f64| -> Option<Point3<f64>> {
+        curve_eval_extended(curve, range, s).ok().map(|(p, _)| p)
+    };
+    let value_at =
+        |s: f64| -> Option<f64> { Some((point_at(s)? - plane_point).dot(&plane_normal)) };
+    let mut candidates: Vec<f64> = Vec::new();
+    let scale = 1.0 + plane_point.coords.norm();
+    let near_tol = 10.0 * tol.max(1.0e-9 * scale);
+    let check_endpoint = |s: f64, out: &mut Vec<f64>| {
+        if let Some(value) = value_at(s) {
+            if value.abs() <= near_tol {
+                out.push(s);
+            }
+        }
+    };
+    check_endpoint(lo, &mut candidates);
+    check_endpoint(hi, &mut candidates);
+    const SAMPLES: usize = 128;
+    let mut previous_s = lo;
+    let mut previous = value_at(lo)?;
+    for index in 1..=SAMPLES {
+        let s = lo + (hi - lo) * index as f64 / SAMPLES as f64;
+        let value = value_at(s)?;
+        if previous.signum() != value.signum() {
+            let mut low = previous_s;
+            let mut high = s;
+            let mut low_value = previous;
+            for _ in 0..70 {
+                let mid = 0.5 * (low + high);
+                let mid_value = value_at(mid)?;
+                if mid_value.abs() <= 1.0e-13 * scale {
+                    low = mid;
+                    high = mid;
+                    break;
+                }
+                if low_value.signum() == mid_value.signum() {
+                    low = mid;
+                    low_value = mid_value;
+                } else {
+                    high = mid;
+                }
+            }
+            candidates.push(0.5 * (low + high));
+        }
+        previous_s = s;
+        previous = value;
+    }
+    let closest = candidates
+        .into_iter()
+        .min_by(|a, b| (a - near_s).abs().total_cmp(&(b - near_s).abs()))?;
+    point_at(closest).map(|point| (closest, point))
+}
+
+struct RimRestrictionResult {
+    section: CurvedSectionBall,
+    edge_param: f64,
+    restriction_point: Point3<f64>,
+    wall_uv: (f64, f64),
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn solve_rim_restriction_wall(
+    surface: &Surface,
+    orient_sign: f64,
+    k: f64,
+    plane_point: Point3<f64>,
+    plane_normal: Vector3<f64>,
+    radius: f64,
+    tol: f64,
+    restriction_point: Point3<f64>,
+    guess_uv: (f64, f64),
+) -> Result<(Point3<f64>, Point3<f64>, (f64, f64)), BlendError> {
+    let plane_normal = plane_normal
+        .try_normalize(1.0e-9)
+        .ok_or_else(|| BlendError::Degenerate("degenerate rim section plane".to_string()))?;
+    let mut uv = guess_uv;
+    let scale = 1.0 + plane_point.coords.norm() + radius + restriction_point.coords.norm();
+    let mut converged = false;
+    for iteration in 0..80 {
+        let eval = rim_contact_eval(surface, orient_sign, plane_normal, k, uv)?;
+        let plane_residual = (eval.point - plane_point).dot(&plane_normal);
+        let diff = restriction_point - eval.center;
+        let circle_residual = diff.norm_squared() - radius * radius;
+        if plane_residual.abs() <= 1.0e-10 * scale
+            && circle_residual.abs() <= 1.0e-10 * scale * radius
+        {
+            converged = true;
+            break;
+        }
+        let j00 = eval.point_du.dot(&plane_normal);
+        let j01 = eval.point_dv.dot(&plane_normal);
+        let j10 = -2.0 * diff.dot(&eval.center_du);
+        let j11 = -2.0 * diff.dot(&eval.center_dv);
+        let det = j00 * j11 - j01 * j10;
+        if !det.is_finite() || det.abs() <= 1.0e-18 {
+            return Err(BlendError::Degenerate(
+                "singular rim restriction section".to_string(),
+            ));
+        }
+        let mut du = (j11 * plane_residual - j01 * circle_residual) / det;
+        let mut dv = (-j10 * plane_residual + j00 * circle_residual) / det;
+        du = -du;
+        dv = -dv;
+        let movement = (eval.point_du * du + eval.point_dv * dv).norm();
+        let limit = 2.0 * radius.max(tol);
+        let factor = if movement > limit {
+            limit / movement
+        } else {
+            1.0
+        };
+        uv.0 += du * factor;
+        uv.1 += dv * factor;
+        if !uv.0.is_finite() || !uv.1.is_finite() {
+            return Err(BlendError::Degenerate(
+                "rim restriction section left finite parameters".to_string(),
+            ));
+        }
+        if iteration == 79 {
+            return Err(BlendError::Degenerate(
+                "the rim restriction section did not converge".to_string(),
+            ));
+        }
+    }
+    if !converged {
+        return Err(BlendError::Degenerate(
+            "the rim restriction section did not converge".to_string(),
+        ));
+    }
+    let eval = rim_contact_eval(surface, orient_sign, plane_normal, k, uv)?;
+    let center = eval.center;
+    if ((eval.point - center).norm() - radius).abs() > 100.0 * tol
+        || ((restriction_point - center).norm() - radius).abs() > 100.0 * tol
+        || (eval.point - plane_point).dot(&plane_normal).abs() > 100.0 * tol
+    {
+        return Err(BlendError::Degenerate(
+            "the rim restriction section missed its contacts".to_string(),
+        ));
+    }
+    Ok((center, eval.point, uv))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RimOverflowState {
+    Smooth,
+    Restricted(usize),
+}
+
+type RimActiveRestriction = (usize, f64, Point3<f64>, (f64, f64));
+
+#[derive(Clone)]
+struct RimEdgeRecord {
+    edge: EdgeId,
+    start: VertexId,
+    end: VertexId,
+    curve: Curve3,
+    range: (f64, f64),
+}
+
+struct RimVertexPool {
+    entries: Vec<(Point3<f64>, VertexId)>,
+}
+
+impl RimVertexPool {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    fn get(
+        &mut self,
+        builder: &mut BodyBuilder,
+        point: Point3<f64>,
+        tolerance: f64,
+        merge_tolerance: f64,
+    ) -> VertexId {
+        for &(existing, vertex) in &self.entries {
+            if (existing - point).norm() <= merge_tolerance {
+                return vertex;
+            }
+        }
+        let vertex = builder.add_vertex_with_tolerance(point, tolerance);
+        self.entries.push((point, vertex));
+        vertex
+    }
+
+    fn point(&self, vertex: VertexId) -> Option<Point3<f64>> {
+        self.entries
+            .iter()
+            .find_map(|&(point, id)| (id == vertex).then_some(point))
+    }
+}
+
+struct RimOverflowSegment {
+    state: RimOverflowState,
+    strip_surface: Surface,
+    rail_plane: Curve3,
+    rail_wall: Curve3,
+    fillet_face_sense: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_blend_closed_curved_rim_overflow(
+    body: &Body,
+    edge: EdgeId,
+    face_loops: &BTreeMap<FaceId, Vec<Loop>>,
+    surfaces: &[Surface; 2],
+    orient_sign: [f64; 2],
+    outward: [Vector3<f64>; 2],
+    convex: bool,
+    plane_side: usize,
+    plane_face: FaceId,
+    wall_face: FaceId,
+    k: f64,
+    radius: f64,
+    tol: f64,
+    tol_config: &Tolerances,
+) -> Result<Option<Body>, BlendError> {
+    let geometry = body.edge(edge).map_err(|_| BlendError::Missing)?;
+    let curve = geometry.curve.clone();
+    let range = geometry.range;
+    let span = range.1 - range.0;
+    if !(span.is_finite() && span > tol) {
+        return Ok(None);
+    }
+    let wall_side = 1 - plane_side;
+    let scale = scale_of(body);
+    let eval_station = |u: f64| -> Result<(Point3<f64>, Vector3<f64>), BlendError> {
+        let uw = u.rem_euclid(1.0);
+        let parameter = range.0 + span * uw;
+        let point = curve.point(parameter).map_err(|_| BlendError::Missing)?;
+        let tangent = curve
+            .derivative(parameter)
+            .map_err(|_| BlendError::Missing)?
+            .try_normalize(1.0e-9)
+            .ok_or_else(|| BlendError::Degenerate("degenerate rim tangent".to_string()))?;
+        Ok((point, tangent))
+    };
+    let solve_standard =
+        |u: f64, guess: Option<[(f64, f64); 2]>| -> Result<CurvedSectionBall, BlendError> {
+            let (point, tangent) = eval_station(u)?;
+            let seed = match guess {
+                Some(seed) => seed,
+                None => [
+                    ocad_topoalgo::surface_to_uv(&surfaces[0], point)
+                        .map_err(|_| BlendError::Missing)?,
+                    ocad_topoalgo::surface_to_uv(&surfaces[1], point)
+                        .map_err(|_| BlendError::Missing)?,
+                ],
+            };
+            solve_section_ball(surfaces, orient_sign, k, seed, point, tangent, radius, tol)
+        };
+    let mut boundary_edges: Vec<RimBoundaryEdge> = Vec::new();
+    if let Some(loops) = face_loops.get(&plane_face) {
+        for loop_ in loops {
+            for edge_use in &loop_.uses {
+                let boundary = edge_use.edge;
+                if boundary == edge || boundary_edges.iter().any(|e| e.edge == boundary) {
+                    continue;
+                }
+                let Ok(boundary_geometry) = body.edge(boundary) else {
+                    continue;
+                };
+                if boundary_geometry.degenerated
+                    || boundary_geometry.range.1 <= boundary_geometry.range.0
+                {
+                    continue;
+                }
+                boundary_edges.push(RimBoundaryEdge {
+                    edge: boundary,
+                    curve: boundary_geometry.curve.clone(),
+                    range: boundary_geometry.range,
+                });
+            }
+        }
+    }
+    if boundary_edges.is_empty() {
+        return Ok(None);
+    }
+    let point_inside_plane = |point: Point3<f64>| -> bool {
+        let Ok(uv) = ocad_topoalgo::surface_to_uv(&surfaces[plane_side], point) else {
+            return false;
+        };
+        matches!(
+            ocad_topoalgo::point_in_domain(body, plane_face, uv.0, uv.1, tol_config),
+            Ok(ocad_topoalgo::DomainSide::Inside | ocad_topoalgo::DomainSide::OnBoundary)
+        )
+    };
+    let nearest_edge_parameter = |boundary: &RimBoundaryEdge, target: Point3<f64>| -> f64 {
+        ocad_geom::project::curve_closest_point(&boundary.curve, boundary.range, target)
+            .map(|(s, _)| s)
+            .unwrap_or(0.5 * (boundary.range.0 + boundary.range.1))
+    };
+    let solve_restriction = |u: f64,
+                             edge_index: usize,
+                             near_s: Option<f64>,
+                             guess_uv: (f64, f64)|
+     -> Result<RimRestrictionResult, BlendError> {
+        let (point, tangent) = eval_station(u)?;
+        let boundary = &boundary_edges[edge_index];
+        let near = near_s.unwrap_or_else(|| nearest_edge_parameter(boundary, point));
+        let Some((edge_param, restriction_point)) =
+            rim_edge_plane_intersection(&boundary.curve, boundary.range, point, tangent, near, tol)
+        else {
+            return Err(BlendError::Degenerate(
+                "the rim restriction missed the section plane".to_string(),
+            ));
+        };
+        let (center, wall_point, wall_uv) = solve_rim_restriction_wall(
+            &surfaces[wall_side],
+            orient_sign[wall_side],
+            k,
+            point,
+            tangent,
+            radius,
+            tol,
+            restriction_point,
+            guess_uv,
+        )?;
+        let plane_uv = ocad_topoalgo::surface_to_uv(&surfaces[plane_side], restriction_point)
+            .map_err(|_| BlendError::Missing)?;
+        let (contacts, uvs) = if plane_side == 0 {
+            ([restriction_point, wall_point], [plane_uv, wall_uv])
+        } else {
+            ([wall_point, restriction_point], [wall_uv, plane_uv])
+        };
+        Ok(RimRestrictionResult {
+            section: CurvedSectionBall {
+                center,
+                uvs,
+                contacts,
+            },
+            edge_param,
+            restriction_point,
+            wall_uv,
+        })
+    };
+    const SCAN: usize = 160;
+    let mut standard_sections: Vec<CurvedSectionBall> = Vec::with_capacity(SCAN);
+    let mut warm = None;
+    for index in 0..SCAN {
+        let u = (index as f64 + 0.5) / SCAN as f64;
+        let section = match solve_standard(u, warm) {
+            Ok(section) => section,
+            Err(_) => solve_standard(u, None)?,
+        };
+        warm = Some(section.uvs);
+        standard_sections.push(section);
+    }
+    let inside: Vec<bool> = standard_sections
+        .iter()
+        .map(|section| point_inside_plane(section.contacts[plane_side]))
+        .collect();
+    if inside.iter().all(|flag| *flag) {
+        return Ok(None);
+    }
+    let mut states = vec![RimOverflowState::Smooth; SCAN];
+    let scan_start = inside.iter().position(|flag| *flag).unwrap_or(0);
+    let mut active: Option<RimActiveRestriction> = None;
+    for step in 0..SCAN {
+        let index = (scan_start + step) % SCAN;
+        if inside[index] {
+            states[index] = RimOverflowState::Smooth;
+            active = None;
+            continue;
+        }
+        let u = (index as f64 + 0.5) / SCAN as f64;
+        let standard = &standard_sections[index];
+        let standard_plane_point = standard.contacts[plane_side];
+        let standard_wall_uv = standard.uvs[wall_side];
+        let mut chosen = None;
+        if let Some((edge_index, last_s, _last_point, last_uv)) = active {
+            if let Ok(result) = solve_restriction(u, edge_index, Some(last_s), last_uv) {
+                chosen = Some((edge_index, result));
+            }
+        }
+        if chosen.is_none() {
+            let target = active
+                .map(|(_, _, point, _)| point)
+                .unwrap_or(standard_plane_point);
+            let mut best: Option<(f64, usize, RimRestrictionResult)> = None;
+            for (edge_index, boundary) in boundary_edges.iter().enumerate() {
+                let near = nearest_edge_parameter(boundary, target);
+                if let Ok(result) = solve_restriction(u, edge_index, Some(near), standard_wall_uv) {
+                    let distance = (result.restriction_point - target).norm();
+                    if best
+                        .as_ref()
+                        .is_none_or(|(best_distance, _, _)| distance < *best_distance)
+                    {
+                        best = Some((distance, edge_index, result));
+                    }
+                }
+            }
+            if let Some((_, edge_index, result)) = best {
+                chosen = Some((edge_index, result));
+            }
+        }
+        if let Some((edge_index, result)) = chosen {
+            states[index] = RimOverflowState::Restricted(edge_index);
+            active = Some((
+                edge_index,
+                result.edge_param,
+                result.restriction_point,
+                result.wall_uv,
+            ));
+        } else {
+            states[index] = RimOverflowState::Smooth;
+            active = None;
+        }
+    }
+    let boundary_point = |boundary: &RimBoundaryEdge, parameter: f64| -> Option<Point3<f64>> {
+        curve_eval_extended(&boundary.curve, boundary.range, parameter)
+            .ok()
+            .map(|(point, _)| point)
+    };
+    let mut transitions: Vec<(f64, CurvedSectionBall)> = Vec::new();
+    for index in 0..SCAN {
+        let state_a = states[index];
+        let state_b = states[(index + 1) % SCAN];
+        if state_a == state_b {
+            continue;
+        }
+        let u_a = (index as f64 + 0.5) / SCAN as f64;
+        let u_b = if index + 1 == SCAN {
+            (SCAN as f64 + 0.5) / SCAN as f64
+        } else {
+            ((index + 1) as f64 + 0.5) / SCAN as f64
+        };
+        match (state_a, state_b) {
+            (RimOverflowState::Smooth, RimOverflowState::Restricted(edge_index))
+            | (RimOverflowState::Restricted(edge_index), RimOverflowState::Smooth) => {
+                let mut low = u_a;
+                let mut high = u_b;
+                let low_inside = matches!(state_a, RimOverflowState::Smooth);
+                let mut seed = Some(standard_sections[index].uvs);
+                for _ in 0..50 {
+                    let mid = 0.5 * (low + high);
+                    let section = match solve_standard(mid, seed) {
+                        Ok(section) => section,
+                        Err(_) => match solve_standard(mid, None) {
+                            Ok(section) => section,
+                            Err(_) => break,
+                        },
+                    };
+                    seed = Some(section.uvs);
+                    if point_inside_plane(section.contacts[plane_side]) == low_inside {
+                        low = mid;
+                    } else {
+                        high = mid;
+                    }
+                }
+                let u_t = 0.5 * (low + high);
+                let standard_guess = solve_standard(u_t, seed).ok();
+                let section = if let Some(standard) = standard_guess.as_ref() {
+                    let near = nearest_edge_parameter(
+                        &boundary_edges[edge_index],
+                        standard.contacts[plane_side],
+                    );
+                    match solve_restriction(u_t, edge_index, Some(near), standard.uvs[wall_side]) {
+                        Ok(result) => result.section,
+                        Err(_) => standard.clone(),
+                    }
+                } else {
+                    return Ok(None);
+                };
+                transitions.push((u_t.rem_euclid(1.0), section));
+            }
+            (RimOverflowState::Restricted(edge_a), RimOverflowState::Restricted(edge_b)) => {
+                let mut endpoints_a = Vec::new();
+                for parameter in [
+                    boundary_edges[edge_a].range.0,
+                    boundary_edges[edge_a].range.1,
+                ] {
+                    if let Some(point) = boundary_point(&boundary_edges[edge_a], parameter) {
+                        endpoints_a.push((parameter, point));
+                    }
+                }
+                let mut endpoints_b = Vec::new();
+                for parameter in [
+                    boundary_edges[edge_b].range.0,
+                    boundary_edges[edge_b].range.1,
+                ] {
+                    if let Some(point) = boundary_point(&boundary_edges[edge_b], parameter) {
+                        endpoints_b.push((parameter, point));
+                    }
+                }
+                let mut shared: Option<(Point3<f64>, f64, f64, f64)> = None;
+                for &(parameter_a, point_a) in &endpoints_a {
+                    for &(parameter_b, point_b) in &endpoints_b {
+                        let distance = (point_a - point_b).norm();
+                        if distance <= (1.0e-5 * scale).max(100.0 * tol)
+                            && shared
+                                .is_none_or(|(_, _, _, best_distance)| distance < best_distance)
+                        {
+                            shared = Some((
+                                Point3::from(0.5 * (point_a.coords + point_b.coords)),
+                                parameter_a,
+                                parameter_b,
+                                distance,
+                            ));
+                        }
+                    }
+                }
+                let Some((vertex_point, parameter_a, parameter_b, _)) = shared else {
+                    return Ok(None);
+                };
+                let h_at = |u: f64| -> Option<f64> {
+                    let (point, tangent) = eval_station(u).ok()?;
+                    Some((vertex_point - point).dot(&tangent))
+                };
+                let mut low = u_a;
+                let mut high = u_b;
+                let mut low_h = h_at(low).ok_or(BlendError::Missing)?;
+                let high_h = h_at(high).ok_or(BlendError::Missing)?;
+                if low_h.signum() == high_h.signum() {
+                    let samples = 32usize;
+                    let mut bracket = None;
+                    let mut previous_u = u_a;
+                    let mut previous_h = low_h;
+                    for sample in 1..=samples {
+                        let u = u_a + (u_b - u_a) * sample as f64 / samples as f64;
+                        let value = h_at(u).ok_or(BlendError::Missing)?;
+                        if previous_h.signum() != value.signum() {
+                            bracket = Some((previous_u, u));
+                            break;
+                        }
+                        previous_u = u;
+                        previous_h = value;
+                    }
+                    if let Some((left, right)) = bracket {
+                        low = left;
+                        high = right;
+                        low_h = h_at(low).ok_or(BlendError::Missing)?;
+                    } else {
+                        low = u_a;
+                        high = u_b;
+                        low_h = h_at(low).ok_or(BlendError::Missing)?;
+                    }
+                }
+                for _ in 0..50 {
+                    let mid = 0.5 * (low + high);
+                    let mid_h = h_at(mid).ok_or(BlendError::Missing)?;
+                    if mid_h.abs() <= 1.0e-12 {
+                        low = mid;
+                        high = mid;
+                        break;
+                    }
+                    if low_h.signum() == mid_h.signum() {
+                        low = mid;
+                        low_h = mid_h;
+                    } else {
+                        high = mid;
+                    }
+                }
+                let u_t = 0.5 * (low + high);
+                let standard_wall_uv = solve_standard(u_t, Some(standard_sections[index].uvs))
+                    .ok()
+                    .map(|section| section.uvs[wall_side]);
+                let section = match solve_restriction(
+                    u_t,
+                    edge_a,
+                    Some(parameter_a),
+                    standard_wall_uv.unwrap_or((0.0, 0.0)),
+                ) {
+                    Ok(result) => Some(result.section),
+                    Err(_) => solve_restriction(
+                        u_t,
+                        edge_b,
+                        Some(parameter_b),
+                        standard_wall_uv.unwrap_or((0.0, 0.0)),
+                    )
+                    .ok()
+                    .map(|result| result.section),
+                };
+                let Some(section) = section else {
+                    return Ok(None);
+                };
+                transitions.push((u_t.rem_euclid(1.0), section));
+            }
+            _ => {}
+        }
+    }
+    let seam_state = if states[0] == states[SCAN - 1] {
+        states[0]
+    } else {
+        let standard_zero = solve_standard(0.0, Some(standard_sections[0].uvs)).ok();
+        if let Some(standard) = standard_zero.as_ref()
+            && point_inside_plane(standard.contacts[plane_side])
+        {
+            RimOverflowState::Smooth
+        } else if let Some(standard) = standard_zero.as_ref() {
+            let mut chosen = None;
+            for state in [states[0], states[SCAN - 1]] {
+                if let RimOverflowState::Restricted(edge_index) = state {
+                    let near = nearest_edge_parameter(
+                        &boundary_edges[edge_index],
+                        standard.contacts[plane_side],
+                    );
+                    if solve_restriction(0.0, edge_index, Some(near), standard.uvs[wall_side])
+                        .is_ok()
+                    {
+                        chosen = Some(state);
+                        break;
+                    }
+                }
+            }
+            chosen.unwrap_or(RimOverflowState::Smooth)
+        } else {
+            states[0]
+        }
+    };
+    let zero_seed = solve_standard(0.0, Some(standard_sections[0].uvs)).ok();
+    let zero_section = match seam_state {
+        RimOverflowState::Smooth => match zero_seed {
+            Some(section) => section,
+            None => return Ok(None),
+        },
+        RimOverflowState::Restricted(edge_index) => {
+            let Some(standard) = zero_seed else {
+                return Ok(None);
+            };
+            let near =
+                nearest_edge_parameter(&boundary_edges[edge_index], standard.contacts[plane_side]);
+            match solve_restriction(0.0, edge_index, Some(near), standard.uvs[wall_side]) {
+                Ok(result) => result.section,
+                Err(_) => standard,
+            }
+        }
+    };
+    let mut breakpoints: Vec<(f64, CurvedSectionBall)> = Vec::with_capacity(transitions.len() + 1);
+    breakpoints.push((0.0, zero_section));
+    for (u, section) in transitions {
+        if u < 1.0e-7 || 1.0 - u < 1.0e-7 {
+            breakpoints[0].1 = section;
+            continue;
+        }
+        breakpoints.push((u, section));
+    }
+    breakpoints.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut deduped: Vec<(f64, CurvedSectionBall)> = Vec::with_capacity(breakpoints.len());
+    for entry in breakpoints {
+        if let Some(last) = deduped.last() {
+            if (entry.0 - last.0).abs() <= 1.0e-9 {
+                continue;
+            }
+        }
+        deduped.push(entry);
+    }
+    let breakpoints = deduped;
+    if breakpoints.len() < 2 {
+        return Ok(None);
+    }
+    let breakpoint_count = breakpoints.len();
+    let mut segments: Vec<RimOverflowSegment> = Vec::with_capacity(breakpoint_count);
+    for segment_index in 0..breakpoint_count {
+        let next_index = (segment_index + 1) % breakpoint_count;
+        let u_start = breakpoints[segment_index].0;
+        let u_end = if next_index == 0 {
+            1.0
+        } else {
+            breakpoints[next_index].0
+        };
+        let mid_u = 0.5 * (u_start + u_end);
+        let sample_index = ((mid_u * SCAN as f64).floor() as usize).min(SCAN - 1);
+        let state = states[sample_index];
+        let steps = ((u_end - u_start) * 128.0).ceil().clamp(4.0, 48.0) as usize;
+        let mut sections = Vec::with_capacity(steps + 1);
+        let mut params = Vec::with_capacity(steps + 1);
+        sections.push(breakpoints[segment_index].1.clone());
+        params.push(0.0);
+        let mut previous_uv = breakpoints[segment_index].1.uvs;
+        let mut previous_restriction = match state {
+            RimOverflowState::Smooth => None,
+            RimOverflowState::Restricted(edge_index) => Some(nearest_edge_parameter(
+                &boundary_edges[edge_index],
+                breakpoints[segment_index].1.contacts[plane_side],
+            )),
+        };
+        for step in 1..steps {
+            let fraction = step as f64 / steps as f64;
+            let u = u_start + (u_end - u_start) * fraction;
+            let section = match state {
+                RimOverflowState::Smooth => match solve_standard(u, Some(previous_uv)) {
+                    Ok(section) => section,
+                    Err(_) => solve_standard(u, None)?,
+                },
+                RimOverflowState::Restricted(edge_index) => {
+                    let result = solve_restriction(
+                        u,
+                        edge_index,
+                        previous_restriction,
+                        previous_uv[wall_side],
+                    )?;
+                    previous_restriction = Some(result.edge_param);
+                    result.section
+                }
+            };
+            previous_uv = section.uvs;
+            sections.push(section);
+            params.push(fraction);
+        }
+        sections.push(breakpoints[next_index].1.clone());
+        params.push(1.0);
+        let (strip_surface, rails) = curved_strip_surface(&sections, &params, radius, tol)?;
+        let mid_section = sections[sections.len() / 2].clone();
+        let (_, du, dv) = strip_surface
+            .point_and_derivatives(0.5, 0.5)
+            .map_err(|_| BlendError::Missing)?;
+        let positive = du
+            .cross(&dv)
+            .try_normalize(1.0e-9)
+            .ok_or_else(|| BlendError::Degenerate("degenerate rim strip normal".to_string()))?;
+        let contact_plane = (mid_section.contacts[plane_side] - mid_section.center)
+            .try_normalize(1.0e-9)
+            .ok_or_else(|| BlendError::Degenerate("degenerate rim contact".to_string()))?;
+        let contact_wall = (mid_section.contacts[wall_side] - mid_section.center)
+            .try_normalize(1.0e-9)
+            .ok_or_else(|| BlendError::Degenerate("degenerate rim contact".to_string()))?;
+        let radial = (contact_plane + contact_wall)
+            .try_normalize(1.0e-9)
+            .ok_or_else(|| BlendError::Degenerate("opposite rim contacts".to_string()))?;
+        let desired = if convex { radial } else { -radial };
+        let fillet_face_sense = positive.dot(&desired) >= 0.0;
+        segments.push(RimOverflowSegment {
+            state,
+            strip_surface,
+            rail_plane: rails[plane_side].clone(),
+            rail_wall: rails[wall_side].clone(),
+            fillet_face_sense,
+        });
+    }
+    let has_solid = body.topo().len_solids() == 1;
+    let shell_id = if has_solid {
+        body.solid(SolidId(0))
+            .map_err(|_| BlendError::Missing)?
+            .shell
+    } else {
+        ShellId(0)
+    };
+    let shell_uses_raw = body
+        .topo()
+        .shell_faces(shell_id)
+        .ok_or(BlendError::Missing)?
+        .to_vec();
+    let merge_tol = (1.0e-5 * scale).max(100.0 * tol);
+    let mut builder = BodyBuilder::new();
+    let mut pool = RimVertexPool::new();
+    let mut edge_records: BTreeMap<EdgeId, RimEdgeRecord> = BTreeMap::new();
+    let mut plane_vertices = Vec::with_capacity(breakpoint_count);
+    let mut wall_vertices = Vec::with_capacity(breakpoint_count);
+    for breakpoint in &breakpoints {
+        plane_vertices.push(pool.get(
+            &mut builder,
+            breakpoint.1.contacts[plane_side],
+            tol_config.linear,
+            merge_tol,
+        ));
+        wall_vertices.push(pool.get(
+            &mut builder,
+            breakpoint.1.contacts[wall_side],
+            tol_config.linear,
+            merge_tol,
+        ));
+    }
+    let mut arc_geoms = Vec::with_capacity(breakpoint_count);
+    for (index, breakpoint) in breakpoints.iter().enumerate() {
+        let section = &breakpoint.1;
+        let contact_plane = (section.contacts[plane_side] - section.center)
+            .try_normalize(1.0e-9)
+            .ok_or_else(|| BlendError::Degenerate("degenerate rim contact".to_string()))?;
+        let contact_wall = (section.contacts[wall_side] - section.center)
+            .try_normalize(1.0e-9)
+            .ok_or_else(|| BlendError::Degenerate("degenerate rim contact".to_string()))?;
+        let bisector = (contact_plane + contact_wall)
+            .try_normalize(1.0e-9)
+            .ok_or_else(|| BlendError::Degenerate("opposite rim contacts".to_string()))?;
+        let arc_mid = Point3::from(section.center.coords + bisector * radius);
+        let (_, tangent) = eval_station(breakpoint.0)?;
+        let (arc_curve, arc_range) = circle_arc_between(
+            section.center,
+            radius,
+            tangent,
+            section.contacts[plane_side],
+            section.contacts[wall_side],
+            arc_mid,
+            tol,
+        )?;
+        let edge_id = builder
+            .add_edge(
+                arc_curve.clone(),
+                arc_range,
+                plane_vertices[index],
+                wall_vertices[index],
+                tol_config,
+            )
+            .map_err(map_build_error)?;
+        edge_records.insert(
+            edge_id,
+            RimEdgeRecord {
+                edge: edge_id,
+                start: plane_vertices[index],
+                end: wall_vertices[index],
+                curve: arc_curve.clone(),
+                range: arc_range,
+            },
+        );
+        arc_geoms.push(LoopEdgeGeom {
+            edge: edge_id,
+            start: plane_vertices[index],
+            end: wall_vertices[index],
+            curve: arc_curve,
+            range: arc_range,
+        });
+    }
+    let mut rail_plane_recs = Vec::with_capacity(breakpoint_count);
+    let mut rail_wall_recs = Vec::with_capacity(breakpoint_count);
+    for segment_index in 0..breakpoint_count {
+        let next_index = (segment_index + 1) % breakpoint_count;
+        let segment = &segments[segment_index];
+        let plane_edge = builder
+            .add_edge(
+                segment.rail_plane.clone(),
+                (0.0, 1.0),
+                plane_vertices[segment_index],
+                plane_vertices[next_index],
+                tol_config,
+            )
+            .map_err(map_build_error)?;
+        let wall_edge = builder
+            .add_edge(
+                segment.rail_wall.clone(),
+                (0.0, 1.0),
+                wall_vertices[segment_index],
+                wall_vertices[next_index],
+                tol_config,
+            )
+            .map_err(map_build_error)?;
+        let plane_rec = RimEdgeRecord {
+            edge: plane_edge,
+            start: plane_vertices[segment_index],
+            end: plane_vertices[next_index],
+            curve: segment.rail_plane.clone(),
+            range: (0.0, 1.0),
+        };
+        let wall_rec = RimEdgeRecord {
+            edge: wall_edge,
+            start: wall_vertices[segment_index],
+            end: wall_vertices[next_index],
+            curve: segment.rail_wall.clone(),
+            range: (0.0, 1.0),
+        };
+        edge_records.insert(plane_edge, plane_rec.clone());
+        edge_records.insert(wall_edge, wall_rec.clone());
+        rail_plane_recs.push(plane_rec);
+        rail_wall_recs.push(wall_rec);
+    }
+    let wall_loops = face_loops.get(&wall_face).ok_or(BlendError::Missing)?;
+    let mut wall_selected: Option<(usize, usize, Sense)> = None;
+    for (loop_index, loop_) in wall_loops.iter().enumerate() {
+        for (use_index, edge_use) in loop_.uses.iter().enumerate() {
+            if edge_use.edge == edge {
+                if wall_selected.is_some() {
+                    return Ok(None);
+                }
+                wall_selected = Some((loop_index, use_index, edge_use.sense));
+            }
+        }
+    }
+    let Some((wall_loop_index, wall_use_index, _)) = wall_selected else {
+        return Ok(None);
+    };
+    let selected_wall_loop = &wall_loops[wall_loop_index];
+    let wall_n = selected_wall_loop.uses.len();
+    let previous_edge = selected_wall_loop.uses[(wall_use_index + wall_n - 1) % wall_n].edge;
+    let next_edge = selected_wall_loop.uses[(wall_use_index + 1) % wall_n].edge;
+    let old_selected_vertex = body.topo().edge_start(edge).ok_or(BlendError::Missing)?;
+    let old_selected_point = body
+        .point(old_selected_vertex)
+        .map_err(|_| BlendError::Missing)?;
+    let seam_edge = if previous_edge == next_edge && previous_edge != edge {
+        Some(previous_edge)
+    } else {
+        let incident: BTreeSet<EdgeId> = body
+            .topo()
+            .vertex_edges(old_selected_vertex)
+            .ok_or(BlendError::Missing)?
+            .iter()
+            .copied()
+            .collect();
+        selected_wall_loop
+            .uses
+            .iter()
+            .map(|edge_use| edge_use.edge)
+            .find(|candidate| *candidate != edge && incident.contains(candidate))
+    };
+    let Some(seam_edge) = seam_edge else {
+        return Ok(None);
+    };
+    let boundary_edge_ids: BTreeSet<EdgeId> = boundary_edges
+        .iter()
+        .map(|boundary| boundary.edge)
+        .collect();
+    type RestrictedSpan = (usize, usize, Point3<f64>, Point3<f64>, f64, f64);
+    let mut restricted_spans: Vec<RestrictedSpan> = Vec::new();
+    for (segment_index, segment) in segments.iter().enumerate() {
+        let RimOverflowState::Restricted(boundary_index) = segment.state else {
+            continue;
+        };
+        let next_index = (segment_index + 1) % breakpoint_count;
+        let boundary = &boundary_edges[boundary_index];
+        let start_point = breakpoints[segment_index].1.contacts[plane_side];
+        let end_point = breakpoints[next_index].1.contacts[plane_side];
+        let (start_param, start_distance) =
+            ocad_geom::project::curve_closest_point(&boundary.curve, boundary.range, start_point)
+                .map_err(|_| BlendError::Missing)?;
+        let (end_param, end_distance) =
+            ocad_geom::project::curve_closest_point(&boundary.curve, boundary.range, end_point)
+                .map_err(|_| BlendError::Missing)?;
+        if start_distance > merge_tol * 10.0 || end_distance > merge_tol * 10.0 {
+            return Ok(None);
+        }
+        restricted_spans.push((
+            boundary_index,
+            segment_index,
+            start_point,
+            end_point,
+            start_param,
+            end_param,
+        ));
+    }
+    let mut old_edge_chains: BTreeMap<EdgeId, Vec<(EdgeId, Sense)>> = BTreeMap::new();
+    for (boundary_index, boundary) in boundary_edges.iter().enumerate() {
+        let old_edge = boundary.edge;
+        let old_start_vertex = body
+            .topo()
+            .edge_start(old_edge)
+            .ok_or(BlendError::Missing)?;
+        let old_end_vertex = body.topo().edge_end(old_edge).ok_or(BlendError::Missing)?;
+        let old_start_point = body
+            .point(old_start_vertex)
+            .map_err(|_| BlendError::Missing)?;
+        let old_end_point = body
+            .point(old_end_vertex)
+            .map_err(|_| BlendError::Missing)?;
+        let (start_param, _) = ocad_geom::project::curve_closest_point(
+            &boundary.curve,
+            boundary.range,
+            old_start_point,
+        )
+        .map_err(|_| BlendError::Missing)?;
+        let (end_param, _) =
+            ocad_geom::project::curve_closest_point(&boundary.curve, boundary.range, old_end_point)
+                .map_err(|_| BlendError::Missing)?;
+        let param_span = end_param - start_param;
+        if !param_span.is_finite() || param_span.abs() <= 1.0e-12 {
+            return Ok(None);
+        }
+        let mut splits: Vec<(f64, f64, Point3<f64>)> = vec![
+            (0.0, start_param, old_start_point),
+            (1.0, end_param, old_end_point),
+        ];
+        for breakpoint in &breakpoints {
+            let point = breakpoint.1.contacts[plane_side];
+            let Ok((parameter, distance)) =
+                ocad_geom::project::curve_closest_point(&boundary.curve, boundary.range, point)
+            else {
+                continue;
+            };
+            if distance > merge_tol * 10.0 {
+                continue;
+            }
+            let s = (parameter - start_param) / param_span;
+            if (-1.0e-5..=1.0 + 1.0e-5).contains(&s) {
+                splits.push((s.clamp(0.0, 1.0), parameter, point));
+            }
+        }
+        for &(restricted_boundary, _, start_point, end_point, start_t, end_t) in &restricted_spans {
+            if restricted_boundary != boundary_index {
+                continue;
+            }
+            let start_s = (start_t - start_param) / param_span;
+            let end_s = (end_t - start_param) / param_span;
+            if (-1.0e-5..=1.0 + 1.0e-5).contains(&start_s) {
+                splits.push((start_s.clamp(0.0, 1.0), start_t, start_point));
+            }
+            if (-1.0e-5..=1.0 + 1.0e-5).contains(&end_s) {
+                splits.push((end_s.clamp(0.0, 1.0), end_t, end_point));
+            }
+        }
+        splits.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut deduped: Vec<(f64, f64, Point3<f64>)> = Vec::new();
+        for entry in splits {
+            if let Some(last) = deduped.last() {
+                if (entry.0 - last.0).abs() <= 1.0e-8 {
+                    continue;
+                }
+            }
+            deduped.push(entry);
+        }
+        if let Some(first) = deduped.first_mut() {
+            first.0 = 0.0;
+            first.1 = start_param;
+            first.2 = old_start_point;
+        }
+        if let Some(last) = deduped.last_mut() {
+            last.0 = 1.0;
+            last.1 = end_param;
+            last.2 = old_end_point;
+        }
+        let mut chain = Vec::new();
+        for pair in deduped.windows(2) {
+            let (_, param_a, point_a) = pair[0];
+            let (_, param_b, point_b) = pair[1];
+            if (point_a - point_b).norm() <= merge_tol {
+                continue;
+            }
+            let mut handled = false;
+            for &(restricted_boundary, segment_index, span_start, span_end, _, _) in
+                &restricted_spans
+            {
+                if restricted_boundary != boundary_index {
+                    continue;
+                }
+                let forward = (point_a - span_start).norm() <= merge_tol
+                    && (point_b - span_end).norm() <= merge_tol;
+                let backward = (point_a - span_end).norm() <= merge_tol
+                    && (point_b - span_start).norm() <= merge_tol;
+                if !forward && !backward {
+                    continue;
+                }
+                let record = &rail_plane_recs[segment_index];
+                let start_point = pool.point(record.start).ok_or(BlendError::Missing)?;
+                let end_point = pool.point(record.end).ok_or(BlendError::Missing)?;
+                let direct = (point_a - start_point).norm() <= merge_tol
+                    && (point_b - end_point).norm() <= merge_tol;
+                let reverse = (point_a - end_point).norm() <= merge_tol
+                    && (point_b - start_point).norm() <= merge_tol;
+                if direct {
+                    chain.push((record.edge, Sense::Forward));
+                } else if reverse {
+                    chain.push((record.edge, Sense::Reversed));
+                } else {
+                    return Ok(None);
+                }
+                handled = true;
+                break;
+            }
+            if handled {
+                continue;
+            }
+            let lo = param_a.min(param_b);
+            let hi = param_a.max(param_b);
+            if hi - lo <= 1.0e-12 {
+                continue;
+            }
+            let lo_point = curve_eval_extended(&boundary.curve, boundary.range, lo)
+                .map_err(|_| BlendError::Missing)?
+                .0;
+            let hi_point = curve_eval_extended(&boundary.curve, boundary.range, hi)
+                .map_err(|_| BlendError::Missing)?
+                .0;
+            let lo_vertex = pool.get(&mut builder, lo_point, tol_config.linear, merge_tol);
+            let hi_vertex = pool.get(&mut builder, hi_point, tol_config.linear, merge_tol);
+            let edge_id = builder
+                .add_edge(
+                    boundary.curve.clone(),
+                    (lo, hi),
+                    lo_vertex,
+                    hi_vertex,
+                    tol_config,
+                )
+                .map_err(map_build_error)?;
+            edge_records.insert(
+                edge_id,
+                RimEdgeRecord {
+                    edge: edge_id,
+                    start: lo_vertex,
+                    end: hi_vertex,
+                    curve: boundary.curve.clone(),
+                    range: (lo, hi),
+                },
+            );
+            if param_a <= param_b {
+                chain.push((edge_id, Sense::Forward));
+            } else {
+                chain.push((edge_id, Sense::Reversed));
+            }
+        }
+        old_edge_chains.insert(old_edge, chain);
+    }
+    for old_index in 0..body.topo().len_edges() {
+        let old_edge = EdgeId(old_index as u32);
+        if old_edge == edge || old_edge == seam_edge || boundary_edge_ids.contains(&old_edge) {
+            continue;
+        }
+        let old_geometry = body.edge(old_edge).map_err(|_| BlendError::Missing)?;
+        let old_start_vertex = body
+            .topo()
+            .edge_start(old_edge)
+            .ok_or(BlendError::Missing)?;
+        let old_end_vertex = body.topo().edge_end(old_edge).ok_or(BlendError::Missing)?;
+        let old_start_point = body
+            .point(old_start_vertex)
+            .map_err(|_| BlendError::Missing)?;
+        let old_end_point = body
+            .point(old_end_vertex)
+            .map_err(|_| BlendError::Missing)?;
+        if old_geometry.degenerated {
+            let vertex = pool.get(&mut builder, old_start_point, tol_config.linear, merge_tol);
+            let new_edge = builder
+                .add_degenerated_edge(vertex, tol_config)
+                .map_err(map_build_error)?;
+            old_edge_chains.insert(old_edge, vec![(new_edge, Sense::Forward)]);
+            continue;
+        }
+        let curve_start = old_geometry
+            .curve
+            .point(old_geometry.range.0)
+            .map_err(|_| BlendError::Missing)?;
+        let curve_end = old_geometry
+            .curve
+            .point(old_geometry.range.1)
+            .map_err(|_| BlendError::Missing)?;
+        let (start_t, end_t) = if (old_start_point - curve_start).norm() <= 10.0 * tol
+            && (old_end_point - curve_end).norm() <= 10.0 * tol
+        {
+            (old_geometry.range.0, old_geometry.range.1)
+        } else if (old_start_point - curve_end).norm() <= 10.0 * tol
+            && (old_end_point - curve_start).norm() <= 10.0 * tol
+        {
+            (old_geometry.range.1, old_geometry.range.0)
+        } else {
+            let (t0, _) = ocad_geom::project::curve_closest_point(
+                &old_geometry.curve,
+                old_geometry.range,
+                old_start_point,
+            )
+            .map_err(|_| BlendError::Missing)?;
+            let (t1, _) = ocad_geom::project::curve_closest_point(
+                &old_geometry.curve,
+                old_geometry.range,
+                old_end_point,
+            )
+            .map_err(|_| BlendError::Missing)?;
+            (t0, t1)
+        };
+        let start_vertex = pool.get(&mut builder, old_start_point, tol_config.linear, merge_tol);
+        let end_vertex = pool.get(&mut builder, old_end_point, tol_config.linear, merge_tol);
+        let new_edge = builder
+            .add_edge_unchecked(
+                old_geometry.curve.clone(),
+                (start_t, end_t),
+                start_vertex,
+                end_vertex,
+                old_geometry.tolerance,
+            )
+            .map_err(map_build_error)?;
+        edge_records.insert(
+            new_edge,
+            RimEdgeRecord {
+                edge: new_edge,
+                start: start_vertex,
+                end: end_vertex,
+                curve: old_geometry.curve.clone(),
+                range: (start_t, end_t),
+            },
+        );
+        old_edge_chains.insert(old_edge, vec![(new_edge, Sense::Forward)]);
+    }
+    let mut old_face_map: BTreeMap<FaceId, FaceId> = BTreeMap::new();
+    for (&face, loops) in face_loops.iter() {
+        if face == plane_face || face == wall_face {
+            continue;
+        }
+        let geometry = body.face(face).map_err(|_| BlendError::Missing)?;
+        let mut new_loops = Vec::with_capacity(loops.len());
+        for old_loop in loops {
+            let mut uses = Vec::with_capacity(old_loop.uses.len());
+            for edge_use in &old_loop.uses {
+                let Some(chain) = old_edge_chains.get(&edge_use.edge) else {
+                    return Ok(None);
+                };
+                if edge_use.sense.is_forward() {
+                    for &(mapped_edge, mapped_sense) in chain {
+                        uses.push(EdgeUse {
+                            edge: mapped_edge,
+                            sense: mapped_sense,
+                        });
+                    }
+                } else {
+                    for &(mapped_edge, mapped_sense) in chain.iter().rev() {
+                        uses.push(EdgeUse {
+                            edge: mapped_edge,
+                            sense: mapped_sense.flipped(),
+                        });
+                    }
+                }
+            }
+            if !uses.is_empty() {
+                new_loops.push(Loop { uses });
+            }
+        }
+        if new_loops.is_empty() {
+            continue;
+        }
+        let loop_count = new_loops.len();
+        let new_face = builder
+            .add_face(
+                geometry.surface.clone(),
+                geometry.sense,
+                new_loops,
+                tol_config,
+            )
+            .map_err(map_build_error)?;
+        if let Some(window) = geometry.window {
+            builder
+                .set_face_window(new_face, Some(window))
+                .map_err(map_build_error)?;
+        }
+        if !geometry.outer.is_empty() && geometry.outer.len() == loop_count {
+            let _ = builder.set_face_outer(new_face, geometry.outer.clone());
+        }
+        old_face_map.insert(face, new_face);
+    }
+    let wall_geometry = body.face(wall_face).map_err(|_| BlendError::Missing)?;
+    let old_seam_start_vertex = body
+        .topo()
+        .edge_start(seam_edge)
+        .ok_or(BlendError::Missing)?;
+    let old_seam_end_vertex = body.topo().edge_end(seam_edge).ok_or(BlendError::Missing)?;
+    let old_seam_start_point = body
+        .point(old_seam_start_vertex)
+        .map_err(|_| BlendError::Missing)?;
+    let old_seam_end_point = body
+        .point(old_seam_end_vertex)
+        .map_err(|_| BlendError::Missing)?;
+    let wall_seam_point = pool.point(wall_vertices[0]).ok_or(BlendError::Missing)?;
+    let (new_seam_start_vertex, new_seam_end_vertex) =
+        if (old_seam_start_point - old_selected_point).norm() <= merge_tol * 10.0 {
+            (
+                wall_vertices[0],
+                pool.get(
+                    &mut builder,
+                    old_seam_end_point,
+                    tol_config.linear,
+                    merge_tol,
+                ),
+            )
+        } else if (old_seam_end_point - old_selected_point).norm() <= merge_tol * 10.0 {
+            (
+                pool.get(
+                    &mut builder,
+                    old_seam_start_point,
+                    tol_config.linear,
+                    merge_tol,
+                ),
+                wall_vertices[0],
+            )
+        } else if (old_seam_start_point - old_selected_point).norm()
+            <= (old_seam_end_point - old_selected_point).norm()
+        {
+            (
+                wall_vertices[0],
+                pool.get(
+                    &mut builder,
+                    old_seam_end_point,
+                    tol_config.linear,
+                    merge_tol,
+                ),
+            )
+        } else {
+            (
+                pool.get(
+                    &mut builder,
+                    old_seam_start_point,
+                    tol_config.linear,
+                    merge_tol,
+                ),
+                wall_vertices[0],
+            )
+        };
+    let new_seam_start_point = pool
+        .point(new_seam_start_vertex)
+        .ok_or(BlendError::Missing)?;
+    let new_seam_end_point = pool.point(new_seam_end_vertex).ok_or(BlendError::Missing)?;
+    let mut seam_points = Vec::with_capacity(17);
+    let mut seam_seed = ocad_topoalgo::surface_to_uv(&surfaces[wall_side], wall_seam_point)
+        .or_else(|_| ocad_topoalgo::surface_to_uv(&surfaces[wall_side], new_seam_start_point))
+        .map_err(|_| BlendError::Missing)?;
+    for sample in 0..=16 {
+        let fraction = sample as f64 / 16.0;
+        let target = Point3::from(
+            new_seam_start_point.coords * (1.0 - fraction) + new_seam_end_point.coords * fraction,
+        );
+        let uv = ocad_topoalgo::surface_to_uv_seeded(&surfaces[wall_side], target, Some(seam_seed))
+            .or_else(|_| ocad_topoalgo::surface_to_uv(&surfaces[wall_side], target))
+            .map_err(|_| BlendError::Missing)?;
+        seam_seed = uv;
+        let point = surfaces[wall_side]
+            .point(uv.0, uv.1)
+            .map_err(|_| BlendError::Missing)?;
+        seam_points.push(point);
+    }
+    seam_points[0] = new_seam_start_point;
+    seam_points[16] = new_seam_end_point;
+    let seam_curve = uniform_interpolating_curve(&seam_points)
+        .ok_or_else(|| BlendError::Degenerate("degenerate rim wall seam".to_string()))?;
+    let new_seam_edge = builder
+        .add_edge(
+            seam_curve,
+            (0.0, 1.0),
+            new_seam_start_vertex,
+            new_seam_end_vertex,
+            tol_config,
+        )
+        .map_err(map_build_error)?;
+    let mut new_wall_loops = Vec::with_capacity(wall_loops.len());
+    for old_loop in wall_loops {
+        let mut uses = Vec::with_capacity(old_loop.uses.len());
+        for edge_use in &old_loop.uses {
+            if edge_use.edge == edge {
+                if edge_use.sense.is_forward() {
+                    for record in &rail_wall_recs {
+                        uses.push(EdgeUse {
+                            edge: record.edge,
+                            sense: Sense::Forward,
+                        });
+                    }
+                } else {
+                    for record in rail_wall_recs.iter().rev() {
+                        uses.push(EdgeUse {
+                            edge: record.edge,
+                            sense: Sense::Reversed,
+                        });
+                    }
+                }
+            } else if edge_use.edge == seam_edge {
+                uses.push(EdgeUse {
+                    edge: new_seam_edge,
+                    sense: edge_use.sense,
+                });
+            } else if let Some(chain) = old_edge_chains.get(&edge_use.edge) {
+                if edge_use.sense.is_forward() {
+                    for &(mapped_edge, mapped_sense) in chain {
+                        uses.push(EdgeUse {
+                            edge: mapped_edge,
+                            sense: mapped_sense,
+                        });
+                    }
+                } else {
+                    for &(mapped_edge, mapped_sense) in chain.iter().rev() {
+                        uses.push(EdgeUse {
+                            edge: mapped_edge,
+                            sense: mapped_sense.flipped(),
+                        });
+                    }
+                }
+            } else {
+                return Ok(None);
+            }
+        }
+        if !uses.is_empty() {
+            new_wall_loops.push(Loop { uses });
+        }
+    }
+    let wall_loop_count = new_wall_loops.len();
+    let new_wall_face = builder
+        .add_face(
+            wall_geometry.surface.clone(),
+            wall_geometry.sense,
+            new_wall_loops,
+            tol_config,
+        )
+        .map_err(map_build_error)?;
+    if let Some(window) = wall_geometry.window {
+        builder
+            .set_face_window(new_wall_face, Some(window))
+            .map_err(map_build_error)?;
+    }
+    if !wall_geometry.outer.is_empty() && wall_geometry.outer.len() == wall_loop_count {
+        let _ = builder.set_face_outer(new_wall_face, wall_geometry.outer.clone());
+    }
+    let plane_geometry = body.face(plane_face).map_err(|_| BlendError::Missing)?;
+    let plane = surface_plane(&plane_geometry.surface)
+        .ok_or_else(|| BlendError::Degenerate("rim support face is not planar".to_string()))?;
+    let plane_origin = plane.origin();
+    let plane_x = plane
+        .u_dir()
+        .try_normalize(1.0e-9)
+        .ok_or_else(|| BlendError::Degenerate("degenerate rim plane axis".to_string()))?;
+    let plane_y = plane
+        .v_dir()
+        .try_normalize(1.0e-9)
+        .ok_or_else(|| BlendError::Degenerate("degenerate rim plane axis".to_string()))?;
+    let plane_normal = plane_x
+        .cross(&plane_y)
+        .try_normalize(1.0e-9)
+        .ok_or_else(|| BlendError::Degenerate("degenerate rim plane normal".to_string()))?;
+    let to_plane_2d = |point: Point3<f64>| -> (f64, f64) {
+        let rel = point - plane_origin;
+        (rel.dot(&plane_x), rel.dot(&plane_y))
+    };
+    let mut graph_edges: Vec<RimEdgeRecord> = Vec::new();
+    let mut graph_seen: BTreeSet<EdgeId> = BTreeSet::new();
+    for &boundary_edge in &boundary_edge_ids {
+        if let Some(chain) = old_edge_chains.get(&boundary_edge) {
+            for &(edge_id, _) in chain {
+                if graph_seen.insert(edge_id) {
+                    graph_edges.push(
+                        edge_records
+                            .get(&edge_id)
+                            .ok_or(BlendError::Missing)?
+                            .clone(),
+                    );
+                }
+            }
+        }
+    }
+    for (segment_index, segment) in segments.iter().enumerate() {
+        if segment.state == RimOverflowState::Smooth {
+            let record = &rail_plane_recs[segment_index];
+            if graph_seen.insert(record.edge) {
+                graph_edges.push(record.clone());
+            }
+        }
+    }
+    if graph_edges.is_empty() {
+        return Ok(None);
+    }
+    #[derive(Clone)]
+    struct HalfEdgeInfo {
+        end_vertex: VertexId,
+    }
+    let mut half_edges: Vec<HalfEdgeInfo> = Vec::with_capacity(graph_edges.len() * 2);
+    let mut outgoing: BTreeMap<VertexId, Vec<(usize, f64)>> = BTreeMap::new();
+    let mut edge_traversal_params: Vec<(f64, f64)> = Vec::with_capacity(graph_edges.len());
+    for (edge_index, record) in graph_edges.iter().enumerate() {
+        let p0 = curve_eval_extended(&record.curve, record.range, record.range.0)
+            .map_err(|_| BlendError::Missing)?
+            .0;
+        let start_point = pool.point(record.start).ok_or(BlendError::Missing)?;
+        let end_point = pool.point(record.end).ok_or(BlendError::Missing)?;
+        let (t_start, t_end) = if (p0 - start_point).norm() <= (p0 - end_point).norm() {
+            (record.range.0, record.range.1)
+        } else {
+            (record.range.1, record.range.0)
+        };
+        let sign = if t_end >= t_start { 1.0 } else { -1.0 };
+        let (start_eval_point, start_derivative) =
+            curve_eval_extended(&record.curve, record.range, t_start)
+                .map_err(|_| BlendError::Missing)?;
+        let (end_eval_point, end_derivative) =
+            curve_eval_extended(&record.curve, record.range, t_end)
+                .map_err(|_| BlendError::Missing)?;
+        let _ = start_point;
+        let fallback = end_eval_point - start_eval_point;
+        let tangent_start = (start_derivative * sign)
+            .try_normalize(1.0e-9)
+            .or_else(|| fallback.try_normalize(1.0e-9))
+            .ok_or_else(|| BlendError::Degenerate("degenerate rim rail tangent".to_string()))?;
+        let tangent_end = (end_derivative * sign)
+            .try_normalize(1.0e-9)
+            .or_else(|| fallback.try_normalize(1.0e-9))
+            .ok_or_else(|| BlendError::Degenerate("degenerate rim rail tangent".to_string()))?;
+        let start_angle = {
+            let (_, y) = (tangent_start.dot(&plane_x), tangent_start.dot(&plane_y));
+            let x = tangent_start.dot(&plane_x);
+            ocad_math::deterministic::atan2(y, x)
+        };
+        let end_angle = {
+            let (x, y) = (-tangent_end.dot(&plane_x), -tangent_end.dot(&plane_y));
+            ocad_math::deterministic::atan2(y, x)
+        };
+        let forward_id = 2 * edge_index;
+        let reverse_id = forward_id + 1;
+        half_edges.push(HalfEdgeInfo {
+            end_vertex: record.end,
+        });
+        half_edges.push(HalfEdgeInfo {
+            end_vertex: record.start,
+        });
+        outgoing
+            .entry(record.start)
+            .or_default()
+            .push((forward_id, start_angle));
+        outgoing
+            .entry(record.end)
+            .or_default()
+            .push((reverse_id, end_angle));
+        edge_traversal_params.push((t_start, t_end));
+    }
+    for list in outgoing.values_mut() {
+        list.sort_by(|a, b| a.1.total_cmp(&b.1));
+    }
+    let mut outgoing_position: BTreeMap<usize, usize> = BTreeMap::new();
+    for list in outgoing.values() {
+        for (position, &(half_id, _)) in list.iter().enumerate() {
+            outgoing_position.insert(half_id, position);
+        }
+    }
+    let mut next_half = vec![0usize; half_edges.len()];
+    for (half_id, info) in half_edges.iter().enumerate() {
+        let list = outgoing.get(&info.end_vertex).ok_or(BlendError::Missing)?;
+        let reverse_half = half_id ^ 1;
+        let position = *outgoing_position
+            .get(&reverse_half)
+            .ok_or(BlendError::Missing)?;
+        let next_position = (position + list.len() - 1) % list.len();
+        next_half[half_id] = list[next_position].0;
+    }
+    let mut visited = vec![false; half_edges.len()];
+    let selected_mid = eval_station(0.5)?.0;
+    let selected_mid_2d = to_plane_2d(selected_mid);
+    let point_in_polygon = |polygon: &[(f64, f64)], query: (f64, f64)| -> bool {
+        let mut inside = false;
+        let count = polygon.len();
+        for index in 0..count {
+            let (x_i, y_i) = polygon[index];
+            let (x_j, y_j) = polygon[(index + 1) % count];
+            if (y_i > query.1) != (y_j > query.1)
+                && query.0 < (x_j - x_i) * (query.1 - y_i) / (y_j - y_i) + x_i
+            {
+                inside = !inside;
+            }
+        }
+        inside
+    };
+    let signed_area_2d = |polygon: &[(f64, f64)]| -> f64 {
+        let mut area = 0.0;
+        let count = polygon.len();
+        for index in 0..count {
+            let (x_i, y_i) = polygon[index];
+            let (x_j, y_j) = polygon[(index + 1) % count];
+            area += x_i * y_j - x_j * y_i;
+        }
+        0.5 * area
+    };
+    type BoundedCycle = (Vec<usize>, Vec<(f64, f64)>);
+    let mut bounded_cycles: Vec<BoundedCycle> = Vec::new();
+    for start in 0..half_edges.len() {
+        if visited[start] {
+            continue;
+        }
+        let mut cycle = Vec::new();
+        let mut current = start;
+        loop {
+            if visited[current] {
+                if current == start {
+                    break;
+                }
+                return Ok(None);
+            }
+            visited[current] = true;
+            cycle.push(current);
+            current = next_half[current];
+            if current == start {
+                break;
+            }
+            if cycle.len() > half_edges.len() + 1 {
+                return Ok(None);
+            }
+        }
+        let mut polygon = Vec::new();
+        for &half_id in &cycle {
+            let edge_index = half_id / 2;
+            let forward = half_id % 2 == 0;
+            let record = &graph_edges[edge_index];
+            let (t_start, t_end) = edge_traversal_params[edge_index];
+            let (from, to) = if forward {
+                (t_start, t_end)
+            } else {
+                (t_end, t_start)
+            };
+            const SUBDIVISIONS: usize = 8;
+            for step in 0..=SUBDIVISIONS {
+                if step == 0 && !polygon.is_empty() {
+                    continue;
+                }
+                let fraction = step as f64 / SUBDIVISIONS as f64;
+                let parameter = from + (to - from) * fraction;
+                let point = curve_eval_extended(&record.curve, record.range, parameter)
+                    .map_err(|_| BlendError::Missing)?
+                    .0;
+                polygon.push(to_plane_2d(point));
+            }
+        }
+        if polygon.len() < 3 {
+            continue;
+        }
+        let area = signed_area_2d(&polygon);
+        if area > 0.0 {
+            bounded_cycles.push((cycle, polygon));
+        }
+    }
+    let Some(footprint_index) = bounded_cycles
+        .iter()
+        .position(|(_, polygon)| point_in_polygon(polygon, selected_mid_2d))
+    else {
+        return Ok(None);
+    };
+    let plane_components: Vec<Vec<usize>> = bounded_cycles
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, (cycle, _))| (index != footprint_index).then_some(cycle))
+        .collect();
+    let plane_outward_matches = plane_normal.dot(&outward[plane_side]) >= 0.0;
+    let mut plane_component_faces = Vec::new();
+    for cycle in plane_components {
+        let mut uses: Vec<EdgeUse> = cycle
+            .iter()
+            .map(|&half_id| {
+                let edge_index = half_id / 2;
+                EdgeUse {
+                    edge: graph_edges[edge_index].edge,
+                    sense: if half_id % 2 == 0 {
+                        Sense::Forward
+                    } else {
+                        Sense::Reversed
+                    },
+                }
+            })
+            .collect();
+        if !plane_outward_matches {
+            uses.reverse();
+            for edge_use in &mut uses {
+                edge_use.sense = edge_use.sense.flipped();
+            }
+        }
+        if uses.is_empty() {
+            continue;
+        }
+        let face = builder
+            .add_face(
+                plane_geometry.surface.clone(),
+                plane_geometry.sense,
+                vec![Loop { uses }],
+                tol_config,
+            )
+            .map_err(map_build_error)?;
+        if let Some(window) = plane_geometry.window {
+            builder
+                .set_face_window(face, Some(window))
+                .map_err(map_build_error)?;
+        }
+        plane_component_faces.push(face);
+    }
+    let mut fillet_faces = Vec::with_capacity(breakpoint_count);
+    for segment_index in 0..breakpoint_count {
+        let next_index = (segment_index + 1) % breakpoint_count;
+        let segment = &segments[segment_index];
+        let to_geom = |record: &RimEdgeRecord| -> LoopEdgeGeom {
+            LoopEdgeGeom {
+                edge: record.edge,
+                start: record.start,
+                end: record.end,
+                curve: record.curve.clone(),
+                range: record.range,
+            }
+        };
+        let loop_edges = [
+            to_geom(&rail_plane_recs[segment_index]),
+            arc_geoms[next_index].clone(),
+            to_geom(&rail_wall_recs[segment_index]),
+            arc_geoms[segment_index].clone(),
+        ];
+        let uses = oriented_face_loop(
+            &loop_edges,
+            &segment.strip_surface,
+            segment.fillet_face_sense,
+            (0.5, 0.5),
+        )
+        .ok_or_else(|| BlendError::Degenerate("degenerate rim strip loop".to_string()))?;
+        let face = builder
+            .add_face(
+                segment.strip_surface.clone(),
+                segment.fillet_face_sense,
+                vec![Loop { uses }],
+                tol_config,
+            )
+            .map_err(map_build_error)?;
+        fillet_faces.push(face);
+    }
+    let mut mapped_shell = Vec::with_capacity(shell_uses_raw.len() + fillet_faces.len());
+    for face_use in &shell_uses_raw {
+        if face_use.face == plane_face {
+            for &face in &plane_component_faces {
+                mapped_shell.push(FaceUse {
+                    face,
+                    sense: face_use.sense,
+                });
+            }
+        } else if face_use.face == wall_face {
+            mapped_shell.push(FaceUse {
+                face: new_wall_face,
+                sense: face_use.sense,
+            });
+        } else {
+            let mapped = *old_face_map
+                .get(&face_use.face)
+                .ok_or(BlendError::Missing)?;
+            mapped_shell.push(FaceUse {
+                face: mapped,
+                sense: face_use.sense,
+            });
+        }
+    }
+    for face in fillet_faces {
+        mapped_shell.push(FaceUse {
+            face,
+            sense: Sense::Forward,
+        });
+    }
+    let new_shell = builder
+        .add_shell(mapped_shell, tol_config)
+        .map_err(map_build_error)?;
+    if has_solid {
+        builder.add_solid(new_shell).map_err(map_build_error)?;
+    }
+    let result = builder.build();
+    if has_solid {
+        validate_result_like(&result, body, tol_config)?;
+    }
+    Ok(Some(result))
+}
+
 fn try_blend_closed_curved_rim(
     body: &Body,
     edges: &[EdgeId],
     spec: BlendSpec,
     t: &Tolerances,
+) -> Result<Option<Body>, BlendError> {
+    try_blend_closed_curved_rim_impl(body, edges, spec, t, false)
+}
+
+fn try_blend_closed_curved_rim_overflow_entry(
+    body: &Body,
+    edges: &[EdgeId],
+    spec: BlendSpec,
+    t: &Tolerances,
+) -> Result<Option<Body>, BlendError> {
+    try_blend_closed_curved_rim_impl(body, edges, spec, t, true)
+}
+
+fn try_blend_closed_curved_rim_impl(
+    body: &Body,
+    edges: &[EdgeId],
+    spec: BlendSpec,
+    t: &Tolerances,
+    overflow_only: bool,
 ) -> Result<Option<Body>, BlendError> {
     let selected: BTreeSet<EdgeId> = edges.iter().copied().collect();
     if selected.len() != 1 || body.topo().len_solids() > 1 || body.topo().len_shells() != 1 {
@@ -29680,6 +31514,76 @@ fn try_blend_closed_curved_rim(
         }
     };
     let k = if convex { -radius } else { radius };
+    if overflow_only {
+        let mut leaves_plane = false;
+        let mut seed: Option<[(f64, f64); 2]> = None;
+        for sample in 0..32 {
+            let fraction = (sample as f64 + 0.5) / 32.0;
+            let curve_t = range.0 + span * fraction;
+            let point = geometry
+                .curve
+                .point(curve_t)
+                .map_err(|_| BlendError::Missing)?;
+            let tangent = geometry
+                .curve
+                .derivative(curve_t)
+                .map_err(|_| BlendError::Missing)?
+                .try_normalize(1.0e-9)
+                .ok_or_else(|| BlendError::Degenerate("degenerate rim tangent".to_string()))?;
+            let guess = match seed {
+                Some(seed) => seed,
+                None => [
+                    ocad_topoalgo::surface_to_uv(&surfaces[0], point)
+                        .map_err(|_| BlendError::Missing)?,
+                    ocad_topoalgo::surface_to_uv(&surfaces[1], point)
+                        .map_err(|_| BlendError::Missing)?,
+                ],
+            };
+            let Ok(solution) = solve_section_ball(
+                &surfaces,
+                orient_sign,
+                k,
+                guess,
+                point,
+                tangent,
+                radius,
+                tol,
+            ) else {
+                continue;
+            };
+            seed = Some(solution.uvs);
+            let contact = solution.contacts[plane_side];
+            let Ok(uv) = ocad_topoalgo::surface_to_uv(&surfaces[plane_side], contact) else {
+                continue;
+            };
+            if matches!(
+                ocad_topoalgo::point_in_domain(body, plane_face, uv.0, uv.1, t),
+                Ok(ocad_topoalgo::DomainSide::Outside)
+            ) {
+                leaves_plane = true;
+                break;
+            }
+        }
+        if !leaves_plane {
+            return Ok(None);
+        }
+        return try_blend_closed_curved_rim_overflow(
+            body,
+            edge,
+            &face_loops,
+            &surfaces,
+            orient_sign,
+            outward,
+            convex,
+            plane_side,
+            plane_face,
+            wall_face,
+            k,
+            radius,
+            tol,
+            t,
+        );
+    }
 
     let wall_loops = face_loops.get(&wall_face).ok_or(BlendError::Missing)?;
     let mut seam_candidates: Vec<EdgeId> = Vec::new();
@@ -29866,6 +31770,43 @@ fn try_blend_closed_curved_rim(
     sections.push(cross_solution.clone());
     params.push(1.0);
     let (strip_surface, rails) = curved_strip_surface(&sections, &params, radius, tol)?;
+    let mut leaves_plane = false;
+    for sample in 0..=32 {
+        let u = sample as f64 / 32.0;
+        let Ok(point) = rails[plane_side].point(u) else {
+            continue;
+        };
+        let Ok(uv) = ocad_topoalgo::surface_to_uv(&surfaces[plane_side], point) else {
+            continue;
+        };
+        if matches!(
+            ocad_topoalgo::point_in_domain(body, plane_face, uv.0, uv.1, t),
+            Ok(ocad_topoalgo::DomainSide::Outside)
+        ) {
+            leaves_plane = true;
+            break;
+        }
+    }
+    if leaves_plane
+        && let Some(result) = try_blend_closed_curved_rim_overflow(
+            body,
+            edge,
+            &face_loops,
+            &surfaces,
+            orient_sign,
+            outward,
+            convex,
+            plane_side,
+            plane_face,
+            wall_face,
+            k,
+            radius,
+            tol,
+            t,
+        )?
+    {
+        return Ok(Some(result));
+    }
     let seam_section = &sections[0];
     let q_plane = seam_section.contacts[plane_side];
     let q_wall = seam_section.contacts[wall_side];
@@ -35698,7 +37639,9 @@ mod hole_rim_tests {
             chamfered.face(FaceId(i as u32)).unwrap().surface,
             Surface::Cone(_) | Surface::Cylinder(_)
         )));
-        assert!(fillet(&body, &[rim], 5.0, &t).is_err());
+        let overflowing = fillet(&body, &[rim], 5.0, &t).unwrap();
+        assert!(volume(&overflowing, &t).is_finite());
+        assert!(volume(&overflowing, &t) > 0.0);
     }
     fn bottom_hole_rim(body: &Body) -> EdgeId {
         for i in 0..body.topo().len_edges() {

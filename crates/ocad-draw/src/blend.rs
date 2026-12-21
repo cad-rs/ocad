@@ -4323,4 +4323,45 @@ mod tests {
         let check = crate::checks::checkshape(&mut s, &["result".into()]).unwrap();
         assert!(check.contains("valid"), "checkshape={check}");
     }
+
+    /// Closed curved rims whose rolling-ball rail leaves the planar support
+    /// face: the blend is trimmed at the face boundary and the support and
+    /// wall faces are rebuilt around it.
+    #[test]
+    fn overflowing_closed_rim_fillets_match_reference_areas() {
+        let Some(root) = crate::corpus::data_root() else {
+            return;
+        };
+        for (fixture, scale, radius, edge, expected) in [
+            ("CFI_6_h12fhf.rle", "1", "5", "s_14", 4328.2),
+            ("CFI_4_h1_ffu.rle", "1000", "2000", "s_5", 1.65391e8),
+        ] {
+            let path = root.join("brep").join(fixture);
+            if !path.exists() {
+                continue;
+            }
+            let mut s = Session::new();
+            crate::restore::restore(&mut s, &[path.to_string_lossy().into_owned(), "s".into()])
+                .unwrap();
+            crate::transform::tscale(
+                &mut s,
+                &["s".into(), "0".into(), "0".into(), "0".into(), scale.into()],
+            )
+            .unwrap();
+            explode(&mut s, &["s".into(), "E".into()]).unwrap();
+            blend(
+                &mut s,
+                &["result".into(), "s".into(), radius.into(), edge.into()],
+            )
+            .unwrap();
+            let body = s.shape("result").unwrap();
+            let area = shell_surface_area(&body);
+            assert!(
+                (area - expected).abs() < expected * 1.0e-2,
+                "overflowing closed rim {edge} in {fixture}: area={area} expected {expected}"
+            );
+            let check = crate::checks::checkshape(&mut s, &["result".into()]).unwrap();
+            assert!(check.contains("valid"), "checkshape={check}");
+        }
+    }
 }

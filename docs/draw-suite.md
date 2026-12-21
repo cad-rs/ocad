@@ -1426,3 +1426,30 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   stock_divergence=5: C8、D1、J6、J8、X4)，diff 1 个 fail→ok、无回归。
   剩余 7 失败: 非局部/复杂交互（U2、Q6）；TODO 期望面积 0 不完整参考测试
   （Q3、Q8、U7、W7、Y7）。
+
+## 65. 2026-12-22 第六十二轮: 闭合曲棱越出平面边界的限制段圆角
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **限制段截面求解** (`crates/ocad-modeling/src/blend.rs::try_blend_closed_curved_rim_overflow`):
+  对闭合曲棱在平面侧接触轨线越出平面面域的情形，按参考的 surface-restriction
+  混合语义将截面从曲面-曲面切换为曲面-限制边：在截面平面内求平面边界边交点，
+  解与另一支撑面相切且过限制点的半径 `R` 圆弧；扫描限制段/平滑段并按断点
+  分割条带，保留 `curved_strip_surface` 有理二次条带面。
+- **直接拓扑重建**: 不构造布尔刀具体，直接重建最终实体：以半边平面图遍历
+  求原平面面域减去圆角足迹后的补集并与原外边界断点拼接，拆分为多个平面面
+  片；壁面以轨线闭环+新接缝曲线重建；其余原面保留并在平面边界断点处分割
+  旧边；新增 `RimVertexPool` 统一顶点去重，新增 `overflow_only` 早检入口使
+  `try_blend_plane_revolved_rims` 路径上的 Q6 先走越界重建。
+- **修复/验证**: `U2` fail→ok（平面+斜挤出壁，结果面积在参考 4328.2 的 1%
+  内，checkshape 有效）；`Q6` fail→ok（平面+圆柱壁，结果面积在参考
+  1.65391e8 的 1% 内，checkshape 有效）。
+- **测试**: `ocad-draw --lib blend` 新增
+  `overflowing_closed_rim_fillets_match_reference_areas`（U2/Q6 面积与
+  checkshape），70→71 passed；`ocad-modeling --lib` 118 passed；
+  `ocad-modeling` 既有孔口过大圆角测试更新为接受越界重建；clippy、fmt、
+  layers、`cargo test --workspace` 通过。
+- **结果**: 上一片 213 ok / 7 failed / 1 skipped / stock_divergence=5 ->
+  本轮 **215 ok / 5 failed / 1 skipped** (command=0 data=1 viewer=0;
+  stock_divergence=5: C8、D1、J6、J8、X4)，diff 2 个 fail→ok、无回归。
+  剩余 5 失败: TODO 期望面积 0 不完整参考测试（Q3、Q8、U7、W7、Y7）。
