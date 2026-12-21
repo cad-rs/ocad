@@ -180,7 +180,7 @@ pub use pmi::{
     PmiQualifier, PmiShapeAspect, PmiShapeAspectRelationship, PmiValueFormat, PmiValueRange,
     ShapeAspectKind, ToleranceKind, ZoneDefinition, ZoneShape,
 };
-pub use pmi_write::{write_pmi_step, write_pmi_step_with_external};
+pub use pmi_write::{write_pmi_step, write_pmi_step_with_external, write_pmi_step_with_file};
 pub use schema::{
     Schema, SchemaAttribute, SchemaEntity, SchemaIssue, SchemaIssueKind, SchemaIssueSeverity,
     SchemaSelectAlternative, SchemaType, SchemaValidationReport, SimpleType, ap214, ap242,

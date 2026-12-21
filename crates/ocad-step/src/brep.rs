@@ -10673,6 +10673,66 @@ ENDSEC;\nEND-ISO-10303-21;\n",
     }
 
     #[test]
+    fn standalone_pmi_writer_preserves_isolated_point_anchor() {
+        let text = mapped_pmi_anchor_fixture(
+            61,
+            "#61=CARTESIAN_POINT('Isolated Point 1',(12.5,-3.25,7.0));\n\
+",
+        );
+        let file = parse_text(&text);
+        let product = &file.assembly().products[0];
+        let bodies = file
+            .definition_bodies_with_sources(product.definition, &Tolerances::spike())
+            .unwrap();
+        let anchors = file.pmi.isolated_attachment_anchors(&file, &bodies);
+        assert_eq!(anchors.len(), 1);
+        let written = crate::pmi_write::write_pmi_step_with_file(
+            &file.pmi,
+            &file,
+            &bodies,
+            &crate::write::StepWriteOptions::default(),
+        )
+        .unwrap();
+        let back = parse_text(&written);
+        assert!(back.unsupported.is_empty(), "{:?}", back.unsupported);
+        assert!(back.entities.contains_key(&61));
+        assert_eq!(back.pmi.isolated_attachment_anchors(&back, &[]), anchors);
+    }
+
+    #[test]
+    fn standalone_pmi_writer_preserves_isolated_trimmed_curve_anchor() {
+        let text = mapped_pmi_anchor_fixture(
+            74,
+            "#70=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#71=DIRECTION('',(1.,0.,0.));\n\
+#72=VECTOR('',#71,1.);\n\
+#73=LINE('',#70,#72);\n\
+#74=TRIMMED_CURVE('Isolated Curve',#73,(PARAMETER_VALUE(0.)),(PARAMETER_VALUE(10.)),.T.,.PARAMETER.);\n\
+",
+        );
+        let file = parse_text(&text);
+        let product = &file.assembly().products[0];
+        let bodies = file
+            .definition_bodies_with_sources(product.definition, &Tolerances::spike())
+            .unwrap();
+        let anchors = file.pmi.isolated_attachment_anchors(&file, &bodies);
+        assert_eq!(anchors.len(), 1);
+        let written = crate::pmi_write::write_pmi_step_with_file(
+            &file.pmi,
+            &file,
+            &bodies,
+            &crate::write::StepWriteOptions::default(),
+        )
+        .unwrap();
+        let back = parse_text(&written);
+        assert!(back.unsupported.is_empty(), "{:?}", back.unsupported);
+        for id in [70, 71, 72, 73, 74] {
+            assert!(back.entities.contains_key(&id), "anchor dependency {id}");
+        }
+        assert_eq!(back.pmi.isolated_attachment_anchors(&back, &[]), anchors);
+    }
+
+    #[test]
     fn mapped_pmi_writer_preserves_isolated_trimmed_curve_anchor() {
         let text = mapped_pmi_anchor_fixture(
             74,

@@ -16,10 +16,12 @@ use std::fmt::Write as _;
 
 use nalgebra::{Point3, Vector3};
 
+use crate::geom::MappedFile;
 use crate::pmi::{
     AngularSelection, MaterialRequirement, PmiAttachment, PmiDatumReference, PmiFrame, PmiModel,
     PmiQualifier, ShapeAspectKind, ToleranceKind, ZoneDefinition, ZoneShape,
 };
+use crate::source::MappedBody;
 use crate::write::{
     StepWriteOptions, WriteError, WriterUnits, add_writer_units, escape_text, real,
     validate_write_options, write_file_footer, write_file_header,
@@ -69,6 +71,26 @@ pub fn write_pmi_step_with_external(
     }
     write_file_footer(&mut out);
     Ok(out)
+}
+
+/// Writes a PMI model as a standalone STEP file while preserving the
+/// isolated point and curve items referenced by its attachments.
+///
+/// `bodies` is the imported body list used to distinguish attachments that
+/// already resolve to B-rep topology from isolated geometry items. The
+/// isolated items and their dependency closure are copied from `file` at
+/// their source ids, so the read-back attachments resolve to the same
+/// coordinates and curve windows.
+pub fn write_pmi_step_with_file(
+    model: &PmiModel,
+    file: &MappedFile,
+    bodies: &[MappedBody],
+    options: &StepWriteOptions,
+) -> Result<String, WriteError> {
+    let anchors = model.isolated_attachment_anchors(file, bodies);
+    let roots = anchors.iter().map(|anchor| anchor.identified_item);
+    let external = crate::document::raw_entity_closure(file, roots)?;
+    write_pmi_step_with_external(model, options, &external)
 }
 
 /// Returns the domain-owned rows (model records and synthesized domain helpers)
