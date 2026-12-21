@@ -354,6 +354,7 @@ pub fn validate_schema(file: &MappedFile, schema: &Schema) -> SchemaValidationRe
             }
         }
     }
+    let inverse = where_eval::build_inverse(schema, file);
     let mut where_rules_evaluated = 0usize;
     let mut where_rules_failed = 0usize;
     for (id, entity) in &file.entities {
@@ -364,8 +365,15 @@ pub fn validate_schema(file: &MappedFile, schema: &Schema) -> SchemaValidationRe
             continue;
         };
         for rule in schema_entity.where_rules {
-            match where_eval::evaluate(schema, file, schema_entity, &entity.params, rule.expression)
-            {
+            match where_eval::evaluate(
+                schema,
+                file,
+                &inverse,
+                *id,
+                schema_entity,
+                &entity.params,
+                rule.expression,
+            ) {
                 where_eval::Outcome::True => where_rules_evaluated += 1,
                 where_eval::Outcome::False => {
                     where_rules_evaluated += 1;
@@ -1025,6 +1033,30 @@ mod tests {
         let report = validate(&text);
         assert_eq!(report.where_rules_failed, 0, "{:?}", report.issues);
         assert_eq!(report.where_rules_evaluated, 0);
+    }
+
+    #[test]
+    fn usedin_where_rule_is_evaluated() {
+        let one = format!(
+            "{AP214_HEADER}#1=GROUP('g','d');\n\
+             #2=ID_ATTRIBUTE('a',#1);\n{FOOTER}"
+        );
+        let report = validate(&one);
+        assert_eq!(report.where_rules_failed, 0, "{:?}", report.issues);
+        assert!(report.where_rules_evaluated > 0);
+        let two = format!(
+            "{AP214_HEADER}#1=GROUP('g','d');\n\
+             #2=ID_ATTRIBUTE('a',#1);\n\
+             #3=ID_ATTRIBUTE('b',#1);\n{FOOTER}"
+        );
+        let report = validate(&two);
+        assert!(report.where_rules_failed > 0);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.kind == SchemaIssueKind::WhereRuleFailed)
+        );
     }
 
     #[test]

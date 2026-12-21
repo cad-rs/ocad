@@ -21,10 +21,82 @@ pub(crate) enum Outcome {
     Unknown,
 }
 
+/// One reference from an entity attribute to a target entity.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Usage {
+    /// Referencing entity id.
+    pub entity: u64,
+    /// Referencing entity keyword.
+    pub keyword: &'static str,
+    /// Referencing attribute name.
+    pub attr: &'static str,
+}
+
+/// Inverse reference index: target id to referencing usages.
+pub(crate) type InverseIndex = std::collections::BTreeMap<u64, Vec<Usage>>;
+
+/// Builds the inverse reference index used by `USEDIN`.
+pub(crate) fn build_inverse(schema: &Schema, file: &MappedFile) -> InverseIndex {
+    let mut index = InverseIndex::new();
+    for (id, entity) in &file.entities {
+        if file.complex_groups.contains_key(id) {
+            continue;
+        }
+        let Some(schema_entity) = schema.entity(&entity.keyword) else {
+            continue;
+        };
+        for (attr, param) in schema_entity.attributes.iter().zip(&entity.params) {
+            let mut refs = Vec::new();
+            collect_refs(param, &mut refs);
+            for target in refs {
+                index.entry(target).or_default().push(Usage {
+                    entity: *id,
+                    keyword: schema_entity.name,
+                    attr: attr.name,
+                });
+            }
+        }
+    }
+    for (id, groups) in &file.complex_groups {
+        for (keyword, params) in groups {
+            let Some(schema_entity) = schema.entity(keyword) else {
+                continue;
+            };
+            for (attr, param) in schema_entity.attributes.iter().zip(params) {
+                let mut refs = Vec::new();
+                collect_refs(param, &mut refs);
+                for target in refs {
+                    index.entry(target).or_default().push(Usage {
+                        entity: *id,
+                        keyword: schema_entity.name,
+                        attr: attr.name,
+                    });
+                }
+            }
+        }
+    }
+    index
+}
+
+fn collect_refs(param: &Param, out: &mut Vec<u64>) {
+    match param {
+        Param::Reference(id) => out.push(*id),
+        Param::List(items) => {
+            for item in items {
+                collect_refs(item, out);
+            }
+        }
+        Param::Typed(_, inner) => collect_refs(inner, out),
+        _ => {}
+    }
+}
+
 /// Evaluates one WHERE rule expression against one simple entity instance.
 pub(crate) fn evaluate(
     schema: &Schema,
     file: &MappedFile,
+    inverse: &InverseIndex,
+    entity_id: u64,
     entity: &SchemaEntity,
     params: &[Param],
     expression: &str,
@@ -40,6 +112,8 @@ pub(crate) fn evaluate(
     let ctx = Ctx {
         schema,
         file,
+        inverse,
+        entity_id,
         entity,
         params,
         vars: std::collections::BTreeMap::new(),
@@ -162,6 +236,7 @@ enum Expr {
         collection: Box<Expr>,
         predicate: Box<Expr>,
     },
+    Usedin(Box<Expr>, String),
     Attr {
         names: Vec<String>,
         indices: Vec<Expr>,
@@ -360,6 +435,19 @@ impl Parser {
                     self.eat_punct(')');
                     Some(Expr::Loindex(Box::new(e)))
                 }
+                "usedin" => {
+                    self.eat_punct('(');
+                    let target = self.parse_expr()?;
+                    if !self.eat_punct(',') {
+                        return None;
+                    }
+                    let path = match self.next()? {
+                        Tok::Str(path) => path,
+                        _ => return None,
+                    };
+                    self.eat_punct(')');
+                    Some(Expr::Usedin(Box::new(target), path))
+                }
                 "query" => {
                     self.eat_punct('(');
                     let var = match self.next()? {
@@ -492,6 +580,8 @@ fn parse_negative(text: &str) -> Value {
 struct Ctx<'a> {
     schema: &'a Schema,
     file: &'a MappedFile,
+    inverse: &'a InverseIndex,
+    entity_id: u64,
     entity: &'a SchemaEntity,
     params: &'a [Param],
     vars: std::collections::BTreeMap<String, Value>,
@@ -553,6 +643,8 @@ impl Ctx<'_> {
                     let ctx = Ctx {
                         schema: self.schema,
                         file: self.file,
+                        inverse: self.inverse,
+                        entity_id: self.entity_id,
                         entity: self.entity,
                         params: self.params,
                         vars,
@@ -569,11 +661,43 @@ impl Ctx<'_> {
                     Value::List(matched)
                 }
             }
+            Expr::Usedin(target, path) => self.usedin(target, path),
             Expr::Attr { names, indices } => self.resolve_attr(names, indices),
             Expr::Value(v) => v.clone(),
             Expr::List(items) => Value::List(items.iter().map(|x| self.eval(x)).collect()),
             Expr::Call => Value::Unknown,
         }
+    }
+
+    fn usedin(&self, target: &Expr, path: &str) -> Value {
+        let Value::Ref(target) = self.eval(target) else {
+            return Value::Unknown;
+        };
+        let mut parts = path.split('.').filter(|part| !part.is_empty());
+        let Some(attr) = parts.next_back() else {
+            return Value::Unknown;
+        };
+        let Some(entity_type) = parts.next_back() else {
+            return Value::Unknown;
+        };
+        let entity_type = entity_type.to_ascii_lowercase();
+        let Some(expected) = self.schema.entity(&entity_type) else {
+            return Value::Unknown;
+        };
+        let mut out = Vec::new();
+        if let Some(usages) = self.inverse.get(&target) {
+            for usage in usages {
+                if usage.attr.eq_ignore_ascii_case(attr)
+                    && self
+                        .schema
+                        .entity(usage.keyword)
+                        .is_some_and(|actual| self.schema.is_subtype(actual, expected))
+                {
+                    out.push(Value::Ref(usage.entity));
+                }
+            }
+        }
+        Value::List(out)
     }
 
     fn typeof_value(&self, expr: &Expr) -> Value {
@@ -625,7 +749,7 @@ impl Ctx<'_> {
             names.remove(0);
         }
         let Some(first) = names.first() else {
-            return Value::Unknown;
+            return Value::Ref(self.entity_id);
         };
         let mut value = if let Some(value) = self.vars.get(first) {
             value.clone()
