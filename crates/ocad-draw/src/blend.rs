@@ -3467,4 +3467,45 @@ mod tests {
         let check = crate::checks::checkshape(&mut s, &["result".into()]).unwrap();
         assert!(check.contains("valid"), "checkshape={check}");
     }
+
+    /// A single open curved edge whose free-boundary end meets a trihedral
+    /// nonplanar third face: the strip end arc is inserted into that face.
+    #[test]
+    fn restored_nonplanar_third_face_chain_matches_reference_area() {
+        let Some(root) = crate::corpus::data_root() else {
+            return;
+        };
+        let path = root.join("brep").join("8_B1.draw");
+        if !path.exists() {
+            return;
+        }
+        let mut s = Session::new();
+        crate::restore::restore(&mut s, &[path.to_string_lossy().into_owned(), "s".into()])
+            .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &[
+                "s".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "1000".into(),
+            ],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &["result".into(), "s".into(), "150".into(), "s_1".into()],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area = shell_surface_area(&body);
+        assert!(
+            (area - 1.77169e6).abs() < 1.77169e6 * 1.0e-2,
+            "nonplanar third face chain: area={area} expected 1.77169e6"
+        );
+        let check = crate::checks::checkshape(&mut s, &["result".into()]).unwrap();
+        assert!(check.contains("valid"), "checkshape={check}");
+    }
 }

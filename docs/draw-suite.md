@@ -972,3 +972,22 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1; corrected profile
   下 `stock_divergence=2` 不变)。新增通过 Q9、R2、R3、R4、R5、R6、U5；与前一片
   报告 diff 7 个 fail→ok，无回归。
+
+## 49. 2026-12-21 第四十五轮: 单曲棱链非平面第三面端部与端点弧插入
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **单曲棱链接入** (`try_blend_smooth_chain`): 开放光滑链路径不再要求至少两段，
+  单条非直线开放曲棱在既有三平面端处理未覆盖时进入通用链重建；单直线棱仍
+  留给既有平面路径，避免改变已通过的回退行为。
+- **第三面端弧插入**: 开放链端点存在唯一第三面（含非平面样条面）时，记录
+  两侧边棱，并在第三面环中把链端弧边插到两条侧棱之间，按侧别决定弧边方向；
+  球截面端弧在圆端与顶点不严格重合时回退过固定端点的插值样条，保证边端点
+  与共享顶点精确一致。
+- **修复**: `U9` (1.77169e6)、`N4` (64287.2，多棱逐棱回退中的单曲棱路径解锁)。
+- **测试**: `ocad-draw --lib blend` 54→55 passed（新增 U9 非平面第三面端链回
+  归，1% 面积容差与 `checkshape` 有效）；clippy 与 `cargo xtask layers` 通过。
+- **结果**: 上一片 185 ok / 27 failed / 12 skipped -> 本轮 **187 ok / 25 failed /
+  12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1; corrected profile
+  下 `stock_divergence=2` 不变)。新增通过 `U9`、`N4`；与前一片报告 diff 2 个
+  fail→ok，无回归。

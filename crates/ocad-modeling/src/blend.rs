@@ -24071,7 +24071,11 @@ fn try_blend_smooth_chain(
     if chain.is_empty() {
         return Ok(None);
     }
-    if chain.len() == 1 {
+    if chain.len() == 1
+        && body
+            .edge(selected_edge)
+            .is_ok_and(|geometry| matches!(geometry.curve, Curve3::Line(_)))
+    {
         return Ok(None);
     }
     if chain
@@ -24451,18 +24455,27 @@ fn try_blend_smooth_chain(
             .cross(&u1)
             .try_normalize(1.0e-9)
             .ok_or_else(|| BlendError::Degenerate("degenerate chain arc".to_string()))?;
-        let (curve, range) =
-            match circle_arc_between(center, arc_radius, plane_normal, p[0], p[1], mid, tol) {
-                Ok((curve, range)) => (curve, range),
-                Err(_) => {
-                    let curve = uniform_interpolating_curve(&[p[0], mid, p[1]])
-                        .ok_or(BlendError::Missing)?;
-                    (curve, (0.0, 1.0))
-                }
-            };
+        let circle = circle_arc_between(center, arc_radius, plane_normal, p[0], p[1], mid, tol)
+            .ok()
+            .filter(|(curve, range)| {
+                curve
+                    .point(range.0)
+                    .is_ok_and(|q| (q - p[0]).norm() <= 0.5 * t.linear)
+                    && curve
+                        .point(range.1)
+                        .is_ok_and(|q| (q - p[1]).norm() <= 0.5 * t.linear)
+            });
+        let (curve, range) = match circle {
+            Some(pair) => pair,
+            None => {
+                let curve =
+                    uniform_interpolating_curve(&[p[0], mid, p[1]]).ok_or(BlendError::Missing)?;
+                (curve, (0.0, 1.0))
+            }
+        };
         let edge = builder
             .add_edge(
-                curve,
+                curve.clone(),
                 range,
                 boundary_vertices[key][0],
                 boundary_vertices[key][1],
@@ -24484,13 +24497,6 @@ fn try_blend_smooth_chain(
             let key_end = bkey(seg_index + 1);
             let (sa, sb) = group.seg_ranges[local];
             for side in 0..2 {
-                let p_sa = group.rails[side].point(sa).ok();
-                let p_sb = group.rails[side].point(sb).ok();
-                if let (Some(a), Some(b)) = (p_sa, p_sb) {
-                    let da = (a - boundary_points[key_start][side]).norm();
-                    let db = (b - boundary_points[key_end][side]).norm();
-                    if da > 1e-6 || db > 1e-6 {}
-                }
                 let edge_t = Tolerances {
                     linear: boundary_linear_tol[key_start][side]
                         .max(boundary_linear_tol[key_end][side])
@@ -24551,6 +24557,13 @@ fn try_blend_smooth_chain(
             traversal_forward[seg_index][side] = Some(forward);
         }
     }
+    struct EndpointThird {
+        key: usize,
+        face: FaceId,
+        side_edges: [Option<EdgeId>; 2],
+        vertex: VertexId,
+    }
+    let mut endpoint_thirds: Vec<EndpointThird> = Vec::new();
     let mut trim_entries: BTreeMap<(EdgeId, VertexId), (f64, VertexId)> = BTreeMap::new();
     let match_tolerance = (scale * 1.0e-5).max(100.0 * tol);
     for key in 0..physical_boundaries {
@@ -24608,6 +24621,58 @@ fn try_blend_smooth_chain(
         }
         if !closed && (key == 0 || key == n_seg) && !(matched_sides[0] && matched_sides[1]) {
             return Ok(None);
+        }
+        if !closed && (key == 0 || key == n_seg) {
+            let support_faces = if key == 0 {
+                chain[0].faces
+            } else {
+                chain[n_seg - 1].faces
+            };
+            let mut third_faces: Vec<FaceId> = Vec::new();
+            for &edge in incident {
+                if chain_edges.contains(&edge) {
+                    continue;
+                }
+                if let Some(faces) = edge_faces.get(&edge) {
+                    for &candidate in faces {
+                        if !support_faces.contains(&candidate) && !third_faces.contains(&candidate)
+                        {
+                            third_faces.push(candidate);
+                        }
+                    }
+                }
+            }
+            if third_faces.len() > 1 {
+                return Ok(None);
+            }
+            if let Some(&third_face) = third_faces.first() {
+                let mut side_edges = [None; 2];
+                for &edge in incident {
+                    if chain_edges.contains(&edge) {
+                        continue;
+                    }
+                    let Some(faces) = edge_faces.get(&edge) else {
+                        continue;
+                    };
+                    if !faces.contains(&third_face) {
+                        continue;
+                    }
+                    for side in 0..2 {
+                        if faces.contains(&support_faces[side]) && side_edges[side].is_none() {
+                            side_edges[side] = Some(edge);
+                        }
+                    }
+                }
+                if side_edges[0].is_none() || side_edges[1].is_none() {
+                    return Ok(None);
+                }
+                endpoint_thirds.push(EndpointThird {
+                    key,
+                    face: third_face,
+                    side_edges,
+                    vertex,
+                });
+            }
         }
     }
     let mut edge_map: Vec<Option<EdgeId>> = vec![None; body.topo().len_edges()];
@@ -24704,7 +24769,8 @@ fn try_blend_smooth_chain(
         let old_loops = face_loops.get(&face).ok_or(BlendError::Missing)?;
         let mut new_loops = Vec::with_capacity(old_loops.len());
         for old_loop in old_loops {
-            let mut uses = Vec::with_capacity(old_loop.uses.len());
+            let n_uses = old_loop.uses.len();
+            let mut mapped_uses = Vec::with_capacity(n_uses);
             for edge_use in &old_loop.uses {
                 if chain_edges.contains(&edge_use.edge) {
                     let Some(&seg_index) = chain_index_by_edge.get(&edge_use.edge) else {
@@ -24741,7 +24807,7 @@ fn try_blend_smooth_chain(
                     } else {
                         return Ok(None);
                     };
-                    uses.push(EdgeUse {
+                    mapped_uses.push(EdgeUse {
                         edge: rail_edge,
                         sense,
                     });
@@ -24751,10 +24817,92 @@ fn try_blend_smooth_chain(
                         .copied()
                         .flatten()
                         .ok_or(BlendError::Missing)?;
-                    uses.push(EdgeUse {
+                    mapped_uses.push(EdgeUse {
                         edge: mapped,
                         sense: edge_use.sense,
                     });
+                }
+            }
+            let mut insertions: Vec<(usize, EdgeId, Sense)> = Vec::new();
+            for third in &endpoint_thirds {
+                if third.face != face {
+                    continue;
+                }
+                let mut inserted = false;
+                for use_index in 0..n_uses {
+                    let edge_use = &old_loop.uses[use_index];
+                    let side_prev = if third.side_edges[0] == Some(edge_use.edge) {
+                        Some(0usize)
+                    } else if third.side_edges[1] == Some(edge_use.edge) {
+                        Some(1usize)
+                    } else {
+                        None
+                    };
+                    let Some(side_prev) = side_prev else {
+                        continue;
+                    };
+                    let old_start = body.topo().edge_start(edge_use.edge);
+                    let old_end = body.topo().edge_end(edge_use.edge);
+                    let directed_end = if edge_use.sense.is_forward() {
+                        old_end
+                    } else {
+                        old_start
+                    };
+                    if directed_end != Some(third.vertex) {
+                        continue;
+                    }
+                    let mut side_next = None;
+                    for step in 1..=n_uses {
+                        let candidate = &old_loop.uses[(use_index + step) % n_uses];
+                        let candidate_start = body.topo().edge_start(candidate.edge);
+                        let candidate_end = body.topo().edge_end(candidate.edge);
+                        let directed_start = if candidate.sense.is_forward() {
+                            candidate_start
+                        } else {
+                            candidate_end
+                        };
+                        if directed_start != Some(third.vertex) {
+                            continue;
+                        }
+                        if third.side_edges[0] == Some(candidate.edge) {
+                            side_next = Some(0usize);
+                        } else if third.side_edges[1] == Some(candidate.edge) {
+                            side_next = Some(1usize);
+                        }
+                        break;
+                    }
+                    let Some(side_next) = side_next else {
+                        continue;
+                    };
+                    if side_prev == side_next {
+                        return Ok(None);
+                    }
+                    let Some(&arc_edge) = arc_edges.get(&third.key) else {
+                        return Ok(None);
+                    };
+                    let sense = if side_prev == 0 {
+                        Sense::Forward
+                    } else {
+                        Sense::Reversed
+                    };
+                    insertions.push((use_index, arc_edge, sense));
+                    inserted = true;
+                    break;
+                }
+                if !inserted {
+                    return Ok(None);
+                }
+            }
+            let mut uses = Vec::with_capacity(n_uses + insertions.len());
+            for (use_index, mapped) in mapped_uses.into_iter().enumerate() {
+                uses.push(mapped);
+                for &(at, inserted_edge, sense) in &insertions {
+                    if at == use_index {
+                        uses.push(EdgeUse {
+                            edge: inserted_edge,
+                            sense,
+                        });
+                    }
                 }
             }
             new_loops.push(Loop { uses });
