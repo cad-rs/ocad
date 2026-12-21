@@ -237,6 +237,9 @@ enum Expr {
         predicate: Box<Expr>,
     },
     Usedin(Box<Expr>, String),
+    Xor(Box<Expr>, Box<Expr>),
+    BagToSet(Box<Expr>),
+    UsingRepresentations(Box<Expr>),
     Attr {
         names: Vec<String>,
         indices: Vec<Expr>,
@@ -311,10 +314,19 @@ impl Parser {
     }
 
     fn parse_or(&mut self) -> Option<Expr> {
-        let mut left = self.parse_and()?;
+        let mut left = self.parse_xor()?;
         while self.eat_ident("or") {
-            let right = self.parse_and()?;
+            let right = self.parse_xor()?;
             left = Expr::Or(Box::new(left), Box::new(right));
+        }
+        Some(left)
+    }
+
+    fn parse_xor(&mut self) -> Option<Expr> {
+        let mut left = self.parse_and()?;
+        while self.eat_ident("xor") {
+            let right = self.parse_and()?;
+            left = Expr::Xor(Box::new(left), Box::new(right));
         }
         Some(left)
     }
@@ -434,6 +446,28 @@ impl Parser {
                     let e = self.parse_expr()?;
                     self.eat_punct(')');
                     Some(Expr::Loindex(Box::new(e)))
+                }
+                "xor" => {
+                    self.eat_punct('(');
+                    let left = self.parse_expr()?;
+                    if !self.eat_punct(',') {
+                        return None;
+                    }
+                    let right = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::Xor(Box::new(left), Box::new(right)))
+                }
+                "bag_to_set" => {
+                    self.eat_punct('(');
+                    let value = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::BagToSet(Box::new(value)))
+                }
+                "using_representations" => {
+                    self.eat_punct('(');
+                    let value = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::UsingRepresentations(Box::new(value)))
                 }
                 "usedin" => {
                     self.eat_punct('(');
@@ -662,6 +696,51 @@ impl Ctx<'_> {
                 }
             }
             Expr::Usedin(target, path) => self.usedin(target, path),
+            Expr::Xor(a, b) => match (self.eval(a), self.eval(b)) {
+                (Value::Bool(a), Value::Bool(b)) => Value::Bool(a != b),
+                _ => Value::Unknown,
+            },
+            Expr::BagToSet(value) => match self.eval(value) {
+                Value::List(items) => {
+                    let mut out: Vec<Value> = Vec::new();
+                    for item in items {
+                        if !out.iter().any(|existing| values_equal(existing, &item)) {
+                            out.push(item);
+                        }
+                    }
+                    if out.is_empty() {
+                        Value::Unknown
+                    } else {
+                        Value::List(out)
+                    }
+                }
+                _ => Value::Unknown,
+            },
+            Expr::UsingRepresentations(value) => match self.eval(value) {
+                Value::Ref(target) => {
+                    let Some(representation) = self.schema.entity("representation") else {
+                        return Value::Unknown;
+                    };
+                    let mut out = Vec::new();
+                    if let Some(usages) = self.inverse.get(&target) {
+                        for usage in usages {
+                            if usage.attr == "items"
+                                && self.schema.entity(usage.keyword).is_some_and(|actual| {
+                                    self.schema.is_subtype(actual, representation)
+                                })
+                            {
+                                out.push(Value::Ref(usage.entity));
+                            }
+                        }
+                    }
+                    if out.is_empty() {
+                        Value::Unknown
+                    } else {
+                        Value::List(out)
+                    }
+                }
+                _ => Value::Unknown,
+            },
             Expr::Attr { names, indices } => self.resolve_attr(names, indices),
             Expr::Value(v) => v.clone(),
             Expr::List(items) => Value::List(items.iter().map(|x| self.eval(x)).collect()),
@@ -905,5 +984,41 @@ fn values_equal(a: &Value, b: &Value) -> bool {
             x.len() == y.len() && x.iter().zip(y).all(|(a, b)| values_equal(a, b))
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::ap214;
+    use crate::test_support::parse_text;
+
+    #[test]
+    fn xor_and_bag_to_set_are_evaluated() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n\
+             #1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+             ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        let schema = ap214();
+        let entity = schema.entity("cartesian_point").unwrap();
+        let params = &file.entities.get(&1).unwrap().params;
+        let inverse = build_inverse(schema, &file);
+        assert_eq!(
+            evaluate(schema, &file, &inverse, 1, entity, params, "true xor false"),
+            Outcome::True
+        );
+        assert_eq!(
+            evaluate(
+                schema,
+                &file,
+                &inverse,
+                1,
+                entity,
+                params,
+                "sizeof(bag_to_set([1,1,2])) = 2"
+            ),
+            Outcome::True
+        );
     }
 }
