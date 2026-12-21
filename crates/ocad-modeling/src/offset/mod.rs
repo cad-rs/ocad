@@ -4196,6 +4196,327 @@ mod solid_tests {
         offset_face(solid, face, 0.0, &opts(), &tols()).unwrap()
     }
 
+    fn l_shaped_planar_sheet() -> Body {
+        let tolerances = tols();
+        let a = Point3::new(0.0, 0.0, 0.0);
+        let b = Point3::new(0.0, 1.0, 0.0);
+        let c = Point3::new(1.0, 1.0, 0.0);
+        let d = Point3::new(1.0, 0.0, 0.0);
+        let e = Point3::new(0.0, 1.0, 1.0);
+        let f = Point3::new(0.0, 0.0, 1.0);
+        let mut builder = BodyBuilder::new();
+        let va = builder.add_vertex(a);
+        let vb = builder.add_vertex(b);
+        let vc = builder.add_vertex(c);
+        let vd = builder.add_vertex(d);
+        let ve = builder.add_vertex(e);
+        let vf = builder.add_vertex(f);
+        let mut edge = |p: Point3<f64>, q: Point3<f64>, start: VertexId, end: VertexId| {
+            let delta = q - p;
+            let length = delta.norm();
+            builder
+                .add_edge(
+                    Curve3::Line(Line3::try_new(p, delta / length).unwrap()),
+                    (0.0, length),
+                    start,
+                    end,
+                    &tolerances,
+                )
+                .unwrap()
+        };
+        let hinge = edge(a, b, va, vb);
+        let bottom_a = edge(a, d, va, vd);
+        let right_a = edge(d, c, vd, vc);
+        let top_a = edge(c, b, vc, vb);
+        let up_b = edge(b, e, vb, ve);
+        let top_b = edge(e, f, ve, vf);
+        let down_b = edge(f, a, vf, va);
+        let plane_a =
+            ocad_geom::Plane::try_new(a, Vector3::new(1.0, 0.0, 0.0), Vector3::new(0.0, 1.0, 0.0))
+                .unwrap();
+        let face_a = builder
+            .add_face(
+                Surface::Plane(plane_a),
+                true,
+                vec![Loop {
+                    uses: vec![
+                        EdgeUse {
+                            edge: bottom_a,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: right_a,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: top_a,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: hinge,
+                            sense: Sense::Reversed,
+                        },
+                    ],
+                }],
+                &tolerances,
+            )
+            .unwrap();
+        let plane_b =
+            ocad_geom::Plane::try_new(a, Vector3::new(0.0, 1.0, 0.0), Vector3::new(0.0, 0.0, 1.0))
+                .unwrap();
+        let face_b = builder
+            .add_face(
+                Surface::Plane(plane_b),
+                true,
+                vec![Loop {
+                    uses: vec![
+                        EdgeUse {
+                            edge: hinge,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: up_b,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: top_b,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: down_b,
+                            sense: Sense::Forward,
+                        },
+                    ],
+                }],
+                &tolerances,
+            )
+            .unwrap();
+        builder
+            .add_shell(
+                vec![
+                    FaceUse {
+                        face: face_a,
+                        sense: Sense::Forward,
+                    },
+                    FaceUse {
+                        face: face_b,
+                        sense: Sense::Forward,
+                    },
+                ],
+                &tolerances,
+            )
+            .unwrap();
+        builder.build()
+    }
+
+    #[test]
+    fn thicken_l_shaped_planar_sheet_sharp_and_round_creases() {
+        let sheet = l_shaped_planar_sheet();
+        let thickness = 0.5;
+        let expected_along = 2.0 * thickness - thickness * thickness;
+        for (join, against, both) in [
+            (
+                OffsetJoin::Sharp,
+                2.0 * thickness + thickness * thickness,
+                2.0 * thickness,
+            ),
+            (
+                OffsetJoin::Round,
+                2.0 * thickness + PI * thickness * thickness / 4.0,
+                2.0 * thickness - (1.0 - PI / 4.0) * thickness * thickness / 4.0,
+            ),
+        ] {
+            let options = OffsetOptions {
+                join,
+                certify: false,
+            };
+            let along = thicken(
+                &sheet,
+                &[],
+                thickness,
+                ThickenSide::Along,
+                &options,
+                &tols(),
+            )
+            .unwrap();
+            assert_eq!(along.topo().len_solids(), 1);
+            let measured = volume(&along);
+            assert!(
+                (measured - expected_along).abs() < 1.0e-5,
+                "join={join:?} along volume={measured} expected={expected_along}"
+            );
+            let against_solid = thicken(
+                &sheet,
+                &[],
+                thickness,
+                ThickenSide::Against,
+                &options,
+                &tols(),
+            )
+            .unwrap();
+            let measured = volume(&against_solid);
+            assert!(
+                (measured - against).abs() < 1.0e-4,
+                "join={join:?} against volume={measured} expected={against}"
+            );
+            let both_solid = thicken(
+                &sheet,
+                &[FaceId(0), FaceId(1)],
+                thickness,
+                ThickenSide::Both,
+                &options,
+                &tols(),
+            )
+            .unwrap();
+            let measured = volume(&both_solid);
+            assert!(
+                (measured - both).abs() < 1.0e-4,
+                "join={join:?} both volume={measured} expected={both}"
+            );
+        }
+        let spec = OffsetSpec::Thicken {
+            faces: vec![FaceId(0), FaceId(1)],
+            d1: -0.25,
+            d2: 0.25,
+        };
+        let via_spec = offset_by_spec(&sheet, &spec, &opts(), &tols()).unwrap();
+        let measured = volume(&via_spec);
+        assert!(
+            (measured - 1.0).abs() < 1.0e-4,
+            "OffsetSpec multi-face thicken volume={measured}"
+        );
+    }
+
+    fn split_coplanar_sheet() -> Body {
+        let tolerances = tols();
+        let vertices = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(1.0, 1.0, 0.0),
+            Point3::new(0.0, 1.0, 0.0),
+            Point3::new(2.0, 0.0, 0.0),
+            Point3::new(2.0, 1.0, 0.0),
+        ];
+        let mut builder = BodyBuilder::new();
+        let ids: Vec<VertexId> = vertices.iter().map(|&p| builder.add_vertex(p)).collect();
+        let mut edge = |i: usize, j: usize| {
+            let start = vertices[i];
+            let end = vertices[j];
+            let delta = end - start;
+            let length = delta.norm();
+            builder
+                .add_edge(
+                    Curve3::Line(Line3::try_new(start, delta / length).unwrap()),
+                    (0.0, length),
+                    ids[i],
+                    ids[j],
+                    &tolerances,
+                )
+                .unwrap()
+        };
+        let bottom_a = edge(0, 1);
+        let shared_a = edge(1, 2);
+        let top_a = edge(2, 3);
+        let outer_a = edge(3, 0);
+        let bottom_b = edge(1, 4);
+        let outer_b = edge(4, 5);
+        let top_b = edge(5, 2);
+        let plane = ocad_geom::Plane::try_new(
+            vertices[0],
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+        )
+        .unwrap();
+        let face_a = builder
+            .add_face(
+                Surface::Plane(plane.clone()),
+                true,
+                vec![Loop {
+                    uses: vec![
+                        EdgeUse {
+                            edge: bottom_a,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: shared_a,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: top_a,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: outer_a,
+                            sense: Sense::Forward,
+                        },
+                    ],
+                }],
+                &tolerances,
+            )
+            .unwrap();
+        let face_b = builder
+            .add_face(
+                Surface::Plane(plane),
+                true,
+                vec![Loop {
+                    uses: vec![
+                        EdgeUse {
+                            edge: bottom_b,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: outer_b,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: top_b,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: shared_a,
+                            sense: Sense::Reversed,
+                        },
+                    ],
+                }],
+                &tolerances,
+            )
+            .unwrap();
+        builder
+            .add_shell(
+                vec![
+                    FaceUse {
+                        face: face_a,
+                        sense: Sense::Forward,
+                    },
+                    FaceUse {
+                        face: face_b,
+                        sense: Sense::Forward,
+                    },
+                ],
+                &tolerances,
+            )
+            .unwrap();
+        builder.build()
+    }
+
+    #[test]
+    fn thicken_coplanar_split_sheet_merges_into_one_prism() {
+        let sheet = split_coplanar_sheet();
+        for join in [OffsetJoin::Sharp, OffsetJoin::Round] {
+            let options = OffsetOptions {
+                join,
+                certify: false,
+            };
+            let solid = thicken(&sheet, &[], 0.5, ThickenSide::Along, &options, &tols()).unwrap();
+            assert_eq!(solid.topo().len_solids(), 1);
+            let measured = volume(&solid);
+            assert!(
+                (measured - 1.0).abs() < 1.0e-5,
+                "join={join:?} coplanar split volume={measured}"
+            );
+        }
+    }
+
     #[test]
     fn thicken_planar_sheet_volume_and_sides() {
         let box_body = box_solid([0.0, 0.0, 0.0], 2.0, 3.0, 1.0).unwrap();

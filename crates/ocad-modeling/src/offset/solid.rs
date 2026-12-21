@@ -14,7 +14,7 @@ use ocad_brep::{Body, Curve3, FaceGeometry, Surface};
 use ocad_build::BodyBuilder;
 use ocad_geom::{Circle3, Line3, Plane};
 use ocad_math::Tolerances;
-use ocad_math::deterministic::{cos, sin, tan};
+use ocad_math::deterministic::{atan2, cos, sin, tan};
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, SolidId, VertexId};
 use ocad_topoalgo::solid_volume;
 
@@ -869,18 +869,16 @@ pub fn thicken(
         }
         list
     };
-    if targets.len() != 1 {
-        return Err(OffsetError::UnsupportedGeometry {
-            entity: EntityRef::Face(targets[0]),
-            kind: "multi-face thickening",
-        });
-    }
     let (d1, d2) = match side {
         ThickenSide::Along => (0.0, thickness),
         ThickenSide::Against => (-thickness, 0.0),
         ThickenSide::Both => (-0.5 * thickness, 0.5 * thickness),
     };
-    thicken_single_face(body, targets[0], d1, d2, options, tolerances)
+    if targets.len() == 1 {
+        thicken_single_face(body, targets[0], d1, d2, options, tolerances)
+    } else {
+        thicken_multiple_faces(body, &targets, d1, d2, options, tolerances)
+    }
 }
 
 fn thicken_single_face(
@@ -935,6 +933,845 @@ fn thicken_single_face(
             kind: "thicken surface kind",
         }),
     }
+}
+
+fn prism_line_edge(
+    builder: &mut BodyBuilder,
+    start: Point3<f64>,
+    end: Point3<f64>,
+    start_vertex: VertexId,
+    end_vertex: VertexId,
+    tolerances: &Tolerances,
+) -> Result<EdgeId, OffsetError> {
+    let delta = end - start;
+    let length = delta.norm();
+    if !(length.is_finite() && length > tolerances.linear) {
+        return Err(OffsetError::InvalidResult {
+            reason: "thicken fill prism edge is degenerate",
+        });
+    }
+    let line = Line3::try_new(start, delta / length).map_err(|_| OffsetError::InvalidResult {
+        reason: "thicken fill prism line is invalid",
+    })?;
+    builder
+        .add_edge(
+            Curve3::Line(line),
+            (0.0, length),
+            start_vertex,
+            end_vertex,
+            tolerances,
+        )
+        .map_err(|_| OffsetError::InvalidResult {
+            reason: "thicken fill prism edge construction failed",
+        })
+}
+
+fn polygon_prism(
+    profile: &[Point3<f64>],
+    direction: Vector3<f64>,
+    length: f64,
+    tolerances: &Tolerances,
+) -> Result<Body, OffsetError> {
+    if profile.len() < 3 || !length.is_finite() || length <= tolerances.linear {
+        return Err(OffsetError::InvalidResult {
+            reason: "thicken fill polygon prism is degenerate",
+        });
+    }
+    let direction_length = direction.norm();
+    if !(direction_length.is_finite() && direction_length > tolerances.linear) {
+        return Err(OffsetError::InvalidResult {
+            reason: "thicken fill prism direction is degenerate",
+        });
+    }
+    let direction = direction / direction_length;
+    let mut points = profile.to_vec();
+    let base = points[0];
+    let mut area_normal = Vector3::zeros();
+    for index in 0..points.len() {
+        let next = (index + 1) % points.len();
+        area_normal += (points[index] - base).cross(&(points[next] - base));
+    }
+    let orientation = area_normal.dot(&direction);
+    if orientation.abs() <= tolerances.linear * tolerances.linear {
+        return Err(OffsetError::UnsupportedGeometry {
+            entity: EntityRef::Face(FaceId(0)),
+            kind: "degenerate thicken fill profile",
+        });
+    }
+    if orientation < 0.0 {
+        points.reverse();
+    }
+    for &point in &points {
+        if (point - base).dot(&direction).abs() > tolerances.linear * 16.0 {
+            return Err(OffsetError::UnsupportedGeometry {
+                entity: EntityRef::Face(FaceId(0)),
+                kind: "non-planar thicken fill profile",
+            });
+        }
+    }
+    let mut builder = BodyBuilder::new();
+    let bottom: Vec<VertexId> = points.iter().map(|&p| builder.add_vertex(p)).collect();
+    let top: Vec<VertexId> = points
+        .iter()
+        .map(|&p| builder.add_vertex(p + direction * length))
+        .collect();
+    let count = points.len();
+    let mut bottom_edges = Vec::with_capacity(count);
+    let mut top_edges = Vec::with_capacity(count);
+    let mut vertical_edges = Vec::with_capacity(count);
+    for index in 0..count {
+        let next = (index + 1) % count;
+        bottom_edges.push(prism_line_edge(
+            &mut builder,
+            points[index],
+            points[next],
+            bottom[index],
+            bottom[next],
+            tolerances,
+        )?);
+        top_edges.push(prism_line_edge(
+            &mut builder,
+            points[index] + direction * length,
+            points[next] + direction * length,
+            top[index],
+            top[next],
+            tolerances,
+        )?);
+        vertical_edges.push(prism_line_edge(
+            &mut builder,
+            points[index],
+            points[index] + direction * length,
+            bottom[index],
+            top[index],
+            tolerances,
+        )?);
+    }
+    let face_tol = Tolerances {
+        linear: tolerances.linear,
+        angular: tolerances.angular,
+    };
+    let mut faces = Vec::new();
+    for index in 0..count {
+        let next = (index + 1) % count;
+        let edge_direction = (points[next] - points[index]).normalize();
+        let normal = edge_direction.cross(&direction);
+        if normal.norm() <= tolerances.linear {
+            return Err(OffsetError::InvalidResult {
+                reason: "thicken fill side normal is degenerate",
+            });
+        }
+        let plane = plane_with_normal(points[index], normal, direction)?;
+        let face = builder
+            .add_face(
+                Surface::Plane(plane),
+                true,
+                vec![Loop {
+                    uses: vec![
+                        EdgeUse {
+                            edge: bottom_edges[index],
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: vertical_edges[next],
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: top_edges[index],
+                            sense: Sense::Reversed,
+                        },
+                        EdgeUse {
+                            edge: vertical_edges[index],
+                            sense: Sense::Reversed,
+                        },
+                    ],
+                }],
+                &face_tol,
+            )
+            .map_err(|_| OffsetError::InvalidResult {
+                reason: "thicken fill side face construction failed",
+            })?;
+        faces.push(face);
+    }
+    let top_plane = plane_with_normal(
+        points[0] + direction * length,
+        direction,
+        points[1] - points[0],
+    )?;
+    let top_face = builder
+        .add_face(
+            Surface::Plane(top_plane),
+            true,
+            vec![Loop {
+                uses: top_edges
+                    .iter()
+                    .map(|&edge| EdgeUse {
+                        edge,
+                        sense: Sense::Forward,
+                    })
+                    .collect(),
+            }],
+            &face_tol,
+        )
+        .map_err(|_| OffsetError::InvalidResult {
+            reason: "thicken fill top face construction failed",
+        })?;
+    faces.push(top_face);
+    let bottom_plane = plane_with_normal(points[0], -direction, points[1] - points[0])?;
+    let bottom_face = builder
+        .add_face(
+            Surface::Plane(bottom_plane),
+            true,
+            vec![Loop {
+                uses: (0..count)
+                    .rev()
+                    .map(|index| EdgeUse {
+                        edge: bottom_edges[index],
+                        sense: Sense::Reversed,
+                    })
+                    .collect(),
+            }],
+            &face_tol,
+        )
+        .map_err(|_| OffsetError::InvalidResult {
+            reason: "thicken fill bottom face construction failed",
+        })?;
+    faces.push(bottom_face);
+    let shell = builder
+        .add_shell(
+            faces
+                .iter()
+                .map(|&face| FaceUse {
+                    face,
+                    sense: Sense::Forward,
+                })
+                .collect(),
+            &face_tol,
+        )
+        .map_err(|_| OffsetError::InvalidResult {
+            reason: "thicken fill shell construction failed",
+        })?;
+    builder
+        .add_solid(shell)
+        .map_err(|_| OffsetError::InvalidResult {
+            reason: "thicken fill solid construction failed",
+        })?;
+    Ok(builder.build())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sector_prism(
+    center: Point3<f64>,
+    direction: Vector3<f64>,
+    first_normal: Vector3<f64>,
+    second_normal: Vector3<f64>,
+    radius: f64,
+    length: f64,
+    tolerances: &Tolerances,
+) -> Result<Body, OffsetError> {
+    if !(radius.is_finite() && radius > tolerances.linear)
+        || !(length.is_finite() && length > tolerances.linear)
+    {
+        return Err(OffsetError::InvalidResult {
+            reason: "thicken round fill sector is degenerate",
+        });
+    }
+    let direction_length = direction.norm();
+    if !(direction_length.is_finite() && direction_length > tolerances.linear) {
+        return Err(OffsetError::InvalidResult {
+            reason: "thicken round fill axis is degenerate",
+        });
+    }
+    let axis = direction / direction_length;
+    let first_projected = first_normal - axis * first_normal.dot(&axis);
+    let first_length = first_projected.norm();
+    if !(first_length.is_finite() && first_length > tolerances.linear) {
+        return Err(OffsetError::InvalidResult {
+            reason: "thicken round fill first normal is degenerate",
+        });
+    }
+    let x_vec = first_projected / first_length;
+    let y_vec = axis.cross(&x_vec);
+    let second_projected = second_normal - axis * second_normal.dot(&axis);
+    let second_dot = first_projected.dot(&second_projected);
+    let second_sin = second_projected.dot(&y_vec);
+    let second_norm = second_projected.norm();
+    if !(second_norm.is_finite() && second_norm > tolerances.linear)
+        || second_sin.abs() <= tolerances.linear * tolerances.linear
+    {
+        return Err(OffsetError::UnsupportedGeometry {
+            entity: EntityRef::Face(FaceId(0)),
+            kind: "degenerate thicken round crease",
+        });
+    }
+    let cos_theta = second_dot / (first_length * second_norm);
+    let sin_theta = second_sin / second_norm;
+    let theta = atan2(sin_theta, cos_theta);
+    let half_pi = std::f64::consts::FRAC_PI_2;
+    let (low, high) = if sin_theta > 0.0 {
+        (theta - half_pi, half_pi)
+    } else {
+        (-half_pi, theta + half_pi)
+    };
+    let width = high - low;
+    if !(width.is_finite() && width > tolerances.angular && width < std::f64::consts::PI) {
+        return Err(OffsetError::UnsupportedGeometry {
+            entity: EntityRef::Face(FaceId(0)),
+            kind: "thicken round crease wedge is degenerate",
+        });
+    }
+    let ray_low = x_vec * cos(low) + y_vec * sin(low);
+    let ray_high = x_vec * cos(high) + y_vec * sin(high);
+    let rise = axis * length;
+    let mut builder = BodyBuilder::new();
+    let o_b = builder.add_vertex(center);
+    let a_b = builder.add_vertex(center + ray_low * radius);
+    let b_b = builder.add_vertex(center + ray_high * radius);
+    let o_t = builder.add_vertex(center + rise);
+    let a_t = builder.add_vertex(center + rise + ray_low * radius);
+    let b_t = builder.add_vertex(center + rise + ray_high * radius);
+    let low_b = prism_line_edge(
+        &mut builder,
+        center,
+        center + ray_low * radius,
+        o_b,
+        a_b,
+        tolerances,
+    )?;
+    let low_t = prism_line_edge(
+        &mut builder,
+        center + rise,
+        center + rise + ray_low * radius,
+        o_t,
+        a_t,
+        tolerances,
+    )?;
+    let high_b = prism_line_edge(
+        &mut builder,
+        center + ray_high * radius,
+        center,
+        b_b,
+        o_b,
+        tolerances,
+    )?;
+    let high_t = prism_line_edge(
+        &mut builder,
+        center + rise + ray_high * radius,
+        center + rise,
+        b_t,
+        o_t,
+        tolerances,
+    )?;
+    let v_o = prism_line_edge(&mut builder, center, center + rise, o_b, o_t, tolerances)?;
+    let v_a = prism_line_edge(
+        &mut builder,
+        center + ray_low * radius,
+        center + rise + ray_low * radius,
+        a_b,
+        a_t,
+        tolerances,
+    )?;
+    let v_b = prism_line_edge(
+        &mut builder,
+        center + ray_high * radius,
+        center + rise + ray_high * radius,
+        b_b,
+        b_t,
+        tolerances,
+    )?;
+    let arc_low_b =
+        Circle3::try_new(center, ray_low, axis.cross(&ray_low), radius).map_err(|_| {
+            OffsetError::InvalidResult {
+                reason: "thicken round fill arc is invalid",
+            }
+        })?;
+    let arc_low_t = Circle3::try_new(center + rise, ray_low, axis.cross(&ray_low), radius)
+        .map_err(|_| OffsetError::InvalidResult {
+            reason: "thicken round fill arc is invalid",
+        })?;
+    let arc_b = builder
+        .add_edge(
+            Curve3::Circle(arc_low_b),
+            (0.0, width),
+            a_b,
+            b_b,
+            tolerances,
+        )
+        .map_err(|_| OffsetError::InvalidResult {
+            reason: "thicken round fill lower arc construction failed",
+        })?;
+    let arc_t = builder
+        .add_edge(
+            Curve3::Circle(arc_low_t),
+            (0.0, width),
+            a_t,
+            b_t,
+            tolerances,
+        )
+        .map_err(|_| OffsetError::InvalidResult {
+            reason: "thicken round fill upper arc construction failed",
+        })?;
+    let face_tol = Tolerances {
+        linear: tolerances.linear,
+        angular: tolerances.angular,
+    };
+    let top_plane = plane_with_normal(center + rise, axis, ray_low)?;
+    let top_face = builder
+        .add_face(
+            Surface::Plane(top_plane),
+            true,
+            vec![Loop {
+                uses: vec![
+                    EdgeUse {
+                        edge: low_t,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: arc_t,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: high_t,
+                        sense: Sense::Forward,
+                    },
+                ],
+            }],
+            &face_tol,
+        )
+        .map_err(|_| OffsetError::InvalidResult {
+            reason: "thicken round fill top face construction failed",
+        })?;
+    let bottom_plane = plane_with_normal(center, -axis, ray_low)?;
+    let bottom_face = builder
+        .add_face(
+            Surface::Plane(bottom_plane),
+            true,
+            vec![Loop {
+                uses: vec![
+                    EdgeUse {
+                        edge: high_b,
+                        sense: Sense::Reversed,
+                    },
+                    EdgeUse {
+                        edge: arc_b,
+                        sense: Sense::Reversed,
+                    },
+                    EdgeUse {
+                        edge: low_b,
+                        sense: Sense::Reversed,
+                    },
+                ],
+            }],
+            &face_tol,
+        )
+        .map_err(|_| OffsetError::InvalidResult {
+            reason: "thicken round fill bottom face construction failed",
+        })?;
+    let low_normal = ray_low.cross(&axis);
+    let low_plane = plane_with_normal(center, low_normal, axis)?;
+    let low_face = builder
+        .add_face(
+            Surface::Plane(low_plane),
+            true,
+            vec![Loop {
+                uses: vec![
+                    EdgeUse {
+                        edge: low_b,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: v_a,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: low_t,
+                        sense: Sense::Reversed,
+                    },
+                    EdgeUse {
+                        edge: v_o,
+                        sense: Sense::Reversed,
+                    },
+                ],
+            }],
+            &face_tol,
+        )
+        .map_err(|_| OffsetError::InvalidResult {
+            reason: "thicken round fill low face construction failed",
+        })?;
+    let high_normal = (-ray_high).cross(&axis);
+    let high_plane = plane_with_normal(center, high_normal, axis)?;
+    let high_face = builder
+        .add_face(
+            Surface::Plane(high_plane),
+            true,
+            vec![Loop {
+                uses: vec![
+                    EdgeUse {
+                        edge: high_b,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: v_o,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: high_t,
+                        sense: Sense::Reversed,
+                    },
+                    EdgeUse {
+                        edge: v_b,
+                        sense: Sense::Reversed,
+                    },
+                ],
+            }],
+            &face_tol,
+        )
+        .map_err(|_| OffsetError::InvalidResult {
+            reason: "thicken round fill high face construction failed",
+        })?;
+    let cylinder =
+        ocad_geom::Cylinder::try_new(center, axis, ray_low, axis.cross(&ray_low), radius).map_err(
+            |_| OffsetError::InvalidResult {
+                reason: "thicken round fill cylinder is invalid",
+            },
+        )?;
+    let arc_face = builder
+        .add_face(
+            Surface::Cylinder(cylinder),
+            true,
+            vec![Loop {
+                uses: vec![
+                    EdgeUse {
+                        edge: arc_b,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: v_b,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: arc_t,
+                        sense: Sense::Reversed,
+                    },
+                    EdgeUse {
+                        edge: v_a,
+                        sense: Sense::Reversed,
+                    },
+                ],
+            }],
+            &face_tol,
+        )
+        .map_err(|_| OffsetError::InvalidResult {
+            reason: "thicken round fill arc face construction failed",
+        })?;
+    let faces = [top_face, bottom_face, low_face, high_face, arc_face];
+    let shell = builder
+        .add_shell(
+            faces
+                .iter()
+                .map(|&face| FaceUse {
+                    face,
+                    sense: Sense::Forward,
+                })
+                .collect(),
+            &face_tol,
+        )
+        .map_err(|_| OffsetError::InvalidResult {
+            reason: "thicken round fill shell construction failed",
+        })?;
+    builder
+        .add_solid(shell)
+        .map_err(|_| OffsetError::InvalidResult {
+            reason: "thicken round fill solid construction failed",
+        })?;
+    Ok(builder.build())
+}
+
+fn face_vertex_average(body: &Body, face: FaceId) -> Result<Point3<f64>, OffsetError> {
+    let loops = body
+        .topo()
+        .face_loops(face)
+        .ok_or(OffsetError::MissingGeometry {
+            entity: EntityRef::Face(face),
+        })?;
+    let mut vertices = BTreeSet::new();
+    for loop_ in loops {
+        for use_ in &loop_.uses {
+            if let Some(vertex) = body.topo().edge_start(use_.edge) {
+                vertices.insert(vertex);
+            }
+            if let Some(vertex) = body.topo().edge_end(use_.edge) {
+                vertices.insert(vertex);
+            }
+        }
+    }
+    if vertices.is_empty() {
+        return Err(OffsetError::MissingGeometry {
+            entity: EntityRef::Face(face),
+        });
+    }
+    let mut sum = Vector3::zeros();
+    let count = vertices.len() as f64;
+    for vertex in vertices {
+        let point = body
+            .point(vertex)
+            .map_err(|_| OffsetError::MissingGeometry {
+                entity: EntityRef::Vertex(vertex),
+            })?;
+        sum += point.coords;
+    }
+    Ok(Point3::from(sum / count))
+}
+
+fn union_thicken_piece(
+    first: &Body,
+    second: &Body,
+    tolerances: &Tolerances,
+) -> Result<Body, OffsetError> {
+    if let Ok(body) = boolean_op(BoolOp::Fuse, first, second, tolerances) {
+        return Ok(body);
+    }
+    boolean_with_builder(BoolOp::Fuse, first, second, tolerances).map_err(|_| {
+        OffsetError::InvalidResult {
+            reason: "multi-face thicken union failed",
+        }
+    })
+}
+
+fn thicken_multiple_faces(
+    body: &Body,
+    targets: &[FaceId],
+    d1: f64,
+    d2: f64,
+    options: &OffsetOptions,
+    tolerances: &Tolerances,
+) -> Result<Body, OffsetError> {
+    if body.topo().len_solids() != 0 {
+        return Err(OffsetError::UnsupportedGeometry {
+            entity: EntityRef::Face(*targets.first().unwrap_or(&FaceId(0))),
+            kind: "multi-face thickening of a solid",
+        });
+    }
+    if d1 > tolerances.linear || d2 < -tolerances.linear {
+        return Err(OffsetError::UnsupportedGeometry {
+            entity: EntityRef::Face(*targets.first().unwrap_or(&FaceId(0))),
+            kind: "same-side multi-face thicken interval",
+        });
+    }
+    let selected: BTreeSet<FaceId> = targets.iter().copied().collect();
+    let faces: Vec<FaceId> = selected.into_iter().collect();
+    if faces.len() == 1 {
+        return thicken_single_face(body, faces[0], d1, d2, options, tolerances);
+    }
+    let thickness = d2 - d1;
+    let mut face_normals: BTreeMap<FaceId, Vector3<f64>> = BTreeMap::new();
+    for &face in &faces {
+        let geometry = body.face(face).map_err(|_| OffsetError::MissingGeometry {
+            entity: EntityRef::Face(face),
+        })?;
+        let Surface::Plane(plane) = &geometry.surface else {
+            return Err(OffsetError::UnsupportedGeometry {
+                entity: EntityRef::Face(face),
+                kind: "non-planar multi-face thicken",
+            });
+        };
+        let normal = body.face_outward_normal(face, plane.normal());
+        let normal_length = normal.norm();
+        if !(normal_length.is_finite() && normal_length > tolerances.linear) {
+            return Err(OffsetError::InvalidResult {
+                reason: "multi-face thicken normal is degenerate",
+            });
+        }
+        face_normals.insert(face, normal / normal_length);
+    }
+    let mut selected_edge_faces: BTreeMap<EdgeId, Vec<(FaceId, Sense)>> = BTreeMap::new();
+    for &face in &faces {
+        let loops = body
+            .topo()
+            .face_loops(face)
+            .ok_or(OffsetError::MissingGeometry {
+                entity: EntityRef::Face(face),
+            })?;
+        for loop_ in loops {
+            for use_ in &loop_.uses {
+                selected_edge_faces
+                    .entry(use_.edge)
+                    .or_default()
+                    .push((face, use_.sense));
+            }
+        }
+    }
+    let angular_tol = tolerances.angular.max(1.0e-12);
+    let mut crease_faces: BTreeMap<EdgeId, (FaceId, FaceId)> = BTreeMap::new();
+    let mut crease_fills: BTreeMap<EdgeId, Vec<Body>> = BTreeMap::new();
+    for (&edge, entries) in &selected_edge_faces {
+        if entries.len() == 1 {
+            continue;
+        }
+        if entries.len() != 2 || entries[0].0 == entries[1].0 {
+            return Err(OffsetError::InvalidInput {
+                reason: "non-manifold edge in multi-face thicken",
+            });
+        }
+        let (first_face, first_sense) = entries[0];
+        let (second_face, second_sense) = entries[1];
+        if first_sense == second_sense {
+            return Err(OffsetError::UnsupportedGeometry {
+                entity: EntityRef::Edge(edge),
+                kind: "inconsistent face orientation in multi-face thicken",
+            });
+        }
+        crease_faces.insert(edge, (first_face, second_face));
+        let edge_geometry = body.edge(edge).map_err(|_| OffsetError::MissingGeometry {
+            entity: EntityRef::Edge(edge),
+        })?;
+        if edge_geometry.degenerated {
+            continue;
+        }
+        let Curve3::Line(_) = edge_geometry.curve else {
+            return Err(OffsetError::UnsupportedGeometry {
+                entity: EntityRef::Edge(edge),
+                kind: "curved crease in planar multi-face thicken",
+            });
+        };
+        let start = edge_geometry
+            .curve
+            .point(edge_geometry.range.0)
+            .map_err(|_| OffsetError::MissingGeometry {
+                entity: EntityRef::Edge(edge),
+            })?;
+        let end = edge_geometry
+            .curve
+            .point(edge_geometry.range.1)
+            .map_err(|_| OffsetError::MissingGeometry {
+                entity: EntityRef::Edge(edge),
+            })?;
+        let axis_delta = end - start;
+        let length = axis_delta.norm();
+        if !(length.is_finite() && length > tolerances.linear) {
+            continue;
+        }
+        let direction = axis_delta / length;
+        let midpoint = Point3::from(0.5 * (start.coords + end.coords));
+        let first_normal = *face_normals
+            .get(&first_face)
+            .ok_or(OffsetError::MissingGeometry {
+                entity: EntityRef::Face(first_face),
+            })?;
+        let second_normal =
+            *face_normals
+                .get(&second_face)
+                .ok_or(OffsetError::MissingGeometry {
+                    entity: EntityRef::Face(second_face),
+                })?;
+        let first_center = face_vertex_average(body, first_face)?;
+        let second_center = face_vertex_average(body, second_face)?;
+        let orient_into =
+            |normal: Vector3<f64>, center: Point3<f64>| -> Result<Vector3<f64>, OffsetError> {
+                let mut tangent = direction.cross(&normal);
+                let tangent_length = tangent.norm();
+                if !(tangent_length.is_finite() && tangent_length > tolerances.linear) {
+                    return Err(OffsetError::InvalidResult {
+                        reason: "multi-face thicken crease tangent is degenerate",
+                    });
+                }
+                tangent /= tangent_length;
+                if tangent.dot(&(center - midpoint)) < 0.0 {
+                    tangent = -tangent;
+                }
+                Ok(tangent)
+            };
+        let first_into = orient_into(first_normal, first_center)?;
+        let second_into = orient_into(second_normal, second_center)?;
+        let positive = if d2 > tolerances.linear { d2 } else { 0.0 };
+        let negative = if d1 < -tolerances.linear { -d1 } else { 0.0 };
+        for (extent, sign) in [(positive, 1.0), (negative, -1.0)] {
+            if extent <= tolerances.linear {
+                continue;
+            }
+            let first_moved = first_normal * sign;
+            let second_moved = second_normal * sign;
+            if first_moved.dot(&second_into) >= -angular_tol
+                || second_moved.dot(&first_into) >= -angular_tol
+            {
+                continue;
+            }
+            let fill = if options.join == OffsetJoin::Sharp {
+                let denominator = 1.0 + first_moved.dot(&second_moved);
+                if !(denominator.is_finite() && denominator > tolerances.linear) {
+                    return Err(OffsetError::UnsupportedGeometry {
+                        entity: EntityRef::Edge(edge),
+                        kind: "parallel crease in sharp multi-face thicken",
+                    });
+                }
+                let corner = start + (first_moved + second_moved) * (extent / denominator);
+                let profile = [
+                    start,
+                    start + first_moved * extent,
+                    corner,
+                    start + second_moved * extent,
+                ];
+                polygon_prism(&profile, direction, length, tolerances)?
+            } else {
+                sector_prism(
+                    start,
+                    direction,
+                    first_moved,
+                    second_moved,
+                    extent,
+                    length,
+                    tolerances,
+                )?
+            };
+            crease_fills.entry(edge).or_default().push(fill);
+        }
+    }
+    let mut slabs: BTreeMap<FaceId, Body> = BTreeMap::new();
+    for &face in &faces {
+        let slab = thicken_single_face(body, face, d1, d2, options, tolerances)?;
+        slabs.insert(face, slab);
+    }
+    let mut added = BTreeSet::new();
+    let first_face = faces[0];
+    let mut result = slabs[&first_face].clone();
+    added.insert(first_face);
+    while added.len() < faces.len() {
+        let next_face = faces
+            .iter()
+            .copied()
+            .find(|face| {
+                !added.contains(face)
+                    && crease_faces.iter().any(|(_, &(a, b))| {
+                        (a == *face && added.contains(&b)) || (b == *face && added.contains(&a))
+                    })
+            })
+            .ok_or(OffsetError::UnsupportedGeometry {
+                entity: EntityRef::Face(first_face),
+                kind: "disconnected multi-face thicken",
+            })?;
+        for (&edge, &(a, b)) in &crease_faces {
+            let connects =
+                (a == next_face && added.contains(&b)) || (b == next_face && added.contains(&a));
+            if !connects {
+                continue;
+            }
+            if let Some(fills) = crease_fills.get(&edge) {
+                for fill in fills {
+                    result = union_thicken_piece(&result, fill, tolerances)?;
+                }
+            }
+        }
+        result = union_thicken_piece(&result, &slabs[&next_face], tolerances)?;
+        added.insert(next_face);
+    }
+    let volume =
+        solid_volume(&result, SolidId(0), tolerances).map_err(|_| OffsetError::InvalidResult {
+            reason: "multi-face thicken volume could not be measured",
+        })?;
+    if !(volume.is_finite() && volume > tolerances.linear) {
+        return Err(OffsetError::NoCavity { thickness });
+    }
+    super::validate_closed_result(&result, tolerances)?;
+    Ok(result)
 }
 
 fn plane_with_normal(
@@ -4392,13 +5229,11 @@ fn thicken_between(
     } else {
         faces.to_vec()
     };
-    if targets.len() != 1 {
-        return Err(OffsetError::UnsupportedGeometry {
-            entity: EntityRef::Face(FaceId(0)),
-            kind: "multi-face thickening",
-        });
+    if targets.len() == 1 {
+        thicken_single_face(body, targets[0], d1, d2, options, tolerances)
+    } else {
+        thicken_multiple_faces(body, &targets, d1, d2, options, tolerances)
     }
-    thicken_single_face(body, targets[0], d1, d2, options, tolerances)
 }
 
 struct ApexConeInfo {
