@@ -1689,6 +1689,7 @@ fn build_face_groups_body_with_source(
     }
     let precision = t.linear.max(file.uncertainty_mm.unwrap_or(0.0));
     let mut edge_sources: Vec<Option<u64>> = Vec::new();
+    let mut edge_curve_sources: Vec<Option<u64>> = Vec::new();
     let mut poly_edges: BTreeMap<(u64, u64), EdgeId> = BTreeMap::new();
     for loop_id in &poly_loop_ids {
         let poly_loop = records
@@ -1741,6 +1742,7 @@ fn build_face_groups_body_with_source(
                     reason: error.to_string(),
                 })?;
             edge_sources.push(None);
+            edge_curve_sources.push(None);
             poly_edges.insert(key, edge);
         }
     }
@@ -1769,6 +1771,7 @@ fn build_face_groups_body_with_source(
         };
         let id = add_edge_with_gap(&mut builder, assembled, start, end, t, precision)?;
         edge_sources.push(Some(ec.id));
+        edge_curve_sources.push(Some(ec.curve));
         edge_map.insert(ec.id, id);
         edge_element_of.insert(id, ec.id);
         edge_topo_agrees.insert(ec.id, topo_agrees);
@@ -1791,6 +1794,7 @@ fn build_face_groups_body_with_source(
                 reason: e.to_string(),
             })?;
         edge_sources.push(Some(*loop_id));
+        edge_curve_sources.push(None);
         degenerate_edges.insert(*loop_id, edge);
     }
     // Faces: bounds (with role and orientation) over oriented edge loops.
@@ -1983,6 +1987,7 @@ fn build_face_groups_body_with_source(
         vertices: vertex_sources,
         points: point_sources,
         edges: edge_sources,
+        edge_curves: edge_curve_sources,
         faces: faces.iter().map(|entry| Some(entry.face.id)).collect(),
         face_surfaces: faces
             .iter()
@@ -10701,6 +10706,8 @@ ENDSEC;\nEND-ISO-10303-21;\n",
 #76=PRESENTATION_STYLE_ASSIGNMENT((#75));\n\
 #77=STYLED_ITEM('paint',(#76),#34);\n\
 #99=FUTURE_RECORD('kept',#34);\n\
+#78=STYLED_ITEM('line',(#76),#18);\n\
+#79=STYLED_ITEM('point',(#76),#1);\n\
 ",
         );
         let file = parse_text(&text);
@@ -10737,7 +10744,26 @@ ENDSEC;\nEND-ISO-10303-21;\n",
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].topology, SourceTopology::Face(FaceId(0)));
         assert_eq!(back.metadata.surface_styles.len(), 1);
-        assert_eq!(back.metadata.styled_items.len(), 1);
+        assert_eq!(back.metadata.styled_items.len(), 3);
+        let styled_targets: std::collections::BTreeSet<&str> = back
+            .metadata
+            .styled_items
+            .iter()
+            .filter_map(|record| {
+                back.entities
+                    .get(&record.item)
+                    .map(|entity| entity.keyword.as_str())
+            })
+            .collect();
+        assert!(
+            styled_targets.contains("advanced_face"),
+            "{styled_targets:?}"
+        );
+        assert!(styled_targets.contains("line"), "{styled_targets:?}");
+        assert!(
+            styled_targets.contains("cartesian_point"),
+            "{styled_targets:?}"
+        );
         let styled_target = back.metadata.styled_items[0].item;
         assert_ne!(styled_target, 34);
         assert_eq!(

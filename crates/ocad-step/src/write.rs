@@ -255,6 +255,10 @@ pub struct WrittenTopology {
     pub solids: Vec<u64>,
     /// Written surface entity id per face, when the body has faces.
     pub face_surfaces: Vec<Option<u64>>,
+    /// Written cartesian point entity id per vertex.
+    pub vertex_points: Vec<Option<u64>>,
+    /// Written base curve entity id per edge.
+    pub edge_curves: Vec<Option<u64>>,
     /// Original body provenance when the part carried one.
     pub source: Option<crate::source::BodySource>,
 }
@@ -494,10 +498,21 @@ pub fn write_mapped_document_step(
             if let (Some(source_id), Some(written)) = (source_id, topology.vertices.get(index)) {
                 remap.entry(*source_id).or_insert(*written);
             }
+            if let (Some(Some(source_point)), Some(Some(written_point))) =
+                (source.points.get(index), topology.vertex_points.get(index))
+            {
+                remap.entry(*source_point).or_insert(*written_point);
+            }
         }
         for (index, source_id) in source.edges.iter().enumerate() {
             if let (Some(source_id), Some(Some(written))) = (source_id, topology.edges.get(index)) {
                 remap.entry(*source_id).or_insert(*written);
+            }
+            if let (Some(Some(source_curve)), Some(Some(written_curve))) = (
+                source.edge_curves.get(index),
+                topology.edge_curves.get(index),
+            ) {
+                remap.entry(*source_curve).or_insert(*written_curve);
             }
         }
         for (index, source_id) in source.faces.iter().enumerate() {
@@ -1372,6 +1387,8 @@ impl Context {
                     edge_ids: Vec::new(),
                     face_ids: Vec::new(),
                     face_surfaces: Vec::new(),
+                    vertex_points: Vec::new(),
+                    edge_curves: Vec::new(),
                     shell_refs: Vec::new(),
                     solid_ids: Vec::new(),
                 };
@@ -1784,6 +1801,8 @@ struct BodyWriter<'a> {
     edge_ids: Vec<Option<u64>>,
     face_ids: Vec<u64>,
     face_surfaces: Vec<Option<u64>>,
+    vertex_points: Vec<Option<u64>>,
+    edge_curves: Vec<Option<u64>>,
     shell_refs: Vec<Option<ShellEntity>>,
     solid_ids: Vec<u64>,
 }
@@ -1810,6 +1829,8 @@ impl<'a> BodyWriter<'a> {
             edge_ids: Vec::new(),
             face_ids: Vec::new(),
             face_surfaces: Vec::new(),
+            vertex_points: Vec::new(),
+            edge_curves: Vec::new(),
             shell_refs: Vec::new(),
             solid_ids: Vec::new(),
         }
@@ -1827,6 +1848,8 @@ impl<'a> BodyWriter<'a> {
             return self.write_loose_body(body);
         }
         self.vertex_ids = Vec::with_capacity(topo.len_vertices());
+        self.vertex_points.clear();
+        self.edge_curves.clear();
         self.solid_ids.clear();
         for index in 0..topo.len_vertices() {
             let point = body
@@ -1841,6 +1864,7 @@ impl<'a> BodyWriter<'a> {
                 .builder
                 .add(format!("VERTEX_POINT('{vertex_name}',#{location})"));
             self.vertex_ids.push(vertex);
+            self.vertex_points.push(Some(location));
         }
         // Surfaces first: a pcurve references its face's surface, and an
         // edge curve's surface-curve wrapper references its pcurves.
@@ -1864,6 +1888,7 @@ impl<'a> BodyWriter<'a> {
                 .map_err(|_| WriteError::Missing("edge geometry"))?;
             if geometry.degenerated {
                 self.edge_ids.push(None);
+                self.edge_curves.push(None);
                 continue;
             }
             let start = topo
@@ -1905,6 +1930,7 @@ impl<'a> BodyWriter<'a> {
                 logical(same_sense)
             ));
             self.edge_ids.push(Some(edge));
+            self.edge_curves.push(Some(base_curve));
         }
         self.face_ids = Vec::with_capacity(topo.len_faces());
         let all_faces_inverted = topo.len_faces() > 0
@@ -2064,6 +2090,8 @@ impl<'a> BodyWriter<'a> {
             shells,
             solids: self.solid_ids.clone(),
             face_surfaces: self.face_surfaces.clone(),
+            vertex_points: self.vertex_points.clone(),
+            edge_curves: self.edge_curves.clone(),
             source: source.cloned(),
         })
     }

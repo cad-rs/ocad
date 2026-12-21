@@ -41,6 +41,8 @@ pub struct BodySource {
     pub points: Vec<Option<u64>>,
     /// Source entity id per edge.
     pub edges: Vec<Option<u64>>,
+    /// Source underlying edge geometry `EDGE_CURVE` curve id per edge.
+    pub edge_curves: Vec<Option<u64>>,
     /// Source entity id per face.
     pub faces: Vec<Option<u64>>,
     /// Source underlying surface entity id per face.
