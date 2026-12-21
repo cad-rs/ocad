@@ -2728,4 +2728,62 @@ mod tests {
             "restored convex curved corner: area={area} expected 61832.4"
         );
     }
+
+    /// A six-edge vertex on a restored solid: the patched corner fan has one
+    /// strip per edge and as many Coons quads around a shared center point.
+    #[test]
+    fn restored_high_valence_curved_corner_fillet_matches_reference_area() {
+        let Some(root) = crate::corpus::data_root() else {
+            return;
+        };
+        let path = root.join("brep").join("CCV_1_i12gsl.rle");
+        if !path.exists() {
+            return;
+        }
+        let mut s = Session::new();
+        crate::restore::restore(&mut s, &[path.to_string_lossy().into_owned(), "s".into()])
+            .unwrap();
+        crate::transform::trotate(
+            &mut s,
+            &[
+                "s".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "1".into(),
+                "-85".into(),
+            ],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &[
+                "result".into(),
+                "s".into(),
+                "10".into(),
+                "s_22".into(),
+                "10".into(),
+                "s_20".into(),
+                "10".into(),
+                "s_25".into(),
+                "10".into(),
+                "s_16".into(),
+                "10".into(),
+                "s_15".into(),
+                "10".into(),
+                "s_18".into(),
+            ],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 177551.0).abs() < 177551.0 * 1.0e-2,
+            "restored high valence corner: area={area} expected 177551"
+        );
+    }
 }

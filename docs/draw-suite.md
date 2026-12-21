@@ -830,3 +830,21 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1; corrected profile
   下 `stock_divergence=2` 不变)。新增通过 `L9`；与前一片报告 diff 1 个
   fail→ok，无回归。
+
+## 42. 2026-12-21 第三十八轮: 任意价顶点扇面拼接角片
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **任意价扇面角片**: `try_blend_patch_corner` 从仅 3 条选中棱推广到
+  任意价 n≥3 同顶点选择：公共顶点判据按 `selected.len()`，角周面数等于
+  棱数且每面恰被两条选中棱共享；轨线交叉/横跨截线循环通用化；n 条截线
+  各自中点与共用中心 O 生成 n 条径向边和 n 个四边 Coons 面
+  `[V_i, M_i, O, M_{i-1}]`。
+- **修复**: `X5` (恢复实体 6 棱顶点，177551)。
+- **测试**: `ocad-draw --lib blend` 42→43 passed（新增 X5 数据集回归，
+  1% 面积容差）；`ocad-modeling --lib` 81 passed，clippy 与
+  `cargo xtask layers` 通过。
+- **结果**: 上一片 159 ok / 53 failed / 12 skipped -> 本轮 **160 ok / 52 failed /
+  12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1; corrected profile
+  下 `stock_divergence=2` 不变)。新增通过 `X5`；与前一片报告 diff 1 个
+  fail→ok，无回归。

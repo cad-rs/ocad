@@ -14911,7 +14911,7 @@ fn try_blend_patch_corner(
     t: &Tolerances,
 ) -> Result<Option<Body>, BlendError> {
     let selected: BTreeSet<EdgeId> = edges.iter().copied().collect();
-    if selected.len() != 3 || body.topo().len_solids() != 1 || body.topo().len_shells() != 1 {
+    if selected.len() < 3 || body.topo().len_solids() != 1 || body.topo().len_shells() != 1 {
         return Ok(None);
     }
     let BlendSpec::Fillet { radius } = spec else {
@@ -14961,7 +14961,7 @@ fn try_blend_patch_corner(
         p_start: Point3<f64>,
         p_end: Point3<f64>,
     }
-    let mut preliminary = Vec::with_capacity(3);
+    let mut preliminary = Vec::with_capacity(selected.len());
     for &edge in &selected {
         let geometry = body.edge(edge).map_err(|_| BlendError::Missing)?;
         if geometry.degenerated {
@@ -15136,7 +15136,7 @@ fn try_blend_patch_corner(
     }
     let common: Vec<VertexId> = endpoint_counts
         .iter()
-        .filter(|(_, entries)| entries.len() == 3)
+        .filter(|(_, entries)| entries.len() == selected.len())
         .map(|(&vertex, _)| vertex)
         .collect();
     if common.len() != 1 {
@@ -15173,12 +15173,12 @@ fn try_blend_patch_corner(
         .collect();
     corner_faces.sort();
     corner_faces.dedup();
-    if corner_faces.len() != 3 {
+    if corner_faces.len() != selected.len() {
         return Ok(None);
     }
     let mut collapsed_edges: BTreeSet<EdgeId> = BTreeSet::new();
-    let mut edge_data: Vec<PatchCornerEdge> = Vec::with_capacity(3);
-    let mut free_rail_params_by_edge: Vec<[f64; 2]> = Vec::with_capacity(3);
+    let mut edge_data: Vec<PatchCornerEdge> = Vec::with_capacity(selected.len());
+    let mut free_rail_params_by_edge: Vec<[f64; 2]> = Vec::with_capacity(selected.len());
     for edge in preliminary {
         let corner_end = if edge.start_v == corner_vertex { 0 } else { 1 };
         let free_end = 1 - corner_end;
@@ -15396,7 +15396,8 @@ fn try_blend_patch_corner(
                 .push((edge_index, side));
         }
     }
-    if face_rails.len() != 3 || face_rails.values().any(|entries| entries.len() != 2) {
+    if face_rails.len() != edge_data.len() || face_rails.values().any(|entries| entries.len() != 2)
+    {
         return Ok(None);
     }
     let mut corner_face_points: BTreeMap<FaceId, Point3<f64>> = BTreeMap::new();
@@ -15976,7 +15977,7 @@ fn try_blend_patch_corner(
     };
     let oriented_controls_for =
         |cycle: &[(usize, VertexId, VertexId, Sense)]| -> Option<Vec<[Point3<f64>; 4]>> {
-            let mut oriented = Vec::with_capacity(3);
+            let mut oriented = Vec::with_capacity(cycle.len());
             for &(edge_index, _, _, sense) in cycle {
                 let mut controls = edge_data[edge_index].across_controls?;
                 if !sense.is_forward() {
@@ -16027,11 +16028,11 @@ fn try_blend_patch_corner(
     for controls in &oriented_controls {
         center_coords += bezier_mid(controls).coords;
     }
-    let center_point = Point3::from(center_coords / 3.0);
+    let center_point = Point3::from(center_coords / cycle.len() as f64);
     let center_vertex = builder.add_vertex_with_tolerance(center_point, t.linear);
-    let mut radial_edges = [EdgeId(0); 3];
-    let mut radial_controls: Vec<[Point3<f64>; 4]> = Vec::with_capacity(3);
-    for index in 0..3 {
+    let mut radial_edges = vec![EdgeId(0); cycle.len()];
+    let mut radial_controls: Vec<[Point3<f64>; 4]> = Vec::with_capacity(cycle.len());
+    for index in 0..cycle.len() {
         let edge_index = cycle[index].0;
         let mid_point = corner_mid_points[edge_index];
         let controls = line_bezier_controls(mid_point, center_point);
@@ -16047,9 +16048,9 @@ fn try_blend_patch_corner(
             .map_err(map_build_error)?;
         radial_controls.push(controls);
     }
-    let mut corner_faces = Vec::with_capacity(3);
-    for index in 0..3 {
-        let prev = (index + 2) % 3;
+    let mut corner_faces = Vec::with_capacity(cycle.len());
+    for index in 0..cycle.len() {
+        let prev = (index + cycle.len() - 1) % cycle.len();
         let outgoing = cycle[index];
         let incoming = cycle[prev];
         let outgoing_index = outgoing.0;
