@@ -275,6 +275,8 @@ pub struct WrittenStep {
     /// Source product-definition/share key -> written product-definition
     /// shape id.
     pub product_shapes: std::collections::BTreeMap<u64, u64>,
+    /// Source product-definition/share key -> written shape representation id.
+    pub product_representations: std::collections::BTreeMap<u64, u64>,
 }
 
 /// One assembly node: a named product, its own geometry, and the children
@@ -425,21 +427,207 @@ pub fn write_parts_with_pmi(
 }
 
 /// Writes the geometry carried by a mapped file together with its PMI model
-/// into one STEP document. Flat files use their first product definition;
-/// assembly files write the full product tree. Product-definition-shape
-/// links are remapped per definition and every PMI attachment is rewritten
-/// to the emitted body topology ids.
+/// into one STEP document. Flat files use their first non-empty product
+/// definition; assembly files write the full product tree.
+/// Product-definition-shape links are remapped per definition and every PMI
+/// attachment is rewritten to the emitted body topology ids.
 pub fn write_mapped_pmi_step(
     file: &crate::geom::MappedFile,
     t: &ocad_math::Tolerances,
     options: &StepWriteOptions,
 ) -> Result<String, WriteError> {
+    let build = build_mapped_pmi(file, t, options, false, false)?;
+    crate::pmi_write::write_pmi_step_with_external(
+        &build.model,
+        &build.options,
+        &build.geometry.entities,
+    )
+}
+
+/// Writes rebuilt B-rep geometry and PMI together with the preserved
+/// structured semantic domains (annotation, feature history, FEA, kinematics,
+/// mapping and validation properties) in one STEP document. Source geometry
+/// and PMI entity ids are remapped to the emitted geometry; semantic records
+/// keep their source ids and raw non-body dependencies are copied through
+/// their reference closure.
+pub fn write_mapped_document_step(
+    file: &crate::geom::MappedFile,
+    t: &ocad_math::Tolerances,
+    options: &StepWriteOptions,
+) -> Result<String, WriteError> {
+    let build = build_mapped_pmi(file, t, options, true, true)?;
+    let effective = build.options;
+    let (pmi_defined, mut rows) = if crate::pmi_write::model_is_empty(&build.model) {
+        (
+            std::collections::BTreeSet::new(),
+            build.geometry.entities.clone(),
+        )
+    } else {
+        crate::pmi_write::pmi_rows_with_external(
+            &build.model,
+            &effective,
+            &build.geometry.entities,
+        )?
+    };
+    let mut remap = std::collections::BTreeMap::new();
+    for topology in &build.geometry.bodies {
+        let Some(source) = &topology.source else {
+            continue;
+        };
+        for (index, source_id) in source.vertices.iter().enumerate() {
+            if let (Some(source_id), Some(written)) = (source_id, topology.vertices.get(index)) {
+                remap.entry(*source_id).or_insert(*written);
+            }
+        }
+        for (index, source_id) in source.edges.iter().enumerate() {
+            if let (Some(source_id), Some(Some(written))) = (source_id, topology.edges.get(index)) {
+                remap.entry(*source_id).or_insert(*written);
+            }
+        }
+        for (index, source_id) in source.faces.iter().enumerate() {
+            if let (Some(source_id), Some(written)) = (source_id, topology.faces.get(index)) {
+                remap.entry(*source_id).or_insert(*written);
+            }
+        }
+        for (index, source_id) in source.shells.iter().enumerate() {
+            if let (Some(source_id), Some(written)) = (source_id, topology.shells.get(index)) {
+                remap.entry(*source_id).or_insert(*written);
+            }
+        }
+        for (index, source_id) in source.solids.iter().enumerate() {
+            if let (Some(source_id), Some(written)) = (source_id, topology.solids.get(index)) {
+                remap.entry(*source_id).or_insert(*written);
+            }
+        }
+        if source.item != 0 && topology.items.len() == 1 {
+            remap.entry(source.item).or_insert(topology.items[0]);
+        }
+    }
+    for (&pds, &definition) in &file.assembly().product_definition_shapes {
+        if let Some(&written) = build.geometry.product_shapes.get(&definition) {
+            remap.insert(pds, written);
+        }
+    }
+    for product in &file.assembly().products {
+        if let (Some(old_rep), Some(&written_rep)) = (
+            product.shape_rep,
+            build
+                .geometry
+                .product_representations
+                .get(&product.definition),
+        ) {
+            remap.insert(old_rep, written_rep);
+        }
+    }
+    let raw = crate::document::raw_entity_bodies(file)?;
+    let mut domain_external = raw.clone();
+    domain_external.extend(rows.iter().map(|(&id, body)| (id, body.clone())));
+    let domains = [
+        crate::document::DocumentDomain::Annotation,
+        crate::document::DocumentDomain::Feature,
+        crate::document::DocumentDomain::Fea,
+        crate::document::DocumentDomain::Kinematics,
+        crate::document::DocumentDomain::Mapping,
+        crate::document::DocumentDomain::Validation,
+    ];
+    let mut domain_rows = std::collections::BTreeMap::new();
+    for domain in domains {
+        let generated =
+            match crate::document::domain_entities(file, domain, &effective, &domain_external) {
+                Ok(rows) => rows,
+                Err(WriteError::Invalid(message)) if is_empty_domain_error(domain, message) => {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+        for (id, body) in generated {
+            let body = crate::document::rewrite_references(&body, &remap);
+            if let Some(existing) = rows.get(&id) {
+                if existing == &body {
+                    domain_external.insert(id, body);
+                    continue;
+                }
+                if !pmi_defined.contains(&id) && !build.geometry.entities.contains_key(&id) {
+                    rows.insert(id, body.clone());
+                    domain_external.insert(id, body);
+                    continue;
+                }
+                return Err(WriteError::Invalid(
+                    "domain entity conflicts with written geometry or PMI",
+                ));
+            }
+            if let Some(existing) = domain_rows.get(&id) {
+                if existing != &body {
+                    return Err(WriteError::Invalid(
+                        "conflicting entity ids across semantic domains",
+                    ));
+                }
+                domain_external.insert(id, body);
+                continue;
+            }
+            domain_external.insert(id, body.clone());
+            domain_rows.insert(id, body);
+        }
+    }
+    let mut pending = Vec::new();
+    for body in domain_rows.values() {
+        let mut refs = Vec::new();
+        crate::document::body_references(body, &mut refs);
+        pending.extend(refs);
+    }
+    rows.extend(domain_rows);
+    while let Some(id) = pending.pop() {
+        if rows.contains_key(&id) || remap.contains_key(&id) {
+            continue;
+        }
+        if !file.entities.contains_key(&id) {
+            continue;
+        }
+        let Some(raw_body) = crate::document::raw_entity_body(file, id)? else {
+            continue;
+        };
+        let rewritten = crate::document::rewrite_references(&raw_body, &remap);
+        let mut refs = Vec::new();
+        crate::document::body_references(&rewritten, &mut refs);
+        pending.extend(refs);
+        rows.insert(id, rewritten);
+    }
+    crate::document::write_document_bodies(file, &rows, &effective)
+}
+
+fn is_empty_domain_error(domain: crate::document::DocumentDomain, message: &'static str) -> bool {
+    use crate::document::DocumentDomain;
+    match domain {
+        DocumentDomain::Pmi => message == "empty PMI model",
+        DocumentDomain::Annotation => message == "empty annotation model",
+        DocumentDomain::Feature => message == "empty feature model",
+        DocumentDomain::Fea => message == "empty FEA model",
+        DocumentDomain::Kinematics => message == "empty kinematics model",
+        DocumentDomain::Mapping => message == "empty mapping model",
+        DocumentDomain::Validation => message == "empty validation property model",
+        DocumentDomain::Style => message == "empty presentation style model",
+    }
+}
+
+struct MappedPmiBuild {
+    geometry: WrittenStep,
+    model: crate::pmi::PmiModel,
+    options: StepWriteOptions,
+}
+
+fn build_mapped_pmi(
+    file: &crate::geom::MappedFile,
+    t: &ocad_math::Tolerances,
+    options: &StepWriteOptions,
+    align_units_always: bool,
+    reserve_raw_ids: bool,
+) -> Result<MappedPmiBuild, WriteError> {
     let root = if !file.assembly().occurrences.is_empty() {
         crate::assembly_tree::assembly_product_tree(file, t)
             .map_err(|error| WriteError::Import(error.to_string()))?
             .ok_or(WriteError::Invalid("assembly root"))?
     } else {
-        let mut chosen = None;
+        let mut chosen = Vec::new();
         for product in &file.assembly().products {
             let parts = file
                 .definition_bodies_with_sources(product.definition, t)
@@ -456,21 +644,51 @@ pub fn write_mapped_pmi_step(
                 })
                 .collect::<Vec<_>>();
             if !parts.is_empty() {
-                chosen = Some((product, parts));
-                break;
+                chosen.push((product, parts));
             }
         }
-        let (product, parts) = chosen.ok_or(WriteError::NoBodies)?;
-        let mut root = StepProduct::from_parts(
-            if product.name.is_empty() {
-                options.product_name.clone()
-            } else {
-                product.name.clone()
+        match chosen.len() {
+            0 => return Err(WriteError::NoBodies),
+            1 => {
+                let (product, parts) = chosen.pop().ok_or(WriteError::NoBodies)?;
+                let mut root = StepProduct::from_parts(
+                    if product.name.is_empty() {
+                        options.product_name.clone()
+                    } else {
+                        product.name.clone()
+                    },
+                    parts,
+                );
+                root.share_key = Some(product.definition);
+                root
+            }
+            _ => StepProduct {
+                name: options.product_name.clone(),
+                share_key: None,
+                parts: Vec::new(),
+                children: chosen
+                    .into_iter()
+                    .map(|(product, parts)| StepOccurrence {
+                        child: StepProduct {
+                            name: if product.name.is_empty() {
+                                format!("product {}", product.definition)
+                            } else {
+                                product.name.clone()
+                            },
+                            share_key: Some(product.definition),
+                            parts,
+                            children: Vec::new(),
+                        },
+                        transform: ocad_math::Rigid3::new(
+                            nalgebra::Matrix3::identity(),
+                            nalgebra::Vector3::zeros(),
+                        ),
+                        scale: 1.0,
+                        name: String::new(),
+                    })
+                    .collect(),
             },
-            parts,
-        );
-        root.share_key = Some(product.definition);
-        root
+        }
     };
     let mut attached_items = std::collections::BTreeSet::new();
     for dimension in &file.pmi.dimensions {
@@ -503,9 +721,12 @@ pub fn write_mapped_pmi_step(
         .collect();
     let anchors = crate::document::raw_entity_closure(file, isolated_roots)?;
     let anchor_max = anchors.keys().next_back().copied().unwrap_or(0);
-    let base = crate::pmi_write::model_max_id(&file.pmi).max(anchor_max);
+    let mut base = crate::pmi_write::model_max_id(&file.pmi).max(anchor_max);
+    if reserve_raw_ids {
+        base = base.max(file.entities.keys().next_back().copied().unwrap_or(0));
+    }
     let mut effective_options = options.clone();
-    if !anchors.is_empty()
+    if (align_units_always || !anchors.is_empty())
         && let Some(unit) = crate::document::source_length_unit(file.units.length_to_mm)
     {
         effective_options.length_unit = unit;
@@ -530,7 +751,11 @@ pub fn write_mapped_pmi_step(
         Some(&file.assembly().product_definition_shapes),
         &geometry,
     );
-    crate::pmi_write::write_pmi_step_with_external(&model, &effective_options, &geometry.entities)
+    Ok(MappedPmiBuild {
+        geometry,
+        model,
+        options: effective_options,
+    })
 }
 
 fn product_has_source(product: &StepProduct, entity_id: u64) -> bool {
@@ -655,6 +880,7 @@ fn write_assembly_with_topology_at(
     }
     let bodies = std::mem::take(&mut ctx.topologies);
     let product_shapes = std::mem::take(&mut ctx.product_shapes);
+    let product_representations = std::mem::take(&mut ctx.product_representations);
     let (text, entities) = ctx.finish()?;
     Ok(WrittenStep {
         text,
@@ -663,6 +889,7 @@ fn write_assembly_with_topology_at(
         root_definition: written_root.definition,
         root_definition_shape: written_root.definition_shape,
         product_shapes,
+        product_representations,
     })
 }
 
@@ -745,6 +972,8 @@ struct Context {
     topologies: Vec<WrittenTopology>,
     /// Source definition/share key -> written product-definition shape id.
     product_shapes: std::collections::BTreeMap<u64, u64>,
+    /// Source definition/share key -> written shape representation id.
+    product_representations: std::collections::BTreeMap<u64, u64>,
 }
 
 impl Context {
@@ -792,6 +1021,7 @@ impl Context {
             occurrence_count: 0,
             topologies: Vec::new(),
             product_shapes: std::collections::BTreeMap::new(),
+            product_representations: std::collections::BTreeMap::new(),
         })
     }
 
@@ -907,6 +1137,8 @@ impl Context {
             .add(format!("PRODUCT_DEFINITION_SHAPE('','',#{definition})"));
         if let Some(source_definition) = product.share_key {
             self.product_shapes.insert(source_definition, shape);
+            self.product_representations
+                .insert(source_definition, representation);
         }
         self.builder.add(format!(
             "SHAPE_DEFINITION_REPRESENTATION(#{shape},#{representation})"

@@ -34,6 +34,8 @@ pub enum DocumentDomain {
     Mapping,
     /// Geometric validation property records.
     Validation,
+    /// Presentation style and colour records.
+    Style,
 }
 
 /// Writes a preserved STEP document: the header records from the file when
@@ -327,6 +329,60 @@ fn stale_domain_rows(
         .collect())
 }
 
+/// Rewrites `#id` references in one entity body through `map`, leaving
+/// string literals and unmapped ids untouched.
+pub(crate) fn rewrite_references(body: &str, map: &BTreeMap<u64, u64>) -> String {
+    if map.is_empty() {
+        return body.to_string();
+    }
+    let bytes = body.as_bytes();
+    let mut out = String::with_capacity(body.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'\'' {
+            out.push('\'');
+            index += 1;
+            while index < bytes.len() {
+                let inner = bytes[index];
+                out.push(inner as char);
+                index += 1;
+                if inner == b'\'' {
+                    if index < bytes.len() && bytes[index] == b'\'' {
+                        out.push('\'');
+                        index += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if byte == b'#' {
+            let start = index + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > start {
+                if let Ok(id) = body[start..end].parse::<u64>()
+                    && let Some(mapped) = map.get(&id)
+                {
+                    out.push('#');
+                    out.push_str(&mapped.to_string());
+                } else {
+                    out.push_str(&body[index..end]);
+                }
+                index = end;
+                continue;
+            }
+        }
+        out.push(byte as char);
+        index += 1;
+    }
+    out
+}
+
 fn body_keyword_groups(body: &str, out: &mut BTreeSet<String>) -> Result<(), WriteError> {
     let bytes = body.as_bytes();
     let mut index = 0usize;
@@ -404,7 +460,7 @@ fn body_keyword_groups(body: &str, out: &mut BTreeSet<String>) -> Result<(), Wri
     }
 }
 
-fn body_references(body: &str, out: &mut Vec<u64>) {
+pub(crate) fn body_references(body: &str, out: &mut Vec<u64>) {
     let bytes = body.as_bytes();
     let mut index = 0usize;
     let mut quote = false;
@@ -444,7 +500,7 @@ fn body_references(body: &str, out: &mut Vec<u64>) {
     }
 }
 
-fn domain_entities(
+pub(crate) fn domain_entities(
     file: &MappedFile,
     domain: DocumentDomain,
     options: &StepWriteOptions,
@@ -478,10 +534,13 @@ fn domain_entities(
             options,
             external,
         ),
+        DocumentDomain::Style => {
+            crate::style_write::style_entities_with_external(&file.metadata, options, external)
+        }
     }
 }
 
-fn write_document_bodies(
+pub(crate) fn write_document_bodies(
     file: &MappedFile,
     bodies: &BTreeMap<u64, String>,
     options: &StepWriteOptions,

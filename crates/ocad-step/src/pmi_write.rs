@@ -74,7 +74,7 @@ pub fn write_pmi_step_with_external(
 /// Returns the domain-owned rows (model records and synthesized domain helpers)
 /// with raw external rows omitted; shared-document writers merge these into the
 /// preserved source table without replacing unrelated records.
-fn pmi_rows_with_external(
+pub(crate) fn pmi_rows_with_external(
     model: &PmiModel,
     options: &StepWriteOptions,
     external: &BTreeMap<u64, String>,
@@ -130,7 +130,7 @@ pub(crate) fn pmi_entities_with_external(
     Ok(out)
 }
 
-fn model_is_empty(model: &PmiModel) -> bool {
+pub(crate) fn model_is_empty(model: &PmiModel) -> bool {
     model.dimensions.is_empty()
         && model.geometric_tolerances.is_empty()
         && model.datums.is_empty()

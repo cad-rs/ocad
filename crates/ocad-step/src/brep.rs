@@ -10678,6 +10678,53 @@ ENDSEC;\nEND-ISO-10303-21;\n",
     }
 
     #[test]
+    fn mapped_document_writer_keeps_validation_and_semantic_records() {
+        let text = mapped_pmi_anchor_fixture(
+            34,
+            "#80=PROPERTY_DEFINITION('geometric validation property','part figures',#44);\n\
+#81=MEASURE_REPRESENTATION_ITEM('volume measure',VOLUME_MEASURE(1.0),#85);\n\
+#82=CARTESIAN_POINT('centre point',(0.,0.,0.));\n\
+#83=REPRESENTATION('figures',(#81,#82),#53);\n\
+#84=DERIVED_UNIT_ELEMENT(#51,3.);\n\
+#85=DERIVED_UNIT((#84));\n\
+#86=PROPERTY_DEFINITION_REPRESENTATION(#80,#83);\n\
+",
+        );
+        let file = parse_text(&text);
+        assert_eq!(file.validation.properties.len(), 1);
+        let written = crate::write::write_mapped_document_step(
+            &file,
+            &Tolerances::spike(),
+            &crate::write::StepWriteOptions::default(),
+        )
+        .unwrap();
+        let back = parse_text(&written);
+        assert!(back.unsupported.is_empty(), "{:?}", back.unsupported);
+        assert_eq!(back.faces.len(), file.faces.len());
+        assert_eq!(back.validation.properties.len(), 1);
+        let property = &back.validation.properties[0];
+        assert_eq!(property.items.len(), 2);
+        assert_eq!(
+            property.items[0].quantity,
+            crate::validation::ValidationQuantity::VolumeMm3(1.0)
+        );
+        let definition = back.assembly().products[0].definition;
+        assert_eq!(property.product_definition, Some(definition));
+        let bodies = back
+            .definition_bodies_with_sources(definition, &Tolerances::spike())
+            .unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(
+            back.body_labels(&bodies[0].source).face(FaceId(0)),
+            Some("face34")
+        );
+        assert_eq!(back.body_groups(&bodies[0].source).len(), 0);
+        let targets = back.pmi.attachment_targets(&bodies);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].topology, SourceTopology::Face(FaceId(0)));
+    }
+
+    #[test]
     fn mapped_pmi_writer_maps_assembly_shape_aspects_to_child_definition() {
         let text = QUAD_SHELLS
             .replace(

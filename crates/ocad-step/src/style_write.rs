@@ -70,6 +70,21 @@ pub fn write_style_step_with_external(
     options: &StepWriteOptions,
     external: &BTreeMap<u64, String>,
 ) -> Result<String, WriteError> {
+    let (_, rows) = style_rows_with_external(model, options, external)?;
+    let mut out = String::new();
+    write_file_header(&mut out, options, "ocad presentation style export");
+    for (id, body) in &rows {
+        let _ = writeln!(out, "#{id}={body};");
+    }
+    write_file_footer(&mut out);
+    Ok(out)
+}
+
+fn style_rows_with_external(
+    model: &MetadataModel,
+    options: &StepWriteOptions,
+    external: &BTreeMap<u64, String>,
+) -> Result<(BTreeSet<u64>, BTreeMap<u64, String>), WriteError> {
     if model_is_empty(model) {
         return Err(WriteError::Invalid("empty presentation style model"));
     }
@@ -95,7 +110,24 @@ pub fn write_style_step_with_external(
         units: None,
     };
     writer.emit_records(model, &prepared)?;
-    writer.finish()
+    let defined = writer.rows.keys().copied().collect();
+    let rows = writer.finish_rows()?;
+    Ok((defined, rows))
+}
+
+pub(crate) fn style_entities_with_external(
+    model: &MetadataModel,
+    options: &StepWriteOptions,
+    external: &BTreeMap<u64, String>,
+) -> Result<BTreeMap<u64, String>, WriteError> {
+    let (defined, rows) = style_rows_with_external(model, options, external)?;
+    let mut out = BTreeMap::new();
+    for (id, body) in rows {
+        if defined.contains(&id) || !external.contains_key(&id) {
+            out.insert(id, body);
+        }
+    }
+    Ok(out)
 }
 
 fn model_is_empty(model: &MetadataModel) -> bool {
@@ -870,7 +902,7 @@ impl StyleWriter<'_> {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<String, WriteError> {
+    fn finish_rows(mut self) -> Result<BTreeMap<u64, String>, WriteError> {
         let external_ids: Vec<(u64, RefRole)> = self
             .roles
             .iter()
@@ -889,13 +921,7 @@ impl StyleWriter<'_> {
             let body = self.placeholder(role)?;
             self.rows.insert(id, body);
         }
-        let mut out = String::new();
-        write_file_header(&mut out, self.options, "ocad presentation style export");
-        for (id, body) in &self.rows {
-            let _ = writeln!(out, "#{id}={body};");
-        }
-        write_file_footer(&mut out);
-        Ok(out)
+        Ok(self.rows)
     }
 
     fn placeholder(&mut self, role: RefRole) -> Result<String, WriteError> {
