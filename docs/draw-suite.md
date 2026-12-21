@@ -1248,3 +1248,32 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   fail→ok、无回归。剩余 15 失败: 开放壳多第三面/多曲棱网络（V2、V4、P3、P7）；
   非局部/复杂交互（U2、Q6、X4、Y4）；奇异锥顶（H8、H9）；TODO 期望面积 0
   不完整参考测试（Q3、Q8、U7、W7、Y7）。
+
+## 59. 2026-12-21 第五十六轮: 平面非凸边界直棱圆角布尔刀具体与 X4 参考缺陷归类
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **轮廓外溢出直棱圆角布尔刀具体** (`crates/ocad-modeling/src/blend.rs::blend_planar_or_edge_cut`,
+  `try_blend_planar_edge_cut`):
+  当 `blend_planar` 对单个凸直线棱（两邻接面为平面）失败时，构造由两切点平面侧面、
+  两垂直棱端面与半径 r 滚球中心线圆柱面组成的 5 面闭合楔形刀具体（严格沿原棱
+  端点长度），调用现有 `boolean_with_builder(BoolOp::Cut)` 从输入实体切除角部材料。
+  布尔差集天然按完整周围几何（包括非凸缺口、台阶等）裁剪支撑面并生成精确圆角
+  圆柱面；对应参考对溢出轨线按相邻面边界裁剪的思路（对照 SolidCore
+  `fillet_overflow` 折痕裁剪语义）。
+- **X4 参考缺陷归类** (`crates/ocad-draw/mitcad_overrides.json`):
+  探针确认参考对 `CCV_1_h1_gsk.rle` 仅选中右侧顶棱的半径 30 圆角同时把左侧未选
+  前脸顶部对称裁到 z20（面积 43339.8，对应 `occ:26740`）；本实现局部有效圆角
+  保留左侧凸台（面积 44112.9）。按已有 `stock-divergence` 约定归类，不复制该
+  参考缺陷。
+- **修复/归类**: `Y4` fail→ok（非凸缺口棱柱顶部前棱半径 25，面积 60393.2 与参考
+  一致，checkshape 有效）；`X4` fail→stock-divergence。
+- **测试**: `ocad-draw --lib blend` 新增
+  `restored_notched_prism_fillet_matches_reference_area`（Y4 面积与 checkshape），
+  64→65 passed；`ocad-modeling --lib` 90 passed；clippy/fmt/layers 通过。
+- **结果**: 上一片 206 ok / 15 failed / 1 skipped / stock_divergence=4 ->
+  本轮 **207 ok / 13 failed / 1 skipped / stock_divergence=5**
+  (command=0 data=1 viewer=0; stock_divergence: C8、D1、J6、J8、X4)，diff 1 个
+  fail→ok、1 个 fail→stock-divergence、无回归。剩余 13 失败: 开放壳多第三面端点
+  （V2、V4）；多曲棱/多选网络（P3、P7）；非局部/复杂交互（U2、Q6）；奇异锥顶
+  （H8、H9）；TODO 期望面积 0 不完整参考测试（Q3、Q8、U7、W7、Y7）。

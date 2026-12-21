@@ -4051,4 +4051,35 @@ mod tests {
             assert!(check.contains("valid"), "checkshape={check}");
         }
     }
+
+    /// A straight top-front edge of a notched prism: the rail crosses the
+    /// non-convex face outline, so the planar fallback cuts the exact
+    /// rolling-ball corner prism through a Boolean difference.
+    #[test]
+    fn restored_notched_prism_fillet_matches_reference_area() {
+        let Some(root) = crate::corpus::data_root() else {
+            return;
+        };
+        let path = root.join("brep").join("CCV_1_n12gsq.rle");
+        if !path.exists() {
+            return;
+        }
+        let mut s = Session::new();
+        crate::restore::restore(&mut s, &[path.to_string_lossy().into_owned(), "s".into()])
+            .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &["result".into(), "s".into(), "25".into(), "s_7".into()],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area = shell_surface_area(&body);
+        assert!(
+            (area - 60393.2).abs() < 60393.2 * 1.0e-2,
+            "notched prism fillet: area={area} expected 60393.2"
+        );
+        let check = crate::checks::checkshape(&mut s, &["result".into()]).unwrap();
+        assert!(check.contains("valid"), "checkshape={check}");
+    }
 }

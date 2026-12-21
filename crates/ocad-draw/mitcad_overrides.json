@@ -25,6 +25,12 @@
       "mode": "stock-divergence",
       "reference": "sprops-eps",
       "note": "The stock checkprops expectation comes from the reference's coarse-epsilon sprops numerical integration on the elliptical-prism fillet; the reference default sprops area is 77932.8 and our exact area is 77931.1."
+    },
+    {
+      "case": "blend/simple/X4",
+      "mode": "stock-divergence",
+      "reference": "occ:26740",
+      "note": "The stock fillet trims the unselected left front tab symmetrically together with the selected right edge (OCCT issue 26740), giving 43339.8; the local fillet leaves the left tab intact, area 44112.9."
     }
   ]
 }

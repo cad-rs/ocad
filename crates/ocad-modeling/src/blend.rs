@@ -1419,9 +1419,26 @@ fn blend_dispatch(
         if let Ok(Some(result)) = try_blend_developable_line(body, edges, spec, t, true) {
             return Ok(result);
         }
-        return blend_planar(body, edges, spec, t);
+        return blend_planar_or_edge_cut(body, edges, spec, t);
     }
-    blend_planar(body, edges, spec, t)
+    blend_planar_or_edge_cut(body, edges, spec, t)
+}
+
+fn blend_planar_or_edge_cut(
+    body: &Body,
+    edges: &[EdgeId],
+    spec: BlendSpec,
+    t: &Tolerances,
+) -> Result<Body, BlendError> {
+    match blend_planar(body, edges, spec, t) {
+        Ok(result) => Ok(result),
+        Err(error) => {
+            if let Ok(Some(result)) = try_blend_planar_edge_cut(body, edges, spec, t) {
+                return Ok(result);
+            }
+            Err(error)
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -28692,6 +28709,368 @@ fn try_blend_developable_line(
     builder.add_solid(new_shell).map_err(map_build_error)?;
     let result = builder.build();
     validate_result_like(&result, body, t)?;
+    Ok(Some(result))
+}
+
+/// Blends a convex straight edge between planar faces by cutting the exact
+/// corner prism outside the rolling-ball cylinder; the Boolean cut trims
+/// surrounding faces and non-convex notches as the reference does.
+fn try_blend_planar_edge_cut(
+    body: &Body,
+    edges: &[EdgeId],
+    spec: BlendSpec,
+    t: &Tolerances,
+) -> Result<Option<Body>, BlendError> {
+    let selected: BTreeSet<EdgeId> = edges.iter().copied().collect();
+    if selected.len() != 1 || body.topo().len_solids() != 1 || body.topo().len_shells() != 1 {
+        return Ok(None);
+    }
+    let BlendSpec::Fillet { radius } = spec else {
+        return Ok(None);
+    };
+    if !radius.is_finite() || radius <= 0.0 {
+        return Ok(None);
+    }
+    let edge = *selected.iter().next().ok_or(BlendError::Missing)?;
+    let geometry = body.edge(edge).map_err(|_| BlendError::Missing)?;
+    if geometry.degenerated || !matches!(geometry.curve, Curve3::Line(_)) {
+        return Ok(None);
+    }
+    let start_v = body.topo().edge_start(edge).ok_or(BlendError::Missing)?;
+    let end_v = body.topo().edge_end(edge).ok_or(BlendError::Missing)?;
+    if start_v == end_v {
+        return Ok(None);
+    }
+    let p0 = body.point(start_v).map_err(|_| BlendError::Missing)?;
+    let p1 = body.point(end_v).map_err(|_| BlendError::Missing)?;
+    let delta = p1 - p0;
+    let length = delta.norm();
+    let scale = scale_of(body);
+    let tol = match_tol(t, scale);
+    if !length.is_finite() || length <= tol {
+        return Ok(None);
+    }
+    let edge_dir = delta / length;
+    if edge_convexity(body, edge, tol) != Some(true) {
+        return Ok(None);
+    }
+    let shell_faces = body
+        .solid_faces(SolidId(0))
+        .map_err(|_| BlendError::Missing)?;
+    let mut adjacent = Vec::new();
+    for use_ in shell_faces {
+        let Some(loops) = body.topo().face_loops(use_.face) else {
+            continue;
+        };
+        let mut found = false;
+        for loop_ in loops {
+            if loop_.uses.iter().any(|use_| use_.edge == edge) {
+                found = true;
+                break;
+            }
+        }
+        if found {
+            adjacent.push(use_.face);
+        }
+    }
+    adjacent.sort();
+    adjacent.dedup();
+    if adjacent.len() != 2 {
+        return Ok(None);
+    }
+    let mut normals = [Vector3::zeros(); 2];
+    for (side, &face) in adjacent.iter().enumerate() {
+        let face_geometry = body.face(face).map_err(|_| BlendError::Missing)?;
+        let plane = surface_plane(&face_geometry.surface).ok_or(BlendError::Missing)?;
+        let raw = plane
+            .normal()
+            .try_normalize(1.0e-9)
+            .ok_or(BlendError::Missing)?;
+        let out = body
+            .face_outward_normal(face, raw)
+            .try_normalize(1.0e-9)
+            .ok_or(BlendError::Missing)?;
+        if out.dot(&edge_dir).abs() > 1.0e-5 {
+            return Ok(None);
+        }
+        if (p0 - plane.origin()).dot(&out).abs() > 10.0 * tol
+            || (p1 - plane.origin()).dot(&out).abs() > 10.0 * tol
+        {
+            return Ok(None);
+        }
+        normals[side] = out;
+    }
+    let dot = normals[0].dot(&normals[1]);
+    if 1.0 + dot <= 1.0e-6 {
+        return Ok(None);
+    }
+    let offset = (normals[0] + normals[1]) * (-radius / (1.0 + dot));
+    let center0 = p0 + offset;
+    let center1 = p1 + offset;
+    let tangent0 =
+        |center: Point3<f64>, side: usize| -> Point3<f64> { center + normals[side] * radius };
+    let t0_start = tangent0(center0, 0);
+    let t1_start = tangent0(center0, 1);
+    let t0_end = tangent0(center1, 0);
+    let t1_end = tangent0(center1, 1);
+    let mut lo = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+    let mut hi = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for index in 0..body.topo().len_vertices() as u32 {
+        let point = body
+            .point(VertexId(index))
+            .map_err(|_| BlendError::Missing)?;
+        lo = lo.inf(&point);
+        hi = hi.sup(&point);
+    }
+    let bound = 10.0 * tol;
+    for point in [t0_start, t1_start, t0_end, t1_end] {
+        if point.x < lo.x - bound
+            || point.x > hi.x + bound
+            || point.y < lo.y - bound
+            || point.y > hi.y + bound
+            || point.z < lo.z - bound
+            || point.z > hi.z + bound
+        {
+            return Ok(None);
+        }
+    }
+    let plane_normal = normals[0]
+        .cross(&normals[1])
+        .try_normalize(1.0e-9)
+        .ok_or(BlendError::Missing)?;
+    let radial_mid = (normals[0] + normals[1])
+        .try_normalize(1.0e-9)
+        .ok_or(BlendError::Missing)?;
+    let arc_mid_start = center0 + radial_mid * radius;
+    let arc_mid_end = center1 + radial_mid * radius;
+    let (arc_start_curve, arc_start_range) = circle_arc_between(
+        center0,
+        radius,
+        plane_normal,
+        t0_start,
+        t1_start,
+        arc_mid_start,
+        tol,
+    )?;
+    let (arc_end_curve, arc_end_range) = circle_arc_between(
+        center1,
+        radius,
+        plane_normal,
+        t0_end,
+        t1_end,
+        arc_mid_end,
+        tol,
+    )?;
+    let line_curve_between =
+        |a: Point3<f64>, b: Point3<f64>| -> Result<(Curve3, (f64, f64)), BlendError> {
+            let delta = b - a;
+            let len = delta.norm();
+            let dir = delta.try_normalize(1.0e-12).ok_or(BlendError::Missing)?;
+            let line = Line3::try_new(a, dir).map_err(|_| BlendError::Missing)?;
+            Ok((Curve3::Line(line), (0.0, len)))
+        };
+    let (p_line_curve, p_line_range) = line_curve_between(p0, p1)?;
+    let (t0_line_curve, t0_line_range) = line_curve_between(t0_start, t0_end)?;
+    let (t1_line_curve, t1_line_range) = line_curve_between(t1_start, t1_end)?;
+    let (edge0_start_curve, edge0_start_range) = line_curve_between(p0, t0_start)?;
+    let (edge1_start_curve, edge1_start_range) = line_curve_between(p0, t1_start)?;
+    let (edge0_end_curve, edge0_end_range) = line_curve_between(p1, t0_end)?;
+    let (edge1_end_curve, edge1_end_range) = line_curve_between(p1, t1_end)?;
+    let mut builder = BodyBuilder::new();
+    let p0_v = builder.add_vertex_with_tolerance(p0, t.linear);
+    let p1_v = builder.add_vertex_with_tolerance(p1, t.linear);
+    let t0s_v = builder.add_vertex_with_tolerance(t0_start, t.linear);
+    let t1s_v = builder.add_vertex_with_tolerance(t1_start, t.linear);
+    let t0e_v = builder.add_vertex_with_tolerance(t0_end, t.linear);
+    let t1e_v = builder.add_vertex_with_tolerance(t1_end, t.linear);
+    let edge_tol = t;
+    let add_edge = |builder: &mut BodyBuilder,
+                    curve: Curve3,
+                    range: (f64, f64),
+                    start: VertexId,
+                    end: VertexId|
+     -> Result<EdgeId, BlendError> {
+        builder
+            .add_edge(curve, range, start, end, edge_tol)
+            .map_err(map_build_error)
+    };
+    let p_edge = add_edge(&mut builder, p_line_curve, p_line_range, p0_v, p1_v)?;
+    let t0_edge = add_edge(&mut builder, t0_line_curve, t0_line_range, t0s_v, t0e_v)?;
+    let t1_edge = add_edge(&mut builder, t1_line_curve, t1_line_range, t1s_v, t1e_v)?;
+    let e0s = add_edge(
+        &mut builder,
+        edge0_start_curve,
+        edge0_start_range,
+        p0_v,
+        t0s_v,
+    )?;
+    let e1s = add_edge(
+        &mut builder,
+        edge1_start_curve,
+        edge1_start_range,
+        p0_v,
+        t1s_v,
+    )?;
+    let e0e = add_edge(&mut builder, edge0_end_curve, edge0_end_range, p1_v, t0e_v)?;
+    let e1e = add_edge(&mut builder, edge1_end_curve, edge1_end_range, p1_v, t1e_v)?;
+    let arc_s = add_edge(&mut builder, arc_start_curve, arc_start_range, t0s_v, t1s_v)?;
+    let arc_e = add_edge(&mut builder, arc_end_curve, arc_end_range, t0e_v, t1e_v)?;
+    let use_edge = |edge: EdgeId, reverse: bool| EdgeUse {
+        edge,
+        sense: if reverse {
+            Sense::Reversed
+        } else {
+            Sense::Forward
+        },
+    };
+    let plane_from = |origin: Point3<f64>,
+                      normal: Vector3<f64>,
+                      hint: Vector3<f64>|
+     -> Result<Surface, BlendError> {
+        let normal = normal.try_normalize(1.0e-9).ok_or(BlendError::Missing)?;
+        let u = hint - normal * hint.dot(&normal);
+        let u = u.try_normalize(1.0e-9).ok_or(BlendError::Missing)?;
+        let v = normal.cross(&u);
+        Plane::try_new(origin, u, v)
+            .map(Surface::Plane)
+            .map_err(|_| BlendError::Missing)
+    };
+    let side0_surface = plane_from(p0, normals[0], edge_dir)?;
+    let side1_surface = plane_from(p0, normals[1], edge_dir)?;
+    let cap0_surface = plane_from(p0, -edge_dir, normals[0])?;
+    let cap1_surface = plane_from(p1, edge_dir, normals[0])?;
+    let cylinder_frame_x = normals[0];
+    let cylinder_frame_y = edge_dir
+        .cross(&cylinder_frame_x)
+        .try_normalize(1.0e-9)
+        .ok_or(BlendError::Missing)?;
+    let cylinder = Cylinder::try_new(
+        center0,
+        edge_dir,
+        cylinder_frame_x,
+        cylinder_frame_y,
+        radius,
+    )
+    .map(Surface::Cylinder)
+    .map_err(|_| BlendError::Missing)?;
+    let cycle_positive =
+        |a: Point3<f64>, b: Point3<f64>, c: Point3<f64>, normal: Vector3<f64>| -> bool {
+            (b - a).cross(&(c - a)).dot(&normal) >= 0.0
+        };
+    let face0_positive = cycle_positive(p0, p1, t0_end, normals[0]);
+    let face1_positive = cycle_positive(p0, p1, t1_end, normals[1]);
+    let cap0_positive = cycle_positive(p0, t0_start, t1_start, -edge_dir);
+    let cap1_positive = cycle_positive(p1, t0_end, t1_end, edge_dir);
+    let build_loop = |positive: bool, forward_cycle: Vec<(EdgeId, bool)>| -> Loop {
+        let uses = if positive {
+            forward_cycle
+                .into_iter()
+                .map(|(edge, reverse)| use_edge(edge, reverse))
+                .collect()
+        } else {
+            forward_cycle
+                .into_iter()
+                .rev()
+                .map(|(edge, reverse)| use_edge(edge, !reverse))
+                .collect()
+        };
+        Loop { uses }
+    };
+    // Cycle directions written for positive (outward normal) orientation first:
+    // cap0: p0 -> t0_start -> t1_start; cap1: p1 -> t0_end -> t1_end.
+    let cap0 = builder
+        .add_face(
+            cap0_surface,
+            true,
+            vec![build_loop(
+                cap0_positive,
+                vec![(e0s, false), (arc_s, false), (e1s, true)],
+            )],
+            t,
+        )
+        .map_err(map_build_error)?;
+    let cap1 = builder
+        .add_face(
+            cap1_surface,
+            true,
+            vec![build_loop(
+                cap1_positive,
+                vec![(e0e, false), (arc_e, false), (e1e, true)],
+            )],
+            t,
+        )
+        .map_err(map_build_error)?;
+    // side0: p0 -> p1 -> t0_end -> t0_start? Check orientation with planar_cycle above.
+    let side0 = builder
+        .add_face(
+            side0_surface,
+            true,
+            vec![build_loop(
+                face0_positive,
+                vec![(p_edge, false), (e0e, false), (t0_edge, true), (e0s, true)],
+            )],
+            t,
+        )
+        .map_err(map_build_error)?;
+    let side1 = builder
+        .add_face(
+            side1_surface,
+            true,
+            vec![build_loop(
+                face1_positive,
+                vec![(p_edge, false), (e1e, false), (t1_edge, true), (e1s, true)],
+            )],
+            t,
+        )
+        .map_err(map_build_error)?;
+    let cylinder_loop = Loop {
+        uses: vec![
+            use_edge(t0_edge, false),
+            use_edge(arc_e, false),
+            use_edge(t1_edge, true),
+            use_edge(arc_s, true),
+        ],
+    };
+    let cylinder_face = builder
+        .add_face(cylinder, false, vec![cylinder_loop], t)
+        .map_err(map_build_error)?;
+    let shell = builder
+        .add_shell(
+            vec![
+                FaceUse {
+                    face: cap0,
+                    sense: Sense::Forward,
+                },
+                FaceUse {
+                    face: cap1,
+                    sense: Sense::Forward,
+                },
+                FaceUse {
+                    face: side0,
+                    sense: Sense::Forward,
+                },
+                FaceUse {
+                    face: side1,
+                    sense: Sense::Forward,
+                },
+                FaceUse {
+                    face: cylinder_face,
+                    sense: Sense::Forward,
+                },
+            ],
+            t,
+        )
+        .map_err(map_build_error)?;
+    builder.add_solid(shell).map_err(map_build_error)?;
+    let cutter = builder.build();
+    let result =
+        match crate::builder::boolean_with_builder(crate::boolean::BoolOp::Cut, body, &cutter, t) {
+            Ok(result) => result,
+            Err(_) => return Ok(None),
+        };
+    if result.topo().len_solids() != 1 || result.topo().len_faces() < 3 {
+        return Ok(None);
+    }
     Ok(Some(result))
 }
 
