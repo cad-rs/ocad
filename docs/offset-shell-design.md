@@ -1,7 +1,7 @@
 # 偏移、加厚、抽壳与切片：ocad 实现路线与设计（O-501..O-504 等厚, O-601）
 
 - 日期: 2026-12-21
-- 状态: 设计定稿；OS-A1/OS-A2/OS-B/OS-C/OS-D 已落地（2026-12-21），OS-E 起待实现
+- 状态: 设计定稿；OS-A1/OS-A2/OS-B/OS-C/OS-D 与 OS-F 平面/封闭工具第一版已落地（2026-12-21），OS-E 与 OS-F 通用片体工具待实现
 - 对应需求: O-501, O-502, O-503, O-504（等厚度 P0；多厚度 P1）, O-601；G-01..G-13, TL-01..TL-06, K-03, K-05, N-09/N-11；5.3 确定性、5.4 健壮性
 - 竞品调研依据: [`docs/offset-shell-survey.md`](offset-shell-survey.md)；决策记录: [`docs/adr/0006-offset-thicken-shell-slice.md`](adr/0006-offset-thicken-shell-slice.md)
 
@@ -493,7 +493,12 @@ pub enum SliceError {
   - 实现：解析回转体（圆柱/圆锥/圆台/apex 圆锥）实体偏移直接按偏移墙面求交圆与缝边重建（圆柱/圆锥保持解析面类型，圆锥轴向平移通过 OS-A1 `SurfaceMap`；按几何质心/径向确定材料外法向，修正圆锥原语面 sense 与自然法向不一致）；平面实体 Sharp 复用 S2 mitre 装配；新增平面 step wall（相邻共面不同位移/逐面 `PerFace`，rails 与共享侧边/顶点簇聚类、开放片体与实体均校验）；`thicken` 实现平面（含圆孔/圆边解析圆柱侧壁）、圆柱（解析环形筒）、封闭球/圆环（外表面 + void 内壳）；`shell` 实现闭腔与开口盒/圆柱（内/外长壁、逐面厚度、`ReturnUnchanged` 策略、无腔拒绝），闭腔以 voider 组合保持精确外壳/内壳解析，开口盒走布尔裁剪、开口圆柱专用解析五面体构造，结果均做闭合/边使用/正体积校验；`offset_solid` 对圆柱/圆锥/球/圆环/盒及 apex 圆锥验证体积/类型保持。
   - 参考依据（规则 6）：沿用 OS-C 调研的 SolidCore `offset/construction/mitres*.rs`（平面/直纹 step wall 与顶点求解）、Geop `geop-lib-shell`（直接拓扑重建/void 壳）、Cadrs `sharp.rs`/`thicken_sheet` 语义（加厚侧壁/对称侧）；解析面偏移求交复用 OS-A1/`ocad_geomalgo` 闭式偏移与仓库 `project_curve`/`BodyBuilder`/布尔裁剪。
   - 当前偏差/风险：`Join::Round` 仍类型化 `UnsupportedGeometry`（OS-G）；非平面锐接曲边（如圆柱/圆锥侧面与平面底盖以外的任意解析实体）与 ≥4 面顶点图求解未纳入；Spine 面跨接/丢弃与 fillet 小于壁厚的跨接尚未实现（留 OS-E 排列/绕数）；`WallsTouch` 变体已定义但当前主路径对无效/相碰情形多归入 `NoCavity`/`InvalidResult`；开口外壳仅对盒与同轴圆柱直接支持，其他组合走布尔裁剪或报错；壁厚/开腔/薄壁与结果拓扑校验已覆盖盒/圆柱/球/圆环黄金体积。
-- **验证**：`cargo test -p ocad-geom`（99 passed）、`cargo test -p ocad-brep`（11 passed）、`cargo test -p ocad-geomalgo`（104 passed，含 7 项 OS-B 新测）、`cargo test -p ocad-modeling` 中 `offset::`（23 passed，含 OS-D solid/thicken/shell 新测）；相关 crate `cargo clippy --all-targets -- -D warnings -A missing_docs` 与 `rustfmt --check` 通过；`cargo xtask ci` 仍被并行会话 `crates/ocad-step/src/assembly_stream.rs` 等未格式化/`manual_contains` 阻塞，结果与细节见 `temp/offset-shell/handoff.md` 进度记录。
+- **OS-F 已完成（第一版 O-601 平面/封闭工具切片）**：新增 `crates/ocad-modeling/src/slice.rs`，并在 `lib.rs` 导出 `SliceTool::{Plane, Face, Sheet}`、`Keep::{Front, Behind, Both}`、`SliceResult`、`SliceError` 与 `slice`。
+  - 参考依据（规则 6）：Workpiece `ops/bodies/src/split.rs` 与 `lib/shape/src/split.rs`（`Keep` 语义、外扩长方体布尔交/差、片体自由边界必须在实体外、封闭工具）；SolidCore `crates/solidcore-ops/src/split.rs`（`split_body` 的 behind/front 约定、封闭曲面按内/外交/差、开放工具必须贯穿）；Brepkit `crates/operations/src/split.rs`（平面须严格位于包围盒内、覆盖盒 `Intersect`/`Cut`、空结果归为未切分）；Cadrs `crates/cadrs_core/src/section.rs`（剖切体布尔交/差的旁证）；并复用仓库 `builder::boolean_with_builder`、`ocad_topoalgo::classify_point` 与 `solid_volume`。
+  - 实现：平面先对边界与解析面内域采样（球/环面/圆柱/圆锥采样参数网格以覆盖内部极值）建立局部坐标范围，严格两侧有料才继续；在正侧构造覆盖盒，`Common` 得到 Front、`Cut` 得到 Behind，切面由盒面布尔结果保留为工具平面；平面面按带符号面外法向映射到同一平面路径；平面片体额外校验自由边界点不落在实体内（Inside → `ToolDoesNotDivide`，OnBoundary 沿用参考允许）；封闭 Face/Sheet 通过选中面边使用闭合性判断，复用已有实体或复制选中面成工具实体，`Cut` 为 Front（封闭面法向外部）、`Common` 为 Behind（内部），支持腔体/void 结果。所有结果强制闭合流形边使用、正体积与两侧体积和等于输入体积校验，失败返回类型化 `SliceError` 且不修改输入。
+  - 新增 7 项 `ocad-modeling` 单测：盒体平面双侧/`Keep::{Front,Behind,Both}`/切面朝向与未切中/相切/退化法向/开放输入拒绝；圆柱、球、圆锥水平切解析类型与闭式体积；盒/球/圆柱/圆锥斜切（闭合椭圆截面）解析保持与体积和；平面面/平面片体切片与片体边界落入实体的拒绝；封闭球面切去部分、体内封闭球留腔（每侧实体 void）及工具包围整个实体的拒绝。
+  - 当前偏差/风险：一般非平面开放面/片体工具（扫掠封闭块路径）尚未实现并返回 `WallOpenOrNonManifold`；工具必须在输入实体内有非空两侧且结果闭流形；陡斜且与圆锥端盖相交产生开放圆锥曲线弧的切割依赖布尔当前能力，本版测试覆盖闭合椭圆斜切；`SliceResult` 未新增 N-09 溯源字段；多实体/复杂 void 组合由 `NotSolid` 或布尔类型化错误拒绝。
+- **验证**：`cargo test -p ocad-geom`（99 passed）、`cargo test -p ocad-brep`（11 passed）、`cargo test -p ocad-geomalgo`（104 passed，含 7 项 OS-B 新测）、`cargo test -p ocad-modeling` 中 `offset::`（23 passed，含 OS-D solid/thicken/shell 新测）与 `slice::`（7 passed）；相关 crate `cargo clippy --all-targets -- -D warnings -A missing_docs` 与 `rustfmt --check` 通过；`cargo xtask ci` 仍被并行会话 `crates/ocad-step/src/assembly_stream.rs` 等未格式化/`manual_contains` 阻塞，结果与细节见 `temp/offset-shell/handoff.md` 进度记录。
 
 ---
 

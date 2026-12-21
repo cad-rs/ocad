@@ -1,0 +1,1457 @@
+//! Solid slicing by a directed plane, face, or sheet (O-601).
+//!
+//! Planar tools use a directed halfspace: the positive side of the normal
+//! is intersected with the input solid and the negative side is cut away
+//! from it, so both halves share the exact cutting plane as the new face.
+//! Closed tools split the solid into the material inside and outside the
+//! bounded tool volume through intersection and difference. Every result is
+//! checked for closed-manifold topology, positive volume, and conservation
+//! of the input volume before it is returned.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use nalgebra::{Matrix3, Point3, Vector3};
+use ocad_brep::{Body, Surface};
+use ocad_build::BodyBuilder;
+use ocad_math::Tolerances;
+use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, SolidId, VertexId};
+use ocad_topoalgo::{PointClass, classify_point, solid_volume};
+use thiserror::Error;
+
+use crate::boolean::{BoolError, BoolOp};
+use crate::builder::boolean_with_builder;
+use crate::offset::EntityRef;
+
+/// How a directed tool surface splits a solid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keep {
+    /// Keep the positive side of the tool's normal.
+    Front,
+    /// Keep the negative side of the tool's normal.
+    Behind,
+    /// Return both sides.
+    Both,
+}
+
+/// Tool that divides a closed solid into two halves.
+#[derive(Debug, Clone)]
+pub enum SliceTool<'a> {
+    /// An infinite plane through `origin` with the positive side on `normal`.
+    Plane {
+        /// Point on the cutting plane.
+        origin: Point3<f64>,
+        /// Positive-side normal.
+        normal: Vector3<f64>,
+    },
+    /// A face of a body; its material outward normal defines the positive side.
+    Face {
+        /// Body owning the face.
+        body: &'a Body,
+        /// Cutting face.
+        face: FaceId,
+    },
+    /// A consistently oriented sheet of faces.
+    Sheet {
+        /// Body owning the sheet faces.
+        body: &'a Body,
+        /// Selected faces of the sheet.
+        faces: Vec<FaceId>,
+    },
+}
+
+/// Result of slicing one solid.
+#[derive(Debug, Clone)]
+pub struct SliceResult {
+    /// Material on the positive normal side, when requested and nonempty.
+    pub front: Option<Body>,
+    /// Material on the negative normal side, when requested and nonempty.
+    pub behind: Option<Body>,
+}
+
+/// Typed slicing failures.
+#[derive(Debug, Clone, PartialEq, Error)]
+pub enum SliceError {
+    /// The input body is not a single closed solid.
+    #[error("slice input is not a closed solid")]
+    NotSolid,
+    /// The tool itself is degenerate or unusable.
+    #[error("slice tool is degenerate: {reason}")]
+    DegenerateTool {
+        /// Short reason.
+        reason: &'static str,
+    },
+    /// The tool misses the solid, touches it only, or ends inside it.
+    #[error("slice tool does not divide the solid")]
+    ToolDoesNotDivide,
+    /// An open wall or non-manifold result was encountered.
+    #[error("slice wall is open or non-manifold: {reason}")]
+    WallOpenOrNonManifold {
+        /// Short reason.
+        reason: &'static str,
+    },
+    /// A referenced geometric entity is missing or cannot be evaluated.
+    #[error("slice geometry is missing: {entity:?}")]
+    MissingGeometry {
+        /// Offending entity.
+        entity: EntityRef,
+    },
+    /// Rebuilt or validated result failed.
+    #[error("slice result failed validation: {reason}")]
+    InvalidResult {
+        /// Short reason.
+        reason: &'static str,
+    },
+}
+
+enum ResolvedTool {
+    Plane {
+        origin: Point3<f64>,
+        normal: Vector3<f64>,
+    },
+    ClosedSolid(Box<Body>),
+}
+
+/// Slices a closed solid with a directed tool and returns the requested side(s).
+pub fn slice(
+    body: &Body,
+    tool: SliceTool<'_>,
+    keep: Keep,
+    tolerances: &Tolerances,
+) -> Result<SliceResult, SliceError> {
+    if !tolerances.linear.is_finite()
+        || tolerances.linear <= 0.0
+        || !tolerances.angular.is_finite()
+        || tolerances.angular < 0.0
+    {
+        return Err(SliceError::InvalidResult {
+            reason: "invalid tolerances",
+        });
+    }
+    validate_input_solid(body, tolerances)?;
+    let original_volume = total_solid_volume(body, tolerances)?;
+    if !(original_volume.is_finite() && original_volume > tolerances.linear) {
+        return Err(SliceError::NotSolid);
+    }
+    let resolved = resolve_tool(body, tool, tolerances)?;
+    let (front, behind) = match resolved {
+        ResolvedTool::Plane { origin, normal } => plane_split(body, origin, normal, tolerances)?,
+        ResolvedTool::ClosedSolid(tool_solid) => closed_tool_split(body, &tool_solid, tolerances)?,
+    };
+    let scale = body_sample_extent(body, tolerances)?.max(1.0);
+    let front_volume = validate_side_volume(&front, scale, tolerances)?;
+    let behind_volume = validate_side_volume(&behind, scale, tolerances)?;
+    if front_volume <= 0.0 || behind_volume <= 0.0 {
+        return Err(SliceError::ToolDoesNotDivide);
+    }
+    let sum = front_volume + behind_volume;
+    let volume_tolerance =
+        (tolerances.linear * scale * scale * 16.0).max(original_volume.abs() * 1.0e-9);
+    if (sum - original_volume).abs() > volume_tolerance {
+        return Err(SliceError::InvalidResult {
+            reason: "slice halves do not conserve the input volume",
+        });
+    }
+    let (front, behind) = match keep {
+        Keep::Front => (Some(front), None),
+        Keep::Behind => (None, Some(behind)),
+        Keep::Both => (Some(front), Some(behind)),
+    };
+    Ok(SliceResult { front, behind })
+}
+
+fn validate_input_solid(body: &Body, _tolerances: &Tolerances) -> Result<(), SliceError> {
+    if body.topo().len_solids() != 1 {
+        return Err(SliceError::NotSolid);
+    }
+    if body.solid(SolidId(0)).is_err() || body.topo().len_faces() == 0 {
+        return Err(SliceError::NotSolid);
+    }
+    validate_closed_faces(body)?;
+    Ok(())
+}
+
+fn validate_closed_faces(body: &Body) -> Result<(), SliceError> {
+    let mut uses: BTreeMap<EdgeId, Vec<bool>> = BTreeMap::new();
+    for face_index in 0..body.topo().len_faces() as u32 {
+        let face = FaceId(face_index);
+        for use_ in body.topo().iter_face_edge_uses(face) {
+            uses.entry(use_.edge)
+                .or_default()
+                .push(use_.sense.is_forward());
+        }
+    }
+    for (edge, senses) in uses {
+        let geometry = body.edge(edge).map_err(|_| SliceError::MissingGeometry {
+            entity: EntityRef::Edge(edge),
+        })?;
+        if geometry.degenerated {
+            if senses.len() != 1 {
+                return Err(SliceError::WallOpenOrNonManifold {
+                    reason: "degenerate edge is used more than once",
+                });
+            }
+            continue;
+        }
+        let forward = senses.iter().filter(|&&sense| sense).count();
+        let backward = senses.len() - forward;
+        if senses.len() != 2 || forward != 1 || backward != 1 {
+            return Err(SliceError::WallOpenOrNonManifold {
+                reason: "edge is not used twice with opposite senses",
+            });
+        }
+    }
+    Ok(())
+}
+
+fn total_solid_volume(body: &Body, tolerances: &Tolerances) -> Result<f64, SliceError> {
+    let mut total = 0.0;
+    for index in 0..body.topo().len_solids() as u32 {
+        let volume = solid_volume(body, SolidId(index), tolerances).map_err(|_| {
+            SliceError::InvalidResult {
+                reason: "solid volume could not be measured",
+            }
+        })?;
+        if !volume.is_finite() {
+            return Err(SliceError::InvalidResult {
+                reason: "solid volume is not finite",
+            });
+        }
+        total += volume;
+    }
+    Ok(total)
+}
+
+fn validate_side_volume(
+    body: &Body,
+    scale: f64,
+    tolerances: &Tolerances,
+) -> Result<f64, SliceError> {
+    if body.topo().len_solids() == 0 || body.topo().len_faces() == 0 {
+        return Err(SliceError::ToolDoesNotDivide);
+    }
+    validate_closed_faces(body)?;
+    let volume = total_solid_volume(body, tolerances)?;
+    if !(volume.is_finite() && volume > 0.0) {
+        return Err(SliceError::ToolDoesNotDivide);
+    }
+    if volume <= tolerances.linear * scale * scale {
+        return Err(SliceError::ToolDoesNotDivide);
+    }
+    Ok(volume)
+}
+
+fn resolve_tool(
+    body: &Body,
+    tool: SliceTool<'_>,
+    tolerances: &Tolerances,
+) -> Result<ResolvedTool, SliceError> {
+    match tool {
+        SliceTool::Plane { origin, normal } => {
+            let normal = normalize_plane_normal(normal, tolerances)?;
+            if !origin.iter().all(|coordinate| coordinate.is_finite()) {
+                return Err(SliceError::DegenerateTool {
+                    reason: "plane origin is not finite",
+                });
+            }
+            Ok(ResolvedTool::Plane { origin, normal })
+        }
+        SliceTool::Face {
+            body: tool_body,
+            face,
+        } => {
+            let geometry = tool_body
+                .face(face)
+                .map_err(|_| SliceError::MissingGeometry {
+                    entity: EntityRef::Face(face),
+                })?;
+            match &geometry.surface {
+                Surface::Plane(plane) => {
+                    let normal = tool_body.face_outward_normal(face, plane.normal());
+                    let normal = normalize_plane_normal(normal, tolerances)?;
+                    if !plane
+                        .origin()
+                        .iter()
+                        .all(|coordinate| coordinate.is_finite())
+                    {
+                        return Err(SliceError::DegenerateTool {
+                            reason: "face plane origin is not finite",
+                        });
+                    }
+                    Ok(ResolvedTool::Plane {
+                        origin: plane.origin(),
+                        normal,
+                    })
+                }
+                _ => {
+                    let faces = vec![face];
+                    if !faces_are_closed(tool_body, &faces) {
+                        return Err(SliceError::WallOpenOrNonManifold {
+                            reason: "face tool is open or not a planar face",
+                        });
+                    }
+                    let solid = closed_tool_solid(tool_body, &faces, tolerances)?;
+                    Ok(ResolvedTool::ClosedSolid(Box::new(solid)))
+                }
+            }
+        }
+        SliceTool::Sheet {
+            body: tool_body,
+            faces,
+        } => {
+            if faces.is_empty() {
+                return Err(SliceError::DegenerateTool {
+                    reason: "sheet tool has no faces",
+                });
+            }
+            let mut unique = BTreeSet::new();
+            let mut selected = Vec::new();
+            for &face in &faces {
+                if tool_body.face(face).is_err() {
+                    return Err(SliceError::MissingGeometry {
+                        entity: EntityRef::Face(face),
+                    });
+                }
+                if unique.insert(face) {
+                    selected.push(face);
+                }
+            }
+            if let Some((origin, normal)) = planar_sheet_plane(tool_body, &selected, tolerances)? {
+                validate_sheet_crosses(body, tool_body, &selected, tolerances)?;
+                return Ok(ResolvedTool::Plane { origin, normal });
+            }
+            if faces_are_closed(tool_body, &selected) {
+                let solid = closed_tool_solid(tool_body, &selected, tolerances)?;
+                return Ok(ResolvedTool::ClosedSolid(Box::new(solid)));
+            }
+            Err(SliceError::WallOpenOrNonManifold {
+                reason: "non-planar open sheet tool is not supported",
+            })
+        }
+    }
+}
+
+fn normalize_plane_normal(
+    normal: Vector3<f64>,
+    tolerances: &Tolerances,
+) -> Result<Vector3<f64>, SliceError> {
+    if !normal.iter().all(|coordinate| coordinate.is_finite()) {
+        return Err(SliceError::DegenerateTool {
+            reason: "plane normal is not finite",
+        });
+    }
+    let length = normal.norm();
+    if !(length.is_finite() && length > tolerances.angular.max(1.0e-14)) {
+        return Err(SliceError::DegenerateTool {
+            reason: "plane normal is degenerate",
+        });
+    }
+    Ok(normal / length)
+}
+
+type PlaneSpec = (Point3<f64>, Vector3<f64>);
+
+fn planar_sheet_plane(
+    tool_body: &Body,
+    faces: &[FaceId],
+    tolerances: &Tolerances,
+) -> Result<Option<PlaneSpec>, SliceError> {
+    let mut base_plane = None;
+    let mut base_normal = None;
+    for &face in faces {
+        let geometry = tool_body
+            .face(face)
+            .map_err(|_| SliceError::MissingGeometry {
+                entity: EntityRef::Face(face),
+            })?;
+        let Surface::Plane(plane) = &geometry.surface else {
+            return Ok(None);
+        };
+        let normal = normalize_plane_normal(
+            tool_body.face_outward_normal(face, plane.normal()),
+            tolerances,
+        )?;
+        match (&base_plane, &base_normal) {
+            (None, None) => {
+                base_plane = Some(plane.clone());
+                base_normal = Some(normal);
+            }
+            (Some(base), Some(reference)) => {
+                let angle_tolerance = tolerances.angular.max(1.0e-10);
+                if reference.cross(&normal).norm() > angle_tolerance
+                    || reference.dot(&normal) <= 0.0
+                {
+                    return Err(SliceError::WallOpenOrNonManifold {
+                        reason: "sheet faces do not share one direction",
+                    });
+                }
+                let distance = (plane.origin() - base.origin()).dot(reference).abs();
+                let face_tol = geometry.tolerance.max(tolerances.linear);
+                if distance > face_tol {
+                    return Ok(None);
+                }
+            }
+            _ => return Ok(None),
+        }
+    }
+    match (base_plane, base_normal) {
+        (Some(plane), Some(normal)) => Ok(Some((plane.origin(), normal))),
+        _ => Ok(None),
+    }
+}
+
+fn validate_sheet_crosses(
+    body: &Body,
+    tool_body: &Body,
+    faces: &[FaceId],
+    tolerances: &Tolerances,
+) -> Result<(), SliceError> {
+    let mut counts: BTreeMap<EdgeId, usize> = BTreeMap::new();
+    for &face in faces {
+        let loops = tool_body
+            .topo()
+            .face_loops(face)
+            .ok_or(SliceError::MissingGeometry {
+                entity: EntityRef::Face(face),
+            })?;
+        for loop_ in loops {
+            for use_ in &loop_.uses {
+                *counts.entry(use_.edge).or_insert(0) += 1;
+            }
+        }
+    }
+    for (edge, count) in counts {
+        if count != 1 {
+            continue;
+        }
+        let geometry = tool_body
+            .edge(edge)
+            .map_err(|_| SliceError::MissingGeometry {
+                entity: EntityRef::Edge(edge),
+            })?;
+        if geometry.degenerated {
+            continue;
+        }
+        for step in 0..=8 {
+            let parameter =
+                geometry.range.0 + (geometry.range.1 - geometry.range.0) * step as f64 / 8.0;
+            let point = geometry
+                .curve
+                .point(parameter)
+                .map_err(|_| SliceError::InvalidResult {
+                    reason: "sheet boundary curve evaluation failed",
+                })?;
+            match classify_point(body, SolidId(0), point, tolerances) {
+                Ok(PointClass::Inside) => return Err(SliceError::ToolDoesNotDivide),
+                Ok(_) => {}
+                Err(_) => {
+                    return Err(SliceError::InvalidResult {
+                        reason: "sheet boundary point classification failed",
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn faces_are_closed(tool_body: &Body, faces: &[FaceId]) -> bool {
+    let mut uses: BTreeMap<EdgeId, Vec<bool>> = BTreeMap::new();
+    for &face in faces {
+        let Some(loops) = tool_body.topo().face_loops(face) else {
+            return false;
+        };
+        for loop_ in loops {
+            for use_ in &loop_.uses {
+                uses.entry(use_.edge)
+                    .or_default()
+                    .push(use_.sense.is_forward());
+            }
+        }
+    }
+    if uses.is_empty() {
+        return false;
+    }
+    for (edge, senses) in uses {
+        let Ok(geometry) = tool_body.edge(edge) else {
+            return false;
+        };
+        if geometry.degenerated {
+            if senses.len() != 1 {
+                return false;
+            }
+            continue;
+        }
+        let forward = senses.iter().filter(|&&sense| sense).count();
+        let backward = senses.len() - forward;
+        if senses.len() != 2 || forward != 1 || backward != 1 {
+            return false;
+        }
+    }
+    true
+}
+
+fn closed_tool_solid(
+    tool_body: &Body,
+    faces: &[FaceId],
+    tolerances: &Tolerances,
+) -> Result<Body, SliceError> {
+    if tool_body.topo().len_solids() == 1 {
+        let solid = tool_body
+            .solid(SolidId(0))
+            .map_err(|_| SliceError::NotSolid)?;
+        if !solid.voids.is_empty() {
+            return Err(SliceError::NotSolid);
+        }
+        if let Some(shell_faces) = tool_body.topo().shell_faces(solid.shell) {
+            let shell_ids: BTreeSet<FaceId> = shell_faces.iter().map(|use_| use_.face).collect();
+            let selected: BTreeSet<FaceId> = faces.iter().copied().collect();
+            if !shell_ids.is_empty() && shell_ids.is_subset(&selected) {
+                return Ok(tool_body.clone());
+            }
+        }
+    }
+    let mut builder = BodyBuilder::new();
+    let mut vertices: BTreeMap<VertexId, VertexId> = BTreeMap::new();
+    let mut edges: BTreeMap<EdgeId, EdgeId> = BTreeMap::new();
+    let mut new_faces = Vec::with_capacity(faces.len());
+    for &face in faces {
+        let geometry = tool_body
+            .face(face)
+            .map_err(|_| SliceError::MissingGeometry {
+                entity: EntityRef::Face(face),
+            })?
+            .clone();
+        let loops = tool_body
+            .topo()
+            .face_loops(face)
+            .ok_or(SliceError::MissingGeometry {
+                entity: EntityRef::Face(face),
+            })?
+            .to_vec();
+        for loop_ in &loops {
+            for use_ in &loop_.uses {
+                let edge_geometry = tool_body
+                    .edge(use_.edge)
+                    .map_err(|_| SliceError::MissingGeometry {
+                        entity: EntityRef::Edge(use_.edge),
+                    })?
+                    .clone();
+                let start =
+                    tool_body
+                        .topo()
+                        .edge_start(use_.edge)
+                        .ok_or(SliceError::MissingGeometry {
+                            entity: EntityRef::Edge(use_.edge),
+                        })?;
+                let end =
+                    tool_body
+                        .topo()
+                        .edge_end(use_.edge)
+                        .ok_or(SliceError::MissingGeometry {
+                            entity: EntityRef::Edge(use_.edge),
+                        })?;
+                if let std::collections::btree_map::Entry::Vacant(slot) = vertices.entry(start) {
+                    let point =
+                        tool_body
+                            .point(start)
+                            .map_err(|_| SliceError::MissingGeometry {
+                                entity: EntityRef::Vertex(start),
+                            })?;
+                    let tol = tool_body
+                        .vertex_tolerance(start)
+                        .unwrap_or(tolerances.linear);
+                    slot.insert(builder.add_vertex_with_tolerance(point, tol));
+                }
+                if let std::collections::btree_map::Entry::Vacant(slot) = vertices.entry(end) {
+                    let point = tool_body
+                        .point(end)
+                        .map_err(|_| SliceError::MissingGeometry {
+                            entity: EntityRef::Vertex(end),
+                        })?;
+                    let tol = tool_body.vertex_tolerance(end).unwrap_or(tolerances.linear);
+                    slot.insert(builder.add_vertex_with_tolerance(point, tol));
+                }
+                if edges.contains_key(&use_.edge) {
+                    continue;
+                }
+                let new_start = vertices[&start];
+                let new_end = vertices[&end];
+                let edge_tol = edge_geometry
+                    .tolerance
+                    .max(geometry.tolerance)
+                    .max(tolerances.linear);
+                let new_edge = if edge_geometry.degenerated {
+                    builder
+                        .add_degenerated_edge(
+                            new_start,
+                            &Tolerances {
+                                linear: edge_tol,
+                                angular: tolerances.angular,
+                            },
+                        )
+                        .map_err(|_| SliceError::InvalidResult {
+                            reason: "closed tool degenerate edge failed",
+                        })?
+                } else {
+                    builder
+                        .add_edge_unchecked(
+                            edge_geometry.curve.clone(),
+                            edge_geometry.range,
+                            new_start,
+                            new_end,
+                            edge_tol,
+                        )
+                        .map_err(|_| SliceError::InvalidResult {
+                            reason: "closed tool edge copy failed",
+                        })?
+                };
+                edges.insert(use_.edge, new_edge);
+            }
+        }
+        let mut new_loops = Vec::with_capacity(loops.len());
+        for loop_ in &loops {
+            let mut uses = Vec::with_capacity(loop_.uses.len());
+            for use_ in &loop_.uses {
+                uses.push(EdgeUse {
+                    edge: *edges.get(&use_.edge).ok_or(SliceError::MissingGeometry {
+                        entity: EntityRef::Edge(use_.edge),
+                    })?,
+                    sense: use_.sense,
+                });
+            }
+            new_loops.push(Loop { uses });
+        }
+        let face_tol = geometry.tolerance.max(tolerances.linear);
+        let new_face = builder.add_face_unchecked(
+            geometry.surface.clone(),
+            geometry.sense,
+            new_loops,
+            &Tolerances {
+                linear: face_tol,
+                angular: tolerances.angular,
+            },
+        );
+        builder
+            .set_face_window(new_face, geometry.window)
+            .map_err(|_| SliceError::InvalidResult {
+                reason: "closed tool window transfer failed",
+            })?;
+        builder
+            .set_face_outer(new_face, geometry.outer.clone())
+            .map_err(|_| SliceError::InvalidResult {
+                reason: "closed tool outer-loop transfer failed",
+            })?;
+        if let Some(internal) = tool_body.topo().face_internal_loops(face) {
+            for loop_ in internal {
+                let mut uses = Vec::with_capacity(loop_.uses.len());
+                for use_ in &loop_.uses {
+                    uses.push(EdgeUse {
+                        edge: *edges.get(&use_.edge).ok_or(SliceError::MissingGeometry {
+                            entity: EntityRef::Edge(use_.edge),
+                        })?,
+                        sense: use_.sense,
+                    });
+                }
+                builder
+                    .add_internal_loop(new_face, Loop { uses })
+                    .map_err(|_| SliceError::InvalidResult {
+                        reason: "closed tool internal loop failed",
+                    })?;
+            }
+        }
+        for pcurve in &geometry.pcurves {
+            let Some(&new_edge) = edges.get(&pcurve.edge) else {
+                continue;
+            };
+            builder
+                .add_face_pcurve_with_sense(
+                    new_face,
+                    new_edge,
+                    pcurve.curve.clone(),
+                    pcurve.range,
+                    pcurve.sense,
+                )
+                .map_err(|_| SliceError::InvalidResult {
+                    reason: "closed tool pcurve transfer failed",
+                })?;
+        }
+        new_faces.push(new_face);
+    }
+    let shell = builder
+        .add_shell(
+            new_faces
+                .into_iter()
+                .map(|face| FaceUse {
+                    face,
+                    sense: Sense::Forward,
+                })
+                .collect(),
+            &Tolerances {
+                linear: tolerances.linear,
+                angular: tolerances.angular,
+            },
+        )
+        .map_err(|_| SliceError::InvalidResult {
+            reason: "closed tool shell failed",
+        })?;
+    builder
+        .add_solid(shell)
+        .map_err(|_| SliceError::InvalidResult {
+            reason: "closed tool solid failed",
+        })?;
+    let solid = builder.build();
+    validate_closed_faces(&solid)?;
+    let volume = total_solid_volume(&solid, tolerances)?;
+    if !(volume.is_finite() && volume > 0.0) {
+        return Err(SliceError::DegenerateTool {
+            reason: "closed tool has no positive volume",
+        });
+    }
+    Ok(solid)
+}
+
+fn plane_split(
+    body: &Body,
+    origin: Point3<f64>,
+    normal: Vector3<f64>,
+    tolerances: &Tolerances,
+) -> Result<(Body, Body), SliceError> {
+    let samples = body_sample_points(body, tolerances)?;
+    if samples.is_empty() {
+        return Err(SliceError::MissingGeometry {
+            entity: EntityRef::Solid(SolidId(0)),
+        });
+    }
+    let first = samples[0];
+    let anchor = first - normal * (first - origin).dot(&normal);
+    let axis_hint = if normal.x.abs() < 0.9 {
+        Vector3::new(1.0, 0.0, 0.0)
+    } else {
+        Vector3::new(0.0, 1.0, 0.0)
+    };
+    let x_dir = (axis_hint - normal * axis_hint.dot(&normal)).normalize();
+    let y_dir = normal.cross(&x_dir);
+    let mut xmin = f64::INFINITY;
+    let mut xmax = f64::NEG_INFINITY;
+    let mut ymin = f64::INFINITY;
+    let mut ymax = f64::NEG_INFINITY;
+    let mut zmin = f64::INFINITY;
+    let mut zmax = f64::NEG_INFINITY;
+    for &point in &samples {
+        let relative = point - anchor;
+        let x = relative.dot(&x_dir);
+        let y = relative.dot(&y_dir);
+        let z = relative.dot(&normal);
+        xmin = xmin.min(x);
+        xmax = xmax.max(x);
+        ymin = ymin.min(y);
+        ymax = ymax.max(y);
+        zmin = zmin.min(z);
+        zmax = zmax.max(z);
+    }
+    if !(xmin.is_finite() && xmax.is_finite() && ymin.is_finite() && ymax.is_finite()) {
+        return Err(SliceError::InvalidResult {
+            reason: "slice bounds are not finite",
+        });
+    }
+    if zmax <= tolerances.linear || zmin >= -tolerances.linear {
+        return Err(SliceError::ToolDoesNotDivide);
+    }
+    let extent = (xmax - xmin)
+        .max(ymax - ymin)
+        .max(zmax - zmin)
+        .max(tolerances.linear * 16.0);
+    let margin = 0.25 * extent + tolerances.linear * 16.0;
+    let width = (xmax - xmin) + 2.0 * margin;
+    let depth = (ymax - ymin) + 2.0 * margin;
+    let height = zmax + margin;
+    if !(width.is_finite()
+        && depth.is_finite()
+        && height.is_finite()
+        && width > 0.0
+        && depth > 0.0
+        && height > 0.0)
+    {
+        return Err(SliceError::DegenerateTool {
+            reason: "slice covering box is degenerate",
+        });
+    }
+    let local_corner = Point3::new(xmin - margin, ymin - margin, 0.0);
+    let world_corner = anchor + x_dir * local_corner.x + y_dir * local_corner.y;
+    let local_box =
+        ocad_build::prim::box_solid([0.0, 0.0, 0.0], width, depth, height).map_err(|_| {
+            SliceError::InvalidResult {
+                reason: "slice covering box construction failed",
+            }
+        })?;
+    let rotation = Matrix3::from_columns(&[x_dir, y_dir, normal]);
+    let motion = ocad_math::Rigid3::new(rotation, world_corner.coords);
+    let box_body = ocad_build::transformed_body(&local_box, &motion);
+    let front = boolean_with_builder(BoolOp::Common, body, &box_body, tolerances)
+        .map_err(map_boolean_error)?;
+    let behind = boolean_with_builder(BoolOp::Cut, body, &box_body, tolerances)
+        .map_err(map_boolean_error)?;
+    Ok((front, behind))
+}
+
+fn closed_tool_split(
+    body: &Body,
+    tool_solid: &Body,
+    tolerances: &Tolerances,
+) -> Result<(Body, Body), SliceError> {
+    if tool_solid.topo().len_solids() != 1 {
+        return Err(SliceError::NotSolid);
+    }
+    validate_closed_faces(tool_solid)?;
+    let tool_volume = total_solid_volume(tool_solid, tolerances)?;
+    if !(tool_volume.is_finite() && tool_volume > tolerances.linear) {
+        return Err(SliceError::DegenerateTool {
+            reason: "closed tool has no positive volume",
+        });
+    }
+    let bevel = boolean_with_builder(BoolOp::Common, body, tool_solid, tolerances)
+        .map_err(map_boolean_error)?;
+    let front = boolean_with_builder(BoolOp::Cut, body, tool_solid, tolerances)
+        .map_err(map_boolean_error)?;
+    Ok((front, bevel))
+}
+
+fn map_boolean_error(error: BoolError) -> SliceError {
+    match error {
+        BoolError::Missing => SliceError::MissingGeometry {
+            entity: EntityRef::Solid(SolidId(0)),
+        },
+        BoolError::DegenerateContact(_) => SliceError::ToolDoesNotDivide,
+        BoolError::UnsupportedGeometry(_) => SliceError::InvalidResult {
+            reason: "slice geometry is not supported by the boolean engine",
+        },
+        BoolError::Undecidable(_) => SliceError::InvalidResult {
+            reason: "slice region classification failed",
+        },
+        BoolError::InvalidResult(_) => SliceError::InvalidResult {
+            reason: "slice boolean rebuild failed",
+        },
+    }
+}
+
+fn body_sample_extent(body: &Body, tolerances: &Tolerances) -> Result<f64, SliceError> {
+    let samples = body_sample_points(body, tolerances)?;
+    if samples.is_empty() {
+        return Ok(0.0);
+    }
+    let mut min = samples[0];
+    let mut max = samples[0];
+    for point in samples {
+        min.x = min.x.min(point.x);
+        min.y = min.y.min(point.y);
+        min.z = min.z.min(point.z);
+        max.x = max.x.max(point.x);
+        max.y = max.y.max(point.y);
+        max.z = max.z.max(point.z);
+    }
+    let diagonal = (max - min).norm();
+    Ok(diagonal)
+}
+
+fn body_sample_points(
+    body: &Body,
+    _tolerances: &Tolerances,
+) -> Result<Vec<Point3<f64>>, SliceError> {
+    let mut points = Vec::new();
+    for index in 0..body.topo().len_vertices() as u32 {
+        let vertex = VertexId(index);
+        points.push(
+            body.point(vertex)
+                .map_err(|_| SliceError::MissingGeometry {
+                    entity: EntityRef::Vertex(vertex),
+                })?,
+        );
+    }
+    for index in 0..body.topo().len_edges() as u32 {
+        let edge = EdgeId(index);
+        let geometry = body.edge(edge).map_err(|_| SliceError::MissingGeometry {
+            entity: EntityRef::Edge(edge),
+        })?;
+        if geometry.degenerated {
+            if let Ok(point) = geometry.curve.point(geometry.range.0) {
+                points.push(point);
+            }
+            continue;
+        }
+        for step in 0..=16 {
+            let parameter =
+                geometry.range.0 + (geometry.range.1 - geometry.range.0) * step as f64 / 16.0;
+            if let Ok(point) = geometry.curve.point(parameter) {
+                points.push(point);
+            }
+        }
+    }
+    for index in 0..body.topo().len_faces() as u32 {
+        let face = FaceId(index);
+        let geometry = body.face(face).map_err(|_| SliceError::MissingGeometry {
+            entity: EntityRef::Face(face),
+        })?;
+        match &geometry.surface {
+            Surface::Plane(_) => {}
+            Surface::Sphere(_) | Surface::Torus(_) => {
+                let (u0, u1, v0, v1) = geometry.surface.uv_bounds();
+                sample_surface_grid(&geometry.surface, (u0, u1), (v0, v1), (16, 12), &mut points);
+            }
+            Surface::Cylinder(cylinder) => {
+                let (vmin, vmax) =
+                    surface_axis_range(body, face, cylinder.axis(), cylinder.origin())?;
+                if vmin.is_finite() && vmax.is_finite() {
+                    sample_surface_grid(
+                        &geometry.surface,
+                        (0.0, std::f64::consts::TAU),
+                        (vmin, vmax),
+                        (16, 8),
+                        &mut points,
+                    );
+                }
+            }
+            Surface::Cone(cone) => {
+                let (vmin, vmax) = surface_axis_range(body, face, cone.axis(), cone.apex())?;
+                if vmin.is_finite() && vmax.is_finite() {
+                    sample_surface_grid(
+                        &geometry.surface,
+                        (0.0, std::f64::consts::TAU),
+                        (vmin, vmax),
+                        (16, 8),
+                        &mut points,
+                    );
+                }
+            }
+            Surface::Spline(_) | Surface::Revolution(_) | Surface::Offset(_) => {
+                let (u0, u1, v0, v1) = geometry.surface.uv_bounds();
+                if u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite() {
+                    sample_surface_grid(&geometry.surface, (u0, u1), (v0, v1), (8, 8), &mut points);
+                }
+            }
+            Surface::Extrusion(_) => {}
+        }
+    }
+    Ok(points)
+}
+
+fn surface_axis_range(
+    body: &Body,
+    face: FaceId,
+    axis: Vector3<f64>,
+    origin: Point3<f64>,
+) -> Result<(f64, f64), SliceError> {
+    let mut vmin = f64::INFINITY;
+    let mut vmax = f64::NEG_INFINITY;
+    let loops = body
+        .topo()
+        .face_loops(face)
+        .ok_or(SliceError::MissingGeometry {
+            entity: EntityRef::Face(face),
+        })?;
+    for loop_ in loops {
+        for use_ in &loop_.uses {
+            let geometry = body
+                .edge(use_.edge)
+                .map_err(|_| SliceError::MissingGeometry {
+                    entity: EntityRef::Edge(use_.edge),
+                })?;
+            let samples: Vec<f64> = if geometry.degenerated {
+                vec![geometry.range.0]
+            } else {
+                (0..=16)
+                    .map(|step| {
+                        geometry.range.0
+                            + (geometry.range.1 - geometry.range.0) * step as f64 / 16.0
+                    })
+                    .collect()
+            };
+            for parameter in samples {
+                if let Ok(point) = geometry.curve.point(parameter) {
+                    let v = (point - origin).dot(&axis);
+                    vmin = vmin.min(v);
+                    vmax = vmax.max(v);
+                }
+            }
+        }
+    }
+    Ok((vmin, vmax))
+}
+
+fn sample_surface_grid(
+    surface: &Surface,
+    u_range: (f64, f64),
+    v_range: (f64, f64),
+    steps: (usize, usize),
+    points: &mut Vec<Point3<f64>>,
+) {
+    let (u0, u1) = u_range;
+    let (v0, v1) = v_range;
+    let (u_steps, v_steps) = steps;
+    if !(u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite()) {
+        return;
+    }
+    for iu in 0..=u_steps {
+        let u = u0 + (u1 - u0) * iu as f64 / u_steps as f64;
+        for iv in 0..=v_steps {
+            let v = v0 + (v1 - v0) * iv as f64 / v_steps as f64;
+            if let Ok(point) = surface.point(u, v) {
+                points.push(point);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::{OffsetJoin, OffsetOptions, offset_face};
+    use nalgebra::Matrix3;
+    use ocad_build::prim::{box_solid, cone_solid, cylinder_solid, sphere_solid};
+    use ocad_topo::{FaceId, SolidId};
+    use std::f64::consts::PI;
+
+    fn tols() -> Tolerances {
+        Tolerances {
+            linear: 1.0e-7,
+            angular: 1.0e-12,
+        }
+    }
+
+    fn volume(body: &Body) -> f64 {
+        solid_volume(body, SolidId(0), &tols()).unwrap()
+    }
+
+    fn plane_face_with_normal(body: &Body, direction: Vector3<f64>) -> FaceId {
+        for index in 0..body.topo().len_faces() as u32 {
+            let face = FaceId(index);
+            if let Ok(geometry) = body.face(face)
+                && let Surface::Plane(plane) = &geometry.surface
+            {
+                let normal = body.face_outward_normal(face, plane.normal());
+                if normal.dot(&direction) > 0.99 {
+                    return face;
+                }
+            }
+        }
+        panic!("no planar face with the requested normal");
+    }
+
+    #[test]
+    fn slice_box_by_plane_both_sides_and_keep_modes() {
+        let body = box_solid([0.0, 0.0, 0.0], 2.0, 3.0, 4.0).unwrap();
+        let tool = SliceTool::Plane {
+            origin: Point3::new(0.0, 0.0, 2.0),
+            normal: Vector3::new(0.0, 0.0, 1.0),
+        };
+        let result = slice(&body, tool.clone(), Keep::Both, &tols()).unwrap();
+        let front = result.front.unwrap();
+        let behind = result.behind.unwrap();
+        let front_volume = volume(&front);
+        let behind_volume = volume(&behind);
+        assert!(
+            (front_volume - 12.0).abs() < 1.0e-6,
+            "front volume={front_volume}"
+        );
+        assert!(
+            (behind_volume - 12.0).abs() < 1.0e-6,
+            "behind volume={behind_volume}"
+        );
+        assert!((front_volume + behind_volume - 24.0).abs() < 1.0e-6);
+        for index in 0..front.topo().len_vertices() as u32 {
+            assert!(front.point(VertexId(index)).unwrap().z >= 2.0 - 1.0e-7);
+        }
+        for index in 0..behind.topo().len_vertices() as u32 {
+            assert!(behind.point(VertexId(index)).unwrap().z <= 2.0 + 1.0e-7);
+        }
+        let front_has_cap = (0..front.topo().len_faces() as u32).any(|index| {
+            let face = FaceId(index);
+            let geometry = front.face(face).unwrap();
+            if let Surface::Plane(plane) = &geometry.surface {
+                let normal = front.face_outward_normal(face, plane.normal());
+                (plane.origin().z - 2.0).abs() < 1.0e-7 && normal.z < -0.9
+            } else {
+                false
+            }
+        });
+        assert!(front_has_cap, "front half needs its negative-normal cap");
+        let behind_has_cap = (0..behind.topo().len_faces() as u32).any(|index| {
+            let face = FaceId(index);
+            let geometry = behind.face(face).unwrap();
+            if let Surface::Plane(plane) = &geometry.surface {
+                let normal = behind.face_outward_normal(face, plane.normal());
+                (plane.origin().z - 2.0).abs() < 1.0e-7 && normal.z > 0.9
+            } else {
+                false
+            }
+        });
+        assert!(behind_has_cap, "behind half needs its positive-normal cap");
+
+        let only_front = slice(&body, tool.clone(), Keep::Front, &tols()).unwrap();
+        assert!(only_front.front.is_some());
+        assert!(only_front.behind.is_none());
+        let only_behind = slice(&body, tool, Keep::Behind, &tols()).unwrap();
+        assert!(only_behind.front.is_none());
+        assert!(only_behind.behind.is_some());
+    }
+
+    #[test]
+    fn slice_rejects_misses_tangencies_degenerate_normals_and_open_inputs() {
+        let body = box_solid([0.0, 0.0, 0.0], 2.0, 3.0, 4.0).unwrap();
+        let miss = slice(
+            &body,
+            SliceTool::Plane {
+                origin: Point3::new(0.0, 0.0, 5.0),
+                normal: Vector3::new(0.0, 0.0, 1.0),
+            },
+            Keep::Both,
+            &tols(),
+        )
+        .unwrap_err();
+        assert!(matches!(miss, SliceError::ToolDoesNotDivide), "{miss:?}");
+        let tangent = slice(
+            &body,
+            SliceTool::Plane {
+                origin: Point3::new(0.0, 0.0, 0.0),
+                normal: Vector3::new(0.0, 0.0, 1.0),
+            },
+            Keep::Both,
+            &tols(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(tangent, SliceError::ToolDoesNotDivide),
+            "{tangent:?}"
+        );
+        let degenerate = slice(
+            &body,
+            SliceTool::Plane {
+                origin: Point3::new(0.0, 0.0, 0.0),
+                normal: Vector3::new(0.0, 0.0, 0.0),
+            },
+            Keep::Both,
+            &tols(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(degenerate, SliceError::DegenerateTool { .. }),
+            "{degenerate:?}"
+        );
+        let face = plane_face_with_normal(&body, Vector3::new(0.0, 0.0, 1.0));
+        let options = OffsetOptions {
+            join: OffsetJoin::Sharp,
+            certify: false,
+        };
+        let sheet = offset_face(&body, face, 0.0, &options, &tols()).unwrap();
+        let not_solid = slice(
+            &sheet,
+            SliceTool::Plane {
+                origin: Point3::new(0.0, 0.0, 2.0),
+                normal: Vector3::new(0.0, 0.0, 1.0),
+            },
+            Keep::Both,
+            &tols(),
+        )
+        .unwrap_err();
+        assert!(matches!(not_solid, SliceError::NotSolid), "{not_solid:?}");
+    }
+
+    #[test]
+    fn slice_analytic_cylinder_sphere_and_cone_preserve_kinds() {
+        let cylinder = cylinder_solid(2.0, 5.0).unwrap();
+        let result = slice(
+            &cylinder,
+            SliceTool::Plane {
+                origin: Point3::new(0.0, 0.0, 2.5),
+                normal: Vector3::new(0.0, 0.0, 1.0),
+            },
+            Keep::Both,
+            &tols(),
+        )
+        .unwrap();
+        let front = result.front.unwrap();
+        let behind = result.behind.unwrap();
+        let expected = 10.0 * PI;
+        assert!((volume(&front) - expected).abs() < 1.0e-4);
+        assert!((volume(&behind) - expected).abs() < 1.0e-4);
+        assert!((0..front.topo().len_faces() as u32).any(|index| matches!(
+            front.face(FaceId(index)).unwrap().surface,
+            Surface::Cylinder(_)
+        )));
+
+        let sphere = sphere_solid(2.0).unwrap();
+        let result = slice(
+            &sphere,
+            SliceTool::Plane {
+                origin: Point3::new(0.5, 0.0, 0.0),
+                normal: Vector3::new(1.0, 0.0, 0.0),
+            },
+            Keep::Both,
+            &tols(),
+        )
+        .unwrap();
+        let front = result.front.unwrap();
+        let behind = result.behind.unwrap();
+        let h = 1.5;
+        let front_expected = PI * h * h * (3.0 * 2.0 - h) / 3.0;
+        let total = 4.0 / 3.0 * PI * 8.0;
+        assert!(
+            (volume(&front) - front_expected).abs() < 1.0e-4,
+            "front sphere cap volume={} expected={front_expected}",
+            volume(&front)
+        );
+        assert!((volume(&behind) - (total - front_expected)).abs() < 1.0e-4);
+        assert!((0..front.topo().len_faces() as u32).any(|index| matches!(
+            front.face(FaceId(index)).unwrap().surface,
+            Surface::Sphere(_)
+        )));
+
+        let cone = cone_solid(2.0, 1.0, 3.0).unwrap();
+        let result = slice(
+            &cone,
+            SliceTool::Plane {
+                origin: Point3::new(0.0, 0.0, 1.5),
+                normal: Vector3::new(0.0, 0.0, 1.0),
+            },
+            Keep::Both,
+            &tols(),
+        )
+        .unwrap();
+        let front = result.front.unwrap();
+        let behind = result.behind.unwrap();
+        let front_expected = 2.375 * PI;
+        assert!(
+            (volume(&front) - front_expected).abs() < 1.0e-4,
+            "front cone volume={} expected={front_expected}",
+            volume(&front)
+        );
+        assert!((volume(&behind) - (7.0 * PI - front_expected)).abs() < 1.0e-4);
+        assert!(
+            (0..front.topo().len_faces() as u32).any(|index| matches!(
+                front.face(FaceId(index)).unwrap().surface,
+                Surface::Cone(_)
+            ))
+        );
+    }
+
+    #[test]
+    fn slice_by_planar_face_and_sheet_checks_boundaries() {
+        let body = box_solid([0.0, 0.0, 0.0], 2.0, 3.0, 4.0).unwrap();
+        let helper = box_solid([0.0, 0.0, 2.0], 10.0, 10.0, 1.0).unwrap();
+        let bottom = plane_face_with_normal(&helper, Vector3::new(0.0, 0.0, -1.0));
+        let face_result = slice(
+            &body,
+            SliceTool::Face {
+                body: &helper,
+                face: bottom,
+            },
+            Keep::Both,
+            &tols(),
+        )
+        .unwrap();
+        assert!((volume(face_result.front.as_ref().unwrap()) - 12.0).abs() < 1.0e-5);
+        assert!((volume(face_result.behind.as_ref().unwrap()) - 12.0).abs() < 1.0e-5);
+
+        let sheet_result = slice(
+            &body,
+            SliceTool::Sheet {
+                body: &helper,
+                faces: vec![bottom],
+            },
+            Keep::Both,
+            &tols(),
+        )
+        .unwrap();
+        assert!((volume(sheet_result.front.as_ref().unwrap()) - 12.0).abs() < 1.0e-5);
+        assert!((volume(sheet_result.behind.as_ref().unwrap()) - 12.0).abs() < 1.0e-5);
+
+        let small = box_solid([0.5, 1.0, 2.0], 1.0, 1.0, 1.0).unwrap();
+        let small_bottom = plane_face_with_normal(&small, Vector3::new(0.0, 0.0, -1.0));
+        let error = slice(
+            &body,
+            SliceTool::Sheet {
+                body: &small,
+                faces: vec![small_bottom],
+            },
+            Keep::Both,
+            &tols(),
+        )
+        .unwrap_err();
+        assert!(matches!(error, SliceError::ToolDoesNotDivide), "{error:?}");
+    }
+
+    #[test]
+    fn slice_oblique_planes_preserve_analytic_surfaces() {
+        let box_body = box_solid([0.0, 0.0, 0.0], 2.0, 3.0, 4.0).unwrap();
+        let box_result = slice(
+            &box_body,
+            SliceTool::Plane {
+                origin: Point3::new(1.0, 1.5, 2.0),
+                normal: Vector3::new(1.0, 1.0, 1.0),
+            },
+            Keep::Both,
+            &tols(),
+        )
+        .unwrap();
+        let front = box_result.front.unwrap();
+        let behind = box_result.behind.unwrap();
+        assert!((volume(&front) - 12.0).abs() < 1.0e-5);
+        assert!((volume(&behind) - 12.0).abs() < 1.0e-5);
+        assert!((0..front.topo().len_faces() as u32).all(|index| matches!(
+            front.face(FaceId(index)).unwrap().surface,
+            Surface::Plane(_)
+        )));
+
+        let sphere = sphere_solid(2.0).unwrap();
+        let sphere_result = slice(
+            &sphere,
+            SliceTool::Plane {
+                origin: Point3::origin(),
+                normal: Vector3::new(1.0, 2.0, 3.0),
+            },
+            Keep::Both,
+            &tols(),
+        )
+        .unwrap();
+        let expected = 0.5 * 4.0 / 3.0 * PI * 8.0;
+        assert!((volume(&sphere_result.front.unwrap()) - expected).abs() < 1.0e-4);
+        assert!((volume(&sphere_result.behind.unwrap()) - expected).abs() < 1.0e-4);
+
+        let cylinder = cylinder_solid(2.0, 5.0).unwrap();
+        let cylinder_result = slice(
+            &cylinder,
+            SliceTool::Plane {
+                origin: Point3::new(0.0, 0.0, 2.5),
+                normal: Vector3::new(1.0, 0.0, 1.0),
+            },
+            Keep::Both,
+            &tols(),
+        )
+        .unwrap();
+        let front = cylinder_result.front.unwrap();
+        let behind = cylinder_result.behind.unwrap();
+        let sum = volume(&front) + volume(&behind);
+        assert!(
+            (sum - 20.0 * PI).abs() < 1.0e-4,
+            "oblique cylinder volume sum={sum}"
+        );
+        assert!((0..front.topo().len_faces() as u32).any(|index| matches!(
+            front.face(FaceId(index)).unwrap().surface,
+            Surface::Cylinder(_)
+        )));
+        assert!((0..behind.topo().len_faces() as u32).any(|index| matches!(
+            behind.face(FaceId(index)).unwrap().surface,
+            Surface::Cylinder(_)
+        )));
+
+        let cone = cone_solid(2.0, 1.0, 3.0).unwrap();
+        let cone_result = slice(
+            &cone,
+            SliceTool::Plane {
+                origin: Point3::new(0.0, 0.0, 1.5),
+                normal: Vector3::new(0.2, 0.0, 1.0),
+            },
+            Keep::Both,
+            &tols(),
+        )
+        .unwrap();
+        let front = cone_result.front.unwrap();
+        let behind = cone_result.behind.unwrap();
+        let sum = volume(&front) + volume(&behind);
+        assert!(
+            (sum - 7.0 * PI).abs() < 1.0e-4,
+            "oblique cone volume sum={sum}"
+        );
+        assert!(
+            (0..front.topo().len_faces() as u32).any(|index| matches!(
+                front.face(FaceId(index)).unwrap().surface,
+                Surface::Cone(_)
+            ))
+        );
+    }
+
+    #[test]
+    fn slice_closed_tool_inside_box_leaves_a_cavity() {
+        let body = box_solid([0.0, 0.0, 0.0], 2.0, 2.0, 2.0).unwrap();
+        let sphere = sphere_solid(0.4).unwrap();
+        let moved = ocad_build::transformed_body(
+            &sphere,
+            &ocad_math::Rigid3::new(Matrix3::identity(), Vector3::new(1.0, 1.0, 1.0)),
+        );
+        let result = slice(
+            &body,
+            SliceTool::Face {
+                body: &moved,
+                face: FaceId(0),
+            },
+            Keep::Both,
+            &tols(),
+        )
+        .unwrap();
+        let front = result.front.unwrap();
+        let behind = result.behind.unwrap();
+        let inside_expected = 4.0 / 3.0 * PI * 0.4_f64.powi(3);
+        assert!(
+            (volume(&behind) - inside_expected).abs() < 1.0e-4,
+            "inside volume={} expected={inside_expected}",
+            volume(&behind)
+        );
+        assert!(
+            (volume(&front) - (8.0 - inside_expected)).abs() < 1.0e-4,
+            "outside volume={} expected={}",
+            volume(&front),
+            8.0 - inside_expected
+        );
+        assert_eq!(front.solid(SolidId(0)).unwrap().voids.len(), 1);
+
+        let big = sphere_solid(3.0).unwrap();
+        let big = ocad_build::transformed_body(
+            &big,
+            &ocad_math::Rigid3::new(Matrix3::identity(), Vector3::new(1.0, 1.0, 1.0)),
+        );
+        let error = slice(
+            &body,
+            SliceTool::Face {
+                body: &big,
+                face: FaceId(0),
+            },
+            Keep::Both,
+            &tols(),
+        )
+        .unwrap_err();
+        assert!(matches!(error, SliceError::ToolDoesNotDivide), "{error:?}");
+    }
+
+    #[test]
+    fn slice_by_closed_sphere_tool_splits_inside_and_outside() {
+        let body = box_solid([0.0, 0.0, 0.0], 2.0, 2.0, 2.0).unwrap();
+        let sphere = sphere_solid(0.5).unwrap();
+        let moved = ocad_build::transformed_body(
+            &sphere,
+            &ocad_math::Rigid3::new(Matrix3::identity(), Vector3::new(2.0, 1.2, 1.3)),
+        );
+        let result = slice(
+            &body,
+            SliceTool::Face {
+                body: &moved,
+                face: FaceId(0),
+            },
+            Keep::Both,
+            &tols(),
+        )
+        .unwrap();
+        let front = result.front.unwrap();
+        let behind = result.behind.unwrap();
+        let inside_expected = 0.5 * 4.0 / 3.0 * PI * 0.5_f64.powi(3);
+        assert!(
+            (volume(&behind) - inside_expected).abs() < 1.0e-4,
+            "inside volume={} expected={inside_expected}",
+            volume(&behind)
+        );
+        assert!((volume(&front) - (8.0 - inside_expected)).abs() < 1.0e-4);
+        assert!((0..behind.topo().len_faces() as u32).any(|index| matches!(
+            behind.face(FaceId(index)).unwrap().surface,
+            Surface::Sphere(_)
+        )));
+    }
+}

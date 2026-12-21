@@ -20,6 +20,7 @@ pub(crate) mod lower_dim;
 pub mod offset;
 pub mod pcurve;
 pub mod port;
+pub mod slice;
 pub mod trace;
 
 pub use blend::{BlendError, ChamferSpec, chamfer, fillet, vertex_chamfer};
@@ -34,3 +35,4 @@ pub use offset::{
     offset_sheet, offset_sheet_with_records, offset_solid, offset_solid_with_records, shell,
     thicken,
 };
+pub use slice::{Keep, SliceError, SliceResult, SliceTool, slice};
