@@ -1277,3 +1277,28 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   fail→ok、1 个 fail→stock-divergence、无回归。剩余 13 失败: 开放壳多第三面端点
   （V2、V4）；多曲棱/多选网络（P3、P7）；非局部/复杂交互（U2、Q6）；奇异锥顶
   （H8、H9）；TODO 期望面积 0 不完整参考测试（Q3、Q8、U7、W7、Y7）。
+
+## 60. 2026-12-21 第五十七轮: 多棱网络切向链扩展
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **多棱网络切向链传播** (`crates/ocad-modeling/src/blend.rs::try_blend_patch_corner`):
+  在构造 edge-face 映射后，对初始选中的每条棱用既有 `blend_smooth_chain`
+  沿顶点切向连续条件扩展开放链（闭合链跳过），把链上棱并入 `selected`，再以
+  `expanded_edges` 交给 `try_blend_patch_network`。参考 `ChFi3d_Builder_1`
+  的 `FaceTangency`/`PerformElement` 在角点网络里沿切向连续棱扩展选中集：
+  `P3` 选中的右圆柱顶弧在圆柱缝顶点处与未选中顶弧切向连续（同一圆柱面被缝线
+  分为两个面），扩展后端点变成双选中棱的内部顶点，不再触发“轨线与侧棱相交”
+  的自由端分支。
+- **修复**: `P3` fail→ok（`CFI_h5678fir.rle` 两相交圆柱半径50，选中4棱半径5
+  同时圆角，面积 97351.9 在 1% 容差内且 checkshape 有效）。
+- **测试**: `ocad-draw --lib blend` 新增
+  `restored_multi_edge_curved_network_matches_reference_area`（P3 面积与
+  checkshape），65→66 passed；`ocad-modeling --lib` 105 passed；clippy/fmt/layers
+  通过。
+- **结果**: 上一片 207 ok / 13 failed / 1 skipped / stock_divergence=5 ->
+  本轮 **208 ok / 12 failed / 1 skipped** (command=0 data=1 viewer=0;
+  stock_divergence=5: C8、D1、J6、J8、X4)，diff 1 个 fail→ok、无回归。
+  剩余 12 失败: 开放壳多第三面端点（V2、V4）；多曲棱网络缝边自由端（P7）；
+  非局部/复杂交互（U2、Q6）；奇异锥顶（H8、H9）；TODO 期望面积 0 不完整参考
+  测试（Q3、Q8、U7、W7、Y7）。

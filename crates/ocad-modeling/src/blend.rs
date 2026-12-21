@@ -18887,7 +18887,7 @@ fn try_blend_patch_corner(
     spec: BlendSpec,
     t: &Tolerances,
 ) -> Result<Option<Body>, BlendError> {
-    let selected: BTreeSet<EdgeId> = edges.iter().copied().collect();
+    let mut selected: BTreeSet<EdgeId> = edges.iter().copied().collect();
     if selected.len() < 2 || body.topo().len_solids() != 1 || body.topo().len_shells() != 1 {
         return Ok(None);
     }
@@ -18926,6 +18926,17 @@ fn try_blend_patch_corner(
         faces.sort();
         faces.dedup();
     }
+    let original_edges: Vec<EdgeId> = selected.iter().copied().collect();
+    for edge in original_edges {
+        let (chain, closed) = blend_smooth_chain(body, &edge_faces, edge);
+        if closed {
+            continue;
+        }
+        for segment in chain {
+            selected.insert(segment.edge);
+        }
+    }
+    let expanded_edges: Vec<EdgeId> = selected.iter().copied().collect();
     let mut endpoint_degrees: BTreeMap<VertexId, usize> = BTreeMap::new();
     for &edge in &selected {
         let Some(start) = body.topo().edge_start(edge) else {
@@ -18964,7 +18975,7 @@ fn try_blend_patch_corner(
         if all_line_planar {
             return Ok(None);
         }
-        return try_blend_patch_network(body, edges, spec, t);
+        return try_blend_patch_network(body, &expanded_edges, spec, t);
     }
     struct Prelim {
         edge: EdgeId,

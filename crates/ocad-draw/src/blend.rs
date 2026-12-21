@@ -4082,4 +4082,51 @@ mod tests {
         let check = crate::checks::checkshape(&mut s, &["result".into()]).unwrap();
         assert!(check.contains("valid"), "checkshape={check}");
     }
+
+    /// A multi-edge blend network on two intersecting cylinders: the
+    /// selected top arc touches its seam continuation, so tangent-chain
+    /// propagation expands the network before the patch solve.
+    #[test]
+    fn restored_multi_edge_curved_network_matches_reference_area() {
+        let Some(root) = crate::corpus::data_root() else {
+            return;
+        };
+        let path = root.join("brep").join("CFI_h5678fir.rle");
+        if !path.exists() {
+            return;
+        }
+        let mut s = Session::new();
+        crate::restore::restore(&mut s, &[path.to_string_lossy().into_owned(), "s".into()])
+            .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &[
+                "result".into(),
+                "s".into(),
+                "5".into(),
+                "s_3".into(),
+                "5".into(),
+                "s_1".into(),
+                "5".into(),
+                "s_5".into(),
+                "5".into(),
+                "s_2".into(),
+            ],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area = shell_surface_area(&body);
+        assert!(
+            (area - 97351.9).abs() < 97351.9 * 1.0e-2,
+            "multi-edge curved network: area={area} expected 97351.9"
+        );
+        let check = crate::checks::checkshape(&mut s, &["result".into()]).unwrap();
+        assert!(check.contains("valid"), "checkshape={check}");
+    }
 }
