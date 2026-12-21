@@ -625,3 +625,21 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1; corrected profile
   下 `stock_divergence=2` 不变)。新增通过 `M5`、`P5`；与前一轮报告 diff 2 个
   fail→ok，无回归。
+
+## 32. 2026-12-21 第二十八轮: 平面回转环缘圆角的多环壁面与反向锥半角归一化
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **多环壁面** (`try_blend_plane_revolved_rim`): 从要求壁面整面仅有一个环，
+  改为在壁面各环中唯一定位包含所选环缘边的环并校验该边在环内恰好出现一次；
+  仅替换该环并保留壁面上的其余特征孔环。
+- **负半角锥支撑**: 存储半角为负的锥面按几何等价翻转轴并取 `abs(semi)`
+  重新构造规范支撑面再求截面，零半角与近直角半角仍拒绝。
+- **修复**: `U6` 带侧向结构孔的圆柱壁环缘、`S2` 负半角锥帽环缘、`U1`
+  面积均在参考容差内；`U6` 599.218/参考 599.597，`S2` 4236.2/参考 4237.39。
+- **测试**: `ocad-draw --lib blend` 26→28 passed（新增 U6 与 S2 数据集回归，
+  无数据集时跳过）；`ocad-topoalgo --lib` 90 passed、`ocad-step --lib` 344 passed。
+- **结果**: 上一轮 122 ok / 90 failed / 12 skipped -> 本轮 **125 ok / 87 failed /
+  12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1; corrected profile
+  下 `stock_divergence=2` 不变)。新增通过 `S2`、`U1`、`U6`；与前一轮报告 diff
+  3 个 fail→ok，无回归。

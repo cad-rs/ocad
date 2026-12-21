@@ -1787,10 +1787,21 @@ fn try_blend_plane_revolved_rim(
     let support = match &wall_geometry.surface {
         Surface::Cylinder(cylinder) => RevolvedSupport::Cylinder(cylinder.clone()),
         Surface::Cone(cone) => {
-            if cone.semi_angle() <= 0.0 {
+            let semi = cone.semi_angle();
+            if semi.abs() <= 1.0e-12 || semi.abs() >= std::f64::consts::FRAC_PI_2 - 1.0e-9 {
                 return Ok(None);
             }
-            RevolvedSupport::Cone(cone.clone())
+            let axis = if semi < 0.0 {
+                -cone.axis()
+            } else {
+                cone.axis()
+            };
+            let Ok(normalized) =
+                Cone::try_new(cone.apex(), axis, cone.x_dir(), cone.y_dir(), semi.abs())
+            else {
+                return Ok(None);
+            };
+            RevolvedSupport::Cone(normalized)
         }
         _ => return Ok(None),
     };
@@ -1845,10 +1856,24 @@ fn try_blend_plane_revolved_rim(
         .topo()
         .face_loops(wall_face)
         .ok_or(BlendError::Missing)?;
-    if wall_loops.len() != 1 {
-        return Ok(None);
+    let mut rim_wall_loop = None;
+    for loop_ in wall_loops {
+        let uses = loop_
+            .uses
+            .iter()
+            .filter(|edge_use| edge_use.edge == edge)
+            .count();
+        if uses == 0 {
+            continue;
+        }
+        if uses != 1 || rim_wall_loop.is_some() {
+            return Ok(None);
+        }
+        rim_wall_loop = Some(loop_);
     }
-    let wall_loop = &wall_loops[0];
+    let Some(wall_loop) = rim_wall_loop else {
+        return Ok(None);
+    };
     let mut counts: BTreeMap<EdgeId, usize> = BTreeMap::new();
     for edge_use in &wall_loop.uses {
         *counts.entry(edge_use.edge).or_default() += 1;

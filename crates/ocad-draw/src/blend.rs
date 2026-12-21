@@ -1912,4 +1912,64 @@ mod tests {
             "area={area} expected 60665.6"
         );
     }
+
+    /// A closed circular rim on a cylinder face that carries additional
+    /// feature loops from a side opening: the rim patch rebuilds only the
+    /// rim loop and preserves the wall face's other loops.
+    #[test]
+    fn restored_pierced_cylinder_rim_fillet_preserves_extra_wall_loops() {
+        let Some(root) = crate::corpus::data_root() else {
+            return;
+        };
+        let path = root.join("brep").join("CFI_6_i12fhh.rle");
+        if !path.exists() {
+            return;
+        }
+        let mut s = Session::new();
+        crate::restore::restore(&mut s, &[path.to_string_lossy().into_owned(), "s".into()])
+            .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &["result".into(), "s".into(), "3".into(), "s_1".into()],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 599.597).abs() < 599.597 * 1.0e-3,
+            "area={area} expected 599.597"
+        );
+    }
+
+    /// A circular rim between a plane cap and a cone whose stored semi-angle
+    /// is negative: the support frame is normalized to the opposite axis
+    /// and positive half-angle before solving the section.
+    #[test]
+    fn restored_obtuse_cone_rim_fillet_normalizes_negative_semi_angle() {
+        let Some(root) = crate::corpus::data_root() else {
+            return;
+        };
+        let path = root.join("brep").join("CFI_6_b12fgt.rle");
+        if !path.exists() {
+            return;
+        }
+        let mut s = Session::new();
+        crate::restore::restore(&mut s, &[path.to_string_lossy().into_owned(), "s".into()])
+            .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &["result".into(), "s".into(), "8".into(), "s_7".into()],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 4237.39).abs() < 4237.39 * 1.0e-3,
+            "area={area} expected 4237.39"
+        );
+    }
 }
