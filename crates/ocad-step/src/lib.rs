@@ -37,6 +37,7 @@ pub mod metadata;
 pub mod parser;
 pub mod pmi;
 pub mod pmi_write;
+pub mod source;
 pub mod stats;
 pub mod style_write;
 pub mod tessellated_write;
@@ -65,10 +66,11 @@ pub use assembly::{
 pub use assembly_tree::assembly_product_tree;
 pub use brep::{
     BrepError, csg_body, extruded_area_solid_body, extruded_face_solid_body,
-    face_based_surface_model_body, revolved_area_solid_body, revolved_face_solid_body,
-    shell_based_wireframe_model_body, shell_body, shell_model_body, solid_body, solid_replica_body,
-    surface_curve_swept_area_solid_body, surface_curve_swept_face_solid_body,
-    swept_disk_solid_body,
+    face_based_surface_model_body, face_based_surface_model_body_with_source,
+    revolved_area_solid_body, revolved_face_solid_body, shell_based_wireframe_model_body,
+    shell_body, shell_body_with_source, shell_model_body, shell_model_body_with_source, solid_body,
+    solid_body_with_source, solid_replica_body, surface_curve_swept_area_solid_body,
+    surface_curve_swept_face_solid_body, swept_disk_solid_body,
 };
 pub use csg_write::{write_csg_step, write_csg_step_with_external};
 pub use document::{raw_entity_bodies, raw_entity_body, write_document};
@@ -156,13 +158,14 @@ pub use metadata::{
 };
 pub use parser::{Driver, Entity, EntitySink, Param};
 pub use pmi::{
-    AngularSelection, MaterialRequirement, PmiAnnotationPlane, PmiAttachment, PmiCharacterizedItem,
-    PmiDatum, PmiDatumReference, PmiDatumTarget, PmiDimension, PmiFrame, PmiGeometricTolerance,
-    PmiGeometricToleranceRelationship, PmiItemUsage, PmiLimitsAndFits, PmiMeasureQualification,
-    PmiModel, PmiQualifier, PmiShapeAspect, PmiShapeAspectRelationship, PmiValueFormat,
-    PmiValueRange, ShapeAspectKind, ToleranceKind, ZoneDefinition, ZoneShape,
+    AngularSelection, MaterialRequirement, PmiAnnotationPlane, PmiAttachment, PmiAttachmentTarget,
+    PmiCharacterizedItem, PmiDatum, PmiDatumReference, PmiDatumTarget, PmiDimension, PmiFrame,
+    PmiGeometricTolerance, PmiGeometricToleranceRelationship, PmiItemUsage, PmiLimitsAndFits,
+    PmiMeasureQualification, PmiModel, PmiQualifier, PmiShapeAspect, PmiShapeAspectRelationship,
+    PmiValueFormat, PmiValueRange, ShapeAspectKind, ToleranceKind, ZoneDefinition, ZoneShape,
 };
 pub use pmi_write::{write_pmi_step, write_pmi_step_with_external};
+pub use source::{BodySource, MappedBody, SourceTopology};
 pub use stats::CountingSink;
 pub use style_write::{write_style_step, write_style_step_with_external};
 pub use tessellated_write::{write_tessellated_step, write_tessellated_step_with_external};

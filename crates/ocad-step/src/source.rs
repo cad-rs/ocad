@@ -1,0 +1,117 @@
+//! Provenance from imported STEP entity ids to the built body topology.
+//!
+//! The reference readers bind each translated STEP topological item to the
+//! shape they build and keep that map beside the transfer process; the Rust
+//! reference's assembly keeps per-face and per-edge origin ids on the built
+//! record. [`BodySource`] is the equivalent sidecar here: parallel vectors
+//! indexed by the kernel topology id, with `None` for synthetic entities the
+//! reader creates itself (seams, welded tessellation vertices, polygon-loop
+//! edges and transformed replicas).
+
+use ocad_topo::{EdgeId, FaceId, ShellId, SolidId, VertexId};
+
+/// One kernel topology entity referenced by its STEP entity id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SourceTopology {
+    /// Vertex.
+    Vertex(VertexId),
+    /// Edge.
+    Edge(EdgeId),
+    /// Face.
+    Face(FaceId),
+    /// Shell.
+    Shell(ShellId),
+    /// Solid.
+    Solid(SolidId),
+}
+
+/// STEP source ids for one built body, in kernel topology id order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BodySource {
+    /// The representation item entity the body was built from (solid, shell
+    /// model, face-based model, or the item's own id for other builders).
+    pub item: u64,
+    /// Source entity id per vertex.
+    pub vertices: Vec<Option<u64>>,
+    /// Underlying `CARTESIAN_POINT` id per vertex, when the vertex was built
+    /// from a point record (the reference reader binds cartesian points to
+    /// vertices alongside the vertex records).
+    pub points: Vec<Option<u64>>,
+    /// Source entity id per edge.
+    pub edges: Vec<Option<u64>>,
+    /// Source entity id per face.
+    pub faces: Vec<Option<u64>>,
+    /// Source entity id per shell.
+    pub shells: Vec<Option<u64>>,
+    /// Source entity id per solid.
+    pub solids: Vec<Option<u64>>,
+}
+
+impl BodySource {
+    /// A source with only the top-level item id (builders that do not map
+    /// their synthetic topology back to STEP records).
+    pub fn item_only(item: u64) -> Self {
+        Self {
+            item,
+            ..Self::default()
+        }
+    }
+
+    /// The underlying cartesian point entity id of a vertex, if any.
+    pub fn point_id(&self, vertex: VertexId) -> Option<u64> {
+        self.points.get(vertex.0 as usize).copied().flatten()
+    }
+
+    /// The STEP entity id of a kernel topology entity.
+    pub fn step_id(&self, entity: SourceTopology) -> Option<u64> {
+        let slot = |values: &[Option<u64>], index: u32| -> Option<u64> {
+            values.get(index as usize).copied().flatten()
+        };
+        match entity {
+            SourceTopology::Vertex(id) => slot(&self.vertices, id.0),
+            SourceTopology::Edge(id) => slot(&self.edges, id.0),
+            SourceTopology::Face(id) => slot(&self.faces, id.0),
+            SourceTopology::Shell(id) => slot(&self.shells, id.0),
+            SourceTopology::Solid(id) => slot(&self.solids, id.0),
+        }
+    }
+
+    /// Resolves a STEP entity id to the kernel topology entity built from
+    /// it, if this body carries one.
+    pub fn find(&self, step_id: u64) -> Option<SourceTopology> {
+        let find = |values: &[Option<u64>]| -> Option<u32> {
+            values
+                .iter()
+                .position(|source| *source == Some(step_id))
+                .and_then(|index| u32::try_from(index).ok())
+        };
+        if let Some(index) = find(&self.faces) {
+            return Some(SourceTopology::Face(FaceId(index)));
+        }
+        if let Some(index) = find(&self.edges) {
+            return Some(SourceTopology::Edge(EdgeId(index)));
+        }
+        if let Some(index) = find(&self.vertices) {
+            return Some(SourceTopology::Vertex(VertexId(index)));
+        }
+        if let Some(index) = find(&self.points) {
+            return Some(SourceTopology::Vertex(VertexId(index)));
+        }
+        if let Some(index) = find(&self.shells) {
+            return Some(SourceTopology::Shell(ShellId(index)));
+        }
+        if let Some(index) = find(&self.solids) {
+            return Some(SourceTopology::Solid(SolidId(index)));
+        }
+        None
+    }
+}
+
+/// One built body together with the STEP source ids of its topology.
+#[derive(Debug, Clone)]
+pub struct MappedBody {
+    /// Built local-coordinate body.
+    pub body: ocad_brep::Body,
+    /// STEP entity ids backing its topology.
+    pub source: BodySource,
+}

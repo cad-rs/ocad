@@ -42,6 +42,7 @@ use crate::geom::{
     OrientedEdgeRecord, ShellRecord, VertexLoopRecord, VertexPointRecord,
 };
 use crate::mapping::{MappedItemRecord, MappingTransform};
+use crate::source::{BodySource, MappedBody};
 
 /// Loader failures, all typed.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -1519,17 +1520,21 @@ fn polygon_plane_surface(file: &MappedFile, points: Option<&[u64]>) -> Result<Su
 struct FaceGroup {
     faces: Vec<u64>,
     reversed: bool,
+    /// STEP entity id of the shell or face set this group came from.
+    source_id: Option<u64>,
 }
 
 /// given, shells[0] is the outer shell, the listed shell indices are its
 /// void shells, and a solid wraps them; otherwise the result is a sheet
 /// body with only shells.
-fn build_shells_body(
+fn build_shells_body_with_source(
     file: &MappedFile,
     shells: &[ResolvedShell],
     solid_voids: Option<Vec<usize>>,
+    item: u64,
+    solid_id: Option<u64>,
     t: &Tolerances,
-) -> Result<Body, BrepError> {
+) -> Result<(Body, BodySource), BrepError> {
     let records = RecordIndex::new(file);
     let mut groups = Vec::with_capacity(shells.len());
     for spec in shells {
@@ -1540,9 +1545,10 @@ fn build_shells_body(
         groups.push(FaceGroup {
             faces: shell.faces.clone(),
             reversed: spec.reversed,
+            source_id: Some(spec.id),
         });
     }
-    build_face_groups_body(file, &groups, solid_voids, t)
+    build_face_groups_body_with_source(file, &groups, solid_voids, item, solid_id, t)
 }
 
 /// Builds a sheet or solid body from ordered face groups (shells or
@@ -1553,6 +1559,17 @@ fn build_face_groups_body(
     solid_voids: Option<Vec<usize>>,
     t: &Tolerances,
 ) -> Result<Body, BrepError> {
+    build_face_groups_body_with_source(file, groups, solid_voids, 0, None, t).map(|(body, _)| body)
+}
+
+fn build_face_groups_body_with_source(
+    file: &MappedFile,
+    groups: &[FaceGroup],
+    solid_voids: Option<Vec<usize>>,
+    item: u64,
+    solid_id: Option<u64>,
+    t: &Tolerances,
+) -> Result<(Body, BodySource), BrepError> {
     if groups.is_empty() {
         return Err(BrepError::Missing("shell"));
     }
@@ -1626,6 +1643,8 @@ fn build_face_groups_body(
         }
     }
     let mut builder = BodyBuilder::new();
+    let mut vertex_sources: Vec<Option<u64>> = Vec::with_capacity(vertex_ids.len());
+    let mut point_sources: Vec<Option<u64>> = Vec::with_capacity(vertex_ids.len());
     // Vertices.
     let mut vertex_map: BTreeMap<u64, VertexId> = BTreeMap::new();
     for vid in &vertex_ids {
@@ -1636,7 +1655,10 @@ fn build_face_groups_body(
         let Some(MappedPoint::P3(p)) = file.model.point(vp.point) else {
             return Err(BrepError::Unmapped("vertex point"));
         };
-        vertex_map.insert(vp.id, builder.add_vertex(*p));
+        let vertex = builder.add_vertex(*p);
+        vertex_sources.push(Some(vp.id));
+        point_sources.push(Some(vp.point));
+        vertex_map.insert(vp.id, vertex);
     }
     // Polygon-loop vertices and line edges (shared by point id and
     // unordered point pair, like the reference faceted-brep mapping).
@@ -1659,10 +1681,14 @@ fn build_face_groups_body(
             let Some(MappedPoint::P3(point)) = file.model.point(point_id) else {
                 return Err(BrepError::Unmapped("polygon point"));
             };
-            poly_vertex_map.insert(point_id, builder.add_vertex(*point));
+            let vertex = builder.add_vertex(*point);
+            vertex_sources.push(None);
+            point_sources.push(Some(point_id));
+            poly_vertex_map.insert(point_id, vertex);
         }
     }
     let precision = t.linear.max(file.uncertainty_mm.unwrap_or(0.0));
+    let mut edge_sources: Vec<Option<u64>> = Vec::new();
     let mut poly_edges: BTreeMap<(u64, u64), EdgeId> = BTreeMap::new();
     for loop_id in &poly_loop_ids {
         let poly_loop = records
@@ -1714,6 +1740,7 @@ fn build_face_groups_body(
                     entity: "poly loop",
                     reason: error.to_string(),
                 })?;
+            edge_sources.push(None);
             poly_edges.insert(key, edge);
         }
     }
@@ -1741,6 +1768,7 @@ fn build_face_groups_body(
             assembled.start_vertex == ec.start
         };
         let id = add_edge_with_gap(&mut builder, assembled, start, end, t, precision)?;
+        edge_sources.push(Some(ec.id));
         edge_map.insert(ec.id, id);
         edge_element_of.insert(id, ec.id);
         edge_topo_agrees.insert(ec.id, topo_agrees);
@@ -1762,6 +1790,7 @@ fn build_face_groups_body(
                 entity: "degenerated edge",
                 reason: e.to_string(),
             })?;
+        edge_sources.push(Some(*loop_id));
         degenerate_edges.insert(*loop_id, edge);
     }
     // Faces: bounds (with role and orientation) over oriented edge loops.
@@ -1949,7 +1978,16 @@ fn build_face_groups_body(
                 reason: e.to_string(),
             })?;
     }
-    Ok(oriented.build())
+    let source = BodySource {
+        item,
+        vertices: vertex_sources,
+        points: point_sources,
+        edges: edge_sources,
+        faces: faces.iter().map(|entry| Some(entry.face.id)).collect(),
+        shells: groups.iter().map(|group| group.source_id).collect(),
+        solids: solid_id.map(|id| vec![Some(id)]).unwrap_or_default(),
+    };
+    Ok((oriented.build(), source))
 }
 
 /// One face assembled while building a loose geometric-set body, kept so
@@ -4509,6 +4547,15 @@ fn csg_axis_rotation(direction: &Vector3<f64>) -> Matrix3<f64> {
 /// Builds one oriented solid body from a `MANIFOLD_SOLID_BREP` or
 /// `BREP_WITH_VOIDS` record (outer shell plus any void shells).
 pub fn solid_body(file: &MappedFile, solid_id: u64, t: &Tolerances) -> Result<Body, BrepError> {
+    solid_body_with_source(file, solid_id, t).map(|(body, _)| body)
+}
+
+/// Builds one oriented solid body and returns its STEP entity provenance.
+pub fn solid_body_with_source(
+    file: &MappedFile,
+    solid_id: u64,
+    t: &Tolerances,
+) -> Result<(Body, BodySource), BrepError> {
     let solid = file
         .solids
         .iter()
@@ -4519,7 +4566,14 @@ pub fn solid_body(file: &MappedFile, solid_id: u64, t: &Tolerances) -> Result<Bo
         shells.push(resolve_shell(file, *void_ref)?);
     }
     let void_indices = (1..shells.len()).collect();
-    build_shells_body(file, &shells, Some(void_indices), t)
+    build_shells_body_with_source(
+        file,
+        &shells,
+        Some(void_indices),
+        solid_id,
+        Some(solid_id),
+        t,
+    )
 }
 
 /// Builds one body from a `SOLID_REPLICA`: its parent solid model built
@@ -5075,6 +5129,7 @@ pub fn extruded_face_solid_body(
         &[FaceGroup {
             faces: vec![record.swept_face],
             reversed: false,
+            source_id: None,
         }],
         None,
         t,
@@ -6088,6 +6143,7 @@ pub fn revolved_face_solid_body(
         &[FaceGroup {
             faces: vec![record.swept_face],
             reversed: false,
+            source_id: None,
         }],
         None,
         t,
@@ -6311,6 +6367,7 @@ pub fn surface_curve_swept_face_solid_body(
         &[FaceGroup {
             faces: vec![record.swept_face],
             reversed: false,
+            source_id: None,
         }],
         None,
         t,
@@ -6487,8 +6544,17 @@ pub fn swept_disk_solid_body(
 /// Builds one oriented sheet body from a closed or open shell (or an
 /// oriented shell wrapper) without wrapping it in a solid.
 pub fn shell_body(file: &MappedFile, shell_id: u64, t: &Tolerances) -> Result<Body, BrepError> {
+    shell_body_with_source(file, shell_id, t).map(|(body, _)| body)
+}
+
+/// Builds one oriented shell body and returns its STEP entity provenance.
+pub fn shell_body_with_source(
+    file: &MappedFile,
+    shell_id: u64,
+    t: &Tolerances,
+) -> Result<(Body, BodySource), BrepError> {
     let shell = resolve_shell(file, shell_id)?;
-    build_shells_body(file, &[shell], None, t)
+    build_shells_body_with_source(file, &[shell], None, shell_id, None, t)
 }
 
 /// Builds one oriented sheet body from a `SHELL_BASED_SURFACE_MODEL`:
@@ -6498,6 +6564,15 @@ pub fn shell_model_body(
     model_id: u64,
     t: &Tolerances,
 ) -> Result<Body, BrepError> {
+    shell_model_body_with_source(file, model_id, t).map(|(body, _)| body)
+}
+
+/// Builds one shell-model sheet body and returns its STEP entity provenance.
+pub fn shell_model_body_with_source(
+    file: &MappedFile,
+    model_id: u64,
+    t: &Tolerances,
+) -> Result<(Body, BodySource), BrepError> {
     let model = file
         .shell_models
         .iter()
@@ -6507,7 +6582,7 @@ pub fn shell_model_body(
     for boundary in &model.boundaries {
         shells.push(resolve_shell(file, *boundary)?);
     }
-    build_shells_body(file, &shells, None, t)
+    build_shells_body_with_source(file, &shells, None, model_id, None, t)
 }
 
 /// Builds one oriented sheet body from a `FACE_BASED_SURFACE_MODEL`: every
@@ -6518,6 +6593,16 @@ pub fn face_based_surface_model_body(
     model_id: u64,
     t: &Tolerances,
 ) -> Result<Body, BrepError> {
+    face_based_surface_model_body_with_source(file, model_id, t).map(|(body, _)| body)
+}
+
+/// Builds one face-based surface-model sheet body and returns its STEP
+/// entity provenance.
+pub fn face_based_surface_model_body_with_source(
+    file: &MappedFile,
+    model_id: u64,
+    t: &Tolerances,
+) -> Result<(Body, BodySource), BrepError> {
     let model = file
         .face_based_surface_models
         .iter()
@@ -6536,12 +6621,13 @@ pub fn face_based_surface_model_body(
         groups.push(FaceGroup {
             faces: set.faces.clone(),
             reversed: false,
+            source_id: Some(set_id),
         });
     }
     if groups.is_empty() {
         return Err(BrepError::Missing("face set"));
     }
-    build_face_groups_body(file, &groups, None, t)
+    build_face_groups_body_with_source(file, &groups, None, model_id, None, t)
 }
 
 impl MappedFile {
@@ -6614,6 +6700,183 @@ impl MappedFile {
             self.append_item_bodies(item, t, &mut stack, &mut bodies)?;
         }
         Ok(bodies)
+    }
+
+    /// Same as [`Self::definition_bodies`] while also returning the STEP
+    /// entity ids each body topology entity was built from.
+    pub fn definition_bodies_with_sources(
+        &self,
+        definition: u64,
+        t: &Tolerances,
+    ) -> Result<Vec<MappedBody>, BrepError> {
+        let mut bodies = Vec::new();
+        let mut stack = Vec::new();
+        let mut wireframe = Vec::new();
+        for item in self.connected_definition_items(definition) {
+            if self
+                .edge_based_wireframe_models
+                .iter()
+                .any(|model| model.id == item)
+                || self
+                    .shell_based_wireframe_models
+                    .iter()
+                    .any(|model| model.id == item)
+            {
+                wireframe.push(item);
+            } else {
+                self.append_item_bodies_with_sources(item, t, &mut stack, &mut bodies)?;
+            }
+        }
+        for item in wireframe {
+            self.append_item_bodies_with_sources(item, t, &mut stack, &mut bodies)?;
+        }
+        Ok(bodies)
+    }
+
+    /// Same as [`Self::representation_bodies`] while also returning the STEP
+    /// entity ids each body topology entity was built from.
+    pub fn representation_bodies_with_sources(
+        &self,
+        representation: u64,
+        t: &Tolerances,
+    ) -> Result<Vec<MappedBody>, BrepError> {
+        let mut bodies = Vec::new();
+        let mut stack = Vec::new();
+        let mut wireframe = Vec::new();
+        for item in self.connected_representation_items(representation) {
+            if self
+                .edge_based_wireframe_models
+                .iter()
+                .any(|model| model.id == item)
+                || self
+                    .shell_based_wireframe_models
+                    .iter()
+                    .any(|model| model.id == item)
+            {
+                wireframe.push(item);
+            } else {
+                self.append_item_bodies_with_sources(item, t, &mut stack, &mut bodies)?;
+            }
+        }
+        for item in wireframe {
+            self.append_item_bodies_with_sources(item, t, &mut stack, &mut bodies)?;
+        }
+        Ok(bodies)
+    }
+
+    fn append_item_bodies_with_sources(
+        &self,
+        item: u64,
+        t: &Tolerances,
+        stack: &mut Vec<u64>,
+        bodies: &mut Vec<MappedBody>,
+    ) -> Result<(), BrepError> {
+        if let Some(mapped) = self
+            .mappings
+            .mapped_items
+            .iter()
+            .find(|mapped| mapped.entity_id == item)
+        {
+            return self.append_mapped_bodies_with_sources(mapped, t, stack, bodies);
+        }
+        if self.solids.iter().any(|solid| solid.id == item) {
+            match solid_body_with_source(self, item, t) {
+                Ok((body, source)) => bodies.push(MappedBody { body, source }),
+                Err(BrepError::Missing(_)) => {}
+                Err(error) => return Err(error),
+            }
+            return Ok(());
+        }
+        if self.shell_models.iter().any(|model| model.id == item) {
+            match shell_model_body_with_source(self, item, t) {
+                Ok((body, source)) => bodies.push(MappedBody { body, source }),
+                Err(BrepError::Missing(_)) => {}
+                Err(error) => return Err(error),
+            }
+            return Ok(());
+        }
+        if self
+            .face_based_surface_models
+            .iter()
+            .any(|model| model.id == item)
+        {
+            match face_based_surface_model_body_with_source(self, item, t) {
+                Ok((body, source)) => bodies.push(MappedBody { body, source }),
+                Err(BrepError::Missing(_)) => {}
+                Err(error) => return Err(error),
+            }
+            return Ok(());
+        }
+        let mut plain = Vec::new();
+        self.append_item_bodies(item, t, stack, &mut plain)?;
+        for body in plain {
+            bodies.push(MappedBody {
+                body,
+                source: BodySource::item_only(item),
+            });
+        }
+        Ok(())
+    }
+
+    fn append_mapped_bodies_with_sources(
+        &self,
+        mapped: &MappedItemRecord,
+        t: &Tolerances,
+        stack: &mut Vec<u64>,
+        bodies: &mut Vec<MappedBody>,
+    ) -> Result<(), BrepError> {
+        let Some(rep) = mapped.mapped_representation else {
+            return Ok(());
+        };
+        if stack.contains(&rep) {
+            return Err(BrepError::Rejected {
+                entity: "mapped representation",
+                reason: "cyclic mapping chain".into(),
+            });
+        }
+        stack.push(rep);
+        let mut inner = Vec::new();
+        let mut failed = None;
+        for item in self.connected_representation_items(rep) {
+            if let Err(error) = self.append_item_bodies_with_sources(item, t, stack, &mut inner) {
+                failed = Some(error);
+                break;
+            }
+        }
+        stack.pop();
+        if let Some(error) = failed {
+            return Err(error);
+        }
+        if inner.is_empty() {
+            return Ok(());
+        }
+        let transform = match &mapped.transform {
+            Some(MappingTransform::ThreeD(transform)) => transform,
+            Some(MappingTransform::TwoD(_)) => {
+                return Err(BrepError::Rejected {
+                    entity: "mapped item",
+                    reason: "2D mapping cannot place 3D bodies".into(),
+                });
+            }
+            None => {
+                return Err(BrepError::Rejected {
+                    entity: "mapped item",
+                    reason: "mapping transform is unresolved".into(),
+                });
+            }
+        };
+        let rigid = crate::assembly::Rigid3 {
+            rotation: transform.rotation,
+            translation: transform.translation,
+        };
+        for mapped_body in inner {
+            let body = replica_body(&mapped_body.body, &rigid, transform.scale)?;
+            bodies.push(MappedBody {
+                body,
+                source: mapped_body.source,
+            });
+        }
+        Ok(())
     }
 
     fn append_item_bodies(
@@ -7211,6 +7474,7 @@ fn compose_similarity(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 pub(crate) mod tests {
     use super::*;
+    use crate::source::SourceTopology;
     use crate::test_support::parse_text;
 
     fn loose_body_from_text(text: &str, set_id: u64) -> Body {
@@ -10103,6 +10367,86 @@ ENDSEC;\nEND-ISO-10303-21;\n",
     }
 
     #[test]
+    fn definition_bodies_with_sources_map_step_topology_and_pmi_attachments() {
+        let text = QUAD_SHELLS.replace(
+            "ENDSEC;\nEND-ISO-10303-21;\n",
+            "#47=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#48=SHAPE_ASPECT('','',#47,.T.);\n\
+#49=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#48,#47,#34);\n\
+#50=( LENGTH_MEASURE_WITH_UNIT() MEASURE_REPRESENTATION_ITEM() MEASURE_WITH_UNIT(POSITIVE_LENGTH_MEASURE(50.),#51) REPRESENTATION_ITEM('nominal value') );\n\
+#51=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#52=( PLANE_ANGLE_UNIT() NAMED_UNIT(*) SI_UNIT($,.RADIAN.) );\n\
+#53=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#51,#52)) REPRESENTATION_CONTEXT('C','3D') );\n\
+#54=SHAPE_DIMENSION_REPRESENTATION('',(#50),#53);\n\
+#55=DIMENSIONAL_SIZE(#48,'face size');\n\
+#56=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#55,#54);\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        let file = parse_text(&text);
+        let bodies = file
+            .definition_bodies_with_sources(43, &Tolerances::spike())
+            .unwrap();
+        assert_eq!(bodies.len(), 1);
+        let mapped = &bodies[0];
+        assert_eq!(mapped.source.item, 38);
+        assert_eq!(
+            mapped.source.find(34),
+            Some(SourceTopology::Face(FaceId(0)))
+        );
+        assert_eq!(
+            mapped.source.find(22),
+            Some(SourceTopology::Edge(EdgeId(0)))
+        );
+        assert_eq!(
+            mapped.source.find(5),
+            Some(SourceTopology::Vertex(VertexId(0)))
+        );
+        assert_eq!(
+            mapped.source.find(1),
+            Some(SourceTopology::Vertex(VertexId(0)))
+        );
+        assert_eq!(mapped.source.point_id(VertexId(0)), Some(1));
+        assert_eq!(
+            mapped.source.find(35),
+            Some(SourceTopology::Shell(ocad_topo::ShellId(0)))
+        );
+        assert_eq!(
+            mapped.source.step_id(SourceTopology::Face(FaceId(0))),
+            Some(34)
+        );
+        assert_eq!(mapped.source.find(999), None);
+        let targets = file.pmi.attachment_targets(&bodies);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].shape_aspect, 48);
+        assert_eq!(targets[0].identified_item, 34);
+        assert_eq!(targets[0].body, 0);
+        assert_eq!(targets[0].topology, SourceTopology::Face(FaceId(0)));
+
+        let solid_text = QUAD_SHELLS.replace(
+            "#38=SHELL_BASED_SURFACE_MODEL('',(#35));",
+            "#38=MANIFOLD_SOLID_BREP('',#36);",
+        );
+        let solid_file = parse_text(&solid_text);
+        let solid_bodies = solid_file
+            .definition_bodies_with_sources(43, &Tolerances::spike())
+            .unwrap();
+        assert_eq!(solid_bodies.len(), 1);
+        let source = &solid_bodies[0].source;
+        assert_eq!(source.item, 38);
+        assert_eq!(
+            source.find(38),
+            Some(SourceTopology::Solid(ocad_topo::SolidId(0)))
+        );
+        assert_eq!(
+            source.find(36),
+            Some(SourceTopology::Shell(ocad_topo::ShellId(0)))
+        );
+        assert_eq!(source.find(34), Some(SourceTopology::Face(FaceId(0))));
+        assert_eq!(source.find(22), Some(SourceTopology::Edge(EdgeId(0))));
+        assert_eq!(source.find(5), Some(SourceTopology::Vertex(VertexId(0))));
+    }
+
+    #[test]
     fn definition_bodies_builds_shape_representation_items() {
         let file = parse_text(QUAD_SHELLS);
         let bodies = file.definition_bodies(43, &Tolerances::spike()).unwrap();
@@ -10147,6 +10491,14 @@ ENDSEC;\nEND-ISO-10303-21;\n",
         let file = parse_text(&text);
         let bodies = file.definition_bodies(43, &Tolerances::spike()).unwrap();
         assert_eq!(bodies.len(), 1);
+        let sourced = file
+            .definition_bodies_with_sources(43, &Tolerances::spike())
+            .unwrap();
+        assert_eq!(sourced.len(), 1);
+        assert_eq!(
+            sourced[0].source.find(34),
+            Some(SourceTopology::Face(FaceId(0)))
+        );
         let (min, max) = body_bounds(&bodies[0]);
         assert!((min - Point3::new(10.0, 0.0, 0.0)).norm() < 1e-9, "{min:?}");
         assert!((max - Point3::new(11.0, 1.0, 0.0)).norm() < 1e-9, "{max:?}");

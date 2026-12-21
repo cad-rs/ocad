@@ -23,6 +23,7 @@ use crate::access::{
 };
 use crate::geom::{MappedFile, MappedPoint};
 use crate::parser::{Entity, Param};
+use crate::source::{MappedBody, SourceTopology};
 use crate::units::{Facet, group_params, si_prefix, unit_factor};
 
 /// A resolved PMI plane frame: origin, normal and reference direction.
@@ -485,6 +486,65 @@ pub struct PmiModel {
     pub item_usages: Vec<PmiItemUsage>,
     /// Characterized items within representations in entity-id order.
     pub characterized_items: Vec<PmiCharacterizedItem>,
+}
+
+/// A PMI attachment aligned with the imported body topology entity built
+/// from its identified STEP item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PmiAttachmentTarget {
+    /// Owning `SHAPE_ASPECT` entity id.
+    pub shape_aspect: u64,
+    /// Identified geometric item entity id.
+    pub identified_item: u64,
+    /// Index in the body list returned with the provenance sidecars.
+    pub body: usize,
+    /// Kernel topology entity built from `identified_item`.
+    pub topology: SourceTopology,
+}
+
+impl PmiAttachment {
+    /// Resolves this attachment's identified item against imported bodies,
+    /// returning the body index and kernel topology entity carrying it.
+    pub fn resolve(&self, bodies: &[MappedBody]) -> Option<(usize, SourceTopology)> {
+        bodies.iter().enumerate().find_map(|(index, mapped)| {
+            mapped
+                .source
+                .find(self.identified_item)
+                .map(|topology| (index, topology))
+        })
+    }
+}
+
+impl PmiModel {
+    /// Resolves every dimension, geometric-tolerance and datum attachment to
+    /// the imported body topology entity that carries its identified item.
+    /// Attachments whose identified item belongs to a body without a source
+    /// entry are skipped.
+    pub fn attachment_targets(&self, bodies: &[MappedBody]) -> Vec<PmiAttachmentTarget> {
+        let mut out = Vec::new();
+        let visit = |attachments: &[PmiAttachment], out: &mut Vec<PmiAttachmentTarget>| {
+            for attachment in attachments {
+                if let Some((body, topology)) = attachment.resolve(bodies) {
+                    out.push(PmiAttachmentTarget {
+                        shape_aspect: attachment.shape_aspect,
+                        identified_item: attachment.identified_item,
+                        body,
+                        topology,
+                    });
+                }
+            }
+        };
+        for dimension in &self.dimensions {
+            visit(&dimension.attachments, &mut out);
+        }
+        for tolerance in &self.geometric_tolerances {
+            visit(&tolerance.attachments, &mut out);
+        }
+        for datum in &self.datums {
+            visit(&datum.attachments, &mut out);
+        }
+        out
+    }
 }
 
 impl MappedFile {
