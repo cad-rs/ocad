@@ -906,3 +906,25 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1; corrected profile
   下 `stock_divergence=2` 不变)。新增通过 `P2`；与前一片报告 diff 1 个
   fail→ok，无回归。
+
+## 46. 2026-12-21 第四十二轮: 共享条带的多顶点圆角角链
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **多顶点角链**: `try_blend_patch_corner` 按端点度数分派，新增
+  `try_blend_patch_network` 将选中棱的滚动球条带按端点统一求解：度 1
+  自由端弧/延伸、度 2 同凸性 mitre 与切割边、度≥3 全面轨线交叉加
+  共享中心 Coons 角片；条带面按两端边界路径统一闭合，支持闭合环选择
+  和共享自由端双棱 mitre。
+- **轨线精度**: 抽出共享条带面构造辅助，条站 32→64，解决长曲棱轨线
+  交叉残差导致的 G6/H1 失败；全直线平面选择回退既有解析平面路径，
+  保持 box/hole 精确体积测试。
+- **修复**: `G2` (4.89506e6)、`G6` (104367)、`H1` (32438.8)、`N8`
+  (60404.6)、`M3`、`M6`、`M9`、`O5`、`O7`、`O9`、`R7`、`W3`。
+- **测试**: `ocad-draw --lib blend` 47→49 passed（新增 G2/G6/H1 多棱
+  曲棱柱角与 N8 圆柱闭环回归，1% 面积容差）；`ocad-modeling --lib`
+  81 passed，clippy 与 `cargo xtask layers` 通过。
+- **结果**: 上一片 165 ok / 47 failed / 12 skipped -> 本轮 **177 ok /
+  35 failed / 12 skipped** (command=11: pipe 10 + encoderegularity 1;
+  data=1; corrected profile 下 `stock_divergence=2` 不变)。新增通过
+  12 例；与前一片报告 diff 12 个 fail→ok，无回归。

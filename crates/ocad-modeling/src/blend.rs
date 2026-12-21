@@ -14687,59 +14687,73 @@ fn quad_coons_patch(
     (normal.dot(desired_normal) > 0.0).then_some(surface)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_patch_strip(
+struct PatchStripSurface {
+    surface: Surface,
+    rails: [Curve3; 2],
+    domain: (f64, f64),
+    face_sense: bool,
+}
+
+fn strip_edge_parameters(
     curve: &Curve3,
     range: (f64, f64),
     p_start: Point3<f64>,
     p_end: Point3<f64>,
-    corner_end: usize,
-    surfaces: &[Surface; 2],
-    orient_sign: [f64; 2],
-    convex: bool,
-    sides: &[PatchFreeSideInfo; 2],
-    third_surface: &Surface,
-    third_plane: Option<(Vector3<f64>, Point3<f64>)>,
-    radius: f64,
     tol: f64,
-) -> Result<Option<PatchStripBuild>, BlendError> {
+) -> Result<Option<(f64, f64)>, BlendError> {
     let curve_start = curve.point(range.0).map_err(|_| BlendError::Missing)?;
     let curve_end = curve.point(range.1).map_err(|_| BlendError::Missing)?;
-    let (t_start_v, t_end_v) = if (p_start - curve_start).norm() <= 10.0 * tol
-        && (p_end - curve_end).norm() <= 10.0 * tol
-    {
-        (range.0, range.1)
+    if (p_start - curve_start).norm() <= 10.0 * tol && (p_end - curve_end).norm() <= 10.0 * tol {
+        Ok(Some((range.0, range.1)))
     } else if (p_start - curve_end).norm() <= 10.0 * tol
         && (p_end - curve_start).norm() <= 10.0 * tol
     {
-        (range.1, range.0)
+        Ok(Some((range.1, range.0)))
     } else {
-        return Ok(None);
+        Ok(None)
+    }
+}
+
+fn strip_eval_u(
+    curve: &Curve3,
+    range: (f64, f64),
+    t_start_v: f64,
+    t_end_v: f64,
+    u: f64,
+) -> Result<(Point3<f64>, Vector3<f64>), BlendError> {
+    let curve_t = t_start_v + (t_end_v - t_start_v) * u;
+    let (point, derivative) = curve_eval_extended(curve, range, curve_t)?;
+    let directed = if t_end_v >= t_start_v {
+        derivative
+    } else {
+        -derivative
     };
-    let curve_forward = t_end_v >= t_start_v;
-    let eval_u = |u: f64| -> Result<(Point3<f64>, Vector3<f64>), BlendError> {
-        let curve_t = t_start_v + (t_end_v - t_start_v) * u;
-        let (point, derivative) = curve_eval_extended(curve, range, curve_t)?;
-        let directed = if curve_forward {
-            derivative
-        } else {
-            -derivative
-        };
-        Ok((point, directed))
-    };
-    let corner_u: f64 = if corner_end == 0 { 0.0 } else { 1.0 };
-    let free_u: f64 = 1.0 - corner_u;
+    Ok((point, directed))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn strip_margins(
+    curve: &Curve3,
+    range: (f64, f64),
+    t_start_v: f64,
+    t_end_v: f64,
+    surfaces: &[Surface; 2],
+    orient_sign: [f64; 2],
+    convex: bool,
+    radius: f64,
+    tol: f64,
+) -> Result<Vec<f64>, BlendError> {
     let mut length = 0.0;
-    let (mut previous, _) = eval_u(0.0)?;
+    let (mut previous, _) = strip_eval_u(curve, range, t_start_v, t_end_v, 0.0)?;
     for index in 1..=16 {
-        let (point, _) = eval_u(index as f64 / 16.0)?;
+        let (point, _) = strip_eval_u(curve, range, t_start_v, t_end_v, index as f64 / 16.0)?;
         length += (point - previous).norm();
         previous = point;
     }
     let edge_length = length.max(tol);
     let k = if convex { -radius } else { radius };
     let contact_reach = (|| -> Option<f64> {
-        let (mid_point, tangent) = eval_u(0.5).ok()?;
+        let (mid_point, tangent) = strip_eval_u(curve, range, t_start_v, t_end_v, 0.5).ok()?;
         let normal = tangent.try_normalize(1.0e-9)?;
         let seed = [
             ocad_topoalgo::surface_to_uv(&surfaces[0], mid_point).ok()?,
@@ -14774,79 +14788,153 @@ fn build_patch_strip(
         }
         margins.push(max_extension);
     }
-    let attempt = |margin: f64| -> Option<PatchStripBuild> {
-        const STATIONS: usize = 32;
-        let mut params: Vec<f64> = (0..=STATIONS)
-            .map(|index| index as f64 / STATIONS as f64)
-            .collect();
-        if margin > 0.0 {
-            let steps = ((margin * STATIONS as f64).ceil() as usize).clamp(2, 48);
-            let mut low = Vec::with_capacity(steps);
-            for index in 0..steps {
-                low.push(-margin + margin * index as f64 / steps as f64);
-            }
-            let mut high = Vec::with_capacity(steps);
-            for index in 1..=steps {
-                high.push(1.0 + margin * index as f64 / steps as f64);
-            }
-            let mut combined = low;
-            combined.extend(params);
-            combined.extend(high);
-            params = combined;
+    Ok(margins)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_strip_surface_at_margin(
+    curve: &Curve3,
+    range: (f64, f64),
+    t_start_v: f64,
+    t_end_v: f64,
+    surfaces: &[Surface; 2],
+    orient_sign: [f64; 2],
+    convex: bool,
+    radius: f64,
+    tol: f64,
+    margin: f64,
+) -> Option<PatchStripSurface> {
+    const STATIONS: usize = 64;
+    let eval_u = |u: f64| strip_eval_u(curve, range, t_start_v, t_end_v, u);
+    let mut params: Vec<f64> = (0..=STATIONS)
+        .map(|index| index as f64 / STATIONS as f64)
+        .collect();
+    if margin > 0.0 {
+        let steps = ((margin * STATIONS as f64).ceil() as usize).clamp(2, 48);
+        let mut low = Vec::with_capacity(steps);
+        for index in 0..steps {
+            low.push(-margin + margin * index as f64 / steps as f64);
         }
-        let mid_index = params
-            .iter()
-            .enumerate()
-            .min_by(|left, right| (left.1 - 0.5).abs().total_cmp(&(right.1 - 0.5).abs()))
-            .map(|(index, _)| index)?;
-        let solve_station = |u: f64, guess: Option<[(f64, f64); 2]>| -> Option<CurvedSectionBall> {
-            let (point, derivative) = eval_u(u).ok()?;
-            let normal = derivative.try_normalize(1.0e-9)?;
-            let seed = match guess {
-                Some(seed) => seed,
-                None => [
-                    ocad_topoalgo::surface_to_uv(&surfaces[0], point).ok()?,
-                    ocad_topoalgo::surface_to_uv(&surfaces[1], point).ok()?,
-                ],
-            };
-            solve_section_ball(surfaces, orient_sign, k, seed, point, normal, radius, tol).ok()
+        let mut high = Vec::with_capacity(steps);
+        for index in 1..=steps {
+            high.push(1.0 + margin * index as f64 / steps as f64);
+        }
+        let mut combined = low;
+        combined.extend(params);
+        combined.extend(high);
+        params = combined;
+    }
+    let mid_index = params
+        .iter()
+        .enumerate()
+        .min_by(|left, right| (left.1 - 0.5).abs().total_cmp(&(right.1 - 0.5).abs()))
+        .map(|(index, _)| index)?;
+    let k = if convex { -radius } else { radius };
+    let solve_station = |u: f64, guess: Option<[(f64, f64); 2]>| -> Option<CurvedSectionBall> {
+        let (point, derivative) = eval_u(u).ok()?;
+        let normal = derivative.try_normalize(1.0e-9)?;
+        let seed = match guess {
+            Some(seed) => seed,
+            None => [
+                ocad_topoalgo::surface_to_uv(&surfaces[0], point).ok()?,
+                ocad_topoalgo::surface_to_uv(&surfaces[1], point).ok()?,
+            ],
         };
-        let mut slots: Vec<Option<CurvedSectionBall>> = vec![None; params.len()];
-        let mid_solution = solve_station(params[mid_index], None)?;
-        let mut continuation = mid_solution.uvs;
-        slots[mid_index] = Some(mid_solution);
-        for index in mid_index + 1..params.len() {
-            let solution = solve_station(params[index], Some(continuation))
-                .or_else(|| solve_station(params[index], None))?;
-            continuation = solution.uvs;
-            slots[index] = Some(solution);
-        }
-        continuation = slots[mid_index].as_ref()?.uvs;
-        for index in (0..mid_index).rev() {
-            let solution = solve_station(params[index], Some(continuation))
-                .or_else(|| solve_station(params[index], None))?;
-            continuation = solution.uvs;
-            slots[index] = Some(solution);
-        }
-        let sections: Vec<CurvedSectionBall> = slots.into_iter().collect::<Option<Vec<_>>>()?;
-        let (surface, rails) = curved_strip_surface(&sections, &params, radius, tol).ok()?;
-        let domain = (params[0], params[params.len() - 1]);
-        let mid_param = params[mid_index];
-        let (_, du, dv) = surface.point_and_derivatives(mid_param, 0.5).ok()?;
-        let positive = du.cross(&dv).try_normalize(1.0e-9)?;
-        let mid_section = &sections[mid_index];
-        let radial = ((mid_section.contacts[0] - mid_section.center)
-            + (mid_section.contacts[1] - mid_section.center))
-            .try_normalize(1.0e-9)?;
-        let dot = positive.dot(&radial);
-        let face_sense = if convex { dot >= 0.0 } else { dot <= 0.0 };
+        solve_section_ball(surfaces, orient_sign, k, seed, point, normal, radius, tol).ok()
+    };
+    let mut slots: Vec<Option<CurvedSectionBall>> = vec![None; params.len()];
+    let mid_solution = solve_station(params[mid_index], None)?;
+    let mut continuation = mid_solution.uvs;
+    slots[mid_index] = Some(mid_solution);
+    for index in mid_index + 1..params.len() {
+        let solution = solve_station(params[index], Some(continuation))
+            .or_else(|| solve_station(params[index], None))?;
+        continuation = solution.uvs;
+        slots[index] = Some(solution);
+    }
+    continuation = slots[mid_index].as_ref()?.uvs;
+    for index in (0..mid_index).rev() {
+        let solution = solve_station(params[index], Some(continuation))
+            .or_else(|| solve_station(params[index], None))?;
+        continuation = solution.uvs;
+        slots[index] = Some(solution);
+    }
+    let sections: Vec<CurvedSectionBall> = slots.into_iter().collect::<Option<Vec<_>>>()?;
+    let (surface, rails) = curved_strip_surface(&sections, &params, radius, tol).ok()?;
+    let domain = (params[0], params[params.len() - 1]);
+    let mid_param = params[mid_index];
+    let (_, du, dv) = surface.point_and_derivatives(mid_param, 0.5).ok()?;
+    let positive = du.cross(&dv).try_normalize(1.0e-9)?;
+    let mid_section = &sections[mid_index];
+    let radial = ((mid_section.contacts[0] - mid_section.center)
+        + (mid_section.contacts[1] - mid_section.center))
+        .try_normalize(1.0e-9)?;
+    let dot = positive.dot(&radial);
+    let face_sense = if convex { dot >= 0.0 } else { dot <= 0.0 };
+    Some(PatchStripSurface {
+        surface,
+        rails,
+        domain,
+        face_sense,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_patch_strip(
+    curve: &Curve3,
+    range: (f64, f64),
+    p_start: Point3<f64>,
+    p_end: Point3<f64>,
+    corner_end: usize,
+    surfaces: &[Surface; 2],
+    orient_sign: [f64; 2],
+    convex: bool,
+    sides: &[PatchFreeSideInfo; 2],
+    third_surface: &Surface,
+    third_plane: Option<(Vector3<f64>, Point3<f64>)>,
+    radius: f64,
+    tol: f64,
+) -> Result<Option<PatchStripBuild>, BlendError> {
+    let Some((t_start_v, t_end_v)) = strip_edge_parameters(curve, range, p_start, p_end, tol)?
+    else {
+        return Ok(None);
+    };
+    let margins = strip_margins(
+        curve,
+        range,
+        t_start_v,
+        t_end_v,
+        surfaces,
+        orient_sign,
+        convex,
+        radius,
+        tol,
+    )?;
+    let corner_u: f64 = if corner_end == 0 { 0.0 } else { 1.0 };
+    let free_u: f64 = 1.0 - corner_u;
+    for margin in margins.into_iter().rev() {
+        let Some(strip) = build_strip_surface_at_margin(
+            curve,
+            range,
+            t_start_v,
+            t_end_v,
+            surfaces,
+            orient_sign,
+            convex,
+            radius,
+            tol,
+            margin,
+        ) else {
+            continue;
+        };
         let mut free_rail_params = [0.0f64; 2];
         let mut free_points = [Point3::origin(); 2];
+        let mut failed = false;
         for side in 0..2 {
             let plane_solution = third_plane.and_then(|(plane_normal, plane_origin)| {
                 solve_curved_end_root(
-                    &rails[side],
-                    domain,
+                    &strip.rails[side],
+                    strip.domain,
                     &sides[side].curve,
                     sides[side].range,
                     plane_normal,
@@ -14863,10 +14951,10 @@ fn build_patch_strip(
                     Some((root_s, side_t, side_point))
                 })
             });
-            let (root_s, _side_t, side_point) = plane_solution.or_else(|| {
+            let Some((root_s, _side_t, side_point)) = plane_solution.or_else(|| {
                 patch_rail_side_contact(
-                    &rails[side],
-                    domain,
+                    &strip.rails[side],
+                    strip.domain,
                     &sides[side].curve,
                     sides[side].range,
                     sides[side].old_t,
@@ -14875,16 +14963,23 @@ fn build_patch_strip(
                     4.0 * radius,
                     tol,
                 )
-            })?;
+            }) else {
+                failed = true;
+                break;
+            };
             if (root_s - corner_u) * (free_u - corner_u) <= 0.0 {
-                return None;
+                failed = true;
+                break;
             }
             free_rail_params[side] = root_s;
             free_points[side] = side_point;
         }
+        if failed {
+            continue;
+        }
         let free_curve = if let Some((plane_normal, plane_origin)) = third_plane {
             curved_plane_end_arc(
-                &surface,
+                &strip.surface,
                 plane_normal,
                 plane_origin,
                 free_rail_params[0],
@@ -14893,10 +14988,10 @@ fn build_patch_strip(
                 free_points[1],
                 tol,
             )
-            .ok()?
+            .ok()
         } else {
             patch_surface_end_arc(
-                &surface,
+                &strip.surface,
                 third_surface,
                 free_rail_params[0],
                 free_rail_params[1],
@@ -14904,21 +14999,19 @@ fn build_patch_strip(
                 free_points[1],
                 tol,
             )
-            .ok()?
+            .ok()
         };
-        Some(PatchStripBuild {
-            surface,
-            rails,
+        let Some(free_curve) = free_curve else {
+            continue;
+        };
+        return Ok(Some(PatchStripBuild {
+            surface: strip.surface,
+            rails: strip.rails,
             free_rail_params,
             free_points,
             free_arc: (free_curve, (0.0, 1.0)),
-            face_sense,
-        })
-    };
-    for margin in margins.into_iter().rev() {
-        if let Some(result) = attempt(margin) {
-            return Ok(Some(result));
-        }
+            face_sense: strip.face_sense,
+        }));
     }
     Ok(None)
 }
@@ -15079,6 +15172,16 @@ fn trace_two_edge_seam(
         }
         points.push(point);
         prev = (u1, v1, u2, v2);
+        if step == STEPS {
+            return Some(TwoEdgeSeamTrace {
+                points,
+                end_u1: u1,
+                end_v1: v1,
+                end_u2: u2,
+                end_v2: v2,
+                hit: TwoEdgeHit::Strip1,
+            });
+        }
     }
     None
 }
@@ -15584,6 +15687,1755 @@ fn edge_convexity(body: &Body, edge: EdgeId, tol: f64) -> Option<bool> {
     classify(&fallback)
 }
 
+struct NetworkFreeGeometry {
+    side_edges: [Option<EdgeId>; 2],
+    side_info: [PatchFreeSideInfo; 2],
+    third_face: FaceId,
+    third_surface: Surface,
+    third_plane: Option<(Vector3<f64>, Point3<f64>)>,
+}
+
+struct NetworkFreePlan {
+    side_edges: [Option<EdgeId>; 2],
+    side_info: [PatchFreeSideInfo; 2],
+    third_face: FaceId,
+    rail_params: [f64; 2],
+    contact_points: [Point3<f64>; 2],
+    arc: (Curve3, (f64, f64)),
+    kinds: [TrihedralCornerContactKind; 2],
+    trims: Vec<(EdgeId, f64, usize)>,
+    collapsed_edges: Vec<EdgeId>,
+}
+
+struct NetworkEdgeData {
+    edge: EdgeId,
+    start_v: VertexId,
+    end_v: VertexId,
+    adjacency: [FaceId; 2],
+    convex: bool,
+    surface: Surface,
+    rails: [Curve3; 2],
+    face_sense: bool,
+    contacts: [[Point3<f64>; 2]; 2],
+    params: [[f64; 2]; 2],
+    contact_vertices: [[Option<VertexId>; 2]; 2],
+    boundary: [Vec<LoopEdgeGeom>; 2],
+    rail_ranges: [(f64, f64); 2],
+    extensions: [[Option<EdgeId>; 2]; 2],
+}
+
+struct NetworkInsertion {
+    face: FaceId,
+    anchor_edge: EdgeId,
+    anchor_vertex: VertexId,
+    forward: Vec<EdgeId>,
+}
+
+struct NetworkFaceSpec {
+    surface: Surface,
+    face_sense: bool,
+    uses: Vec<EdgeUse>,
+}
+
+#[allow(clippy::needless_range_loop)]
+fn try_blend_patch_network(
+    body: &Body,
+    edges: &[EdgeId],
+    spec: BlendSpec,
+    t: &Tolerances,
+) -> Result<Option<Body>, BlendError> {
+    let selected: BTreeSet<EdgeId> = edges.iter().copied().collect();
+    if selected.len() < 2 || body.topo().len_solids() != 1 || body.topo().len_shells() != 1 {
+        return Ok(None);
+    }
+    let BlendSpec::Fillet { radius } = spec else {
+        return Ok(None);
+    };
+    if !radius.is_finite() || radius <= 0.0 {
+        return Ok(None);
+    }
+    let solid = body.solid(SolidId(0)).map_err(|_| BlendError::Missing)?;
+    if !solid.voids.is_empty() {
+        return Ok(None);
+    }
+    let shell = solid.shell;
+    let scale = scale_of(body);
+    let tol = match_tol(t, scale);
+    let shell_faces = body
+        .solid_faces(SolidId(0))
+        .map_err(|_| BlendError::Missing)?;
+    let mut edge_faces: BTreeMap<EdgeId, Vec<FaceId>> = BTreeMap::new();
+    let mut face_loops: BTreeMap<FaceId, Vec<Loop>> = BTreeMap::new();
+    for use_ in shell_faces {
+        let loops = body
+            .topo()
+            .face_loops(use_.face)
+            .ok_or(BlendError::Missing)?
+            .to_vec();
+        for loop_ in &loops {
+            for edge_use in &loop_.uses {
+                edge_faces.entry(edge_use.edge).or_default().push(use_.face);
+            }
+        }
+        face_loops.insert(use_.face, loops);
+    }
+    for faces in edge_faces.values_mut() {
+        faces.sort();
+        faces.dedup();
+    }
+    struct NetworkPrelim {
+        edge: EdgeId,
+        start_v: VertexId,
+        end_v: VertexId,
+        adjacency: [FaceId; 2],
+        surfaces: [Surface; 2],
+        orient_sign: [f64; 2],
+        convex: bool,
+        p_start: Point3<f64>,
+        p_end: Point3<f64>,
+    }
+    let mut preliminary = Vec::with_capacity(selected.len());
+    for &edge in &selected {
+        let geometry = body.edge(edge).map_err(|_| BlendError::Missing)?;
+        if geometry.degenerated {
+            return Ok(None);
+        }
+        let start_v = body.topo().edge_start(edge).ok_or(BlendError::Missing)?;
+        let end_v = body.topo().edge_end(edge).ok_or(BlendError::Missing)?;
+        if start_v == end_v {
+            return Ok(None);
+        }
+        let p_start = body.point(start_v).map_err(|_| BlendError::Missing)?;
+        let p_end = body.point(end_v).map_err(|_| BlendError::Missing)?;
+        let Some(adjacent) = edge_faces.get(&edge) else {
+            return Ok(None);
+        };
+        if adjacent.len() != 2 || adjacent[0] == adjacent[1] {
+            return Ok(None);
+        }
+        let adjacency = [adjacent[0], adjacent[1]];
+        let surfaces = [
+            body.face(adjacency[0])
+                .map_err(|_| BlendError::Missing)?
+                .surface
+                .clone(),
+            body.face(adjacency[1])
+                .map_err(|_| BlendError::Missing)?
+                .surface
+                .clone(),
+        ];
+        let range = geometry.range;
+        let sample_t = 0.5 * (range.0 + range.1);
+        let sample = geometry
+            .curve
+            .point(sample_t)
+            .map_err(|_| BlendError::Missing)?;
+        let raw_tangent = geometry
+            .curve
+            .derivative(sample_t)
+            .map_err(|_| BlendError::Missing)?
+            .try_normalize(1.0e-9)
+            .ok_or_else(|| BlendError::Degenerate("degenerate network edge tangent".to_string()))?;
+        let curve_start_pt = geometry
+            .curve
+            .point(range.0)
+            .map_err(|_| BlendError::Missing)?;
+        let curve_end_pt = geometry
+            .curve
+            .point(range.1)
+            .map_err(|_| BlendError::Missing)?;
+        let directed_tangent = if (p_start - curve_start_pt).norm() <= 10.0 * tol
+            && (p_end - curve_end_pt).norm() <= 10.0 * tol
+        {
+            raw_tangent
+        } else if (p_start - curve_end_pt).norm() <= 10.0 * tol
+            && (p_end - curve_start_pt).norm() <= 10.0 * tol
+        {
+            -raw_tangent
+        } else {
+            return Ok(None);
+        };
+        let mut orient_sign = [1.0; 2];
+        let mut outward = [Vector3::zeros(); 2];
+        let mut interior = [Vector3::zeros(); 2];
+        let mut selected_sense = [Sense::Forward; 2];
+        for side in 0..2 {
+            let face = adjacency[side];
+            let surface = &surfaces[side];
+            let uv =
+                ocad_topoalgo::surface_to_uv(surface, sample).map_err(|_| BlendError::Missing)?;
+            let (_, du, dv) = surface
+                .point_and_derivatives(uv.0, uv.1)
+                .map_err(|_| BlendError::Missing)?;
+            let raw = du.cross(&dv).try_normalize(1.0e-9).ok_or_else(|| {
+                BlendError::Degenerate("degenerate network face normal".to_string())
+            })?;
+            let out = body
+                .face_outward_normal(face, raw)
+                .try_normalize(1.0e-9)
+                .ok_or_else(|| {
+                    BlendError::Degenerate("degenerate network face normal".to_string())
+                })?;
+            orient_sign[side] = if out.dot(&raw) >= 0.0 { 1.0 } else { -1.0 };
+            outward[side] = out;
+            let loops = face_loops.get(&face).ok_or(BlendError::Missing)?;
+            let mut found = None;
+            for loop_ in loops {
+                for edge_use in &loop_.uses {
+                    if edge_use.edge == edge {
+                        if found.is_some() {
+                            return Ok(None);
+                        }
+                        found = Some(edge_use.sense);
+                    }
+                }
+            }
+            let sense = found.ok_or(BlendError::Missing)?;
+            selected_sense[side] = sense;
+            let along = if sense.is_forward() {
+                directed_tangent
+            } else {
+                -directed_tangent
+            };
+            interior[side] = out
+                .cross(&along)
+                .try_normalize(1.0e-9)
+                .ok_or_else(|| BlendError::Degenerate("degenerate network interior".to_string()))?;
+        }
+        let classify = |ints: &[Vector3<f64>; 2]| -> Option<bool> {
+            let c1 = outward[1].dot(&ints[0]);
+            let c2 = outward[0].dot(&ints[1]);
+            if c1 < -1.0e-6 && c2 < -1.0e-6 {
+                Some(true)
+            } else if c1 > 1.0e-6 && c2 > 1.0e-6 {
+                Some(false)
+            } else {
+                None
+            }
+        };
+        let convex = match classify(&interior) {
+            Some(value) => value,
+            None => {
+                let mut fallback = [Vector3::zeros(); 2];
+                let mut fallback_ok = true;
+                for side in 0..2 {
+                    let Some(points) = face_outer_loop_points(body, adjacency[side], tol) else {
+                        fallback_ok = false;
+                        break;
+                    };
+                    let mut centroid = Vector3::zeros();
+                    for point in &points {
+                        centroid += point.coords;
+                    }
+                    centroid /= points.len() as f64;
+                    let mut into = centroid - sample.coords;
+                    into -= outward[side] * into.dot(&outward[side]);
+                    into -= directed_tangent * into.dot(&directed_tangent);
+                    let Some(direction) = into.try_normalize(1.0e-9) else {
+                        fallback_ok = false;
+                        break;
+                    };
+                    fallback[side] = direction;
+                }
+                let Some(value) = fallback_ok.then(|| classify(&fallback)).flatten() else {
+                    return Ok(None);
+                };
+                value
+            }
+        };
+        preliminary.push(NetworkPrelim {
+            edge,
+            start_v,
+            end_v,
+            adjacency,
+            surfaces,
+            orient_sign,
+            convex,
+            p_start,
+            p_end,
+        });
+    }
+    let mut vertex_ends: BTreeMap<VertexId, Vec<(usize, usize)>> = BTreeMap::new();
+    for (edge_index, edge) in preliminary.iter().enumerate() {
+        vertex_ends
+            .entry(edge.start_v)
+            .or_default()
+            .push((edge_index, 0));
+        vertex_ends
+            .entry(edge.end_v)
+            .or_default()
+            .push((edge_index, 1));
+    }
+    if vertex_ends.values().any(|entries| entries.is_empty()) {
+        return Ok(None);
+    }
+    let mut free_geoms: Vec<[Option<NetworkFreeGeometry>; 2]> =
+        (0..preliminary.len()).map(|_| [None, None]).collect();
+    for (&vertex, entries) in &vertex_ends {
+        if entries.len() != 1 {
+            continue;
+        }
+        let (edge_index, end_index) = entries[0];
+        let edge = &preliminary[edge_index];
+        let free_point = body.point(vertex).map_err(|_| BlendError::Missing)?;
+        let incident_edges: Vec<EdgeId> = body
+            .topo()
+            .vertex_edges(vertex)
+            .ok_or(BlendError::Missing)?
+            .iter()
+            .copied()
+            .filter(|&candidate| {
+                let closed = body.topo().edge_start(candidate) == body.topo().edge_end(candidate);
+                !closed
+                    && body
+                        .edge(candidate)
+                        .map(|geometry| !geometry.degenerated)
+                        .unwrap_or(false)
+            })
+            .collect();
+        if incident_edges.len() != 3 || !incident_edges.contains(&edge.edge) {
+            return Ok(None);
+        }
+        let mut incident_faces = BTreeSet::new();
+        for &candidate in &incident_edges {
+            if let Some(faces) = edge_faces.get(&candidate) {
+                for &face in faces {
+                    incident_faces.insert(face);
+                }
+            }
+        }
+        if incident_faces.len() != 3
+            || !incident_faces.contains(&edge.adjacency[0])
+            || !incident_faces.contains(&edge.adjacency[1])
+        {
+            return Ok(None);
+        }
+        let Some(&third_face) = incident_faces
+            .iter()
+            .find(|&&face| face != edge.adjacency[0] && face != edge.adjacency[1])
+        else {
+            return Ok(None);
+        };
+        let third_geometry = body.face(third_face).map_err(|_| BlendError::Missing)?;
+        let third_surface = third_geometry.surface.clone();
+        let third_plane = surface_plane(&third_surface)
+            .and_then(|plane| plane.normal().try_normalize(1.0e-9))
+            .map(|normal| (normal, free_point));
+        let mut side_edges = [None; 2];
+        let mut side_info: [Option<PatchFreeSideInfo>; 2] = [None, None];
+        for &candidate in &incident_edges {
+            if candidate == edge.edge {
+                continue;
+            }
+            let Some(faces) = edge_faces.get(&candidate) else {
+                return Ok(None);
+            };
+            if faces.len() != 2 || !faces.contains(&third_face) {
+                return Ok(None);
+            }
+            let face_index = if faces.contains(&edge.adjacency[0]) {
+                0usize
+            } else if faces.contains(&edge.adjacency[1]) {
+                1usize
+            } else {
+                return Ok(None);
+            };
+            if faces
+                .iter()
+                .any(|&face| face != third_face && face != edge.adjacency[face_index])
+            {
+                return Ok(None);
+            }
+            if side_edges[face_index].is_some() {
+                return Ok(None);
+            }
+            side_edges[face_index] = Some(candidate);
+            let geometry = body.edge(candidate).map_err(|_| BlendError::Missing)?;
+            if geometry.degenerated {
+                return Ok(None);
+            }
+            let curve_start = geometry
+                .curve
+                .point(geometry.range.0)
+                .map_err(|_| BlendError::Missing)?;
+            let curve_end = geometry
+                .curve
+                .point(geometry.range.1)
+                .map_err(|_| BlendError::Missing)?;
+            let (old_t, other_t) = if (free_point - curve_start).norm() <= 10.0 * tol {
+                (geometry.range.0, geometry.range.1)
+            } else if (free_point - curve_end).norm() <= 10.0 * tol {
+                (geometry.range.1, geometry.range.0)
+            } else {
+                return Ok(None);
+            };
+            side_info[face_index] = Some(PatchFreeSideInfo {
+                edge: candidate,
+                curve: geometry.curve.clone(),
+                range: geometry.range,
+                old_t,
+                other_t,
+            });
+        }
+        let (Some(side0), Some(side1)) = (side_info[0].clone(), side_info[1].clone()) else {
+            return Ok(None);
+        };
+        free_geoms[edge_index][end_index] = Some(NetworkFreeGeometry {
+            side_edges,
+            side_info: [side0, side1],
+            third_face,
+            third_surface,
+            third_plane,
+        });
+    }
+    let mut edge_data: Vec<NetworkEdgeData> = Vec::with_capacity(preliminary.len());
+    let mut free_plans: Vec<[Option<NetworkFreePlan>; 2]> = Vec::with_capacity(preliminary.len());
+    for (edge_index, edge) in preliminary.iter().enumerate() {
+        let geometry = body.edge(edge.edge).map_err(|_| BlendError::Missing)?;
+        let Some((t_start_v, t_end_v)) = strip_edge_parameters(
+            &geometry.curve,
+            geometry.range,
+            edge.p_start,
+            edge.p_end,
+            tol,
+        )?
+        else {
+            return Ok(None);
+        };
+        let margins = strip_margins(
+            &geometry.curve,
+            geometry.range,
+            t_start_v,
+            t_end_v,
+            &edge.surfaces,
+            edge.orient_sign,
+            edge.convex,
+            radius,
+            tol,
+        )?;
+        let mut chosen = None;
+        for margin in margins.into_iter().rev() {
+            let Some(strip) = build_strip_surface_at_margin(
+                &geometry.curve,
+                geometry.range,
+                t_start_v,
+                t_end_v,
+                &edge.surfaces,
+                edge.orient_sign,
+                edge.convex,
+                radius,
+                tol,
+                margin,
+            ) else {
+                continue;
+            };
+            let mut plans: [Option<NetworkFreePlan>; 2] = [None, None];
+            let mut ok = true;
+            for end in 0..2 {
+                let Some(geom) = &free_geoms[edge_index][end] else {
+                    continue;
+                };
+                let free_u = end as f64;
+                let corner_u = 1.0 - free_u;
+                let free_vertex = if end == 0 { edge.start_v } else { edge.end_v };
+                let mut free_rail_params = [0.0f64; 2];
+                let mut free_points = [Point3::origin(); 2];
+                for side in 0..2 {
+                    let plane_solution =
+                        geom.third_plane.and_then(|(plane_normal, plane_origin)| {
+                            solve_curved_end_root(
+                                &strip.rails[side],
+                                strip.domain,
+                                &geom.side_info[side].curve,
+                                geom.side_info[side].range,
+                                plane_normal,
+                                plane_origin,
+                                free_u,
+                                4.0 * radius,
+                                tol,
+                            )
+                            .and_then(|(root_s, side_t, _)| {
+                                let side_point = curve_eval_extended(
+                                    &geom.side_info[side].curve,
+                                    geom.side_info[side].range,
+                                    side_t,
+                                )
+                                .ok()?
+                                .0;
+                                Some((root_s, side_t, side_point))
+                            })
+                        });
+                    let Some((root_s, _side_t, side_point)) = plane_solution.or_else(|| {
+                        patch_rail_side_contact(
+                            &strip.rails[side],
+                            strip.domain,
+                            &geom.side_info[side].curve,
+                            geom.side_info[side].range,
+                            geom.side_info[side].old_t,
+                            geom.side_info[side].other_t,
+                            free_u,
+                            4.0 * radius,
+                            tol,
+                        )
+                    }) else {
+                        ok = false;
+                        break;
+                    };
+                    if (root_s - corner_u) * (free_u - corner_u) <= 0.0 {
+                        ok = false;
+                        break;
+                    }
+                    free_rail_params[side] = root_s;
+                    free_points[side] = side_point;
+                }
+                if !ok {
+                    break;
+                }
+                let free_curve = if let Some((plane_normal, plane_origin)) = geom.third_plane {
+                    curved_plane_end_arc(
+                        &strip.surface,
+                        plane_normal,
+                        plane_origin,
+                        free_rail_params[0],
+                        free_rail_params[1],
+                        free_points[0],
+                        free_points[1],
+                        tol,
+                    )
+                    .ok()
+                } else {
+                    patch_surface_end_arc(
+                        &strip.surface,
+                        &geom.third_surface,
+                        free_rail_params[0],
+                        free_rail_params[1],
+                        free_points[0],
+                        free_points[1],
+                        tol,
+                    )
+                    .ok()
+                };
+                let Some(free_curve) = free_curve else {
+                    ok = false;
+                    break;
+                };
+                let mut kinds = [
+                    TrihedralCornerContactKind::Trimmed,
+                    TrihedralCornerContactKind::Trimmed,
+                ];
+                let mut trims = Vec::new();
+                let mut collapsed = Vec::new();
+                for side in 0..2 {
+                    let info = &geom.side_info[side];
+                    let contact_point = free_points[side];
+                    let curve_end_pt = info.curve.point(info.other_t).unwrap_or(contact_point);
+                    let far_endpoint = if body.topo().edge_start(info.edge) == Some(free_vertex) {
+                        body.topo().edge_end(info.edge)
+                    } else if body.topo().edge_end(info.edge) == Some(free_vertex) {
+                        body.topo().edge_start(info.edge)
+                    } else {
+                        None
+                    };
+                    let collapsed_here = far_endpoint.is_some_and(|far| {
+                        let far_point = body.point(far).unwrap_or(curve_end_pt);
+                        (contact_point - curve_end_pt).norm() <= 10.0 * tol
+                            && (contact_point - far_point).norm() <= 10.0 * tol
+                    });
+                    if collapsed_here {
+                        collapsed.push(info.edge);
+                        continue;
+                    }
+                    if let Some(new_t) = trimmed_edge_parameter(
+                        &info.curve,
+                        info.old_t,
+                        info.other_t,
+                        contact_point,
+                        tol,
+                    ) {
+                        trims.push((info.edge, new_t, side));
+                    } else if edge_contact_extends_curve(
+                        &info.curve,
+                        info.old_t,
+                        info.other_t,
+                        contact_point,
+                        tol,
+                    ) {
+                        kinds[side] = TrihedralCornerContactKind::Extended;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    break;
+                }
+                plans[end] = Some(NetworkFreePlan {
+                    side_edges: geom.side_edges,
+                    side_info: geom.side_info.clone(),
+                    third_face: geom.third_face,
+                    rail_params: free_rail_params,
+                    contact_points: free_points,
+                    arc: (free_curve, (0.0, 1.0)),
+                    kinds,
+                    trims,
+                    collapsed_edges: collapsed,
+                });
+            }
+            if ok {
+                chosen = Some((strip, plans));
+                break;
+            }
+        }
+        let Some((strip, plans)) = chosen else {
+            return Ok(None);
+        };
+        free_plans.push(plans);
+        edge_data.push(NetworkEdgeData {
+            edge: edge.edge,
+            start_v: edge.start_v,
+            end_v: edge.end_v,
+            adjacency: edge.adjacency,
+            convex: edge.convex,
+            surface: strip.surface,
+            rails: strip.rails,
+            face_sense: strip.face_sense,
+            contacts: [[Point3::origin(); 2]; 2],
+            params: [[f64::NAN; 2]; 2],
+            contact_vertices: [[None; 2]; 2],
+            boundary: [Vec::new(), Vec::new()],
+            rail_ranges: [(0.0, 1.0); 2],
+            extensions: [[None; 2]; 2],
+        });
+    }
+    let mut skipped_vertices: BTreeSet<VertexId> = BTreeSet::new();
+    for (&vertex, entries) in &vertex_ends {
+        if entries.len() >= 2 {
+            skipped_vertices.insert(vertex);
+            continue;
+        }
+        let (edge_index, end_index) = entries[0];
+        if free_plans[edge_index][end_index]
+            .as_ref()
+            .is_some_and(|plan| {
+                plan.kinds
+                    .iter()
+                    .all(|kind| *kind == TrihedralCornerContactKind::Trimmed)
+            })
+        {
+            skipped_vertices.insert(vertex);
+        }
+    }
+    let mut collapsed_edges: BTreeSet<EdgeId> = BTreeSet::new();
+    for plans in &free_plans {
+        for plan in plans.iter().flatten() {
+            for &edge in &plan.collapsed_edges {
+                collapsed_edges.insert(edge);
+            }
+        }
+    }
+    let mut builder = BodyBuilder::new();
+    let mut insertions: Vec<NetworkInsertion> = Vec::new();
+    let mut pending_corner_faces: Vec<NetworkFaceSpec> = Vec::new();
+    let mut trim_entries: BTreeMap<(EdgeId, VertexId), (f64, VertexId)> = BTreeMap::new();
+    let mut vertex_map: Vec<Option<VertexId>> = vec![None; body.topo().len_vertices()];
+    for (i, slot) in vertex_map.iter_mut().enumerate() {
+        let vertex = VertexId(i as u32);
+        if skipped_vertices.contains(&vertex) {
+            continue;
+        }
+        let point = body.point(vertex).map_err(|_| BlendError::Missing)?;
+        let tolerance = body.vertex_tolerance(vertex).unwrap_or(t.linear);
+        *slot = Some(builder.add_vertex_with_tolerance(point, tolerance));
+    }
+    for edge_index in 0..edge_data.len() {
+        for end in 0..2 {
+            let Some(plan) = &free_plans[edge_index][end] else {
+                continue;
+            };
+            let free_vertex = if end == 0 {
+                edge_data[edge_index].start_v
+            } else {
+                edge_data[edge_index].end_v
+            };
+            let mut side_vertices = [VertexId(0); 2];
+            for side in 0..2 {
+                let point = plan.contact_points[side];
+                let mut reused = None;
+                for i in 0..body.topo().len_vertices() {
+                    let vertex = VertexId(i as u32);
+                    if skipped_vertices.contains(&vertex) {
+                        continue;
+                    }
+                    let Ok(candidate) = body.point(vertex) else {
+                        continue;
+                    };
+                    if (candidate - point).norm() <= 10.0 * tol
+                        && let Some(Some(mapped)) = vertex_map.get(i)
+                    {
+                        reused = Some(*mapped);
+                        break;
+                    }
+                }
+                let vertex =
+                    reused.unwrap_or_else(|| builder.add_vertex_with_tolerance(point, t.linear));
+                side_vertices[side] = vertex;
+                let data = &mut edge_data[edge_index];
+                data.contact_vertices[end][side] = Some(vertex);
+                data.contacts[end][side] = point;
+                data.params[end][side] = plan.rail_params[side];
+            }
+            let arc_edge = builder
+                .add_edge_unchecked(
+                    plan.arc.0.clone(),
+                    plan.arc.1,
+                    side_vertices[0],
+                    side_vertices[1],
+                    t.linear,
+                )
+                .map_err(map_build_error)?;
+            {
+                let data = &mut edge_data[edge_index];
+                data.boundary[end] = vec![LoopEdgeGeom {
+                    edge: arc_edge,
+                    start: side_vertices[0],
+                    end: side_vertices[1],
+                    curve: plan.arc.0.clone(),
+                    range: plan.arc.1,
+                }];
+                for side in 0..2 {
+                    if plan.kinds[side] != TrihedralCornerContactKind::Extended {
+                        continue;
+                    }
+                    let old_point = body.point(free_vertex).map_err(|_| BlendError::Missing)?;
+                    let mapped_old =
+                        vertex_map[free_vertex.0 as usize].ok_or(BlendError::Missing)?;
+                    let info = &plan.side_info[side];
+                    let Some((curve, range)) = extension_edge_curve(
+                        &info.curve,
+                        old_point,
+                        plan.contact_points[side],
+                        info.old_t,
+                        info.other_t,
+                        tol,
+                    ) else {
+                        return Ok(None);
+                    };
+                    let edge = builder
+                        .add_edge(curve, range, mapped_old, side_vertices[side], t)
+                        .map_err(map_build_error)?;
+                    data.extensions[end][side] = Some(edge);
+                }
+            }
+            for &(incident, parameter, face_index) in &plan.trims {
+                let vertex = edge_data[edge_index].contact_vertices[end][face_index]
+                    .ok_or(BlendError::Missing)?;
+                if trim_entries
+                    .insert((incident, free_vertex), (parameter, vertex))
+                    .is_some()
+                {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    for (&vertex, entries) in &vertex_ends {
+        if entries.len() == 1 {
+            continue;
+        }
+        if entries.len() >= 3 {
+            let selected_here: BTreeSet<EdgeId> = entries
+                .iter()
+                .map(|&(edge_index, _)| edge_data[edge_index].edge)
+                .collect();
+            let incident_edges: BTreeSet<EdgeId> = body
+                .topo()
+                .vertex_edges(vertex)
+                .ok_or(BlendError::Missing)?
+                .iter()
+                .copied()
+                .filter(|&candidate| {
+                    let closed =
+                        body.topo().edge_start(candidate) == body.topo().edge_end(candidate);
+                    !closed
+                        && body
+                            .edge(candidate)
+                            .map(|geometry| !geometry.degenerated)
+                            .unwrap_or(false)
+                })
+                .collect();
+            if incident_edges != selected_here || incident_edges.len() != entries.len() {
+                return Ok(None);
+            }
+            let mut face_groups: BTreeMap<FaceId, Vec<(usize, usize)>> = BTreeMap::new();
+            for &(edge_index, end_index) in entries {
+                for side in 0..2 {
+                    face_groups
+                        .entry(edge_data[edge_index].adjacency[side])
+                        .or_default()
+                        .push((edge_index, end_index));
+                }
+            }
+            if face_groups.len() != entries.len()
+                || face_groups.values().any(|pair| pair.len() != 2)
+            {
+                return Ok(None);
+            }
+            for (&face, pair) in &face_groups {
+                let (edge_a, end_a) = pair[0];
+                let (edge_b, end_b) = pair[1];
+                let side_a = if edge_data[edge_a].adjacency[0] == face {
+                    0
+                } else if edge_data[edge_a].adjacency[1] == face {
+                    1
+                } else {
+                    return Ok(None);
+                };
+                let side_b = if edge_data[edge_b].adjacency[0] == face {
+                    0
+                } else if edge_data[edge_b].adjacency[1] == face {
+                    1
+                } else {
+                    return Ok(None);
+                };
+                let corner_a = if end_a == 0 { 0.0 } else { 1.0 };
+                let corner_b = if end_b == 0 { 0.0 } else { 1.0 };
+                let rails_a = edge_data[edge_a].rails.clone();
+                let rails_b = edge_data[edge_b].rails.clone();
+                let domain_a = rails_a[side_a].domain();
+                let domain_b = rails_b[side_b].domain();
+                let Some((param_a, param_b, point)) = patch_rail_intersection(
+                    &rails_a[side_a],
+                    domain_a,
+                    corner_a,
+                    &rails_b[side_b],
+                    domain_b,
+                    corner_b,
+                    tol,
+                ) else {
+                    return Ok(None);
+                };
+                for (domain, parameter) in [(domain_a, param_a), (domain_b, param_b)] {
+                    let (lo, hi) = (domain.0.min(domain.1), domain.0.max(domain.1));
+                    if parameter < lo - 1.0e-3 || parameter > hi + 1.0e-3 {
+                        return Ok(None);
+                    }
+                }
+                let corner_vertex = builder.add_vertex_with_tolerance(point, t.linear);
+                for (edge_index, end_index, side, parameter) in [
+                    (edge_a, end_a, side_a, param_a),
+                    (edge_b, end_b, side_b, param_b),
+                ] {
+                    let data = &mut edge_data[edge_index];
+                    data.contacts[end_index][side] = point;
+                    data.params[end_index][side] = parameter;
+                    data.contact_vertices[end_index][side] = Some(corner_vertex);
+                }
+            }
+            struct EntryCorner {
+                edge_index: usize,
+                v0: VertexId,
+                v1: VertexId,
+                params: [f64; 2],
+                controls: [Point3<f64>; 4],
+                half0: [Point3<f64>; 4],
+                half1: [Point3<f64>; 4],
+                half0_edge: EdgeId,
+                half1_edge: EdgeId,
+                mid_vertex: VertexId,
+                mid_point: Point3<f64>,
+            }
+            let mut entry_corners = Vec::with_capacity(entries.len());
+            for &(edge_index, end_index) in entries {
+                let data = &edge_data[edge_index];
+                let v0 = data.contact_vertices[end_index][0].ok_or(BlendError::Missing)?;
+                let v1 = data.contact_vertices[end_index][1].ok_or(BlendError::Missing)?;
+                let p0 = data.contacts[end_index][0];
+                let p1 = data.contacts[end_index][1];
+                let params = [data.params[end_index][0], data.params[end_index][1]];
+                let Some((_across_curve, controls)) =
+                    patch_across_bezier(&data.surface, params[0], params[1], p0, p1, tol)
+                else {
+                    return Ok(None);
+                };
+                let half0 = split_bezier_half(&controls, true);
+                let half1 = split_bezier_half(&controls, false);
+                let mid_point = half0[3];
+                let mid_vertex = builder.add_vertex_with_tolerance(mid_point, t.linear);
+                let Some(half0_curve) = bezier_cubic_curve(&half0) else {
+                    return Ok(None);
+                };
+                let Some(half1_curve) = bezier_cubic_curve(&half1) else {
+                    return Ok(None);
+                };
+                let half0_edge = builder
+                    .add_edge_unchecked(half0_curve.clone(), (0.0, 1.0), v0, mid_vertex, t.linear)
+                    .map_err(map_build_error)?;
+                let half1_edge = builder
+                    .add_edge_unchecked(half1_curve.clone(), (0.0, 1.0), mid_vertex, v1, t.linear)
+                    .map_err(map_build_error)?;
+                let data = &mut edge_data[edge_index];
+                data.boundary[end_index] = vec![
+                    LoopEdgeGeom {
+                        edge: half0_edge,
+                        start: v0,
+                        end: mid_vertex,
+                        curve: half0_curve,
+                        range: (0.0, 1.0),
+                    },
+                    LoopEdgeGeom {
+                        edge: half1_edge,
+                        start: mid_vertex,
+                        end: v1,
+                        curve: half1_curve,
+                        range: (0.0, 1.0),
+                    },
+                ];
+                entry_corners.push(EntryCorner {
+                    edge_index,
+                    v0,
+                    v1,
+                    params,
+                    controls,
+                    half0,
+                    half1,
+                    half0_edge,
+                    half1_edge,
+                    mid_vertex,
+                    mid_point,
+                });
+            }
+            let mut remaining: Vec<(usize, VertexId, VertexId, Sense)> = entry_corners
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| (index, entry.v0, entry.v1, Sense::Forward))
+                .collect();
+            let first = remaining.remove(0);
+            let mut cycle = vec![first];
+            let first_start = first.1;
+            let mut current_end = first.2;
+            while !remaining.is_empty() {
+                let Some(position) = remaining
+                    .iter()
+                    .position(|item| item.1 == current_end || item.2 == current_end)
+                else {
+                    return Ok(None);
+                };
+                let mut item = remaining.remove(position);
+                if item.1 != current_end {
+                    std::mem::swap(&mut item.1, &mut item.2);
+                    item.3 = item.3.flipped();
+                }
+                current_end = item.2;
+                cycle.push(item);
+            }
+            if current_end != first_start {
+                return Ok(None);
+            }
+            let desired_entry = &entry_corners[cycle[0].0];
+            let desired_data = &edge_data[desired_entry.edge_index];
+            let mid_u = 0.5 * (desired_entry.params[0] + desired_entry.params[1]);
+            let Some((_, du, dv)) = desired_data.surface.point_and_derivatives(mid_u, 0.5).ok()
+            else {
+                return Ok(None);
+            };
+            let Some(natural) = du.cross(&dv).try_normalize(1.0e-9) else {
+                return Ok(None);
+            };
+            let desired = if desired_data.face_sense {
+                natural
+            } else {
+                -natural
+            };
+            let oriented_controls_for =
+                |cycle: &[(usize, VertexId, VertexId, Sense)]| -> Vec<[Point3<f64>; 4]> {
+                    cycle
+                        .iter()
+                        .map(|&(index, _, _, sense)| {
+                            let mut controls = entry_corners[index].controls;
+                            if !sense.is_forward() {
+                                controls.reverse();
+                            }
+                            controls
+                        })
+                        .collect()
+                };
+            let mut oriented_controls = oriented_controls_for(&cycle);
+            let mut sample_points = Vec::new();
+            for controls in &oriented_controls {
+                for k in 0..=6 {
+                    let t = k as f64 / 6.0;
+                    let u = 1.0 - t;
+                    sample_points.push(Point3::from(
+                        controls[0].coords * (u * u * u)
+                            + controls[1].coords * (3.0 * u * u * t)
+                            + controls[2].coords * (3.0 * u * t * t)
+                            + controls[3].coords * (t * t * t),
+                    ));
+                }
+            }
+            let base = sample_points[0];
+            let mut area = Vector3::zeros();
+            for i in 0..sample_points.len() {
+                let a = sample_points[i] - base;
+                let b = sample_points[(i + 1) % sample_points.len()] - base;
+                area += a.cross(&b);
+            }
+            if area.dot(&desired) < 0.0 {
+                cycle.reverse();
+                for item in &mut cycle {
+                    std::mem::swap(&mut item.1, &mut item.2);
+                    item.3 = item.3.flipped();
+                }
+                oriented_controls = oriented_controls_for(&cycle);
+            }
+            let bezier_mid = |controls: &[Point3<f64>; 4]| -> Point3<f64> {
+                Point3::from(
+                    controls[0].coords * 0.125
+                        + controls[1].coords * 0.375
+                        + controls[2].coords * 0.375
+                        + controls[3].coords * 0.125,
+                )
+            };
+            let mut center_coords = Vector3::zeros();
+            for controls in &oriented_controls {
+                center_coords += bezier_mid(controls).coords;
+            }
+            let center_point = Point3::from(center_coords / cycle.len() as f64);
+            let center_vertex = builder.add_vertex_with_tolerance(center_point, t.linear);
+            let mut radial_edges = vec![EdgeId(0); cycle.len()];
+            let mut radial_controls: Vec<[Point3<f64>; 4]> = Vec::with_capacity(cycle.len());
+            for (index, &(entry_index, _, _, _)) in cycle.iter().enumerate() {
+                let mid_point = entry_corners[entry_index].mid_point;
+                let mid_vertex = entry_corners[entry_index].mid_vertex;
+                let controls = line_bezier_controls(mid_point, center_point);
+                let Some(curve) = bezier_cubic_curve(&controls) else {
+                    return Ok(None);
+                };
+                radial_edges[index] = builder
+                    .add_edge_unchecked(curve, (0.0, 1.0), mid_vertex, center_vertex, t.linear)
+                    .map_err(map_build_error)?;
+                radial_controls.push(controls);
+            }
+            for index in 0..cycle.len() {
+                let prev = (index + cycle.len() - 1) % cycle.len();
+                let outgoing = cycle[index];
+                let incoming = cycle[prev];
+                let outgoing_index = outgoing.0;
+                let incoming_index = incoming.0;
+                let out_half = &entry_corners[outgoing_index];
+                let in_half = &entry_corners[incoming_index];
+                let (c0_controls, out_half_edge, out_half_sense) = if outgoing.3.is_forward() {
+                    (out_half.half0, out_half.half0_edge, Sense::Forward)
+                } else {
+                    let mut controls = out_half.half1;
+                    controls.reverse();
+                    (controls, out_half.half1_edge, Sense::Reversed)
+                };
+                let (c3_controls, in_half_edge, in_half_sense) = if incoming.3.is_forward() {
+                    (in_half.half1, in_half.half1_edge, Sense::Forward)
+                } else {
+                    let mut controls = in_half.half0;
+                    controls.reverse();
+                    (controls, in_half.half0_edge, Sense::Reversed)
+                };
+                let mut c2_controls = radial_controls[prev];
+                c2_controls.reverse();
+                let curves: [&[Point3<f64>; 4]; 4] = [
+                    &c0_controls,
+                    &radial_controls[index],
+                    &c2_controls,
+                    &c3_controls,
+                ];
+                let Some(surface) = quad_coons_patch(curves, &desired) else {
+                    return Ok(None);
+                };
+                pending_corner_faces.push(NetworkFaceSpec {
+                    surface,
+                    face_sense: true,
+                    uses: vec![
+                        EdgeUse {
+                            edge: out_half_edge,
+                            sense: out_half_sense,
+                        },
+                        EdgeUse {
+                            edge: radial_edges[index],
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: radial_edges[prev],
+                            sense: Sense::Reversed,
+                        },
+                        EdgeUse {
+                            edge: in_half_edge,
+                            sense: in_half_sense,
+                        },
+                    ],
+                });
+            }
+            continue;
+        }
+        let (edge_a, end_a) = entries[0];
+        let (edge_b, end_b) = entries[1];
+        if edge_a == edge_b {
+            return Ok(None);
+        }
+        let incident_edges: Vec<EdgeId> = body
+            .topo()
+            .vertex_edges(vertex)
+            .ok_or(BlendError::Missing)?
+            .iter()
+            .copied()
+            .filter(|&candidate| {
+                let closed = body.topo().edge_start(candidate) == body.topo().edge_end(candidate);
+                !closed
+                    && body
+                        .edge(candidate)
+                        .map(|geometry| !geometry.degenerated)
+                        .unwrap_or(false)
+            })
+            .collect();
+        if incident_edges.len() != 3
+            || !incident_edges.contains(&edge_data[edge_a].edge)
+            || !incident_edges.contains(&edge_data[edge_b].edge)
+        {
+            return Ok(None);
+        }
+        let Some(third_edge) = incident_edges
+            .iter()
+            .copied()
+            .find(|edge| !selected.contains(edge))
+        else {
+            return Ok(None);
+        };
+        let adjacency_a = edge_data[edge_a].adjacency;
+        let adjacency_b = edge_data[edge_b].adjacency;
+        let mut common = None;
+        for side_a in 0..2 {
+            for side_b in 0..2 {
+                if adjacency_a[side_a] == adjacency_b[side_b] {
+                    if common.is_some() {
+                        return Ok(None);
+                    }
+                    common = Some((side_a, side_b, adjacency_a[side_a]));
+                }
+            }
+        }
+        let Some((side_common_a, side_common_b, _common_face)) = common else {
+            return Ok(None);
+        };
+        if edge_data[edge_a].convex != edge_data[edge_b].convex {
+            return Ok(None);
+        }
+        let side_outer_a = 1 - side_common_a;
+        let side_outer_b = 1 - side_common_b;
+        let corner_a = if end_a == 0 { 0.0 } else { 1.0 };
+        let corner_b = if end_b == 0 { 0.0 } else { 1.0 };
+        let rails_a = edge_data[edge_a].rails.clone();
+        let rails_b = edge_data[edge_b].rails.clone();
+        let Some((param_a, param_b, point_c)) = patch_rail_intersection(
+            &rails_a[side_common_a],
+            rails_a[side_common_a].domain(),
+            corner_a,
+            &rails_b[side_common_b],
+            rails_b[side_common_b].domain(),
+            corner_b,
+            tol,
+        ) else {
+            return Ok(None);
+        };
+        let third_geom = body.edge(third_edge).map_err(|_| BlendError::Missing)?;
+        let corner_point = body.point(vertex).map_err(|_| BlendError::Missing)?;
+        let c0 = third_geom
+            .curve
+            .point(third_geom.range.0)
+            .map_err(|_| BlendError::Missing)?;
+        let c1 = third_geom
+            .curve
+            .point(third_geom.range.1)
+            .map_err(|_| BlendError::Missing)?;
+        let (third_old_t, third_other_t) = if (corner_point - c0).norm() <= 10.0 * tol {
+            (third_geom.range.0, third_geom.range.1)
+        } else if (corner_point - c1).norm() <= 10.0 * tol {
+            (third_geom.range.1, third_geom.range.0)
+        } else {
+            return Ok(None);
+        };
+        let v_common_a = if side_common_a == 0 { 0.0 } else { 1.0 };
+        let v_common_b = if side_common_b == 0 { 0.0 } else { 1.0 };
+        let surface_a = edge_data[edge_a].surface.clone();
+        let surface_b = edge_data[edge_b].surface.clone();
+        let Some(trace) = trace_two_edge_seam(
+            &surface_a, &surface_b, param_a, v_common_a, corner_a, param_b, v_common_b, tol,
+        ) else {
+            return Ok(None);
+        };
+        let Some(&point_q) = trace.points.last() else {
+            return Ok(None);
+        };
+        let Some(seam_curve) = fit_trace_curve(&trace.points, tol) else {
+            return Ok(None);
+        };
+        let (
+            hit_index,
+            hit_end,
+            other_index,
+            other_end,
+            hit_common_side,
+            other_common_side,
+            hit_outer_side,
+            other_outer_side,
+            hit_param_common,
+            other_param_common,
+            other_corner,
+        ) = match trace.hit {
+            TwoEdgeHit::Strip1 => (
+                edge_a,
+                end_a,
+                edge_b,
+                end_b,
+                side_common_a,
+                side_common_b,
+                side_outer_a,
+                side_outer_b,
+                param_a,
+                param_b,
+                corner_b,
+            ),
+            TwoEdgeHit::Strip2 => (
+                edge_b,
+                end_b,
+                edge_a,
+                end_a,
+                side_common_b,
+                side_common_a,
+                side_outer_b,
+                side_outer_a,
+                param_b,
+                param_a,
+                corner_a,
+            ),
+        };
+        let hit_outer_param = match trace.hit {
+            TwoEdgeHit::Strip1 => trace.end_u1,
+            TwoEdgeHit::Strip2 => trace.end_u2,
+        };
+        let other_rail = edge_data[other_index].rails[other_outer_side].clone();
+        let Some((other_outer_param, third_param, point_p)) = patch_rail_side_contact(
+            &other_rail,
+            other_rail.domain(),
+            &third_geom.curve,
+            third_geom.range,
+            third_old_t,
+            third_other_t,
+            other_corner,
+            4.0 * radius,
+            tol,
+        ) else {
+            return Ok(None);
+        };
+        let hit_outer_face = edge_data[hit_index].adjacency[hit_outer_side];
+        let hit_face_surface = body
+            .face(hit_outer_face)
+            .map_err(|_| BlendError::Missing)?
+            .surface
+            .clone();
+        let (other_q_u, other_q_v) = match trace.hit {
+            TwoEdgeHit::Strip1 => (trace.end_u2, trace.end_v2),
+            TwoEdgeHit::Strip2 => (trace.end_u1, trace.end_v1),
+        };
+        let other_v_outer = if other_common_side == 0 { 1.0 } else { 0.0 };
+        let other_surface = edge_data[other_index].surface.clone();
+        let Some((cut_curve, cut_range)) = trace_surface_face_arc(
+            &other_surface,
+            &hit_face_surface,
+            other_q_u,
+            other_q_v,
+            point_q,
+            other_outer_param,
+            other_v_outer,
+            point_p,
+            tol,
+        ) else {
+            return Ok(None);
+        };
+        let common_vertex = builder.add_vertex_with_tolerance(point_c, t.linear);
+        let hit_vertex = builder.add_vertex_with_tolerance(point_q, t.linear);
+        let other_vertex = builder.add_vertex_with_tolerance(point_p, t.linear);
+        let seam_edge = builder
+            .add_edge_unchecked(
+                seam_curve.0.clone(),
+                seam_curve.1,
+                common_vertex,
+                hit_vertex,
+                t.linear,
+            )
+            .map_err(map_build_error)?;
+        let cut_edge = builder
+            .add_edge_unchecked(
+                cut_curve.clone(),
+                cut_range,
+                hit_vertex,
+                other_vertex,
+                t.linear,
+            )
+            .map_err(map_build_error)?;
+        let seam_geom = LoopEdgeGeom {
+            edge: seam_edge,
+            start: common_vertex,
+            end: hit_vertex,
+            curve: seam_curve.0.clone(),
+            range: seam_curve.1,
+        };
+        let cut_geom = LoopEdgeGeom {
+            edge: cut_edge,
+            start: hit_vertex,
+            end: other_vertex,
+            curve: cut_curve.clone(),
+            range: cut_range,
+        };
+        {
+            let data = &mut edge_data[hit_index];
+            data.contacts[hit_end][hit_common_side] = point_c;
+            data.params[hit_end][hit_common_side] = hit_param_common;
+            data.contact_vertices[hit_end][hit_common_side] = Some(common_vertex);
+            data.contacts[hit_end][hit_outer_side] = point_q;
+            data.params[hit_end][hit_outer_side] = hit_outer_param;
+            data.contact_vertices[hit_end][hit_outer_side] = Some(hit_vertex);
+            data.boundary[hit_end] = vec![seam_geom.clone()];
+        }
+        {
+            let data = &mut edge_data[other_index];
+            data.contacts[other_end][other_common_side] = point_c;
+            data.params[other_end][other_common_side] = other_param_common;
+            data.contact_vertices[other_end][other_common_side] = Some(common_vertex);
+            data.contacts[other_end][other_outer_side] = point_p;
+            data.params[other_end][other_outer_side] = other_outer_param;
+            data.contact_vertices[other_end][other_outer_side] = Some(other_vertex);
+            data.boundary[other_end] = vec![seam_geom, cut_geom];
+        }
+        insertions.push(NetworkInsertion {
+            face: hit_outer_face,
+            anchor_edge: edge_data[hit_index].edge,
+            anchor_vertex: vertex,
+            forward: vec![cut_edge],
+        });
+        if trim_entries
+            .insert((third_edge, vertex), (third_param, other_vertex))
+            .is_some()
+        {
+            return Ok(None);
+        }
+    }
+    for data in &mut edge_data {
+        for end in 0..2 {
+            if data.boundary[end].is_empty()
+                || data.params[end].iter().any(|value| !value.is_finite())
+                || data.contact_vertices[end].iter().any(Option::is_none)
+            {
+                return Ok(None);
+            }
+        }
+        for side in 0..2 {
+            let start_t = data.params[0][side];
+            let end_t = data.params[1][side];
+            if start_t >= end_t {
+                return Ok(None);
+            }
+            data.rail_ranges[side] = (start_t, end_t);
+        }
+    }
+    let trimmed_edges: BTreeSet<EdgeId> = trim_entries.keys().map(|(edge, _)| *edge).collect();
+    let mut edge_map: Vec<Option<EdgeId>> = vec![None; body.topo().len_edges()];
+    for (i, slot) in edge_map.iter_mut().enumerate() {
+        let old_edge = EdgeId(i as u32);
+        if selected.contains(&old_edge) || collapsed_edges.contains(&old_edge) {
+            continue;
+        }
+        let geometry = body.edge(old_edge).map_err(|_| BlendError::Missing)?;
+        let old_start = body
+            .topo()
+            .edge_start(old_edge)
+            .ok_or(BlendError::Missing)?;
+        let old_end = body.topo().edge_end(old_edge).ok_or(BlendError::Missing)?;
+        if geometry.degenerated {
+            let new_start = vertex_map[old_start.0 as usize].ok_or(BlendError::Missing)?;
+            *slot = Some(
+                builder
+                    .add_degenerated_edge(new_start, t)
+                    .map_err(map_build_error)?,
+            );
+            continue;
+        }
+        let old_start_point = body.point(old_start).map_err(|_| BlendError::Missing)?;
+        let old_end_point = body.point(old_end).map_err(|_| BlendError::Missing)?;
+        let curve_start_pt = geometry
+            .curve
+            .point(geometry.range.0)
+            .map_err(|_| BlendError::Missing)?;
+        let curve_end_pt = geometry
+            .curve
+            .point(geometry.range.1)
+            .map_err(|_| BlendError::Missing)?;
+        let (original_start_t, original_end_t) = if (old_start_point - curve_start_pt).norm()
+            <= 10.0 * tol
+            && (old_end_point - curve_end_pt).norm() <= 10.0 * tol
+        {
+            (geometry.range.0, geometry.range.1)
+        } else if (old_start_point - curve_end_pt).norm() <= 10.0 * tol
+            && (old_end_point - curve_start_pt).norm() <= 10.0 * tol
+        {
+            (geometry.range.1, geometry.range.0)
+        } else {
+            return Ok(None);
+        };
+        let start_trim = trim_entries.get(&(old_edge, old_start)).copied();
+        let end_trim = trim_entries.get(&(old_edge, old_end)).copied();
+        let new_start_t = start_trim
+            .map(|(value, _)| value)
+            .unwrap_or(original_start_t);
+        let new_end_t = end_trim.map(|(value, _)| value).unwrap_or(original_end_t);
+        let new_start = match start_trim {
+            Some((_, vertex)) => vertex,
+            None => vertex_map[old_start.0 as usize].ok_or(BlendError::Missing)?,
+        };
+        let new_end = match end_trim {
+            Some((_, vertex)) => vertex,
+            None => vertex_map[old_end.0 as usize].ok_or(BlendError::Missing)?,
+        };
+        *slot = Some(
+            builder
+                .add_edge_unchecked(
+                    geometry.curve.clone(),
+                    (new_start_t, new_end_t),
+                    new_start,
+                    new_end,
+                    geometry.tolerance,
+                )
+                .map_err(map_build_error)?,
+        );
+    }
+    let mut rail_edges = vec![[EdgeId(0); 2]; edge_data.len()];
+    for (edge_index, data) in edge_data.iter().enumerate() {
+        for side in 0..2 {
+            let start_vertex = data.contact_vertices[0][side].ok_or(BlendError::Missing)?;
+            let end_vertex = data.contact_vertices[1][side].ok_or(BlendError::Missing)?;
+            let (start_t, end_t) = data.rail_ranges[side];
+            rail_edges[edge_index][side] = builder
+                .add_edge_unchecked(
+                    data.rails[side].clone(),
+                    (start_t, end_t),
+                    start_vertex,
+                    end_vertex,
+                    t.linear,
+                )
+                .map_err(map_build_error)?;
+        }
+    }
+    let mut face_map: Vec<Option<FaceId>> = vec![None; body.topo().len_faces()];
+    for (i, slot) in face_map.iter_mut().enumerate() {
+        let face = FaceId(i as u32);
+        let geometry = body.face(face).map_err(|_| BlendError::Missing)?;
+        let old_loops = face_loops.get(&face).ok_or(BlendError::Missing)?;
+        let mut new_loops = Vec::with_capacity(old_loops.len());
+        for old_loop in old_loops {
+            let n_uses = old_loop.uses.len();
+            let mut mapped_slots: Vec<Option<EdgeUse>> = vec![None; n_uses];
+            for (index, edge_use) in old_loop.uses.iter().enumerate() {
+                if collapsed_edges.contains(&edge_use.edge) {
+                    continue;
+                }
+                let mapped_edge = if let Some(edge_index) =
+                    edge_data.iter().position(|data| data.edge == edge_use.edge)
+                {
+                    let data = &edge_data[edge_index];
+                    let side = if face == data.adjacency[0] {
+                        0usize
+                    } else if face == data.adjacency[1] {
+                        1usize
+                    } else {
+                        return Ok(None);
+                    };
+                    rail_edges[edge_index][side]
+                } else {
+                    edge_map
+                        .get(edge_use.edge.0 as usize)
+                        .and_then(|entry| *entry)
+                        .ok_or(BlendError::Missing)?
+                };
+                mapped_slots[index] = Some(EdgeUse {
+                    edge: mapped_edge,
+                    sense: edge_use.sense,
+                });
+            }
+            let mut insertions_here: Vec<(usize, EdgeId, Sense)> = Vec::new();
+            for edge_index in 0..edge_data.len() {
+                for end in 0..2 {
+                    let Some(plan) = &free_plans[edge_index][end] else {
+                        continue;
+                    };
+                    let data = &edge_data[edge_index];
+                    let free_vertex = if end == 0 { data.start_v } else { data.end_v };
+                    for side in 0..2 {
+                        if plan.kinds[side] != TrihedralCornerContactKind::Extended
+                            || face != data.adjacency[side]
+                        {
+                            continue;
+                        }
+                        let extension = data.extensions[end][side].ok_or(BlendError::Missing)?;
+                        for index in 0..n_uses {
+                            let edge_use = &old_loop.uses[index];
+                            if edge_use.edge != data.edge {
+                                continue;
+                            }
+                            let edge_start = body.topo().edge_start(data.edge);
+                            let edge_end = body.topo().edge_end(data.edge);
+                            let (directed_start, directed_end) = if edge_use.sense.is_forward() {
+                                (edge_start, edge_end)
+                            } else {
+                                (edge_end, edge_start)
+                            };
+                            if directed_end == Some(free_vertex) {
+                                insertions_here.push((index, extension, Sense::Reversed));
+                            } else if directed_start == Some(free_vertex) {
+                                let at = (index + n_uses - 1) % n_uses;
+                                insertions_here.push((at, extension, Sense::Forward));
+                            } else {
+                                return Ok(None);
+                            }
+                        }
+                    }
+                    if plan.third_face == face {
+                        let arc_edge = data.boundary[end][0].edge;
+                        for index in 0..n_uses {
+                            let edge_use = &old_loop.uses[index];
+                            if collapsed_edges.contains(&edge_use.edge) {
+                                continue;
+                            }
+                            let edge_end = body.topo().edge_end(edge_use.edge);
+                            let edge_start = body.topo().edge_start(edge_use.edge);
+                            let directed_end = if edge_use.sense.is_forward() {
+                                edge_end
+                            } else {
+                                edge_start
+                            };
+                            if directed_end != Some(free_vertex) {
+                                continue;
+                            }
+                            let mut next_use = None;
+                            for step in 1..=n_uses {
+                                let candidate = &old_loop.uses[(index + step) % n_uses];
+                                if collapsed_edges.contains(&candidate.edge) {
+                                    continue;
+                                }
+                                let candidate_start = body.topo().edge_start(candidate.edge);
+                                let candidate_end = body.topo().edge_end(candidate.edge);
+                                let directed_start = if candidate.sense.is_forward() {
+                                    candidate_start
+                                } else {
+                                    candidate_end
+                                };
+                                if directed_start == Some(free_vertex) {
+                                    next_use = Some(candidate);
+                                    break;
+                                }
+                            }
+                            let Some(next_use) = next_use else {
+                                continue;
+                            };
+                            let side_prev = if plan.side_edges[0] == Some(edge_use.edge) {
+                                0usize
+                            } else if plan.side_edges[1] == Some(edge_use.edge) {
+                                1usize
+                            } else {
+                                continue;
+                            };
+                            let side_next = if plan.side_edges[0] == Some(next_use.edge) {
+                                0usize
+                            } else if plan.side_edges[1] == Some(next_use.edge) {
+                                1usize
+                            } else {
+                                continue;
+                            };
+                            if side_prev == side_next {
+                                return Ok(None);
+                            }
+                            let sense = if side_prev == 0 {
+                                Sense::Forward
+                            } else {
+                                Sense::Reversed
+                            };
+                            if plan.kinds[side_prev] == TrihedralCornerContactKind::Extended {
+                                let extension =
+                                    data.extensions[end][side_prev].ok_or(BlendError::Missing)?;
+                                insertions_here.push((index, extension, Sense::Forward));
+                            }
+                            insertions_here.push((index, arc_edge, sense));
+                            if plan.kinds[side_next] == TrihedralCornerContactKind::Extended {
+                                let extension =
+                                    data.extensions[end][side_next].ok_or(BlendError::Missing)?;
+                                insertions_here.push((index, extension, Sense::Reversed));
+                            }
+                        }
+                    }
+                }
+            }
+            for insertion in insertions.iter().filter(|item| item.face == face) {
+                let mut inserted = false;
+                for (index, edge_use) in old_loop.uses.iter().enumerate() {
+                    if edge_use.edge != insertion.anchor_edge {
+                        continue;
+                    }
+                    let edge_start = body.topo().edge_start(edge_use.edge);
+                    let edge_end = body.topo().edge_end(edge_use.edge);
+                    let (directed_start, directed_end) = if edge_use.sense.is_forward() {
+                        (edge_start, edge_end)
+                    } else {
+                        (edge_end, edge_start)
+                    };
+                    if directed_end == Some(insertion.anchor_vertex) {
+                        for &edge in &insertion.forward {
+                            insertions_here.push((index, edge, Sense::Forward));
+                        }
+                        inserted = true;
+                    } else if directed_start == Some(insertion.anchor_vertex) {
+                        let at = (index + n_uses - 1) % n_uses;
+                        for &edge in insertion.forward.iter().rev() {
+                            insertions_here.push((at, edge, Sense::Reversed));
+                        }
+                        inserted = true;
+                    }
+                }
+                if !inserted {
+                    return Ok(None);
+                }
+            }
+            let mut uses = Vec::with_capacity(n_uses + insertions_here.len());
+            for (index, slot) in mapped_slots.iter_mut().enumerate() {
+                if let Some(edge_use) = slot.take() {
+                    uses.push(edge_use);
+                }
+                for &(at, arc_edge, sense) in &insertions_here {
+                    if at == index {
+                        uses.push(EdgeUse {
+                            edge: arc_edge,
+                            sense,
+                        });
+                    }
+                }
+            }
+            new_loops.push(Loop { uses });
+        }
+        let new_face = builder
+            .add_face(geometry.surface.clone(), geometry.sense, new_loops, t)
+            .map_err(map_build_error)?;
+        if let Some(window) = geometry.window {
+            builder
+                .set_face_window(new_face, Some(window))
+                .map_err(map_build_error)?;
+        }
+        if !geometry.outer.is_empty() && geometry.outer.len() == old_loops.len() {
+            let _ = builder.set_face_outer(new_face, geometry.outer.clone());
+        }
+        for pcurve in &geometry.pcurves {
+            let old_edge = pcurve.edge;
+            if selected.contains(&old_edge)
+                || collapsed_edges.contains(&old_edge)
+                || trimmed_edges.contains(&old_edge)
+            {
+                continue;
+            }
+            let Some(mapped) = edge_map.get(old_edge.0 as usize).copied().flatten() else {
+                continue;
+            };
+            builder
+                .add_face_pcurve_with_sense(
+                    new_face,
+                    mapped,
+                    pcurve.curve.clone(),
+                    pcurve.range,
+                    pcurve.sense,
+                )
+                .map_err(map_build_error)?;
+        }
+        *slot = Some(new_face);
+    }
+    let mut blend_faces = Vec::new();
+    for (edge_index, data) in edge_data.iter().enumerate() {
+        let mut loop_edges = vec![
+            LoopEdgeGeom {
+                edge: rail_edges[edge_index][0],
+                start: data.contact_vertices[0][0].ok_or(BlendError::Missing)?,
+                end: data.contact_vertices[1][0].ok_or(BlendError::Missing)?,
+                curve: data.rails[0].clone(),
+                range: data.rail_ranges[0],
+            },
+            LoopEdgeGeom {
+                edge: rail_edges[edge_index][1],
+                start: data.contact_vertices[0][1].ok_or(BlendError::Missing)?,
+                end: data.contact_vertices[1][1].ok_or(BlendError::Missing)?,
+                curve: data.rails[1].clone(),
+                range: data.rail_ranges[1],
+            },
+        ];
+        loop_edges.extend(data.boundary[0].iter().cloned());
+        loop_edges.extend(data.boundary[1].iter().cloned());
+        let mid_u = 0.5 * (data.rail_ranges[0].0 + data.rail_ranges[0].1);
+        let loop_uses =
+            oriented_face_loop(&loop_edges, &data.surface, data.face_sense, (mid_u, 0.5))
+                .ok_or(BlendError::Missing)?;
+        let face = builder
+            .add_face(
+                data.surface.clone(),
+                data.face_sense,
+                vec![Loop { uses: loop_uses }],
+                t,
+            )
+            .map_err(map_build_error)?;
+        blend_faces.push(face);
+    }
+    let mut corner_faces = Vec::with_capacity(pending_corner_faces.len());
+    for spec in pending_corner_faces {
+        let face = builder
+            .add_face(
+                spec.surface,
+                spec.face_sense,
+                vec![Loop { uses: spec.uses }],
+                t,
+            )
+            .map_err(map_build_error)?;
+        corner_faces.push(face);
+    }
+    let shell_uses = body.topo().shell_faces(shell).ok_or(BlendError::Missing)?;
+    let mut mapped_shell =
+        Vec::with_capacity(shell_uses.len() + blend_faces.len() + corner_faces.len());
+    for face_use in shell_uses {
+        let mapped = face_map[face_use.face.0 as usize].ok_or(BlendError::Missing)?;
+        mapped_shell.push(FaceUse {
+            face: mapped,
+            sense: face_use.sense,
+        });
+    }
+    for face in blend_faces {
+        mapped_shell.push(FaceUse {
+            face,
+            sense: Sense::Forward,
+        });
+    }
+    for face in corner_faces {
+        mapped_shell.push(FaceUse {
+            face,
+            sense: Sense::Forward,
+        });
+    }
+    let new_shell = builder
+        .add_shell(mapped_shell, t)
+        .map_err(map_build_error)?;
+    builder.add_solid(new_shell).map_err(map_build_error)?;
+    let result = builder.build();
+    validate_result_like(&result, body, t)?;
+    Ok(Some(result))
+}
+
 #[allow(clippy::needless_range_loop)]
 fn try_blend_patch_corner(
     body: &Body,
@@ -15629,6 +17481,46 @@ fn try_blend_patch_corner(
     for faces in edge_faces.values_mut() {
         faces.sort();
         faces.dedup();
+    }
+    let mut endpoint_degrees: BTreeMap<VertexId, usize> = BTreeMap::new();
+    for &edge in &selected {
+        let Some(start) = body.topo().edge_start(edge) else {
+            return Ok(None);
+        };
+        let Some(end) = body.topo().edge_end(edge) else {
+            return Ok(None);
+        };
+        if start == end {
+            return Ok(None);
+        }
+        *endpoint_degrees.entry(start).or_default() += 1;
+        *endpoint_degrees.entry(end).or_default() += 1;
+    }
+    let common_vertices = endpoint_degrees
+        .values()
+        .filter(|&&degree| degree == selected.len())
+        .count();
+    let single_corner = common_vertices == 1
+        && endpoint_degrees
+            .values()
+            .all(|&degree| degree == 1 || degree == selected.len());
+    if !single_corner {
+        let all_line_planar = selected.iter().all(|&edge| {
+            body.edge(edge).is_ok_and(|geometry| {
+                matches!(geometry.curve, Curve3::Line(_))
+                    && edge_faces.get(&edge).is_some_and(|faces| {
+                        faces.iter().all(|&face| {
+                            body.face(face).is_ok_and(|face_geometry| {
+                                matches!(face_geometry.surface, Surface::Plane(_))
+                            })
+                        })
+                    })
+            })
+        });
+        if all_line_planar {
+            return Ok(None);
+        }
+        return try_blend_patch_network(body, edges, spec, t);
     }
     struct Prelim {
         edge: EdgeId,
