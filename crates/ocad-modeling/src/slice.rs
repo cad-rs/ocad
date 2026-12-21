@@ -11,8 +11,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nalgebra::{Matrix3, Point3, Vector3};
-use ocad_brep::{Body, Surface};
+use ocad_brep::{Body, Curve3, ExtrusionSurface, Surface};
 use ocad_build::BodyBuilder;
+use ocad_geom::Line3;
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, SolidId, VertexId};
 use ocad_topoalgo::{PointClass, classify_point, solid_volume};
@@ -109,6 +110,7 @@ enum ResolvedTool {
         normal: Vector3<f64>,
     },
     ClosedSolid(Box<Body>),
+    SweptBlock(Box<Body>),
 }
 
 /// Slices a closed solid with a directed tool and returns the requested side(s).
@@ -136,6 +138,7 @@ pub fn slice(
     let (front, behind) = match resolved {
         ResolvedTool::Plane { origin, normal } => plane_split(body, origin, normal, tolerances)?,
         ResolvedTool::ClosedSolid(tool_solid) => closed_tool_split(body, &tool_solid, tolerances)?,
+        ResolvedTool::SweptBlock(block) => swept_block_split(body, &block, tolerances)?,
     };
     let scale = body_sample_extent(body, tolerances)?.max(1.0);
     let front_volume = validate_side_volume(&front, scale, tolerances)?;
@@ -284,13 +287,14 @@ fn resolve_tool(
                 }
                 _ => {
                     let faces = vec![face];
-                    if !faces_are_closed(tool_body, &faces) {
-                        return Err(SliceError::WallOpenOrNonManifold {
-                            reason: "face tool is open or not a planar face",
-                        });
+                    if faces_are_closed(tool_body, &faces) {
+                        let solid = closed_tool_solid(tool_body, &faces, tolerances)?;
+                        Ok(ResolvedTool::ClosedSolid(Box::new(solid)))
+                    } else {
+                        validate_sheet_crosses(body, tool_body, &faces, tolerances)?;
+                        let block = sweep_sheet_block(body, tool_body, &faces, tolerances)?;
+                        Ok(ResolvedTool::SweptBlock(Box::new(block)))
                     }
-                    let solid = closed_tool_solid(tool_body, &faces, tolerances)?;
-                    Ok(ResolvedTool::ClosedSolid(Box::new(solid)))
                 }
             }
         }
@@ -323,9 +327,9 @@ fn resolve_tool(
                 let solid = closed_tool_solid(tool_body, &selected, tolerances)?;
                 return Ok(ResolvedTool::ClosedSolid(Box::new(solid)));
             }
-            Err(SliceError::WallOpenOrNonManifold {
-                reason: "non-planar open sheet tool is not supported",
-            })
+            validate_sheet_crosses(body, tool_body, &selected, tolerances)?;
+            let block = sweep_sheet_block(body, tool_body, &selected, tolerances)?;
+            Ok(ResolvedTool::SweptBlock(Box::new(block)))
         }
     }
 }
@@ -816,6 +820,790 @@ fn closed_tool_split(
     Ok((front, bevel))
 }
 
+fn swept_block_split(
+    body: &Body,
+    block: &Body,
+    tolerances: &Tolerances,
+) -> Result<(Body, Body), SliceError> {
+    if block.topo().len_solids() != 1 {
+        return Err(SliceError::DegenerateTool {
+            reason: "swept sheet tool is not a closed solid",
+        });
+    }
+    validate_closed_faces(block)?;
+    let block_volume = total_solid_volume(block, tolerances)?;
+    if !(block_volume.is_finite() && block_volume > tolerances.linear) {
+        return Err(SliceError::DegenerateTool {
+            reason: "swept sheet tool has no positive volume",
+        });
+    }
+    let front =
+        boolean_with_builder(BoolOp::Common, body, block, tolerances).map_err(map_boolean_error)?;
+    let behind =
+        boolean_with_builder(BoolOp::Cut, body, block, tolerances).map_err(map_boolean_error)?;
+    Ok((front, behind))
+}
+
+fn sweep_sheet_block(
+    input: &Body,
+    tool_body: &Body,
+    faces: &[FaceId],
+    tolerances: &Tolerances,
+) -> Result<Body, SliceError> {
+    let front = sheet_average_normal(tool_body, faces, tolerances)?;
+    let tool_points = selected_faces_sample_points(tool_body, faces, tolerances)?;
+    if tool_points.is_empty() {
+        return Err(SliceError::MissingGeometry {
+            entity: EntityRef::Face(faces[0]),
+        });
+    }
+    let solid_points = body_sample_points(input, tolerances)?;
+    if solid_points.is_empty() {
+        return Err(SliceError::MissingGeometry {
+            entity: EntityRef::Solid(SolidId(0)),
+        });
+    }
+    let mut min = tool_points[0];
+    let mut max = tool_points[0];
+    for &point in &tool_points {
+        min.x = min.x.min(point.x);
+        min.y = min.y.min(point.y);
+        min.z = min.z.min(point.z);
+        max.x = max.x.max(point.x);
+        max.y = max.y.max(point.y);
+        max.z = max.z.max(point.z);
+    }
+    let center = Point3::from((min.coords + max.coords) * 0.5);
+    let extent = (max - min).norm().max(tolerances.linear * 16.0);
+    let reach = solid_points
+        .iter()
+        .map(|&point| (point - center).norm())
+        .fold(0.0_f64, f64::max);
+    let margin = 0.25 * extent + tolerances.linear * 16.0;
+    let far = reach + extent + margin;
+    if !(far.is_finite() && far > tolerances.linear) {
+        return Err(SliceError::DegenerateTool {
+            reason: "swept sheet distance is degenerate",
+        });
+    }
+    let shift = front * far;
+    let motion = ocad_math::Rigid3::new(Matrix3::identity(), shift);
+    let mut builder = BodyBuilder::new();
+    let source_loops = collect_face_loops(tool_body, faces)?;
+    let mut source_vertices = BTreeSet::new();
+    let mut source_edges = BTreeSet::new();
+    let mut edge_uses: BTreeMap<EdgeId, Vec<Sense>> = BTreeMap::new();
+    for loops in &source_loops {
+        for loop_ in loops {
+            for use_ in &loop_.uses {
+                source_edges.insert(use_.edge);
+                edge_uses.entry(use_.edge).or_default().push(use_.sense);
+                if let Some(start) = tool_body.topo().edge_start(use_.edge) {
+                    source_vertices.insert(start);
+                }
+                if let Some(end) = tool_body.topo().edge_end(use_.edge) {
+                    source_vertices.insert(end);
+                }
+            }
+        }
+    }
+    for (edge, senses) in &edge_uses {
+        if senses.len() > 2 {
+            return Err(SliceError::WallOpenOrNonManifold {
+                reason: "sheet edge is used more than twice",
+            });
+        }
+        if senses.len() == 2 && senses[0] == senses[1] {
+            return Err(SliceError::WallOpenOrNonManifold {
+                reason: "sheet faces have inconsistent orientation",
+            });
+        }
+        let _ = edge;
+    }
+    let mut orig_vertices = BTreeMap::new();
+    let mut trans_vertices = BTreeMap::new();
+    for &vertex in &source_vertices {
+        let point = tool_body
+            .point(vertex)
+            .map_err(|_| SliceError::MissingGeometry {
+                entity: EntityRef::Vertex(vertex),
+            })?;
+        let tol = tool_body
+            .vertex_tolerance(vertex)
+            .unwrap_or(tolerances.linear);
+        orig_vertices.insert(vertex, builder.add_vertex_with_tolerance(point, tol));
+        trans_vertices.insert(
+            vertex,
+            builder.add_vertex_with_tolerance(point + shift, tol),
+        );
+    }
+    let mut orig_edges = BTreeMap::new();
+    let mut trans_edges = BTreeMap::new();
+    let mut source_edge_geometries = BTreeMap::new();
+    for &edge in &source_edges {
+        let geometry = tool_body
+            .edge(edge)
+            .map_err(|_| SliceError::MissingGeometry {
+                entity: EntityRef::Edge(edge),
+            })?
+            .clone();
+        let start = tool_body
+            .topo()
+            .edge_start(edge)
+            .ok_or(SliceError::MissingGeometry {
+                entity: EntityRef::Edge(edge),
+            })?;
+        let end = tool_body
+            .topo()
+            .edge_end(edge)
+            .ok_or(SliceError::MissingGeometry {
+                entity: EntityRef::Edge(edge),
+            })?;
+        let edge_tol = geometry.tolerance.max(tolerances.linear);
+        let orig_start = *orig_vertices
+            .get(&start)
+            .ok_or(SliceError::MissingGeometry {
+                entity: EntityRef::Vertex(start),
+            })?;
+        let orig_end = *orig_vertices.get(&end).ok_or(SliceError::MissingGeometry {
+            entity: EntityRef::Vertex(end),
+        })?;
+        let trans_start = *trans_vertices
+            .get(&start)
+            .ok_or(SliceError::MissingGeometry {
+                entity: EntityRef::Vertex(start),
+            })?;
+        let trans_end = *trans_vertices
+            .get(&end)
+            .ok_or(SliceError::MissingGeometry {
+                entity: EntityRef::Vertex(end),
+            })?;
+        let (orig_edge, trans_edge) = if geometry.degenerated {
+            (
+                builder
+                    .add_degenerated_edge(
+                        orig_start,
+                        &Tolerances {
+                            linear: edge_tol,
+                            angular: tolerances.angular,
+                        },
+                    )
+                    .map_err(|_| SliceError::InvalidResult {
+                        reason: "swept sheet degenerate edge failed",
+                    })?,
+                builder
+                    .add_degenerated_edge(
+                        trans_start,
+                        &Tolerances {
+                            linear: edge_tol,
+                            angular: tolerances.angular,
+                        },
+                    )
+                    .map_err(|_| SliceError::InvalidResult {
+                        reason: "swept sheet degenerate edge failed",
+                    })?,
+            )
+        } else {
+            (
+                builder
+                    .add_edge_unchecked(
+                        geometry.curve.clone(),
+                        geometry.range,
+                        orig_start,
+                        orig_end,
+                        edge_tol,
+                    )
+                    .map_err(|_| SliceError::InvalidResult {
+                        reason: "swept sheet edge copy failed",
+                    })?,
+                builder
+                    .add_edge_unchecked(
+                        geometry.curve.transformed(&motion),
+                        geometry.range,
+                        trans_start,
+                        trans_end,
+                        edge_tol,
+                    )
+                    .map_err(|_| SliceError::InvalidResult {
+                        reason: "swept sheet edge copy failed",
+                    })?,
+            )
+        };
+        orig_edges.insert(edge, orig_edge);
+        trans_edges.insert(edge, trans_edge);
+        source_edge_geometries.insert(edge, geometry);
+    }
+    let mut block_faces = Vec::new();
+    for (&face, loops) in faces.iter().zip(source_loops.iter()) {
+        let geometry = tool_body
+            .face(face)
+            .map_err(|_| SliceError::MissingGeometry {
+                entity: EntityRef::Face(face),
+            })?
+            .clone();
+        let effective = crate::boolean::effective_face_sense(tool_body, face);
+        let face_tol = geometry.tolerance.max(tolerances.linear);
+        let face_tolerances = Tolerances {
+            linear: face_tol,
+            angular: tolerances.angular,
+        };
+        let mut orig_loops = Vec::with_capacity(loops.len());
+        let mut trans_loops = Vec::with_capacity(loops.len());
+        for loop_ in loops {
+            let mut orig_uses = Vec::with_capacity(loop_.uses.len());
+            for use_ in loop_.uses.iter().rev() {
+                orig_uses.push(EdgeUse {
+                    edge: *orig_edges
+                        .get(&use_.edge)
+                        .ok_or(SliceError::MissingGeometry {
+                            entity: EntityRef::Edge(use_.edge),
+                        })?,
+                    sense: use_.sense.flipped(),
+                });
+            }
+            orig_loops.push(Loop { uses: orig_uses });
+            let mut trans_uses = Vec::with_capacity(loop_.uses.len());
+            for use_ in &loop_.uses {
+                trans_uses.push(EdgeUse {
+                    edge: *trans_edges
+                        .get(&use_.edge)
+                        .ok_or(SliceError::MissingGeometry {
+                            entity: EntityRef::Edge(use_.edge),
+                        })?,
+                    sense: use_.sense,
+                });
+            }
+            trans_loops.push(Loop { uses: trans_uses });
+        }
+        let orig_face = builder.add_face_unchecked(
+            geometry.surface.clone(),
+            !effective,
+            orig_loops,
+            &face_tolerances,
+        );
+        builder
+            .set_face_outer(orig_face, geometry.outer.clone())
+            .map_err(|_| SliceError::InvalidResult {
+                reason: "swept sheet outer-loop transfer failed",
+            })?;
+        let trans_surface = geometry.surface.transformed(&motion);
+        let trans_face =
+            builder.add_face_unchecked(trans_surface, effective, trans_loops, &face_tolerances);
+        builder
+            .set_face_outer(trans_face, geometry.outer.clone())
+            .map_err(|_| SliceError::InvalidResult {
+                reason: "swept sheet outer-loop transfer failed",
+            })?;
+        block_faces.push(orig_face);
+        block_faces.push(trans_face);
+    }
+    let mut vertical_edges: BTreeMap<VertexId, EdgeId> = BTreeMap::new();
+    for (edge, senses) in &edge_uses {
+        if senses.len() != 1 {
+            continue;
+        }
+        let use_sense = senses[0];
+        let source_geometry = source_edge_geometries
+            .get(edge)
+            .ok_or(SliceError::MissingGeometry {
+                entity: EntityRef::Edge(*edge),
+            })?
+            .clone();
+        if source_geometry.degenerated {
+            continue;
+        }
+        let start_source =
+            tool_body
+                .topo()
+                .edge_start(*edge)
+                .ok_or(SliceError::MissingGeometry {
+                    entity: EntityRef::Edge(*edge),
+                })?;
+        let end_source = tool_body
+            .topo()
+            .edge_end(*edge)
+            .ok_or(SliceError::MissingGeometry {
+                entity: EntityRef::Edge(*edge),
+            })?;
+        let orig_edge = *orig_edges.get(edge).ok_or(SliceError::MissingGeometry {
+            entity: EntityRef::Edge(*edge),
+        })?;
+        let trans_edge = *trans_edges.get(edge).ok_or(SliceError::MissingGeometry {
+            entity: EntityRef::Edge(*edge),
+        })?;
+        let edge_tol = source_geometry.tolerance.max(tolerances.linear);
+        let build_tol = Tolerances {
+            linear: edge_tol,
+            angular: tolerances.angular,
+        };
+        let loop_uses = if start_source == end_source {
+            let vertical = vertical_edge(
+                &mut builder,
+                tool_body,
+                start_source,
+                &orig_vertices,
+                &trans_vertices,
+                front,
+                far,
+                edge_tol,
+                &mut vertical_edges,
+            )?;
+            vec![
+                EdgeUse {
+                    edge: orig_edge,
+                    sense: use_sense,
+                },
+                EdgeUse {
+                    edge: vertical,
+                    sense: Sense::Forward,
+                },
+                EdgeUse {
+                    edge: trans_edge,
+                    sense: use_sense.flipped(),
+                },
+                EdgeUse {
+                    edge: vertical,
+                    sense: Sense::Reversed,
+                },
+            ]
+        } else {
+            let traversal_start = if use_sense.is_forward() {
+                start_source
+            } else {
+                end_source
+            };
+            let traversal_end = if use_sense.is_forward() {
+                end_source
+            } else {
+                start_source
+            };
+            let vertical_end = vertical_edge(
+                &mut builder,
+                tool_body,
+                traversal_end,
+                &orig_vertices,
+                &trans_vertices,
+                front,
+                far,
+                edge_tol,
+                &mut vertical_edges,
+            )?;
+            let vertical_start = vertical_edge(
+                &mut builder,
+                tool_body,
+                traversal_start,
+                &orig_vertices,
+                &trans_vertices,
+                front,
+                far,
+                edge_tol,
+                &mut vertical_edges,
+            )?;
+            vec![
+                EdgeUse {
+                    edge: orig_edge,
+                    sense: use_sense,
+                },
+                EdgeUse {
+                    edge: vertical_end,
+                    sense: Sense::Forward,
+                },
+                EdgeUse {
+                    edge: trans_edge,
+                    sense: use_sense.flipped(),
+                },
+                EdgeUse {
+                    edge: vertical_start,
+                    sense: Sense::Reversed,
+                },
+            ]
+        };
+        let extrusion =
+            ExtrusionSurface::try_new(source_geometry.curve.clone(), front).map_err(|_| {
+                SliceError::DegenerateTool {
+                    reason: "sheet boundary cannot be extruded",
+                }
+            })?;
+        let surface = if let Curve3::Circle(circle) = &source_geometry.curve
+            && circle.normal().dot(&front).abs() <= tolerances.angular.max(1.0e-10)
+        {
+            let plane = ocad_geom::Plane::try_new(circle.center(), circle.x_dir(), circle.y_dir())
+                .map_err(|_| SliceError::InvalidResult {
+                    reason: "swept sheet circular side plane failed",
+                })?;
+            Surface::Plane(plane)
+        } else if let Some(cylinder) = extrusion.as_cylinder() {
+            Surface::Cylinder(cylinder)
+        } else if let Some(plane) = extrusion.as_plane() {
+            Surface::Plane(plane)
+        } else {
+            Surface::Extrusion(extrusion)
+        };
+        let side_face = builder.add_face_unchecked(
+            surface,
+            use_sense.is_forward(),
+            vec![Loop { uses: loop_uses }],
+            &build_tol,
+        );
+        block_faces.push(side_face);
+    }
+    let shell = builder
+        .add_shell(
+            block_faces
+                .into_iter()
+                .map(|face| FaceUse {
+                    face,
+                    sense: Sense::Forward,
+                })
+                .collect(),
+            &Tolerances {
+                linear: tolerances.linear,
+                angular: tolerances.angular,
+            },
+        )
+        .map_err(|_| SliceError::InvalidResult {
+            reason: "swept sheet block shell failed",
+        })?;
+    builder
+        .add_solid(shell)
+        .map_err(|_| SliceError::InvalidResult {
+            reason: "swept sheet block solid failed",
+        })?;
+    let block = builder.build();
+    validate_closed_faces(&block)?;
+    let volume = total_solid_volume(&block, tolerances)?;
+    if !(volume.is_finite() && volume > tolerances.linear) {
+        return Err(SliceError::DegenerateTool {
+            reason: "swept sheet block has no positive volume",
+        });
+    }
+    Ok(block)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn vertical_edge(
+    builder: &mut BodyBuilder,
+    tool_body: &Body,
+    source_vertex: VertexId,
+    orig_vertices: &BTreeMap<VertexId, VertexId>,
+    trans_vertices: &BTreeMap<VertexId, VertexId>,
+    front: Vector3<f64>,
+    far: f64,
+    tolerance: f64,
+    cache: &mut BTreeMap<VertexId, EdgeId>,
+) -> Result<EdgeId, SliceError> {
+    if let Some(&edge) = cache.get(&source_vertex) {
+        return Ok(edge);
+    }
+    let point = tool_body
+        .point(source_vertex)
+        .map_err(|_| SliceError::MissingGeometry {
+            entity: EntityRef::Vertex(source_vertex),
+        })?;
+    let start = *orig_vertices
+        .get(&source_vertex)
+        .ok_or(SliceError::MissingGeometry {
+            entity: EntityRef::Vertex(source_vertex),
+        })?;
+    let end = *trans_vertices
+        .get(&source_vertex)
+        .ok_or(SliceError::MissingGeometry {
+            entity: EntityRef::Vertex(source_vertex),
+        })?;
+    let line = Line3::try_new(point, front).map_err(|_| SliceError::DegenerateTool {
+        reason: "sheet sweep direction is degenerate",
+    })?;
+    let edge = builder
+        .add_edge(
+            Curve3::Line(line),
+            (0.0, far),
+            start,
+            end,
+            &Tolerances {
+                linear: tolerance,
+                angular: 1.0e-12,
+            },
+        )
+        .map_err(|_| SliceError::InvalidResult {
+            reason: "swept sheet vertical edge failed",
+        })?;
+    cache.insert(source_vertex, edge);
+    Ok(edge)
+}
+
+fn collect_face_loops(body: &Body, faces: &[FaceId]) -> Result<Vec<Vec<Loop>>, SliceError> {
+    let mut all = Vec::with_capacity(faces.len());
+    for &face in faces {
+        let loops = body
+            .topo()
+            .face_loops(face)
+            .ok_or(SliceError::MissingGeometry {
+                entity: EntityRef::Face(face),
+            })?
+            .to_vec();
+        all.push(loops);
+    }
+    Ok(all)
+}
+
+fn selected_faces_sample_points(
+    body: &Body,
+    faces: &[FaceId],
+    tolerances: &Tolerances,
+) -> Result<Vec<Point3<f64>>, SliceError> {
+    let mut points = Vec::new();
+    let mut seen_vertices = BTreeSet::new();
+    let mut seen_edges = BTreeSet::new();
+    for &face in faces {
+        let loops = body
+            .topo()
+            .face_loops(face)
+            .ok_or(SliceError::MissingGeometry {
+                entity: EntityRef::Face(face),
+            })?;
+        for loop_ in loops {
+            for use_ in &loop_.uses {
+                if seen_edges.insert(use_.edge) {
+                    let geometry =
+                        body.edge(use_.edge)
+                            .map_err(|_| SliceError::MissingGeometry {
+                                entity: EntityRef::Edge(use_.edge),
+                            })?;
+                    if geometry.degenerated {
+                        if let Ok(point) = geometry.curve.point(geometry.range.0) {
+                            points.push(point);
+                        }
+                    } else {
+                        for step in 0..=16 {
+                            let parameter = geometry.range.0
+                                + (geometry.range.1 - geometry.range.0) * step as f64 / 16.0;
+                            if let Ok(point) = geometry.curve.point(parameter) {
+                                points.push(point);
+                            }
+                        }
+                    }
+                }
+                for vertex in [
+                    body.topo().edge_start(use_.edge),
+                    body.topo().edge_end(use_.edge),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if seen_vertices.insert(vertex)
+                        && let Ok(point) = body.point(vertex)
+                    {
+                        points.push(point);
+                    }
+                }
+            }
+        }
+        let geometry = body.face(face).map_err(|_| SliceError::MissingGeometry {
+            entity: EntityRef::Face(face),
+        })?;
+        append_face_samples(body, face, &geometry.surface, &mut points)?;
+    }
+    let _ = tolerances;
+    Ok(points)
+}
+
+fn sheet_average_normal(
+    body: &Body,
+    faces: &[FaceId],
+    tolerances: &Tolerances,
+) -> Result<Vector3<f64>, SliceError> {
+    let mut sum = Vector3::zeros();
+    for &face in faces {
+        let geometry = body.face(face).map_err(|_| SliceError::MissingGeometry {
+            entity: EntityRef::Face(face),
+        })?;
+        match &geometry.surface {
+            Surface::Plane(plane) => {
+                let normal = body.face_outward_normal(face, plane.normal());
+                if normal.norm() > tolerances.linear {
+                    sum += normal.normalize();
+                }
+            }
+            surface => {
+                let (u_range, v_range) = match surface {
+                    Surface::Cylinder(_) | Surface::Cone(_) => {
+                        if let Some((u_range, v_range)) =
+                            boundary_uv_extent(body, face, surface, tolerances)
+                        {
+                            (u_range, v_range)
+                        } else {
+                            ((f64::NAN, f64::NAN), (f64::NAN, f64::NAN))
+                        }
+                    }
+                    other => {
+                        let (u0, u1, v0, v1) = other.uv_bounds();
+                        ((u0, u1), (v0, v1))
+                    }
+                };
+                let (u0, u1) = u_range;
+                let (v0, v1) = v_range;
+                let finite = u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite();
+                let mut face_sum = Vector3::zeros();
+                if finite {
+                    for iu in 0..=5 {
+                        let u = u0 + (u1 - u0) * iu as f64 / 5.0;
+                        for iv in 0..=5 {
+                            let v = v0 + (v1 - v0) * iv as f64 / 5.0;
+                            if let Ok((du, dv)) = surface.derivatives(u, v) {
+                                let normal = du.cross(&dv);
+                                let len = normal.norm();
+                                if len.is_finite() && len > tolerances.linear {
+                                    let natural = normal / len;
+                                    let outward = body.face_outward_normal(face, natural);
+                                    if outward.norm() > 0.5 {
+                                        face_sum += outward.normalize();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if face_sum.norm() <= tolerances.linear {
+                    let loops =
+                        body.topo()
+                            .face_loops(face)
+                            .ok_or(SliceError::MissingGeometry {
+                                entity: EntityRef::Face(face),
+                            })?;
+                    for loop_ in loops {
+                        for use_ in &loop_.uses {
+                            let edge =
+                                body.edge(use_.edge)
+                                    .map_err(|_| SliceError::MissingGeometry {
+                                        entity: EntityRef::Edge(use_.edge),
+                                    })?;
+                            if edge.degenerated {
+                                continue;
+                            }
+                            let mid = 0.5 * (edge.range.0 + edge.range.1);
+                            if let Ok(point) = edge.curve.point(mid)
+                                && let Ok((u, v)) = ocad_topoalgo::surface_to_uv(surface, point)
+                                && let Ok((du, dv)) = surface.derivatives(u, v)
+                            {
+                                let normal = du.cross(&dv);
+                                let len = normal.norm();
+                                if len.is_finite() && len > tolerances.linear {
+                                    let natural = normal / len;
+                                    let outward = body.face_outward_normal(face, natural);
+                                    if outward.norm() > 0.5 {
+                                        face_sum += outward.normalize();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                sum += face_sum;
+            }
+        }
+    }
+    let length = sum.norm();
+    if !length.is_finite() || length <= tolerances.angular.max(1.0e-12) {
+        return Err(SliceError::DegenerateTool {
+            reason: "sheet normals do not define one sweep direction",
+        });
+    }
+    Ok(sum / length)
+}
+
+fn boundary_uv_extent(
+    body: &Body,
+    face: FaceId,
+    surface: &Surface,
+    tolerances: &Tolerances,
+) -> Option<((f64, f64), (f64, f64))> {
+    let loops = body.topo().face_loops(face)?;
+    let mut u_min = f64::INFINITY;
+    let mut u_max = f64::NEG_INFINITY;
+    let mut v_min = f64::INFINITY;
+    let mut v_max = f64::NEG_INFINITY;
+    for loop_ in loops {
+        for use_ in &loop_.uses {
+            let edge = body.edge(use_.edge).ok()?;
+            let samples = if edge.degenerated {
+                vec![edge.range.0]
+            } else {
+                (0..=16)
+                    .map(|step| edge.range.0 + (edge.range.1 - edge.range.0) * step as f64 / 16.0)
+                    .collect()
+            };
+            for parameter in samples {
+                let Ok(point) = edge.curve.point(parameter) else {
+                    continue;
+                };
+                let Ok((u, v)) = ocad_topoalgo::surface_to_uv(surface, point) else {
+                    continue;
+                };
+                if u.is_finite() && v.is_finite() {
+                    u_min = u_min.min(u);
+                    u_max = u_max.max(u);
+                    v_min = v_min.min(v);
+                    v_max = v_max.max(v);
+                }
+            }
+        }
+    }
+    if !(u_min.is_finite() && u_max.is_finite() && v_min.is_finite() && v_max.is_finite()) {
+        return None;
+    }
+    if (u_max - u_min).abs() <= tolerances.linear && (v_max - v_min).abs() <= tolerances.linear {
+        return None;
+    }
+    Some(((u_min, u_max), (v_min, v_max)))
+}
+
+fn append_face_samples(
+    body: &Body,
+    face: FaceId,
+    surface: &Surface,
+    points: &mut Vec<Point3<f64>>,
+) -> Result<(), SliceError> {
+    match surface {
+        Surface::Plane(_) => {}
+        Surface::Sphere(_) | Surface::Torus(_) => {
+            let (u0, u1, v0, v1) = surface.uv_bounds();
+            sample_surface_grid(surface, (u0, u1), (v0, v1), (16, 12), points);
+        }
+        Surface::Cylinder(cylinder) => {
+            let (vmin, vmax) = surface_axis_range(body, face, cylinder.axis(), cylinder.origin())?;
+            if vmin.is_finite() && vmax.is_finite() {
+                sample_surface_grid(
+                    surface,
+                    (0.0, std::f64::consts::TAU),
+                    (vmin, vmax),
+                    (16, 8),
+                    points,
+                );
+            }
+        }
+        Surface::Cone(cone) => {
+            let (vmin, vmax) = surface_axis_range(body, face, cone.axis(), cone.apex())?;
+            if vmin.is_finite() && vmax.is_finite() {
+                sample_surface_grid(
+                    surface,
+                    (0.0, std::f64::consts::TAU),
+                    (vmin, vmax),
+                    (16, 8),
+                    points,
+                );
+            }
+        }
+        Surface::Spline(_) | Surface::Revolution(_) | Surface::Offset(_) => {
+            let (u0, u1, v0, v1) = surface.uv_bounds();
+            if u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite() {
+                sample_surface_grid(surface, (u0, u1), (v0, v1), (8, 8), points);
+            }
+        }
+        Surface::Extrusion(_) => {}
+    }
+    Ok(())
+}
+
 fn map_boolean_error(error: BoolError) -> SliceError {
     match error {
         BoolError::Missing => SliceError::MissingGeometry {
@@ -891,45 +1679,7 @@ fn body_sample_points(
         let geometry = body.face(face).map_err(|_| SliceError::MissingGeometry {
             entity: EntityRef::Face(face),
         })?;
-        match &geometry.surface {
-            Surface::Plane(_) => {}
-            Surface::Sphere(_) | Surface::Torus(_) => {
-                let (u0, u1, v0, v1) = geometry.surface.uv_bounds();
-                sample_surface_grid(&geometry.surface, (u0, u1), (v0, v1), (16, 12), &mut points);
-            }
-            Surface::Cylinder(cylinder) => {
-                let (vmin, vmax) =
-                    surface_axis_range(body, face, cylinder.axis(), cylinder.origin())?;
-                if vmin.is_finite() && vmax.is_finite() {
-                    sample_surface_grid(
-                        &geometry.surface,
-                        (0.0, std::f64::consts::TAU),
-                        (vmin, vmax),
-                        (16, 8),
-                        &mut points,
-                    );
-                }
-            }
-            Surface::Cone(cone) => {
-                let (vmin, vmax) = surface_axis_range(body, face, cone.axis(), cone.apex())?;
-                if vmin.is_finite() && vmax.is_finite() {
-                    sample_surface_grid(
-                        &geometry.surface,
-                        (0.0, std::f64::consts::TAU),
-                        (vmin, vmax),
-                        (16, 8),
-                        &mut points,
-                    );
-                }
-            }
-            Surface::Spline(_) | Surface::Revolution(_) | Surface::Offset(_) => {
-                let (u0, u1, v0, v1) = geometry.surface.uv_bounds();
-                if u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite() {
-                    sample_surface_grid(&geometry.surface, (u0, u1), (v0, v1), (8, 8), &mut points);
-                }
-            }
-            Surface::Extrusion(_) => {}
-        }
+        append_face_samples(body, face, &geometry.surface, &mut points)?;
     }
     Ok(points)
 }
@@ -1420,6 +2170,155 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(error, SliceError::ToolDoesNotDivide), "{error:?}");
+    }
+
+    #[test]
+    fn slice_by_nonplanar_cylindrical_sheet_sweeps_a_block() {
+        let tolerances = tols();
+        let cylinder = ocad_geom::Cylinder::try_new(
+            Point3::origin(),
+            Vector3::new(0.0, 0.0, 1.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            1.0,
+        )
+        .unwrap();
+        let surface = Surface::Cylinder(cylinder);
+        let half_turn = PI;
+        let mut builder = BodyBuilder::new();
+        let bl = builder.add_vertex(Point3::new(1.0, 0.0, -2.0));
+        let br = builder.add_vertex(Point3::new(-1.0, 0.0, -2.0));
+        let tl = builder.add_vertex(Point3::new(1.0, 0.0, 2.0));
+        let tr = builder.add_vertex(Point3::new(-1.0, 0.0, 2.0));
+        let circle_at = |z: f64| {
+            ocad_geom::Circle3::try_new(
+                Point3::new(0.0, 0.0, z),
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+                1.0,
+            )
+            .unwrap()
+        };
+        let e_bottom = builder
+            .add_edge(
+                Curve3::Circle(circle_at(-2.0)),
+                (0.0, half_turn),
+                bl,
+                br,
+                &tolerances,
+            )
+            .unwrap();
+        let e_left = builder
+            .add_edge(
+                Curve3::Line(
+                    Line3::try_new(Point3::new(-1.0, 0.0, -2.0), Vector3::new(0.0, 0.0, 1.0))
+                        .unwrap(),
+                ),
+                (0.0, 4.0),
+                br,
+                tr,
+                &tolerances,
+            )
+            .unwrap();
+        let e_top = builder
+            .add_edge(
+                Curve3::Circle(circle_at(2.0)),
+                (0.0, half_turn),
+                tl,
+                tr,
+                &tolerances,
+            )
+            .unwrap();
+        let e_right = builder
+            .add_edge(
+                Curve3::Line(
+                    Line3::try_new(Point3::new(1.0, 0.0, -2.0), Vector3::new(0.0, 0.0, 1.0))
+                        .unwrap(),
+                ),
+                (0.0, 4.0),
+                bl,
+                tl,
+                &tolerances,
+            )
+            .unwrap();
+        let face = builder
+            .add_face(
+                surface.clone(),
+                true,
+                vec![Loop {
+                    uses: vec![
+                        EdgeUse {
+                            edge: e_bottom,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: e_left,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: e_top,
+                            sense: Sense::Reversed,
+                        },
+                        EdgeUse {
+                            edge: e_right,
+                            sense: Sense::Reversed,
+                        },
+                    ],
+                }],
+                &tolerances,
+            )
+            .unwrap();
+        for edge in [e_bottom, e_left, e_top, e_right] {
+            let geometry = builder.peek().edge(edge).unwrap().clone();
+            let image = ocad_topoalgo::project_curve(
+                &surface,
+                &geometry.curve,
+                geometry.range,
+                tolerances.linear,
+            )
+            .unwrap();
+            builder
+                .add_face_pcurve(face, edge, image.curve, geometry.range)
+                .unwrap();
+        }
+        builder
+            .add_shell(
+                vec![FaceUse {
+                    face,
+                    sense: Sense::Forward,
+                }],
+                &tolerances,
+            )
+            .unwrap();
+        let sheet = builder.build();
+        let body = box_solid([-0.5, 0.5, -0.5], 1.0, 1.0, 1.0).unwrap();
+        let result = slice(
+            &body,
+            SliceTool::Sheet {
+                body: &sheet,
+                faces: vec![face],
+            },
+            Keep::Both,
+            &tols(),
+        )
+        .unwrap();
+        let front = result.front.unwrap();
+        let behind = result.behind.unwrap();
+        let front_volume = volume(&front);
+        let behind_volume = volume(&behind);
+        let expected_front = 1.5 - (3.0_f64.sqrt() / 4.0 + PI / 6.0);
+        if (front_volume - expected_front).abs() >= 1.0e-4 {
+            let direction = sheet_average_normal(&sheet, &[face], &tols()).unwrap();
+            let block = sweep_sheet_block(&body, &sheet, &[face], &tols()).unwrap();
+            let block_volume = volume(&block);
+            panic!(
+                "direction={direction:?} front={front_volume} behind={behind_volume} sum={} block={block_volume} block_faces={}",
+                front_volume + behind_volume,
+                block.topo().len_faces()
+            );
+        }
+        assert!((behind_volume - (1.0 - expected_front)).abs() < 1.0e-4);
+        assert!((front_volume + behind_volume - 1.0).abs() < 1.0e-4);
     }
 
     #[test]
