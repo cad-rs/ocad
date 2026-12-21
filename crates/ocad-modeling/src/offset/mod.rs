@@ -4052,6 +4052,33 @@ mod solid_tests {
     }
 
     #[test]
+    fn shell_crosses_small_fillet_into_sharp_inner_corner() {
+        let box_body = box_solid([0.0, 0.0, 0.0], 10.0, 10.0, 10.0).unwrap();
+        let edges: Vec<EdgeId> = (0..box_body.topo().len_edges() as u32)
+            .map(EdgeId)
+            .filter(|&edge| !box_body.edge(edge).unwrap().degenerated)
+            .collect();
+        let rounded = crate::blend::fillet(&box_body, &edges, 2.0, &tols()).unwrap();
+        let original = volume(&rounded);
+        let result = shell(&rounded, &[], 3.0, &shell_options(), &tols()).unwrap();
+        let measured = volume(&result);
+        let expected = original - 4.0_f64.powi(3);
+        assert!(
+            (measured - expected).abs() < 1.0e-4,
+            "rounded shell volume={measured} expected={expected} original={original}"
+        );
+        let solid = result.solid(SolidId(0)).unwrap();
+        assert_eq!(solid.voids.len(), 1);
+        let void_faces = result.topo().shell_faces(solid.voids[0]).unwrap();
+        assert!(
+            void_faces
+                .iter()
+                .all(|use_| matches!(result.face(use_.face).unwrap().surface, Surface::Plane(_))),
+            "the collapsed fillet network must leave a sharp planar inner cavity"
+        );
+    }
+
+    #[test]
     fn shell_no_cavity_and_return_unchanged_policy() {
         let box_body = box_solid([0.0, 0.0, 0.0], 2.0, 3.0, 4.0).unwrap();
         let error = shell(&box_body, &[], 1.5, &shell_options(), &tols()).unwrap_err();

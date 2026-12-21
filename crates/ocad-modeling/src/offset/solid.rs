@@ -19,6 +19,7 @@ use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, SolidId, VertexId
 use ocad_topoalgo::solid_volume;
 
 use crate::boolean::{BoolOp, boolean as boolean_op};
+use crate::builder::boolean_with_builder;
 
 use super::{
     EntityRef, FacePlan, OffsetError, OffsetJoin, OffsetOptions, OffsetSheetRecord, SheetClass,
@@ -2606,9 +2607,39 @@ fn shell_operation(
         for (&face, &value) in &face_thickness {
             displacements.insert(face, outward_sign * value);
         }
-        let tool =
-            build_solid_with_displacements(body, &displacements, &offset_options, tolerances)
-                .map_err(|error| map_shell_tool_error(error, thickness))?;
+        let collapses = inward_rounding_collapses(
+            body,
+            &face_thickness,
+            open_faces,
+            &offset_options,
+            tolerances,
+        )?;
+        let envelope = if collapses {
+            planar_envelope_inner_tool(body, &face_thickness, open_faces, thickness, tolerances)?
+        } else {
+            None
+        };
+        let tool = if let Some(envelope) = envelope {
+            envelope
+        } else {
+            match build_solid_with_displacements(body, &displacements, &offset_options, tolerances)
+            {
+                Ok(tool) => tool,
+                Err(error) => {
+                    if let Some(fallback) = planar_envelope_inner_tool(
+                        body,
+                        &face_thickness,
+                        open_faces,
+                        thickness,
+                        tolerances,
+                    )? {
+                        fallback
+                    } else {
+                        return Err(map_shell_tool_error(error, thickness));
+                    }
+                }
+            }
+        };
         let outer_volume =
             solid_volume(body, SolidId(0), tolerances).map_err(|_| OffsetError::InvalidResult {
                 reason: "shell input volume could not be measured",
@@ -2686,8 +2717,38 @@ fn shell_operation(
                 tool_map.insert(face, -value);
             }
         }
-        let tool = build_solid_with_displacements(body, &tool_map, &offset_options, tolerances)
-            .map_err(|error| map_shell_tool_error(error, thickness))?;
+        let collapses = inward_rounding_collapses(
+            body,
+            &face_thickness,
+            open_faces,
+            &offset_options,
+            tolerances,
+        )?;
+        let envelope = if collapses {
+            planar_envelope_inner_tool(body, &face_thickness, open_faces, thickness, tolerances)?
+        } else {
+            None
+        };
+        let tool = if let Some(envelope) = envelope {
+            envelope
+        } else {
+            match build_solid_with_displacements(body, &tool_map, &offset_options, tolerances) {
+                Ok(tool) => tool,
+                Err(error) => {
+                    if let Some(fallback) = planar_envelope_inner_tool(
+                        body,
+                        &face_thickness,
+                        open_faces,
+                        thickness,
+                        tolerances,
+                    )? {
+                        fallback
+                    } else {
+                        return Err(map_shell_tool_error(error, thickness));
+                    }
+                }
+            }
+        };
         finish_open_shell_cut(body, &tool, thickness, tolerances)
     }
 }
@@ -3105,6 +3166,280 @@ fn try_open_cylinder_shell(
     let result = builder.build();
     super::validate_closed_result(&result, tolerances)?;
     Ok(Some(result))
+}
+
+/// Builds the sharp inner cavity for a convex solid whose non-planar faces
+/// are smooth rounding patches between planar faces (a fillet network).
+/// When the rounding radius is at most the wall thickness, those patches
+/// collapse and the inner boundary is the intersection of the shifted
+/// planar halfspaces.
+fn inward_rounding_collapses(
+    body: &Body,
+    face_thickness: &BTreeMap<FaceId, f64>,
+    open_faces: &BTreeSet<FaceId>,
+    options: &OffsetOptions,
+    tolerances: &Tolerances,
+) -> Result<bool, OffsetError> {
+    for (&face, &kept) in face_thickness {
+        if open_faces.contains(&face) {
+            continue;
+        }
+        let geometry = body.face(face).map_err(|_| OffsetError::MissingGeometry {
+            entity: EntityRef::Face(face),
+        })?;
+        if matches!(geometry.surface, Surface::Plane(_)) {
+            continue;
+        }
+        match super::plan_face(body, face, -kept, options, tolerances) {
+            Ok(plan) if plan.class == SheetClass::Inverted => return Ok(true),
+            Err(OffsetError::Collapsed { .. }) | Err(OffsetError::Folded { .. }) => {
+                return Ok(true);
+            }
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
+fn planar_envelope_inner_tool(
+    body: &Body,
+    face_thickness: &BTreeMap<FaceId, f64>,
+    open_faces: &BTreeSet<FaceId>,
+    thickness: f64,
+    tolerances: &Tolerances,
+) -> Result<Option<Body>, OffsetError> {
+    let mut planes: Vec<(FaceId, Point3<f64>, Vector3<f64>)> = Vec::new();
+    let mut nonplanar = 0usize;
+    for index in 0..body.topo().len_faces() as u32 {
+        let face = FaceId(index);
+        let geometry = body.face(face).map_err(|_| OffsetError::MissingGeometry {
+            entity: EntityRef::Face(face),
+        })?;
+        match &geometry.surface {
+            Surface::Plane(plane) => {
+                let normal = body.face_outward_normal(face, plane.normal());
+                let len = normal.norm();
+                if !(len.is_finite() && len > tolerances.linear) {
+                    return Ok(None);
+                }
+                planes.push((face, plane.origin(), normal / len));
+            }
+            _ => nonplanar += 1,
+        }
+    }
+    if planes.len() < 4 || nonplanar == 0 {
+        return Ok(None);
+    }
+    if !rounding_edges_are_smooth(body, tolerances)? {
+        return Ok(None);
+    }
+    let points = input_vertex_points(body)?;
+    if points.is_empty() {
+        return Ok(None);
+    }
+    let mut min = points[0];
+    let mut max = points[0];
+    for &point in &points {
+        min.x = min.x.min(point.x);
+        min.y = min.y.min(point.y);
+        min.z = min.z.min(point.z);
+        max.x = max.x.max(point.x);
+        max.y = max.y.max(point.y);
+        max.z = max.z.max(point.z);
+    }
+    let diagonal = (max - min).norm().max(tolerances.linear * 16.0);
+    let margin = 0.5 * diagonal + thickness * 2.0 + tolerances.linear * 16.0;
+    let seed = ocad_build::prim::box_solid(
+        [min.x - margin, min.y - margin, min.z - margin],
+        (max.x - min.x) + 2.0 * margin,
+        (max.y - min.y) + 2.0 * margin,
+        (max.z - min.z) + 2.0 * margin,
+    )
+    .map_err(|_| OffsetError::InvalidResult {
+        reason: "shell envelope seed box construction failed",
+    })?;
+    let extension = diagonal.max(thickness * 4.0) + thickness * 2.0;
+    let mut current = seed;
+    for (face, origin, normal) in planes {
+        let kept = *face_thickness.get(&face).unwrap_or(&thickness);
+        let shift = if open_faces.contains(&face) {
+            extension
+        } else {
+            -kept
+        };
+        let plane_origin = origin + normal * shift;
+        match clip_halfspace_behind(&current, plane_origin, normal, thickness, tolerances)? {
+            Some(next) => current = next,
+            None => return Err(OffsetError::NoCavity { thickness }),
+        }
+    }
+    super::validate_closed_result(&current, tolerances)?;
+    let volume = solid_volume(&current, SolidId(0), tolerances)
+        .map_err(|_| OffsetError::NoCavity { thickness })?;
+    if !(volume.is_finite() && volume > tolerances.linear) {
+        return Err(OffsetError::NoCavity { thickness });
+    }
+    Ok(Some(current))
+}
+
+fn input_vertex_points(body: &Body) -> Result<Vec<Point3<f64>>, OffsetError> {
+    let mut points = Vec::with_capacity(body.topo().len_vertices());
+    for index in 0..body.topo().len_vertices() as u32 {
+        let vertex = VertexId(index);
+        points.push(
+            body.point(vertex)
+                .map_err(|_| OffsetError::MissingGeometry {
+                    entity: EntityRef::Vertex(vertex),
+                })?,
+        );
+    }
+    Ok(points)
+}
+
+/// Checks that every edge touching a non-planar face joins two faces
+/// smoothly, which identifies the non-planar faces as rounding patches.
+fn rounding_edges_are_smooth(body: &Body, tolerances: &Tolerances) -> Result<bool, OffsetError> {
+    let mut uses: BTreeMap<EdgeId, Vec<(FaceId, Sense)>> = BTreeMap::new();
+    let mut planar: BTreeSet<FaceId> = BTreeSet::new();
+    for index in 0..body.topo().len_faces() as u32 {
+        let face = FaceId(index);
+        let geometry = body.face(face).map_err(|_| OffsetError::MissingGeometry {
+            entity: EntityRef::Face(face),
+        })?;
+        if matches!(geometry.surface, Surface::Plane(_)) {
+            planar.insert(face);
+        }
+        let loops = body
+            .topo()
+            .face_loops(face)
+            .ok_or(OffsetError::MissingGeometry {
+                entity: EntityRef::Face(face),
+            })?;
+        for loop_ in loops {
+            for use_ in &loop_.uses {
+                uses.entry(use_.edge).or_default().push((face, use_.sense));
+            }
+        }
+    }
+    for (edge, entries) in uses {
+        let touches_nonplanar = entries.iter().any(|(face, _)| !planar.contains(face));
+        if !touches_nonplanar {
+            continue;
+        }
+        if entries.len() != 2 || entries[0].0 == entries[1].0 {
+            continue;
+        }
+        let geometry = body.edge(edge).map_err(|_| OffsetError::MissingGeometry {
+            entity: EntityRef::Edge(edge),
+        })?;
+        if geometry.degenerated {
+            continue;
+        }
+        let mid = 0.5 * (geometry.range.0 + geometry.range.1);
+        let point = geometry
+            .curve
+            .point(mid)
+            .map_err(|_| OffsetError::MissingGeometry {
+                entity: EntityRef::Edge(edge),
+            })?;
+        let mut normals = Vec::with_capacity(2);
+        for &(face, _) in &entries {
+            let face_geometry = body.face(face).map_err(|_| OffsetError::MissingGeometry {
+                entity: EntityRef::Face(face),
+            })?;
+            let natural = super::base_surface_normal(&face_geometry.surface, point, tolerances)?;
+            let normal = body.face_outward_normal(face, natural);
+            let len = normal.norm();
+            if !(len.is_finite() && len > tolerances.linear) {
+                return Ok(false);
+            }
+            normals.push(normal / len);
+        }
+        if normals[0].dot(&normals[1]) < 1.0 - 1.0e-6 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn clip_halfspace_behind(
+    body: &Body,
+    origin: Point3<f64>,
+    normal: Vector3<f64>,
+    thickness: f64,
+    tolerances: &Tolerances,
+) -> Result<Option<Body>, OffsetError> {
+    let points = input_vertex_points(body)?;
+    if points.is_empty() {
+        return Ok(None);
+    }
+    let axis_hint = if normal.x.abs() < 0.9 {
+        Vector3::new(1.0, 0.0, 0.0)
+    } else {
+        Vector3::new(0.0, 1.0, 0.0)
+    };
+    let x_dir = (axis_hint - normal * axis_hint.dot(&normal)).normalize();
+    let y_dir = normal.cross(&x_dir);
+    let mut xmin = f64::INFINITY;
+    let mut xmax = f64::NEG_INFINITY;
+    let mut ymin = f64::INFINITY;
+    let mut ymax = f64::NEG_INFINITY;
+    let mut zmin = f64::INFINITY;
+    let mut zmax = f64::NEG_INFINITY;
+    for &point in &points {
+        let relative = point - origin;
+        let x = relative.dot(&x_dir);
+        let y = relative.dot(&y_dir);
+        let z = relative.dot(&normal);
+        xmin = xmin.min(x);
+        xmax = xmax.max(x);
+        ymin = ymin.min(y);
+        ymax = ymax.max(y);
+        zmin = zmin.min(z);
+        zmax = zmax.max(z);
+    }
+    if !(xmin.is_finite() && xmax.is_finite() && ymin.is_finite() && ymax.is_finite()) {
+        return Ok(None);
+    }
+    if zmax <= tolerances.linear {
+        return Ok(Some(body.clone()));
+    }
+    if zmin >= -tolerances.linear {
+        return Ok(None);
+    }
+    let extent = (xmax - xmin)
+        .max(ymax - ymin)
+        .max(zmax - zmin)
+        .max(tolerances.linear * 16.0);
+    let margin = 0.25 * extent + tolerances.linear * 16.0;
+    let width = (xmax - xmin) + 2.0 * margin;
+    let depth = (ymax - ymin) + 2.0 * margin;
+    let height = zmax + margin;
+    if !(width.is_finite()
+        && depth.is_finite()
+        && height.is_finite()
+        && width > 0.0
+        && depth > 0.0
+        && height > 0.0)
+    {
+        return Ok(None);
+    }
+    let world_corner = origin + x_dir * (xmin - margin) + y_dir * (ymin - margin);
+    let local_box =
+        ocad_build::prim::box_solid([0.0, 0.0, 0.0], width, depth, height).map_err(|_| {
+            OffsetError::InvalidResult {
+                reason: "shell envelope covering box failed",
+            }
+        })?;
+    let rotation = nalgebra::Matrix3::from_columns(&[x_dir, y_dir, normal]);
+    let motion = ocad_math::Rigid3::new(rotation, world_corner.coords);
+    let box_body = ocad_build::transformed_body(&local_box, &motion);
+    let clipped = boolean_with_builder(BoolOp::Cut, body, &box_body, tolerances)
+        .map_err(|_| OffsetError::NoCavity { thickness })?;
+    if clipped.topo().len_faces() == 0 || clipped.topo().len_solids() == 0 {
+        return Ok(None);
+    }
+    Ok(Some(clipped))
 }
 
 fn map_shell_tool_error(error: OffsetError, thickness: f64) -> OffsetError {
