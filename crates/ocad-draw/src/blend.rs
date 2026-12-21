@@ -3882,4 +3882,54 @@ mod tests {
             "fused cylinder blend: area={area} expected 192.343"
         );
     }
+
+    /// A selected top arc tangent to two straight top edges must run the
+    /// smooth-chain pass so both tangent continuations are rounded too.
+    #[test]
+    fn fused_box_cylinder_tangent_chain_blend_matches_reference_area() {
+        let mut s = Session::new();
+        crate::commands::box_cmd(
+            &mut s,
+            &[
+                "b".into(),
+                "-50".into(),
+                "-50".into(),
+                "0".into(),
+                "100".into(),
+                "100".into(),
+                "100".into(),
+            ],
+        )
+        .unwrap();
+        crate::primitives::pcylinder(&mut s, &["cyl".into(), "30".into(), "105".into()]).unwrap();
+        crate::transform::ttranslate(&mut s, &["cyl".into(), "0".into(), "0".into(), "10".into()])
+            .unwrap();
+        crate::booleans::bfuse(&mut s, &["tmp".into(), "b".into(), "cyl".into()]).unwrap();
+        explode(&mut s, &["tmp".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &["resultat".into(), "tmp".into(), "10".into(), "tmp_3".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["resultat".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &[
+                "result".into(),
+                "resultat".into(),
+                "15".into(),
+                "resultat_5".into(),
+            ],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 60963.9).abs() < 60963.9 * 1.0e-2,
+            "tangent chain blend: area={area} expected 60963.9"
+        );
+        let check = crate::checks::checkshape(&mut s, &["result".into()]).unwrap();
+        assert!(check.contains("valid"), "checkshape={check}");
+    }
 }

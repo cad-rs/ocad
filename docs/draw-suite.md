@@ -1164,3 +1164,24 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   fail→ok、无回归。剩余 18 失败分类: 大半径/非局部或切向链传播（X1、U2、Q6、X4、
   Y4）；开放壳/多曲棱网络（P3、P7、I4、R1、V2、V4）；旋转曲面奇异极点与锥顶
   （H8、H9）；TODO 期望面积为 0 的不完整参考测试（Q3、Q8、U7、W7、Y7）。
+## 56. 2026-12-21 第五十三轮: 曲棱切向链优先进入光滑链
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **切向链前置路由** (`crates/ocad-modeling/src/blend.rs::blend_dispatch`):
+  单选中曲棱若 `blend_smooth_chain` 沿端点切向连续条件传播出多段链
+  （`chain.len() > 1`），先交给 `try_blend_smooth_chain`，不先落入单棱圆环/
+  开弧处理器。参考 `ChFi3d_Builder_1.cxx:940-1150` 的 `FaceTangency` /
+  `PerformElement` 切向链扩展会在选中开启圆弧后继续沿两端切向连续直边倒圆；
+  X1 因此生成参考的两个半径 15 圆柱面与曲边补片，而非只倒圆选中圆弧一段。
+- **修复**: `X1` fail→ok（盒+圆柱 fuse 后半径 10 竖棱圆角，再对顶部圆弧半径 15
+  圆角，面积 60963.9 在 1% 容差内且 checkshape 有效）。
+- **测试**: `ocad-draw --lib blend` 新增
+  `fused_box_cylinder_tangent_chain_blend_matches_reference_area`
+  （61→62 passed）；`ocad-modeling --lib` 82 passed；fmt/clippy/layers 通过。
+- **结果**: 上一片 203 ok / 18 failed / 1 skipped / stock_divergence=4 ->
+  本轮 **204 ok / 17 failed / 1 skipped** (command=0 data=1 viewer=0;
+  corrected profile 下 `stock_divergence=4`: C8、D1、J6、J8)，diff 1 个
+  fail→ok、无回归。剩余 17 失败: 开放壳多第三面端点/多曲棱网络（V2、V4、R1、
+  P3、P7、I4、U2、Q6、X4、Y4、H8、H9）以及 TODO 期望面积为 0 的不完整参考
+  测试（Q3、Q8、U7、W7、Y7）。

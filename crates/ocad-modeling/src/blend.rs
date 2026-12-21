@@ -1114,6 +1114,19 @@ fn blend_dispatch(
     spec: BlendSpec,
     t: &Tolerances,
 ) -> Result<Body, BlendError> {
+    // A selected edge tangent to a longer chain belongs to the reference's
+    // smooth-chain pass even when a single-rim handler could blend it alone;
+    // the chain blend also rounds the tangent continuation edges.
+    if edges.len() == 1 {
+        let selected = edges[0];
+        let edge_faces = blend_edge_face_map(body);
+        let (chain, _) = blend_smooth_chain(body, &edge_faces, selected);
+        if chain.len() > 1
+            && let Some(result) = try_blend_smooth_chain(body, edges, spec, t)?
+        {
+            return Ok(result);
+        }
+    }
     if let Some(result) = try_blend_revolved_rims(body, edges, spec, t)? {
         return Ok(result);
     }
