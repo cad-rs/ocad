@@ -3885,6 +3885,59 @@ mod solid_tests {
     }
 
     #[test]
+    fn round_shell_open_faces_and_thicken_join() {
+        let box_body = box_solid([0.0, 0.0, 0.0], 2.0, 3.0, 4.0).unwrap();
+        let top = top_face(&box_body);
+        let mut options = shell_options();
+        options.join = OffsetJoin::Round;
+        let inward = shell(&box_body, &[top], 0.5, &options, &tols()).unwrap();
+        let measured = volume(&inward);
+        assert!(
+            (measured - 17.0).abs() < 1.0e-4,
+            "inward round open box shell volume={measured}"
+        );
+        options.outward = true;
+        let outward = shell(&box_body, &[top], 0.5, &options, &tols()).unwrap();
+        let measured = volume(&outward);
+        let expected = 23.0 + 41.0 * PI / 24.0;
+        assert!(
+            (measured - expected).abs() < 1.0e-4,
+            "outward round open box shell volume={measured} expected={expected}"
+        );
+
+        let cylinder = cylinder_solid(2.0, 5.0).unwrap();
+        let top = top_face(&cylinder);
+        options.outward = false;
+        let inward = shell(&cylinder, &[top], 0.5, &options, &tols()).unwrap();
+        let measured = volume(&inward);
+        let expected = PI * 4.0 * 5.0 - PI * 2.25 * 4.5;
+        assert!(
+            (measured - expected).abs() < 1.0e-4,
+            "inward round open cylinder shell volume={measured}"
+        );
+        options.outward = true;
+        let outward = shell(&cylinder, &[top], 0.5, &options, &tols()).unwrap();
+        let measured = volume(&outward);
+        let d = 0.5;
+        let grown = PI * 4.0 * 5.0
+            + (2.0 * PI * 2.0 * 5.0 + 2.0 * PI * 4.0) * d
+            + PI * (5.0 + PI * 2.0) * d * d
+            + 4.0 / 3.0 * PI * d * d * d;
+        let above = PI * 4.0 * d + PI * PI * 2.0 * d * d / 2.0 + 2.0 * PI * d * d * d / 3.0;
+        let expected = grown - above - PI * 4.0 * 5.0;
+        assert!(
+            (measured - expected).abs() < 1.0e-4,
+            "outward round open cylinder shell volume={measured} expected={expected}"
+        );
+
+        let sheet = single_face_sheet(&box_body, top_face(&box_body));
+        let sharp = thicken(&sheet, &[], 0.5, ThickenSide::Both, &opts(), &tols()).unwrap();
+        let rounded = thicken(&sheet, &[], 0.5, ThickenSide::Both, &round(), &tols()).unwrap();
+        assert!((volume(&rounded) - volume(&sharp)).abs() < 1.0e-9);
+        assert!((volume(&rounded) - 3.0).abs() < 1.0e-6);
+    }
+
+    #[test]
     fn round_offset_sphere_torus_and_cone_are_consistent() {
         let sphere = sphere_solid(2.0).unwrap();
         let round_sphere = offset_solid(&sphere, 0.5, &round(), &tols()).unwrap();

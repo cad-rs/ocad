@@ -841,12 +841,6 @@ pub fn thicken(
             reason: "thickness must be finite and positive",
         });
     }
-    if options.join != OffsetJoin::Sharp {
-        return Err(OffsetError::UnsupportedGeometry {
-            entity: EntityRef::Face(FaceId(0)),
-            kind: "round join",
-        });
-    }
     let targets: Vec<FaceId> = if faces.is_empty() {
         if body.topo().len_solids() != 0 {
             return Err(OffsetError::InvalidInput {
@@ -2593,14 +2587,14 @@ fn shell_operation(
     }
     let outward_sign = if options.outward { 1.0 } else { -1.0 };
     let offset_options = OffsetOptions {
-        join: options.join,
+        join: OffsetJoin::Sharp,
         certify: false,
     };
     if options.join == OffsetJoin::Round {
-        if !open_faces.is_empty() || !options.per_face.is_empty() {
+        if !options.per_face.is_empty() {
             return Err(OffsetError::UnsupportedGeometry {
                 entity: EntityRef::Face(FaceId(0)),
-                kind: "round shell with open faces or per-face thickness",
+                kind: "round shell with per-face thickness",
             });
         }
         let round_options = OffsetOptions {
@@ -2613,38 +2607,125 @@ fn shell_operation(
                     reason: "shell input volume could not be measured",
                 }
             })?;
-        let (outer, cavity, result_volume) = if options.outward {
-            let outer = super::offset_solid(body, thickness, &round_options, tolerances)?;
-            let outer_volume = ocad_topoalgo::solid_volume(&outer, SolidId(0), tolerances)
-                .map_err(|_| OffsetError::NoCavity { thickness })?;
-            (outer, body.clone(), outer_volume - original_volume)
-        } else {
-            let inner = super::offset_solid(body, -thickness, &round_options, tolerances).map_err(
-                |error| match error {
-                    OffsetError::NoMaterial { .. }
-                    | OffsetError::Collapsed { .. }
-                    | OffsetError::Folded { .. } => OffsetError::NoCavity { thickness },
-                    other => other,
-                },
-            )?;
-            let inner_volume = ocad_topoalgo::solid_volume(&inner, SolidId(0), tolerances)
-                .map_err(|_| OffsetError::NoCavity { thickness })?;
-            (body.clone(), inner, original_volume - inner_volume)
-        };
-        if !(result_volume.is_finite() && result_volume > tolerances.linear) {
-            return Err(OffsetError::NoCavity { thickness });
+        if open_faces.is_empty() {
+            let (outer, cavity, result_volume) = if options.outward {
+                let outer = super::offset_solid(body, thickness, &round_options, tolerances)?;
+                let outer_volume = ocad_topoalgo::solid_volume(&outer, SolidId(0), tolerances)
+                    .map_err(|_| OffsetError::NoCavity { thickness })?;
+                (outer, body.clone(), outer_volume - original_volume)
+            } else {
+                let inner = super::offset_solid(body, -thickness, &round_options, tolerances)
+                    .map_err(|error| match error {
+                        OffsetError::NoMaterial { .. }
+                        | OffsetError::Collapsed { .. }
+                        | OffsetError::Folded { .. } => OffsetError::NoCavity { thickness },
+                        other => other,
+                    })?;
+                let inner_volume = ocad_topoalgo::solid_volume(&inner, SolidId(0), tolerances)
+                    .map_err(|_| OffsetError::NoCavity { thickness })?;
+                (body.clone(), inner, original_volume - inner_volume)
+            };
+            if !(result_volume.is_finite() && result_volume > tolerances.linear) {
+                return Err(OffsetError::NoCavity { thickness });
+            }
+            let result = combine_solid_with_void(&outer, &cavity, tolerances)?;
+            let measured =
+                ocad_topoalgo::solid_volume(&result, SolidId(0), tolerances).map_err(|_| {
+                    OffsetError::InvalidResult {
+                        reason: "round shell result volume could not be measured",
+                    }
+                })?;
+            if !(measured.is_finite() && measured > tolerances.linear) {
+                return Err(OffsetError::NoCavity { thickness });
+            }
+            return Ok(result);
         }
-        let result = combine_solid_with_void(&outer, &cavity, tolerances)?;
-        let measured =
-            ocad_topoalgo::solid_volume(&result, SolidId(0), tolerances).map_err(|_| {
-                OffsetError::InvalidResult {
-                    reason: "round shell result volume could not be measured",
+        if options.outward {
+            let mut open_planes = Vec::with_capacity(open_faces.len());
+            for &face in open_faces {
+                let geometry = body.face(face).map_err(|_| OffsetError::MissingGeometry {
+                    entity: EntityRef::Face(face),
+                })?;
+                let Surface::Plane(plane) = &geometry.surface else {
+                    return Err(OffsetError::UnsupportedGeometry {
+                        entity: EntityRef::Face(face),
+                        kind: "round outward shell opening face is not planar",
+                    });
+                };
+                let normal = body.face_outward_normal(face, plane.normal());
+                let length = normal.norm();
+                if !(length.is_finite() && length > tolerances.linear) {
+                    return Err(OffsetError::InvalidResult {
+                        reason: "round shell opening normal is degenerate",
+                    });
                 }
-            })?;
-        if !(measured.is_finite() && measured > tolerances.linear) {
-            return Err(OffsetError::NoCavity { thickness });
+                open_planes.push((plane.origin(), normal / length));
+            }
+            let bbox_diagonal = body_bbox_diagonal(body);
+            let extension = bbox_diagonal.max(thickness * 4.0) + thickness * 2.0;
+            let mut outer_map = BTreeMap::new();
+            let mut cavity_map = BTreeMap::new();
+            for (&face, &value) in &face_thickness {
+                if open_faces.contains(&face) {
+                    outer_map.insert(face, 0.0);
+                    cavity_map.insert(face, extension);
+                } else {
+                    outer_map.insert(face, value);
+                    cavity_map.insert(face, 0.0);
+                }
+            }
+            let shell = if let Some(direct) = try_open_cylinder_shell(
+                body,
+                &face_thickness,
+                open_faces,
+                thickness,
+                true,
+                tolerances,
+            )? {
+                direct
+            } else {
+                let sharp_outer =
+                    build_solid_with_displacements(body, &outer_map, &offset_options, tolerances)
+                        .map_err(|error| map_shell_tool_error(error, thickness))?;
+                let cavity =
+                    build_solid_with_displacements(body, &cavity_map, &offset_options, tolerances)
+                        .map_err(|error| map_shell_tool_error(error, thickness))?;
+                finish_open_shell_cut(&sharp_outer, &cavity, thickness, tolerances)?
+            };
+            let mut fillet_edges = Vec::new();
+            for edge in convex_edges(&shell, tolerances)? {
+                let geometry = shell.edge(edge).map_err(|_| OffsetError::MissingGeometry {
+                    entity: EntityRef::Edge(edge),
+                })?;
+                let mid = 0.5 * (geometry.range.0 + geometry.range.1);
+                let point =
+                    geometry
+                        .curve
+                        .point(mid)
+                        .map_err(|_| OffsetError::MissingGeometry {
+                            entity: EntityRef::Edge(edge),
+                        })?;
+                if open_planes.iter().any(|(origin, normal)| {
+                    (point - origin).dot(normal).abs() <= tolerances.linear * 16.0
+                }) {
+                    continue;
+                }
+                fillet_edges.push(edge);
+            }
+            if fillet_edges.is_empty() {
+                return Ok(shell);
+            }
+            let rounded = crate::blend::fillet(&shell, &fillet_edges, thickness, tolerances)
+                .map_err(map_blend_error)?;
+            super::validate_closed_result(&rounded, tolerances)?;
+            return Ok(rounded);
         }
-        return Ok(result);
+        if has_concave_edge(body, tolerances)? {
+            return Err(OffsetError::UnsupportedGeometry {
+                entity: EntityRef::Face(FaceId(0)),
+                kind: "round inward shell with concave edges",
+            });
+        }
     }
     if open_faces.is_empty() {
         let mut displacements = BTreeMap::new();
@@ -4299,12 +4380,6 @@ fn thicken_between(
     if !d1.is_finite() || !d2.is_finite() || d2 <= d1 {
         return Err(OffsetError::InvalidInput {
             reason: "thicken requires finite offsets with d1 < d2",
-        });
-    }
-    if options.join != OffsetJoin::Sharp {
-        return Err(OffsetError::UnsupportedGeometry {
-            entity: EntityRef::Face(FaceId(0)),
-            kind: "round join",
         });
     }
     let targets: Vec<FaceId> = if faces.is_empty() {
