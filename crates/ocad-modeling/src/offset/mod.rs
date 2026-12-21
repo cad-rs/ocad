@@ -4488,6 +4488,53 @@ mod solid_tests {
         );
     }
 
+    fn bottom_face(body: &Body) -> FaceId {
+        for index in 0..body.topo().len_faces() as u32 {
+            let face = FaceId(index);
+            if let Ok(geometry) = body.face(face)
+                && let Surface::Plane(plane) = &geometry.surface
+            {
+                let normal = body.face_outward_normal(face, plane.normal());
+                if normal.z < -0.9 {
+                    return face;
+                }
+            }
+        }
+        panic!("bottom face not found");
+    }
+
+    #[test]
+    fn shell_cylinder_bottom_open_and_tube_volumes() {
+        let cylinder = cylinder_solid(2.0, 5.0).unwrap();
+        let top = top_face(&cylinder);
+        let bottom = bottom_face(&cylinder);
+        let bottom_open = shell(&cylinder, &[bottom], 0.5, &shell_options(), &tols()).unwrap();
+        let measured = volume(&bottom_open);
+        let expected = PI * 4.0 * 5.0 - PI * 2.25 * 4.5;
+        assert!(
+            (measured - expected).abs() < 1.0e-4,
+            "bottom-open cylinder volume={measured} expected={expected}"
+        );
+
+        let tube = shell(&cylinder, &[top, bottom], 0.5, &shell_options(), &tols()).unwrap();
+        let measured = volume(&tube);
+        let expected = PI * (4.0 - 2.25) * 5.0;
+        assert!(
+            (measured - expected).abs() < 1.0e-4,
+            "inward tube volume={measured} expected={expected}"
+        );
+
+        let mut outward = shell_options();
+        outward.outward = true;
+        let tube = shell(&cylinder, &[top, bottom], 0.5, &outward, &tols()).unwrap();
+        let measured = volume(&tube);
+        let expected = PI * (6.25 - 4.0) * 5.0;
+        assert!(
+            (measured - expected).abs() < 1.0e-4,
+            "outward tube volume={measured} expected={expected}"
+        );
+    }
+
     #[test]
     fn shell_per_face_thickness_and_open_cylinder() {
         let box_body = box_solid([0.0, 0.0, 0.0], 2.0, 3.0, 4.0).unwrap();
