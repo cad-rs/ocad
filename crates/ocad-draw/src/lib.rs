@@ -36,6 +36,7 @@ pub mod harness;
 pub mod intersect;
 pub mod law;
 pub mod orientation;
+pub mod pipe;
 pub mod polecurves;
 pub mod poly;
 pub mod prelude;

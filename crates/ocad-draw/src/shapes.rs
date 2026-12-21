@@ -262,6 +262,20 @@ fn kind_exploded(body: &Body, kind: ExplodedKind) -> Result<Exploded, String> {
 /// `nexplode name [V|E|F]`: the reference sub-shape walk over the
 /// requested type, sorted ascending by the linear-properties centre key
 /// `X*999 + Y*99 + Z*0.9`, stored as `name_1..name_N`.
+/// `encoderegularity shape [tolerance]`: records the face-to-face
+/// continuity flags used by the reference topology metadata. ocad derives
+/// smoothness from geometry at use sites, so validating the arguments is the
+/// whole contract here.
+pub fn encoderegularity(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.is_empty() || args.len() > 2 {
+        return Err("Syntax error".to_string());
+    }
+    if session.shape(&args[0]).is_none() {
+        return Err("Syntax error".to_string());
+    }
+    Ok(String::new())
+}
+
 pub fn nexplode(session: &mut Session, args: &[String]) -> Result<String, String> {
     if args.len() < 2 {
         return Err("Syntax error".to_string());

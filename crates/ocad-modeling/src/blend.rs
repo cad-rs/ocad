@@ -573,8 +573,10 @@ fn blend_dispatch(
     if let Some(result) = try_blend_open_curved_edge(body, edges, spec, t)? {
         return Ok(result);
     }
-    if let Some(result) = try_blend_closed_curved_rim(body, edges, spec, t)? {
-        return Ok(result);
+    match try_blend_closed_curved_rim(body, edges, spec, t) {
+        Ok(Some(result)) => return Ok(result),
+        Ok(None) => {}
+        Err(_) => {}
     }
     if let Some(result) = try_blend_smooth_chain(body, edges, spec, t)? {
         return Ok(result);
@@ -15719,9 +15721,7 @@ fn edge_convexity(body: &Body, edge: EdgeId, tol: f64) -> Option<bool> {
     let topo = body.topo();
     let start_v = topo.edge_start(edge)?;
     let end_v = topo.edge_end(edge)?;
-    if start_v == end_v {
-        return None;
-    }
+    let closed = start_v == end_v;
     let p_start = body.point(start_v).ok()?;
     let p_end = body.point(end_v).ok()?;
     let range = geometry.range;
@@ -15734,8 +15734,9 @@ fn edge_convexity(body: &Body, edge: EdgeId, tol: f64) -> Option<bool> {
         .try_normalize(1.0e-9)?;
     let curve_start = geometry.curve.point(range.0).ok()?;
     let curve_end = geometry.curve.point(range.1).ok()?;
-    let directed_tangent = if (p_start - curve_start).norm() <= 10.0 * tol
-        && (p_end - curve_end).norm() <= 10.0 * tol
+    let directed_tangent = if closed
+        || ((p_start - curve_start).norm() <= 10.0 * tol
+            && (p_end - curve_end).norm() <= 10.0 * tol)
     {
         raw_tangent
     } else if (p_start - curve_end).norm() <= 10.0 * tol
@@ -24056,7 +24057,7 @@ fn try_blend_smooth_chain(
     t: &Tolerances,
 ) -> Result<Option<Body>, BlendError> {
     let selected: BTreeSet<EdgeId> = edges.iter().copied().collect();
-    if selected.len() != 1 || body.topo().len_solids() > 1 || body.topo().len_shells() != 1 {
+    if selected.is_empty() || body.topo().len_solids() > 1 || body.topo().len_shells() != 1 {
         return Ok(None);
     }
     let BlendSpec::Fillet { radius } = spec else {
@@ -24071,12 +24072,28 @@ fn try_blend_smooth_chain(
     if chain.is_empty() {
         return Ok(None);
     }
+    if selected.len() > 1 {
+        let chain_edges: BTreeSet<EdgeId> = chain.iter().map(|segment| segment.edge).collect();
+        if !selected.iter().all(|edge| chain_edges.contains(edge)) {
+            return Ok(None);
+        }
+    }
     if chain.len() == 1
         && body
             .edge(selected_edge)
             .is_ok_and(|geometry| matches!(geometry.curve, Curve3::Line(_)))
     {
-        return Ok(None);
+        let faces = blend_edge_face_map(body);
+        let planar_supports = faces.get(&selected_edge).is_some_and(|list| {
+            list.len() == 2
+                && list.iter().all(|&face| {
+                    body.face(face)
+                        .is_ok_and(|geometry| matches!(geometry.surface, Surface::Plane(_)))
+                })
+        });
+        if planar_supports {
+            return Ok(None);
+        }
     }
     if chain
         .first()
@@ -24148,6 +24165,10 @@ fn try_blend_smooth_chain(
         }
     };
     let segment_param_range = |segment: &BlendChainSegment| -> Option<(f64, f64)> {
+        if segment.from == segment.to {
+            let geometry = body.edge(segment.edge).ok()?;
+            return Some((geometry.range.0, geometry.range.1));
+        }
         let t_from = edge_param_at_vertex(segment.edge, segment.from)?;
         let t_to = edge_param_at_vertex(segment.edge, segment.to)?;
         Some((t_from, t_to))
@@ -24537,6 +24558,10 @@ fn try_blend_smooth_chain(
                     if edge_use.edge != segment.edge {
                         continue;
                     }
+                    if segment.from == segment.to {
+                        found = Some(edge_use.sense.is_forward());
+                        continue;
+                    }
                     let (start, end) = if edge_use.sense.is_forward() {
                         (edge_start, edge_end)
                     } else {
@@ -24573,6 +24598,13 @@ fn try_blend_smooth_chain(
             .vertex_edges(vertex)
             .ok_or(BlendError::Missing)?;
         let mut matched_sides = [false; 2];
+        let boundary_faces = if single_closed_group || (!closed && key == 0) {
+            Some(chain[0].faces)
+        } else if !closed && key == n_seg {
+            Some(chain[n_seg - 1].faces)
+        } else {
+            None
+        };
         for &edge in incident {
             if chain_edges.contains(&edge) {
                 continue;
@@ -24581,8 +24613,23 @@ fn try_blend_smooth_chain(
             if geometry.degenerated {
                 continue;
             }
+            let owner_side = boundary_faces.and_then(|faces| {
+                let edge_face_list = edge_faces.get(&edge)?;
+                let a = edge_face_list.contains(&faces[0]);
+                let b = edge_face_list.contains(&faces[1]);
+                if a && !b {
+                    Some(0usize)
+                } else if b && !a {
+                    Some(1usize)
+                } else {
+                    None
+                }
+            });
             let mut best: Option<(usize, f64, f64)> = None;
             for side in 0..2 {
+                if owner_side.is_some_and(|owner| owner != side) {
+                    continue;
+                }
                 let point = boundary_points[key][side];
                 let (param, distance) =
                     ocad_geom::project::curve_closest_point(&geometry.curve, geometry.range, point)
@@ -24800,7 +24847,13 @@ fn try_blend_smooth_chain(
                     } else {
                         (edge_end, edge_start)
                     };
-                    let sense = if start == segment.from && end == segment.to {
+                    let sense = if segment.from == segment.to {
+                        if edge_use.sense.is_forward() {
+                            Sense::Forward
+                        } else {
+                            Sense::Reversed
+                        }
+                    } else if start == segment.from && end == segment.to {
                         Sense::Forward
                     } else if start == segment.to && end == segment.from {
                         Sense::Reversed

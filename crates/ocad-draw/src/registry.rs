@@ -20,6 +20,7 @@ use crate::harness;
 use crate::intersect;
 use crate::law;
 use crate::orientation;
+use crate::pipe;
 use crate::polecurves;
 use crate::poly;
 use crate::primitives;
@@ -1049,6 +1050,16 @@ impl Registry {
                     name: "explode",
                     bind: None,
                     handler: shapes::explode,
+                },
+                Command {
+                    name: "encoderegularity",
+                    bind: None,
+                    handler: shapes::encoderegularity,
+                },
+                Command {
+                    name: "pipe",
+                    bind: None,
+                    handler: pipe::pipe,
                 },
                 Command {
                     name: "nexplode",

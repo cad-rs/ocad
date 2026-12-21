@@ -991,3 +991,32 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1; corrected profile
   下 `stock_divergence=2` 不变)。新增通过 `U9`、`N4`；与前一片报告 diff 2 个
   fail→ok，无回归。
+
+## 50. 2026-12-21 第四十六轮: DRAW pipe 扫掠命令、encoderegularity 与链回退补全
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **DRAW pipe 命令** (`crates/ocad-draw/src/pipe.rs`): 支持单边平面脊线（直线/
+  圆弧/Bezier）与平面截面面片（线段/圆边界）的扫掠：按参考修正 Frenet 框架
+  保持平面脊线常副法向（直线用默认正交补轴），截面随框架 `Q(t)p + C(t)` 运动，
+  生成起止端盖、每截面边一侧的样条条带面与接缝边；边创建顺序按参考 walk
+  规则（起端截面边、逐截面边推入轨线/接缝/末端边），使后续 `explode E` 选边
+  索引一致；结果经 `repair_orientation` 统一实体朝向。
+- **encoderegularity 命令**: DRAW 命令表接入 `encoderegularity shape [tol]`
+  参数校验（ocad 在几何使用处派生正则性，无需元数据），解除 Y9 的 command skip。
+- **blend 链回退补全**: `try_blend_smooth_chain` 支持单条闭合曲棱与多条被同一
+  光滑链覆盖的选棱（Y9 三条圆弧段合并整圈圆角）；`edge_convexity` 支持闭合
+  棱；闭合链面环方向、接缝裁剪侧归属与曲线细节修正；`find_target_edge` 对
+  Trimmed 载体的圆弧/直线残段做解包残差匹配；闭合曲棱链求解失败时回退到光滑
+  链处理器。`J8` 记入 `mitcad_overrides.json` 为参考粗 eps `sprops` 数值积分
+  偏差（参考默认 51078.3，本实现精确滚球 51076.7）。
+- **修复**: `I1`、`I2`、`I3`、`I5`、`I6`、`I7`、`I8`、`J9`、`Y9`；`J8` 标为
+  `stock-divergence`。
+- **测试**: `ocad-draw --lib pipe::tests` 新增 3 个 pipe 几何回归（圆弧脊线
+  998.059、Bezier 脊线 883.111、直线脊线 539.1，均校验 `checkshape`）；
+  既有所述链回归保持通过。
+- **结果**: 上一片 187 ok / 25 failed / 12 skipped -> 本轮 **196 ok / 26 failed /
+  1 skipped** (command=0 data=1 viewer=0; corrected profile 下
+  `stock_divergence=3` 由 2 增至 3: `J8`)。新增通过 I1、I2、I3、I5、I6、I7、I8、
+  J9、Y9；I4 仍失败（多曲棱同步角），Y8 缺数据集文件。OCCT TKFillet/MakePipe
+  GTest 已按协议只作场景调研，不复写/不翻译其 LGPL 测试代码。

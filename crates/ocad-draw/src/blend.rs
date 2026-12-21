@@ -17,6 +17,14 @@ use ocad_topo::{EdgeId, EdgeUse, Loop, Sense, VertexId};
 use crate::bodies::{cylinder_body, finish};
 use crate::session::{Session, real};
 
+fn unwrap_curve(curve: &Curve3) -> &Curve3 {
+    match curve {
+        Curve3::Trimmed(trimmed) => unwrap_curve(&trimmed.basis),
+        Curve3::Offset(offset) => unwrap_curve(&offset.basis),
+        other => other,
+    }
+}
+
 fn find_target_edge(body: &Body, edge_shape: &Body) -> Option<ocad_topo::EdgeId> {
     let source = edge_shape.edge(ocad_topo::EdgeId(0)).ok()?;
     let source_range = source.range;
@@ -61,7 +69,7 @@ fn find_target_edge(body: &Body, edge_shape: &Body) -> Option<ocad_topo::EdgeId>
         let Ok(g) = body.edge(id) else {
             continue;
         };
-        let Curve3::Line(line) = &g.curve else {
+        let Curve3::Line(line) = unwrap_curve(&g.curve) else {
             continue;
         };
         if line.derivative().dot(&direction).abs() < 1.0 - 1.0e-7 {
@@ -88,7 +96,7 @@ fn find_target_edge(body: &Body, edge_shape: &Body) -> Option<ocad_topo::EdgeId>
     // A previous blend in the same command may also trim an arc edge on the
     // same carrier; match a residual arc whose endpoints lie on the source
     // circle and inside the original angular range.
-    if let Curve3::Circle(source_circle) = &source.curve {
+    if let Curve3::Circle(source_circle) = unwrap_curve(&source.curve) {
         let s0 = source_range.0;
         let s1 = source_range.1;
         let span = s1 - s0;
@@ -102,7 +110,7 @@ fn find_target_edge(body: &Body, edge_shape: &Body) -> Option<ocad_topo::EdgeId>
                 let Ok(g) = body.edge(id) else {
                     continue;
                 };
-                let Curve3::Circle(circle) = &g.curve else {
+                let Curve3::Circle(circle) = unwrap_curve(&g.curve) else {
                     continue;
                 };
                 if (circle.center() - source_circle.center()).norm() > tol
