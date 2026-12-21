@@ -146,6 +146,18 @@ assembly 0.87 起无额外失败 (原 `trj4_s1-ai-214` 共享 formation 双定�
 10. **heal 幅值保真 ×29** — 反向源件修复后 |out|≠|ref|
 11. **噪声尾** — 0.83 修 3 条 (loop 不连接 trj3_s1-al-214 / record missing bug31292 bug33665) + 0.84 修体积漂移 (`trj5_s1-in-214`, 圆柱面环首母线 u 展开); 剩余 flat 1 条: parse 拒绝 (`bug32314_corrupted` — 多处字节损坏, 拒收保留); assembly 附加 2 条 (trj4_s1-ai-214 / bug31292) 已在 0.87 清零
 
+### 5.1 当前大缺口复核 (2026-12-21, 0.280 后)
+
+语料驱动的几何/拓扑/装配/样式/tessellated 读写已清零实体 Gap，剩余缺口按对"OCCT 同等成熟度"的阻塞程度排序:
+
+1. **统一 STEP 文档模型与综合语义写回 (最大架构缺口)** — 0.280 已保留 `MappedFile.entities`/`header` 并实现无损 `write_document` (396/396 语料 parse→write→parse header/实体表全等), 但主 `write_step` 仍只写 B-rep/tessellated + part 名/颜色/装配; PMI、annotation、feature/history、FEA、kinematics、mapping 的 writer 仍是 standalone (需手工 `external` 占位), 读出的语义记录不会随常规几何导出写回, 也没有 `StepData_StepModel` 级的统一文档/覆盖更新接口。后续先做 STEP 实体 id ↔ `Body` 拓扑 provenance map 与"保留原始记录 + 覆盖重建域"的组合 writer。
+2. **PMI/GD&T 与真实 B-rep 拓扑的绑定和写回 (F-05)** — `PmiAttachment` 目前只存边端点/面顶点质心，不保留 Body 的 `FaceId`/`EdgeId`/`VertexId`; `write_pmi_step` 对锚点生成最小占位面/边而非引用真实几何。需在读侧建立 STEP 几何实体 id 到 Body 拓扑的映射，写侧引用真实实体并在同一文档中保留/重建语义链，才能满足"保留它引用的面、边、顶点"。
+3. **拓扑命名与命名分组 (N-07/N-08)** — `MetadataModel.item_names` 只按 STEP 实体 id 存名字，`Body` 拓扑没有名称/标签/分组侧表，主 writer 写出的 face/edge/vertex 名称恒为空；导出再导入无法把名称对应到相同面/边，也没有材料/边界条件等命名分组随 STEP 往返。
+4. **全 schema / AP242 深度与校验** — 当前 407 类语料关键字读取 0 Gap (318 类 Read / 3,932 实例为设计 Ignore)，但只是语料命中子集，不是 OCCT StepShape/StepGeom/StepRepr/StepVisual/StepDimTol/StepKinematics/StepFEA 的全量 2000+ 类；没有 EXPRESS schema 生成的定义/类型校验层。0.280 已保留未知记录原始数据防止静默丢失，但语义类型化、约束校验与未见类写入仍待补。
+5. **修复链幅值保真余量** — `step-heal --corpus --occt` 当前 646/661 clean / 15 failed (97.7%); 剩余集中在反向后体积闭合失配与少量小公差/退化面案例 (`bug24983_111FACE` 反向近零体积、`bug27453` ~2.2%、`tr9_r1001-ec` ~1.9%、`bug32745` ~0.34%、`as1-oc-214`/`bug21802` 小偏差、`ec_exhaust-A` 参考符号等)，需继续以 OCCT 修复链行为对照。
+6. **大文件/并发/性能门 (F-03/F-04/TL-07)** — tokenizer 支持分块输入，但 `GeometryMapper` Phase 1 与新增原始实体表会缓冲全量实体，writer 一次产出整串；尚无 500 MB 大文件、每线程独立读写器并发以及内存/吞吐回归门。
+7. **写侧覆盖与属性校验** — 覆盖率台账 407 语料关键字中写侧仅 101 类/13,219 实例; 主要缺 semantic 域的集成写回而非单个几何写形态; 另缺导入/导出 validation properties、精确属性比对门。
+
 ## 6. 与开源参考的成熟度对照
 
 - cadrs: 唯一同跑 OCCT 数据集; known-bad 38 条 STEP (其中 18 条我们的 flat 往返已 clean, 3 条共同失败, 17 条双方都不行); 无写回验证; PMI/tessellated/kinematics 缺
@@ -297,3 +309,5 @@ assembly 0.87 起无额外失败 (原 `trj4_s1-ai-214` 共享 formation 双定�
 | 2026-12-21 | `cb8954e` | 0.273: 周期样条面面积跨缝展开与节点分段 (`measure.rs`: `spline_face_area` 重写为与裁剪样条体积同构的周期解绕 + u 节点分段 Gauss + 边界速度积分; 扩展 `periodic_spline_trimmed_face_volume_unwraps_the_seam` 断言 spline 圆柱侧壁面积 12π; 参考 OCCT `BRepGProp_Face`/`BRepGProp_Gauss` 与 springrep `measure.rs`; 验证 `ocad-topoalgo` 90 passed, `ocad-step` 344 passed, `cargo xtask ci` 全绿 36/36; 语料门沿用 325/11/0 与 635/26) |
 | 2026-12-21 | `7769e8f` | 0.275: `step-heal` 注入器支持跨行语句 (`xtask/src/step_heal.rs`: `inject_inverted_faces` 改为字符级 Part 21 语句扫描, 跟踪字符串/`/* */` 注释并在顶层 `;` 切语句, 翻转 `ADVANCED_FACE`/`FACE_BOUND`/`FACE_OUTER_BOUND` 末尾布尔; 新增 `inverted_face_injection_handles_multiline_records_and_semicolon_strings`; 验证 `cargo xtask ci` 全绿 36/36, step-heal 635/26→**642/19** 净修复 7 例, write-roundtrip 基线不变) |
 | 2026-12-21 | `d2b9173` | 0.277: 锥面一般边界环体积积分符号修正 (`measure.rs`: `cone_loop_volume` 去掉重复 `sense` 因子并按框架手性 `(x_dir×y_dir)·axis` 取 `-h * ∮P du / 3`, 与闭式路径一致; 新增 `cone_face_volume_agrees_between_boundary_and_closed_forms` 覆盖样条/直线接缝、正反 sense 与左右手框架 8 组合; 修复 `trj9_io1-tu-214.stp` 样条边锥面半片反号; 参考 OCCT `BRepGProp_Face.cxx`/`BRepGProp_Vinert.cxx`; 验证 `ocad-topoalgo` 91 passed, `cargo xtask ci` 36/36, `step-heal --corpus --occt` 642/19→644/17) |
+| 2026-12-21 | `680f684` | 0.279: 周期样条无缝边界带体积/面积边界积分与投影跨缝折叠 (`measure.rs`: 抽出 `spline_gauss_1d`/`spline_boundary_integral`, `u` 周期 `v` 开放时改用周期 `v`-原函数 `-∮G du`, 其余 `∮F dv`, 统一服务体积与面积; `domain.rs`: 样条 `surface_to_uv_seeded` 周期轴 `fold` 替换 `clamp`; 新增 `seamless_periodic_spline_band_measures_its_loops` 断言 8π/12π; 修复 `trj3_s1-db-214.stp` 合并整周样条带体积丢失; 参考 OCCT `BRepGProp_Face.cxx`/`BRepGProp_Gauss.cxx`; 验证 `ocad-topoalgo` 92 passed、`cargo xtask ci` 36/36、`step-heal --corpus --occt` 644/17→**646/15** (净修复 `trj3_s1-db-214.stp` inverted/gap 两例, 无新增失败, `bug27453` 参考值微调 4.3125e5→4.3103e5 仍失败)) |
+| 2026-12-21 | `c7dd49a` | 0.280: STEP 原始实体表保留与无损文档写回 (`MappedFile` 增 `entities`/`header`, `GeometryMapper` 收集 header 并把原始实例表移入文件; 新 `document.rs` `write_document`/`raw_entity_body`/`raw_entity_bodies` 保持 header、全部 DATA 实体 id/复杂分组/未知记录; `xtask step-corpus document-roundtrip` 全量 parse→write→parse header/entities 相等: OCCT 336/336 + NIST 33/33 + 主库 27/27 = 396/396; 参考 OCCT `StepData_StepModel.hxx`/`StepData_StepWriter.cxx`; 验证 `ocad-step` 346 passed、`cargo xtask ci` 36/36) |
