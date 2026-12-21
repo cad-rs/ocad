@@ -3,6 +3,14 @@
 > 依据: requirements §7 (STEP 读写全自研, 功能对标 OCCT 8.x, 测试对标 OCCT DRAW 测试网格) + 2026-12-17 决定 (STEP 目标定为 OCCT 同等成熟度: 含 tessellated / PMI / annotation / kinematics / FEA 全 schema 域, 不再以"超范围"排除).
 > 更新: 每片落库时改下表数字并在底部"更新记录"加一行; 覆盖报告由 `cargo xtask step-corpus coverage` 随时重生成, 台账中的实体清单以工具报告为准、本文只摘要.
 
+## 0. 当前状态 (0.332, 2026-12-21)
+
+- **读写门**: 主库 `write-roundtrip` 27/27 clean; NIST 33/33 clean; OCCT 336/336 clean (11 no_brep)。`document-validation` 主库 27/27、NIST 33/33 clean, OCCT 333/336 clean (3 个已知损坏文件)。
+- **schema 校验**: AP214 915 实体/192 类型, AP242 2392 实体/516 类型; `schema-validation` 主库 27/27、NIST 33/33 clean, OCCT 308/336 clean (186 errors 为真实损坏/AP242 版本差异)。
+- **WHERE 求值**: 属性链/EXISTS/SIZEOF/TYPEOF/比较/IN/AND-OR-NOT/QUERY/USEDIN/XOR/bag_to_set/using_representations/集合差交/属性定义表示函数/complex 组; NIST evaluated 200,565/failed 549, OCCT evaluated 493,409/failed 4,654 (失败按 Warning)。
+- **大文件基准**: 500 MB 合成 AP214 文件 8,905,312 实体, parse 127.251s/3.9 MB/s, write 26.179s/19.1 MB/s, peak RSS 6,734.9 MB (`step-bench`)。
+- **剩余缺口**: 完整 `using_items` 闭包、其他 schema-local FUNCTION、derived 属性、AP242 E1-E3 多版本表、真实 500 MB CAD 文件与 raw entity 表峰值优化、跨文件按名称重绑定。
+
 ## 1. 复现与跟踪
 
 ```sh
