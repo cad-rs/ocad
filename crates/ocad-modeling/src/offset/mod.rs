@@ -4309,6 +4309,174 @@ mod solid_tests {
         builder.build()
     }
 
+    fn closed_box_sheet(w: f64, d: f64, h: f64) -> Body {
+        let tolerances = tols();
+        let solid = box_solid([0.0, 0.0, 0.0], w, d, h).unwrap();
+        let mut builder = BodyBuilder::new();
+        let mut vertices = Vec::new();
+        for index in 0..solid.topo().len_vertices() as u32 {
+            let vertex = VertexId(index);
+            let point = solid.point(vertex).unwrap();
+            let tol = solid.vertex_tolerance(vertex).unwrap_or(tolerances.linear);
+            vertices.push(builder.add_vertex_with_tolerance(point, tol));
+        }
+        let mut edges = Vec::new();
+        for index in 0..solid.topo().len_edges() as u32 {
+            let edge = EdgeId(index);
+            let geometry = solid.edge(edge).unwrap();
+            let start = solid.topo().edge_start(edge).unwrap();
+            let end = solid.topo().edge_end(edge).unwrap();
+            let mapped = if geometry.degenerated {
+                builder
+                    .add_degenerated_edge(vertices[start.0 as usize], &tolerances)
+                    .unwrap()
+            } else {
+                builder
+                    .add_edge_unchecked(
+                        geometry.curve.clone(),
+                        geometry.range,
+                        vertices[start.0 as usize],
+                        vertices[end.0 as usize],
+                        geometry.tolerance,
+                    )
+                    .unwrap()
+            };
+            edges.push(mapped);
+        }
+        let mut faces = Vec::new();
+        for index in 0..solid.topo().len_faces() as u32 {
+            let face = FaceId(index);
+            let geometry = solid.face(face).unwrap();
+            let loops = solid
+                .topo()
+                .face_loops(face)
+                .unwrap()
+                .iter()
+                .map(|loop_| Loop {
+                    uses: loop_
+                        .uses
+                        .iter()
+                        .map(|use_| EdgeUse {
+                            edge: edges[use_.edge.0 as usize],
+                            sense: use_.sense,
+                        })
+                        .collect(),
+                })
+                .collect();
+            let mapped = builder.add_face_unchecked(
+                geometry.surface.clone(),
+                geometry.sense,
+                loops,
+                &tolerances,
+            );
+            builder.set_face_window(mapped, geometry.window).unwrap();
+            builder
+                .set_face_outer(mapped, geometry.outer.clone())
+                .unwrap();
+            for pcurve in &geometry.pcurves {
+                builder
+                    .add_face_pcurve_with_sense(
+                        mapped,
+                        edges[pcurve.edge.0 as usize],
+                        pcurve.curve.clone(),
+                        pcurve.range,
+                        pcurve.sense,
+                    )
+                    .unwrap();
+            }
+            faces.push(mapped);
+        }
+        builder
+            .add_shell(
+                faces
+                    .iter()
+                    .map(|&face| FaceUse {
+                        face,
+                        sense: Sense::Forward,
+                    })
+                    .collect(),
+                &tolerances,
+            )
+            .unwrap();
+        builder.build()
+    }
+
+    #[test]
+    fn thicken_closed_box_sheet_makes_voided_shell() {
+        let sheet = closed_box_sheet(2.0, 3.0, 4.0);
+        assert_eq!(sheet.topo().len_solids(), 0);
+        assert_eq!(sheet.topo().len_faces(), 6);
+        let thickness = 0.5;
+        let half = 0.5 * thickness;
+        let inner_box = (2.0 - thickness) * (3.0 - thickness) * (4.0 - thickness);
+        let inner_against =
+            (2.0 - 2.0 * thickness) * (3.0 - 2.0 * thickness) * (4.0 - 2.0 * thickness);
+        for join in [OffsetJoin::Sharp, OffsetJoin::Round] {
+            let options = OffsetOptions {
+                join,
+                certify: false,
+            };
+            let sharp_outer = (2.0 + thickness) * (3.0 + thickness) * (4.0 + thickness);
+            let round_outer =
+                24.0 + 52.0 * half + PI * 9.0 * half * half + 4.0 / 3.0 * PI * half * half * half;
+            let grown_outer = if join == OffsetJoin::Sharp {
+                sharp_outer
+            } else {
+                round_outer
+            };
+            let both =
+                thicken(&sheet, &[], thickness, ThickenSide::Both, &options, &tols()).unwrap();
+            assert_eq!(both.solid(SolidId(0)).unwrap().voids.len(), 1);
+            let measured = volume(&both);
+            assert!(
+                (measured - (grown_outer - inner_box)).abs() < 1.0e-4,
+                "join={join:?} both volume={measured} expected={}",
+                grown_outer - inner_box
+            );
+            let sharp_along_outer =
+                (2.0 + 2.0 * thickness) * (3.0 + 2.0 * thickness) * (4.0 + 2.0 * thickness);
+            let along_outer = if join == OffsetJoin::Sharp {
+                sharp_along_outer
+            } else {
+                24.0 + 52.0 * thickness
+                    + PI * 9.0 * thickness * thickness
+                    + 4.0 / 3.0 * PI * thickness * thickness * thickness
+            };
+            let along = thicken(
+                &sheet,
+                &[],
+                thickness,
+                ThickenSide::Along,
+                &options,
+                &tols(),
+            )
+            .unwrap();
+            assert_eq!(along.solid(SolidId(0)).unwrap().voids.len(), 1);
+            let measured = volume(&along);
+            assert!(
+                (measured - (along_outer - 24.0)).abs() < 1.0e-4,
+                "join={join:?} along volume={measured} expected={}",
+                along_outer - 24.0
+            );
+            let against = thicken(
+                &sheet,
+                &[],
+                thickness,
+                ThickenSide::Against,
+                &options,
+                &tols(),
+            )
+            .unwrap();
+            assert_eq!(against.solid(SolidId(0)).unwrap().voids.len(), 1);
+            let measured = volume(&against);
+            assert!(
+                (measured - (24.0 - inner_against)).abs() < 1.0e-4,
+                "join={join:?} against volume={measured} expected={}",
+                24.0 - inner_against
+            );
+        }
+    }
+
     #[test]
     fn thicken_l_shaped_planar_sheet_sharp_and_round_creases() {
         let sheet = l_shaped_planar_sheet();

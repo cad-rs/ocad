@@ -1537,6 +1537,46 @@ fn union_thicken_piece(
     })
 }
 
+fn thicken_closed_sheet(
+    body: &Body,
+    d1: f64,
+    d2: f64,
+    options: &OffsetOptions,
+    tolerances: &Tolerances,
+) -> Result<Body, OffsetError> {
+    let thickness = d2 - d1;
+    let boundary = super::wrap_sheet_as_solid(body.clone(), tolerances, None)?;
+    let outer = if d2 > tolerances.linear {
+        super::offset_solid(&boundary, d2, options, tolerances).map_err(|error| match error {
+            OffsetError::NoMaterial { .. }
+            | OffsetError::Collapsed { .. }
+            | OffsetError::Folded { .. } => OffsetError::NoCavity { thickness },
+            other => other,
+        })?
+    } else {
+        boundary.clone()
+    };
+    let cavity = if d1 < -tolerances.linear {
+        super::offset_solid(&boundary, d1, options, tolerances).map_err(|error| match error {
+            OffsetError::NoMaterial { .. }
+            | OffsetError::Collapsed { .. }
+            | OffsetError::Folded { .. } => OffsetError::NoCavity { thickness },
+            other => other,
+        })?
+    } else {
+        boundary.clone()
+    };
+    let result = combine_solid_with_void(&outer, &cavity, tolerances)?;
+    let measured =
+        solid_volume(&result, SolidId(0), tolerances).map_err(|_| OffsetError::InvalidResult {
+            reason: "closed sheet thicken volume could not be measured",
+        })?;
+    if !(measured.is_finite() && measured > tolerances.linear) {
+        return Err(OffsetError::NoCavity { thickness });
+    }
+    Ok(result)
+}
+
 fn thicken_multiple_faces(
     body: &Body,
     targets: &[FaceId],
@@ -1563,6 +1603,36 @@ fn thicken_multiple_faces(
         return thicken_single_face(body, faces[0], d1, d2, options, tolerances);
     }
     let thickness = d2 - d1;
+    let mut selected_edge_faces: BTreeMap<EdgeId, Vec<(FaceId, Sense)>> = BTreeMap::new();
+    for &face in &faces {
+        let loops = body
+            .topo()
+            .face_loops(face)
+            .ok_or(OffsetError::MissingGeometry {
+                entity: EntityRef::Face(face),
+            })?;
+        for loop_ in loops {
+            for use_ in &loop_.uses {
+                selected_edge_faces
+                    .entry(use_.edge)
+                    .or_default()
+                    .push((face, use_.sense));
+            }
+        }
+    }
+    let closed_sheet = !selected_edge_faces.is_empty()
+        && selected_edge_faces.values().all(|entries| {
+            entries.len() == 2 && entries[0].0 != entries[1].0 && entries[0].1 != entries[1].1
+        });
+    if closed_sheet {
+        if faces.len() != body.topo().len_faces() || body.topo().len_shells() != 1 {
+            return Err(OffsetError::UnsupportedGeometry {
+                entity: EntityRef::Face(faces[0]),
+                kind: "partial closed sheet in multi-face thicken",
+            });
+        }
+        return thicken_closed_sheet(body, d1, d2, options, tolerances);
+    }
     let mut face_normals: BTreeMap<FaceId, Vector3<f64>> = BTreeMap::new();
     for &face in &faces {
         let geometry = body.face(face).map_err(|_| OffsetError::MissingGeometry {
@@ -1582,23 +1652,6 @@ fn thicken_multiple_faces(
             });
         }
         face_normals.insert(face, normal / normal_length);
-    }
-    let mut selected_edge_faces: BTreeMap<EdgeId, Vec<(FaceId, Sense)>> = BTreeMap::new();
-    for &face in &faces {
-        let loops = body
-            .topo()
-            .face_loops(face)
-            .ok_or(OffsetError::MissingGeometry {
-                entity: EntityRef::Face(face),
-            })?;
-        for loop_ in loops {
-            for use_ in &loop_.uses {
-                selected_edge_faces
-                    .entry(use_.edge)
-                    .or_default()
-                    .push((face, use_.sense));
-            }
-        }
     }
     let angular_tol = tolerances.angular.max(1.0e-12);
     let mut crease_faces: BTreeMap<EdgeId, (FaceId, FaceId)> = BTreeMap::new();
