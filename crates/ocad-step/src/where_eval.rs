@@ -244,6 +244,9 @@ enum Expr {
     SetIntersection(Box<Expr>, Box<Expr>),
     BagToSet(Box<Expr>),
     UsingRepresentations(Box<Expr>),
+    GetPropertyDefinitionRepresentations(Box<Expr>),
+    GetShapeAspectPropertyDefinitionRepresentations(Box<Expr>),
+    GetShapeAspects(Box<Expr>),
     Attr {
         names: Vec<String>,
         indices: Vec<Expr>,
@@ -482,6 +485,26 @@ impl Parser {
                     let value = self.parse_expr()?;
                     self.eat_punct(')');
                     Some(Expr::BagToSet(Box::new(value)))
+                }
+                "get_property_definition_representations" => {
+                    self.eat_punct('(');
+                    let value = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::GetPropertyDefinitionRepresentations(Box::new(value)))
+                }
+                "get_shape_aspect_property_definition_representations" => {
+                    self.eat_punct('(');
+                    let value = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::GetShapeAspectPropertyDefinitionRepresentations(
+                        Box::new(value),
+                    ))
+                }
+                "get_shape_aspects" => {
+                    self.eat_punct('(');
+                    let value = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::GetShapeAspects(Box::new(value)))
                 }
                 "using_representations" => {
                     self.eat_punct('(');
@@ -752,6 +775,13 @@ impl Ctx<'_> {
                 }
                 _ => Value::Unknown,
             },
+            Expr::GetPropertyDefinitionRepresentations(value) => {
+                self.property_definition_representations(value, false)
+            }
+            Expr::GetShapeAspectPropertyDefinitionRepresentations(value) => {
+                self.property_definition_representations(value, true)
+            }
+            Expr::GetShapeAspects(value) => self.shape_aspects(value),
             Expr::UsingRepresentations(value) => match self.eval(value) {
                 Value::Ref(target) => {
                     let Some(representation) = self.schema.entity("representation") else {
@@ -799,6 +829,79 @@ impl Ctx<'_> {
             Expr::List(items) => Value::List(items.iter().map(|x| self.eval(x)).collect()),
             Expr::Call => Value::Unknown,
         }
+    }
+
+    fn usedin_refs(&self, target: u64, entity_type: &str, attr: &str) -> Vec<u64> {
+        let Some(expected) = self.schema.entity(entity_type) else {
+            return Vec::new();
+        };
+        let mut out = BTreeSet::new();
+        if let Some(usages) = self.inverse.get(&target) {
+            for usage in usages {
+                if usage.attr == attr
+                    && self
+                        .schema
+                        .entity(usage.keyword)
+                        .is_some_and(|actual| self.schema.is_subtype(actual, expected))
+                {
+                    out.insert(usage.entity);
+                }
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    fn property_definition_representations(&self, value: &Expr, shape_aspect_only: bool) -> Value {
+        let Value::Ref(target) = self.eval(value) else {
+            return Value::Unknown;
+        };
+        let pds = self.usedin_refs(target, "property_definition", "definition");
+        let mut out = BTreeSet::new();
+        for pd in pds {
+            for pdr in self.usedin_refs(pd, "property_definition_representation", "definition") {
+                if !shape_aspect_only
+                    || self
+                        .file
+                        .entities
+                        .get(&pdr)
+                        .and_then(|entity| self.schema.entity(&entity.keyword))
+                        .is_some_and(|entity| {
+                            self.schema
+                                .entity("shape_definition_representation")
+                                .is_some_and(|base| self.schema.is_subtype(entity, base))
+                        })
+                {
+                    out.insert(pdr);
+                }
+            }
+        }
+        Value::List(out.into_iter().map(Value::Ref).collect())
+    }
+
+    fn shape_aspects(&self, value: &Expr) -> Value {
+        let Value::Ref(target) = self.eval(value) else {
+            return Value::Unknown;
+        };
+        let mut out = BTreeSet::new();
+        for pds in self.usedin_refs(target, "property_definition", "definition") {
+            let is_product_definition_shape = self
+                .file
+                .entities
+                .get(&pds)
+                .and_then(|entity| self.schema.entity(&entity.keyword))
+                .is_some_and(|entity| {
+                    self.schema
+                        .entity("product_definition_shape")
+                        .is_some_and(|base| self.schema.is_subtype(entity, base))
+                });
+            if !is_product_definition_shape {
+                continue;
+            }
+            for aspect in self.usedin_refs(pds, "shape_aspect", "of_shape") {
+                out.insert(aspect);
+            }
+        }
+        Value::List(out.into_iter().map(Value::Ref).collect())
     }
 
     fn usedin(&self, target: &Expr, path: &str) -> Value {
@@ -1046,6 +1149,38 @@ mod tests {
     use super::*;
     use crate::schema::ap214;
     use crate::test_support::parse_text;
+
+    #[test]
+    fn get_shape_aspects_is_evaluated() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n\
+             #1=PRODUCT_DEFINITION_SHAPE('','',#2);\n\
+             #2=PRODUCT_DEFINITION('design','',#3,#4);\n\
+             #3=PRODUCT_DEFINITION_FORMATION('','',#5);\n\
+             #4=PRODUCT_DEFINITION_CONTEXT('part definition',#6,'design');\n\
+             #5=PRODUCT('p','n','',(#7));\n\
+             #6=APPLICATION_CONTEXT('core');\n\
+             #7=PRODUCT_CONTEXT('',#6,'mechanical');\n\
+             #8=SHAPE_ASPECT('','',#1,.T.);\n\
+             ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        let schema = ap214();
+        let entity = schema.entity("product_definition").unwrap();
+        let params = &file.entities.get(&2).unwrap().params;
+        let inverse = build_inverse(schema, &file);
+        assert_eq!(
+            evaluate(
+                schema,
+                &file,
+                &inverse,
+                2,
+                entity,
+                params,
+                "sizeof(get_shape_aspects(self)) = 1"
+            ),
+            Outcome::True
+        );
+    }
 
     #[test]
     fn xor_and_bag_to_set_are_evaluated() {
