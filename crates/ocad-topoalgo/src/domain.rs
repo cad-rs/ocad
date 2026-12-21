@@ -3066,7 +3066,7 @@ pub fn swept_loop_density_integral(
         if loop_start.is_none() {
             loop_start = Some(ua);
         }
-        cursor = Some(ub);
+        let mut cursor_end = ub;
         // Closed forms where the piece's uv image is exact; sampled
         // otherwise.
         let contribution = match (&surface, &edge_geometry.curve) {
@@ -3114,9 +3114,13 @@ pub fn swept_loop_density_integral(
                     }
                     prev = Some((u, v));
                 }
+                if let Some((last_u, _)) = prev {
+                    cursor_end = last_u;
+                }
                 acc
             }
         };
+        cursor = Some(cursor_end);
         integral += contribution;
     }
     if revolution {

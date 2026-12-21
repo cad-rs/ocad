@@ -376,8 +376,9 @@ fn extrusion_face_volume(
                 let dv_dt = (a * rhs_v - b * rhs_u) / det;
                 integral += weight * potential(u)? * dv_dt;
             }
+            let _ = urb;
             total += direction * integral;
-            cursor = Some(nearest(urb, prev_u));
+            cursor = Some(prev_u);
         }
     }
     Ok(total / 3.0)

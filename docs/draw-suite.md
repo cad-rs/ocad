@@ -657,8 +657,33 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
 - **修复**: `B5` 44513.5、`B9` 42198.1、`C4` 89830.3 与参考一致；`C4`
   的锥面修边环体积校验使用主线 0.277 的锥面环积分手性修正。
 - **测试**: `ocad-draw --lib blend` 28→30 passed（新增 B5 与 B9/C4 回归）；
-  `ocad-topoalgo --lib` 91 passed、`ocad-step --lib` 344 passed。
+  `ocad-topoalgo --lib` 92 passed、`ocad-step --lib` 344 passed。
 - **结果**: 上一片 DRAW 轮次 125 ok / 87 failed / 12 skipped -> 本轮
   **128 ok / 84 failed / 12 skipped** (command=11: pipe 10 + encoderegularity 1;
   data=1; corrected profile 下 `stock_divergence=2` 不变)。新增通过 `B5`、`B9`、
   `C4`；与前一片报告 diff 3 个 fail→ok，无回归。
+
+## 34. 2026-12-21 第三十轮: 通用曲边滚动球截面条带与开放/闭合曲边局部补片
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **通用截面求解与有理条带** (`solve_section_ball`/`curved_strip_surface`):
+  在两个相邻曲面上以 Newton 求解过棱点截面内滚动球中心与接触点，按各截面
+  精确有理二次圆弧插值生成三次×二次有理 `BSplineSurface` 条带与样条轨线；
+  `ocad-geom` 新增 `interpolate_curve_with_params` 供三行齐次控制点共享节点。
+- **开放曲棱** (`try_blend_open_curved_edge`): 单条开放非直线曲棱、两端三棱
+  三面且第三面为平面时，在轨线上求第三面交点并裁剪邻接边，在条带曲面上求
+  与第三平面的交线作为端弧，重建面环并生成样条带面；`G1` 5.39801e6 通过。
+- **闭合曲边环缘** (`try_blend_closed_curved_rim`): 闭合曲棱一侧平面一侧非平面
+  时沿整圈采样，识别壁面接缝边并在轨线上求接缝交点，重建闭合环缘样条带面
+  并保留纯壳输入属性；`J7` 447106 面积与 checkshape 通过。
+- **测量与壳校验**: 挤出面积/体积边界积分对闭合样条边保留连续展开的周期
+  参数终点；`checkshape` 对纯壳形状按 `shell_faces` 做闭合与正体积校验。
+- **测试**: `ocad-draw --lib blend` 30→32 passed，`ocad-draw --lib` 200 passed，
+  `ocad-modeling --lib` 81 passed，`ocad-topoalgo --lib` 92 passed，
+  `ocad-geom --lib` 84 passed，`cargo xtask layers` 通过。
+- **结果**: 上一片 128 ok / 84 failed / 12 skipped -> 本轮 **130 ok / 82 failed /
+  12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1; corrected profile
+  下 `stock_divergence=2` 不变)。新增通过 `G1`、`J7`；与前一片报告 diff 2 个
+  fail→ok，无回归。`J6` 几何面积精确但 stock `sprops eps` 数值积分期望偏大，
+  仍记失败。

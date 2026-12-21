@@ -352,6 +352,25 @@ fn solve_banded(
     out
 }
 
+/// Interpolates a clamped B-spline through homogeneous control points at
+/// explicit strictly increasing parameters. The returned knots depend only
+/// on the parameters, so several coordinate rows interpolated with the same
+/// parameters share one knot vector and form a rational surface control grid.
+pub fn interpolate_curve_with_params(
+    points: &[Vector4<f64>],
+    params: &[f64],
+) -> Result<BSplineCurve, GeomError> {
+    if points.len() < 2
+        || points.len() != params.len()
+        || !points.iter().all(|p| p.iter().all(|v| v.is_finite()))
+        || !params.iter().all(|v| v.is_finite())
+        || !params.windows(2).all(|pair| pair[0] < pair[1])
+    {
+        return Err(GeomError::CountsMismatch);
+    }
+    interpolate_with_params(points, params)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {

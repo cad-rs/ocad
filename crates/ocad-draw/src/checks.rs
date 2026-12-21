@@ -20,10 +20,17 @@ pub fn checkshape(session: &mut Session, args: &[String]) -> Result<String, Stri
     };
     let t = t();
     let mut valid = true;
+    let shell_uses = if body.topo().len_solids() > 0 {
+        body.solid_faces(ocad_topo::SolidId(0)).ok()
+    } else if body.topo().len_shells() > 0 {
+        body.topo().shell_faces(ocad_topo::ShellId(0))
+    } else {
+        None
+    };
     // Every edge of the shell used exactly twice (closure).
     let mut uses: std::collections::BTreeMap<ocad_topo::EdgeId, usize> =
         std::collections::BTreeMap::new();
-    if let Ok(faces) = body.solid_faces(ocad_topo::SolidId(0)) {
+    if let Some(faces) = shell_uses {
         for face_use in faces {
             if let Some(loops) = body.topo().face_loops(face_use.face) {
                 for loop_ in loops {
@@ -44,9 +51,23 @@ pub fn checkshape(session: &mut Session, args: &[String]) -> Result<String, Stri
         valid = false;
     }
     // Positive exact volume (orientation + closure together).
-    match ocad_topoalgo::solid_volume(&body, ocad_topo::SolidId(0), &t) {
-        Ok(volume) if volume > 0.0 => {}
-        _ => valid = false,
+    let volume = if body.topo().len_solids() > 0 {
+        ocad_topoalgo::solid_volume(&body, ocad_topo::SolidId(0), &t).ok()
+    } else if let Some(faces) = shell_uses {
+        let mut total = 0.0;
+        let mut ok = true;
+        for face_use in faces {
+            match ocad_topoalgo::face_volume(&body, face_use, &t) {
+                Ok(value) => total += value,
+                Err(_) => ok = false,
+            }
+        }
+        ok.then_some(total)
+    } else {
+        None
+    };
+    if !volume.is_some_and(|value| value > 0.0) {
+        valid = false;
     }
     Ok(if valid {
         "This shape seems to be valid\n".to_string()
