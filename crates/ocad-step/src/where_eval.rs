@@ -94,6 +94,7 @@ fn collect_refs(param: &Param, out: &mut Vec<u64>) {
 }
 
 /// Evaluates one WHERE rule expression against one simple entity instance.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate(
     schema: &Schema,
     file: &MappedFile,
