@@ -3168,6 +3168,87 @@ fn try_open_cylinder_shell(
     Ok(Some(result))
 }
 
+/// Inward solid offset of a convex planar-plus-fillet-network body whose
+/// rounding patches collapse: the result is the shifted planar halfspace
+/// intersection. Returns `Ok(None)` when the body does not match that class.
+pub(super) fn offset_solid_planar_envelope(
+    body: &Body,
+    distance: f64,
+    options: &OffsetOptions,
+    tolerances: &Tolerances,
+) -> Result<Option<(Body, Vec<OffsetSheetRecord>)>, OffsetError> {
+    if options.join != OffsetJoin::Sharp || distance >= -tolerances.linear {
+        return Ok(None);
+    }
+    let thickness = -distance;
+    let mut face_thickness = BTreeMap::new();
+    for index in 0..body.topo().len_faces() as u32 {
+        face_thickness.insert(FaceId(index), thickness);
+    }
+    let open = BTreeSet::new();
+    if !inward_rounding_collapses(body, &face_thickness, &open, options, tolerances)? {
+        return Ok(None);
+    }
+    let tool = match planar_envelope_inner_tool(body, &face_thickness, &open, thickness, tolerances)
+    {
+        Ok(Some(tool)) => tool,
+        Ok(None) => return Ok(None),
+        Err(OffsetError::NoCavity { .. }) => {
+            return Err(OffsetError::NoMaterial { distance });
+        }
+        Err(other) => return Err(other),
+    };
+    let mut source_planes = Vec::new();
+    for index in 0..body.topo().len_faces() as u32 {
+        let face = FaceId(index);
+        let geometry = body.face(face).map_err(|_| OffsetError::MissingGeometry {
+            entity: EntityRef::Face(face),
+        })?;
+        if let Surface::Plane(plane) = &geometry.surface {
+            let normal = body.face_outward_normal(face, plane.normal());
+            source_planes.push((face, plane.origin(), normal));
+        }
+    }
+    let mut records = Vec::new();
+    for index in 0..tool.topo().len_faces() as u32 {
+        let output_face = FaceId(index);
+        let geometry = tool
+            .face(output_face)
+            .map_err(|_| OffsetError::MissingGeometry {
+                entity: EntityRef::Face(output_face),
+            })?;
+        let Surface::Plane(plane) = &geometry.surface else {
+            continue;
+        };
+        let normal = tool.face_outward_normal(output_face, plane.normal());
+        let best = source_planes.iter().find(|(_, origin, source_normal)| {
+            normal.cross(source_normal).norm() <= tolerances.angular.max(1.0e-9)
+                && normal.dot(source_normal) > 0.0
+                && ((plane.origin() - *origin).dot(&normal) + thickness).abs()
+                    <= tolerances.linear.max(1.0e-5)
+        });
+        if let Some(&(source_face, _, _)) = best {
+            let source_tol = body
+                .face(source_face)
+                .map(|face| face.tolerance)
+                .unwrap_or(tolerances.linear);
+            records.push(OffsetSheetRecord {
+                output_face,
+                source_face,
+                role: SheetRole::OffsetFace {
+                    source: source_face,
+                    displacement: distance,
+                    class: SheetClass::Regular,
+                },
+                accuracy: ocad_geomalgo::OffsetAccuracy::Exact,
+                bound: 0.0,
+                tolerance: source_tol.max(tolerances.linear),
+            });
+        }
+    }
+    Ok(Some((tool, records)))
+}
+
 /// Builds the sharp inner cavity for a convex solid whose non-planar faces
 /// are smooth rounding patches between planar faces (a fillet network).
 /// When the rounding radius is at most the wall thickness, those patches

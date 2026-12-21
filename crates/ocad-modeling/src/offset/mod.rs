@@ -359,6 +359,12 @@ pub fn offset_solid_with_records(
         .iter()
         .map(|use_| use_.face)
         .collect::<Vec<_>>();
+    if data.voids.is_empty()
+        && let Some(result) =
+            solid::offset_solid_planar_envelope(body, distance, options, tolerances)?
+    {
+        return Ok(result);
+    }
     let entries: Vec<(FaceId, f64)> = faces.into_iter().map(|face| (face, distance)).collect();
     if data.voids.is_empty()
         && let Some(result) = solid::offset_solid_direct(body, &entries, options, tolerances)?
@@ -4191,6 +4197,31 @@ mod solid_tests {
             (measured - expected).abs() < 1.0e-4,
             "shrunk voided volume={measured} expected={expected}"
         );
+    }
+
+    #[test]
+    fn offset_solid_inward_crosses_collapsed_fillet_network() {
+        let box_body = box_solid([0.0, 0.0, 0.0], 10.0, 10.0, 10.0).unwrap();
+        let edges: Vec<EdgeId> = (0..box_body.topo().len_edges() as u32)
+            .map(EdgeId)
+            .filter(|&edge| !box_body.edge(edge).unwrap().degenerated)
+            .collect();
+        let rounded = crate::blend::fillet(&box_body, &edges, 2.0, &tols()).unwrap();
+        let (result, records) =
+            offset_solid_with_records(&rounded, -3.0, &opts(), &tols()).unwrap();
+        let measured = volume(&result);
+        let expected = 4.0_f64.powi(3);
+        assert!(
+            (measured - expected).abs() < 1.0e-4,
+            "inward rounded offset volume={measured} expected={expected}"
+        );
+        assert_eq!(result.topo().len_solids(), 1);
+        assert_eq!(result.solid(SolidId(0)).unwrap().voids.len(), 0);
+        assert!((0..result.topo().len_faces() as u32).all(|index| matches!(
+            result.face(FaceId(index)).unwrap().surface,
+            Surface::Plane(_)
+        )));
+        assert_eq!(records.len(), 6);
     }
 
     #[test]
