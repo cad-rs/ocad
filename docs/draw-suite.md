@@ -687,3 +687,26 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   下 `stock_divergence=2` 不变)。新增通过 `G1`、`J7`；与前一片报告 diff 2 个
   fail→ok，无回归。`J6` 几何面积精确但 stock `sprops eps` 数值积分期望偏大，
   仍记失败。
+
+## 35. 2026-12-21 第三十一轮: 曲棱端点轨线延伸、邻边延长与局部共边定向
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **曲面/曲线越界延伸**: `surface_partials_extended` 对拒绝越界参数的曲面在边界
+  按一阶偏导线性延伸（限参数四分之一跨度），解析曲面自然延伸；新增
+  `curve_eval_extended` 让直线/圆自然延伸、其他曲线沿端点切线直延伸。
+- **开放曲棱端点**: 站点采样先跑 40 个核心站点，轨线端部找不到第三面交点时
+  按 `margin` 递增向两端沿棱延长采样（上限 `4*radius/edge_length`），根搜索取
+  最接近端点的第三面交点；邻边投影支持越过端点在曲线延长线上取最近点，
+  并由面环重建把邻边延长到该接触参数。`curved_plane_end_arc` 使用曲面实际
+  `uv_bounds()`。
+- **凸凹判定**: 开放/闭合曲棱改用局部共边定向 `outward × directed_tangent`
+  求面内方向；遇到壳面环定向不一致导致符号混合时回退到外环质心投影，
+  修复 `J3` 环面楔形闭合环缘并保持 `J7` 通过。
+- **测试**: `ocad-draw --lib blend` 32→35 passed（新增 `E9` 125078、`J3` 310413、
+  `G5` 106867 回归）；`ocad-draw --lib` 203 passed，`ocad-modeling --lib` 81 passed，
+  `cargo xtask layers` 通过。
+- **结果**: 上一片 130 ok / 82 failed / 12 skipped -> 本轮 **137 ok / 75 failed /
+  12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1; corrected profile
+  下 `stock_divergence=2` 不变)。新增通过 `E5`、`E9`、`G5`、`G9`、`J3`、`O3`、
+  `T5`；与前一片报告 diff 7 个 fail→ok，无回归。

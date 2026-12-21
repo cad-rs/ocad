@@ -2228,4 +2228,125 @@ mod tests {
         let check = crate::checks::checkshape(&mut s, &["result".into()]).unwrap();
         assert!(check.contains("valid"), "checkshape={check}");
     }
+
+    /// A curved meridian edge on a partial torus wedge whose fillet rails leave
+    /// the edge past its top end and one rail lands on the extension of the
+    /// third face's radial edge.
+    #[test]
+    fn partial_torus_curved_edge_fillet_matches_reference_area() {
+        let mut s = Session::new();
+        crate::shapes::ptorus(
+            &mut s,
+            &[
+                "s".into(),
+                "20".into(),
+                "5".into(),
+                "0".into(),
+                "160".into(),
+                "90".into(),
+            ],
+        )
+        .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &["result".into(), "s".into(), "10".into(), "s_4".into()],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        assert_eq!(body.topo().len_faces(), 6);
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 125078.0).abs() < 125078.0 * 1.0e-3,
+            "area={area} expected 125078"
+        );
+    }
+
+    /// A closed curved rim on a partial torus wedge: the torus lateral seam
+    /// bounds the rolling rail and the rim's convexity follows the local
+    /// coedge directions, not the loop-centroid projection.
+    #[test]
+    fn partial_torus_closed_rim_fillet_matches_reference_area() {
+        let mut s = Session::new();
+        crate::shapes::ptorus(&mut s, &["s".into(), "20".into(), "5".into(), "270".into()])
+            .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &["result".into(), "s".into(), "10".into(), "s_2".into()],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 310413.0).abs() < 310413.0 * 1.0e-3,
+            "area={area} expected 310413"
+        );
+    }
+
+    /// The curved cap edge of a Bezier-profile prism reaches slightly outside
+    /// the extrusion surface's basis parameter range at its ends.
+    #[test]
+    fn bezier_prism_curved_cap_edge_fillet_matches_reference_area() {
+        let mut s = Session::new();
+        let args: Vec<String> = [
+            "w1", "5", "0", "0", "0", "20", "0", "0", "20", "5", "0", "25", "10", "0", "10", "20",
+            "0",
+        ]
+        .iter()
+        .map(|value| value.to_string())
+        .collect();
+        crate::polecurves::beziercurve(&mut s, &args).unwrap();
+        crate::shapes::mkedge(&mut s, &["w1".into(), "w1".into()]).unwrap();
+        crate::topology::polyline(
+            &mut s,
+            &[
+                "w2".into(),
+                "10".into(),
+                "20".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+            ],
+        )
+        .unwrap();
+        crate::boptest::wire(&mut s, &["w".into(), "w1".into(), "w2".into()]).unwrap();
+        crate::topology::mkplane(&mut s, &["w".into(), "w".into()]).unwrap();
+        crate::topology::prism(
+            &mut s,
+            &["s".into(), "w".into(), "0".into(), "2".into(), "10".into()],
+        )
+        .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &["result".into(), "s".into(), "10".into(), "s_4".into()],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 106867.0).abs() < 106867.0 * 1.0e-3,
+            "area={area} expected 106867"
+        );
+    }
 }

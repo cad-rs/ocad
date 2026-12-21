@@ -12332,8 +12332,35 @@ fn circle_surface_coaxial(surface: &Surface, circle: &Circle3, tol: f64) -> bool
     }
 }
 
+fn surface_partials_extended(
+    surface: &Surface,
+    u: f64,
+    v: f64,
+) -> Result<ocad_brep::SurfacePartials, BlendError> {
+    if let Ok(partials) = surface.point_and_derivatives(u, v) {
+        return Ok(partials);
+    }
+    let (u0, u1, v0, v1) = surface.uv_bounds();
+    let extend = |x: f64, lo: f64, hi: f64| -> (f64, f64) {
+        if !(lo.is_finite() && hi.is_finite() && hi > lo) {
+            return (x, x);
+        }
+        let margin = 0.25 * (hi - lo);
+        let target = x.clamp(lo - margin, hi + margin);
+        let eval = target.clamp(lo, hi);
+        (target, eval)
+    };
+    let (target_u, eval_u) = extend(u, u0, u1);
+    let (target_v, eval_v) = extend(v, v0, v1);
+    let (base, du, dv) = surface
+        .point_and_derivatives(eval_u, eval_v)
+        .map_err(|_| BlendError::Missing)?;
+    let point = Point3::from(base.coords + du * (target_u - eval_u) + dv * (target_v - eval_v));
+    Ok((point, du, dv))
+}
+
 fn circle_face_normal(surface: &Surface, orient_sign: f64, uv: (f64, f64)) -> Option<Vector3<f64>> {
-    let (_, du, dv) = surface.point_and_derivatives(uv.0, uv.1).ok()?;
+    let (_, du, dv) = surface_partials_extended(surface, uv.0, uv.1).ok()?;
     let normal = du.cross(&dv).try_normalize(1.0e-9)?;
     Some(if orient_sign >= 0.0 { normal } else { -normal })
 }
@@ -12346,9 +12373,7 @@ fn circle_offset_eval(
     k: f64,
     uv: (f64, f64),
 ) -> Result<CircleOffsetSample, BlendError> {
-    let (point, point_du, point_dv) = surface
-        .point_and_derivatives(uv.0, uv.1)
-        .map_err(|_| BlendError::Missing)?;
+    let (point, point_du, point_dv) = surface_partials_extended(surface, uv.0, uv.1)?;
     let normal = circle_face_normal(surface, orient_sign, uv)
         .ok_or_else(|| BlendError::Degenerate("degenerate blend contact normal".to_string()))?;
     let offset = Point3::from(point.coords + normal * k);
@@ -16529,6 +16554,30 @@ fn try_blend_open_circle_torus(
     Ok(Some(result))
 }
 
+fn curve_eval_extended(
+    curve: &Curve3,
+    range: (f64, f64),
+    t: f64,
+) -> Result<(Point3<f64>, Vector3<f64>), BlendError> {
+    let natural = matches!(curve, Curve3::Line(_) | Curve3::Circle(_));
+    if natural {
+        let point = curve.point(t).map_err(|_| BlendError::Missing)?;
+        let tangent = curve.derivative(t).map_err(|_| BlendError::Missing)?;
+        return Ok((point, tangent));
+    }
+    let (lo, hi) = (range.0.min(range.1), range.0.max(range.1));
+    if t >= lo && t <= hi {
+        return curve
+            .point_and_derivative(t)
+            .map_err(|_| BlendError::Missing);
+    }
+    let end = if t < lo { lo } else { hi };
+    let (point, tangent) = curve
+        .point_and_derivative(end)
+        .map_err(|_| BlendError::Missing)?;
+    Ok((point + tangent * (t - end), tangent))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn solve_curved_end_root(
     boundary: &Curve3,
@@ -16538,6 +16587,7 @@ fn solve_curved_end_root(
     plane_normal: Vector3<f64>,
     plane_origin: Point3<f64>,
     near_s: f64,
+    reach: f64,
     tol: f64,
 ) -> Option<(f64, f64, Point3<f64>)> {
     let distance_at = |parameter: f64| -> Option<f64> {
@@ -16585,9 +16635,94 @@ fn solve_curved_end_root(
         0.5 * (low + high)
     };
     let point = boundary.point(root_s).ok()?;
-    let (side_t, side_distance) =
+    let scale = 1.0 + point.coords.norm();
+    let tolerance = 1.0e-3 * scale;
+    let (mut side_t, mut side_distance) =
         ocad_geom::project::curve_closest_point(side_edge, side_range, point).ok()?;
-    if side_distance > 1.0e-3 * (1.0 + point.coords.norm()) {
+    let endpoint_tolerance = 100.0 * tol + 1.0e-7 * scale;
+    let matches = |t: f64| -> bool {
+        side_edge
+            .point(t)
+            .is_ok_and(|q| (q - plane_origin).norm() <= endpoint_tolerance)
+    };
+    let vertex_t = if matches(side_range.0) {
+        Some(side_range.0)
+    } else if matches(side_range.1) {
+        Some(side_range.1)
+    } else {
+        None
+    };
+    if let Some(vertex_t) = vertex_t {
+        let other_t = if (vertex_t - side_range.0).abs() <= (vertex_t - side_range.1).abs() {
+            side_range.1
+        } else {
+            side_range.0
+        };
+        let direction = (vertex_t - other_t).signum();
+        let speed = side_edge
+            .derivative(vertex_t)
+            .ok()
+            .map(|d| d.norm())
+            .unwrap_or(0.0)
+            .max(1.0e-12);
+        let max_dt = reach.max(tol) / speed;
+        if direction != 0.0 && max_dt.is_finite() && max_dt > 0.0 {
+            let distance_sq = |t: f64| -> Option<f64> {
+                let (q, _) = curve_eval_extended(side_edge, side_range, t).ok()?;
+                Some((q - point).norm_squared())
+            };
+            const STEPS: usize = 96;
+            let mut best_index = 0usize;
+            let mut best_value = distance_sq(vertex_t)?;
+            for index in 1..=STEPS {
+                let t = vertex_t + direction * max_dt * index as f64 / STEPS as f64;
+                let value = distance_sq(t)?;
+                if value < best_value {
+                    best_value = value;
+                    best_index = index;
+                }
+            }
+            let step = max_dt / STEPS as f64;
+            let bound = |index: isize| -> f64 {
+                let clamped = index.clamp(0, STEPS as isize) as f64;
+                vertex_t + direction * step * clamped
+            };
+            let mut low = bound(best_index as isize - 1);
+            let mut high = bound(best_index as isize + 1);
+            if low > high {
+                std::mem::swap(&mut low, &mut high);
+            }
+            let ratio = 0.5 * (5.0_f64.sqrt() - 1.0);
+            let mut c = high - ratio * (high - low);
+            let mut d = low + ratio * (high - low);
+            let mut fc = distance_sq(c)?;
+            let mut fd = distance_sq(d)?;
+            for _ in 0..70 {
+                if fc < fd {
+                    high = d;
+                    d = c;
+                    fd = fc;
+                    c = high - ratio * (high - low);
+                    fc = distance_sq(c)?;
+                } else {
+                    low = c;
+                    c = d;
+                    fc = fd;
+                    d = low + ratio * (high - low);
+                    fd = distance_sq(d)?;
+                }
+            }
+            let candidate_t = 0.5 * (low + high);
+            let (candidate_point, _) =
+                curve_eval_extended(side_edge, side_range, candidate_t).ok()?;
+            let candidate_distance = (candidate_point - point).norm();
+            if candidate_distance < side_distance {
+                side_t = candidate_t;
+                side_distance = candidate_distance;
+            }
+        }
+    }
+    if side_distance > tolerance {
         return None;
     }
     Some((root_s, side_t, point))
@@ -16627,7 +16762,8 @@ fn curved_plane_end_arc(
                 break;
             }
             let step = (value / derivative).clamp(-0.25, 0.25);
-            let next = (u - step).clamp(0.0, 1.0);
+            let (u_lo, u_hi, _, _) = surface.uv_bounds();
+            let next = (u - step).clamp(u_lo.min(u_hi), u_lo.max(u_hi));
             if (next - u).abs() <= 1.0e-14 && value.abs() <= 1.0e-7 * scale {
                 u = next;
                 converged = true;
@@ -16761,6 +16897,11 @@ fn try_blend_open_curved_edge(
         .map_err(|_| BlendError::Missing)?
         .try_normalize(1.0e-9)
         .ok_or_else(|| BlendError::Degenerate("degenerate curved edge tangent".to_string()))?;
+    let topology_tangent = if t_end >= t_start {
+        mid_tangent
+    } else {
+        -mid_tangent
+    };
     let mut orient_sign = [1.0; 2];
     let mut outward = [Vector3::zeros(); 2];
     let mut interior = [Vector3::zeros(); 2];
@@ -16799,27 +16940,59 @@ fn try_blend_open_curved_edge(
         if found.is_none() {
             return Ok(None);
         }
-        let outer_points = face_outer_loop_points(body, face, tol).ok_or(BlendError::Missing)?;
-        let mut centroid = Vector3::zeros();
-        for point in &outer_points {
-            centroid += point.coords;
-        }
-        centroid /= outer_points.len() as f64;
-        let mut into = centroid - mid_point.coords;
-        into -= out * into.dot(&out);
-        into -= mid_tangent * into.dot(&mid_tangent);
-        interior[side] = into
+        let along = if selected_sense[side].is_forward() {
+            topology_tangent
+        } else {
+            -topology_tangent
+        };
+        interior[side] = out
+            .cross(&along)
             .try_normalize(1.0e-9)
             .ok_or_else(|| BlendError::Degenerate("degenerate curved edge interior".to_string()))?;
     }
-    let c1 = outward[1].dot(&interior[0]);
-    let c2 = outward[0].dot(&interior[1]);
-    let convex = if c1 < -1.0e-6 && c2 < -1.0e-6 {
-        true
-    } else if c1 > 1.0e-6 && c2 > 1.0e-6 {
-        false
-    } else {
-        return Ok(None);
+    let classify = |ints: &[Vector3<f64>; 2]| -> Option<bool> {
+        let c1 = outward[1].dot(&ints[0]);
+        let c2 = outward[0].dot(&ints[1]);
+        if c1 < -1.0e-6 && c2 < -1.0e-6 {
+            Some(true)
+        } else if c1 > 1.0e-6 && c2 > 1.0e-6 {
+            Some(false)
+        } else {
+            None
+        }
+    };
+    let convex = match classify(&interior) {
+        Some(convex) => convex,
+        None => {
+            let mut fallback = [Vector3::zeros(); 2];
+            let mut fallback_ok = true;
+            for side in 0..2 {
+                let Some(points) = face_outer_loop_points(body, adjacent[side], tol) else {
+                    fallback_ok = false;
+                    break;
+                };
+                let mut centroid = Vector3::zeros();
+                for point in &points {
+                    centroid += point.coords;
+                }
+                centroid /= points.len() as f64;
+                let mut into = centroid - mid_point.coords;
+                into -= outward[side] * into.dot(&outward[side]);
+                into -= mid_tangent * into.dot(&mid_tangent);
+                let Some(direction) = into.try_normalize(1.0e-9) else {
+                    fallback_ok = false;
+                    break;
+                };
+                fallback[side] = direction;
+            }
+            if !fallback_ok {
+                return Ok(None);
+            }
+            let Some(convex) = classify(&fallback) else {
+                return Ok(None);
+            };
+            convex
+        }
     };
     let k = if convex { -radius } else { radius };
 
@@ -16921,58 +17094,88 @@ fn try_blend_open_curved_edge(
     }
 
     const STATIONS: usize = 40;
-    let middle = STATIONS / 2;
-    type SampledStations = (Vec<CurvedSectionBall>, Vec<f64>, f64, f64);
-    let sample_with_margin = |margin: f64| -> Result<Option<SampledStations>, BlendError> {
-        let q_lo = -margin;
-        let q_hi = 1.0 + margin;
-        let q_span = q_hi - q_lo;
-        let solve_q =
-            |q: f64, guess: Option<[(f64, f64); 2]>| -> Result<CurvedSectionBall, BlendError> {
-                let edge_s = q_lo + q * q_span;
-                let curve_t = t_start + (t_end - t_start) * edge_s;
-                let point = geometry
-                    .curve
-                    .point(curve_t)
-                    .map_err(|_| BlendError::Missing)?;
-                let tangent = geometry
-                    .curve
-                    .derivative(curve_t)
-                    .map_err(|_| BlendError::Missing)?
-                    .try_normalize(1.0e-9)
-                    .ok_or_else(|| {
-                        BlendError::Degenerate("degenerate curved edge tangent".to_string())
-                    })?;
-                let seed = match guess {
-                    Some(seed) => seed,
-                    None => [
-                        ocad_topoalgo::surface_to_uv(&surfaces[0], point)
-                            .map_err(|_| BlendError::Missing)?,
-                        ocad_topoalgo::surface_to_uv(&surfaces[1], point)
-                            .map_err(|_| BlendError::Missing)?,
-                    ],
-                };
-                solve_section_ball(&surfaces, orient_sign, k, seed, point, tangent, radius, tol)
-            };
-        let mut slots: Vec<Option<CurvedSectionBall>> = vec![None; STATIONS + 1];
-        let middle_section = solve_q(0.5, None)?;
+    let edge_length = {
+        let dt = (t_end - t_start).abs();
+        let speed = geometry
+            .curve
+            .derivative(0.5 * (t_start + t_end))
+            .map_err(|_| BlendError::Missing)?
+            .norm();
+        (dt * speed).max(tol)
+    };
+    let max_extension = (4.0 * radius / edge_length).clamp(0.0, 2.0);
+    let solve_spine = |u: f64,
+                       guess: Option<[(f64, f64); 2]>|
+     -> Result<CurvedSectionBall, BlendError> {
+        let curve_t = t_start + (t_end - t_start) * u;
+        let (point, tangent_raw) = curve_eval_extended(&geometry.curve, (t_start, t_end), curve_t)?;
+        let tangent = tangent_raw
+            .try_normalize(1.0e-9)
+            .ok_or_else(|| BlendError::Degenerate("degenerate curved edge tangent".to_string()))?;
+        let seed = match guess {
+            Some(seed) => seed,
+            None => [
+                ocad_topoalgo::surface_to_uv(&surfaces[0], point)
+                    .map_err(|_| BlendError::Missing)?,
+                ocad_topoalgo::surface_to_uv(&surfaces[1], point)
+                    .map_err(|_| BlendError::Missing)?,
+            ],
+        };
+        solve_section_ball(&surfaces, orient_sign, k, seed, point, tangent, radius, tol)
+    };
+    struct OpenCurvedAttempt {
+        sections: Vec<CurvedSectionBall>,
+        params: Vec<f64>,
+        surface: Surface,
+        rails: [Curve3; 2],
+        roots: [[f64; 2]; 2],
+        side_params: [[f64; 2]; 2],
+        contacts: [[Point3<f64>; 2]; 2],
+    }
+    let attempt = |margin: f64| -> Result<Option<OpenCurvedAttempt>, BlendError> {
+        let u_lo = -margin;
+        let u_hi = 1.0 + margin;
+        let mut params: Vec<f64> = Vec::new();
+        if margin > 0.0 {
+            let steps = ((margin * STATIONS as f64).ceil() as usize).clamp(2, 48);
+            for index in 0..steps {
+                let fraction = index as f64 / steps as f64;
+                params.push(u_lo * (1.0 - fraction));
+            }
+        }
+        for index in 0..=STATIONS {
+            params.push(index as f64 / STATIONS as f64);
+        }
+        if margin > 0.0 {
+            let steps = ((margin * STATIONS as f64).ceil() as usize).clamp(2, 48);
+            for index in 1..=steps {
+                let fraction = index as f64 / steps as f64;
+                params.push(1.0 + (u_hi - 1.0) * fraction);
+            }
+        }
+        let middle = params
+            .iter()
+            .enumerate()
+            .min_by(|a, b| (a.1 - 0.5).abs().total_cmp(&(b.1 - 0.5).abs()))
+            .map(|(index, _)| index)
+            .ok_or(BlendError::Missing)?;
+        let middle_section = solve_spine(params[middle], None)?;
+        let mut slots: Vec<Option<CurvedSectionBall>> = vec![None; params.len()];
         slots[middle] = Some(middle_section.clone());
         let mut continuation = middle_section.uvs;
         for (index, slot) in slots.iter_mut().enumerate().take(middle).rev() {
-            let q = index as f64 / STATIONS as f64;
-            let solution = match solve_q(q, Some(continuation)) {
-                Ok(x) => x,
-                Err(_) => solve_q(q, None)?,
+            let solution = match solve_spine(params[index], Some(continuation)) {
+                Ok(solution) => solution,
+                Err(_) => solve_spine(params[index], None)?,
             };
             continuation = solution.uvs;
             *slot = Some(solution);
         }
         continuation = middle_section.uvs;
         for (index, slot) in slots.iter_mut().enumerate().skip(middle + 1) {
-            let q = index as f64 / STATIONS as f64;
-            let solution = match solve_q(q, Some(continuation)) {
-                Ok(x) => x,
-                Err(_) => solve_q(q, None)?,
+            let solution = match solve_spine(params[index], Some(continuation)) {
+                Ok(solution) => solution,
+                Err(_) => solve_spine(params[index], None)?,
             };
             continuation = solution.uvs;
             *slot = Some(solution);
@@ -16981,52 +17184,82 @@ fn try_blend_open_curved_edge(
             .into_iter()
             .collect::<Option<Vec<_>>>()
             .ok_or(BlendError::Missing)?;
-        let params: Vec<f64> = (0..=STATIONS)
-            .map(|index| index as f64 / STATIONS as f64)
-            .collect();
-        let endpoint_q0 = (-q_lo) / q_span;
-        let endpoint_q1 = (1.0 - q_lo) / q_span;
-        Ok(Some((sections, params, endpoint_q0, endpoint_q1)))
+        let (surface, rails) = curved_strip_surface(&sections, &params, radius, tol)?;
+        let domain = (params[0], params[params.len() - 1]);
+        let mut roots = [[0.0f64; 2]; 2];
+        let mut side_params = [[0.0f64; 2]; 2];
+        let mut contacts = [[Point3::origin(); 2]; 2];
+        for end_index in 0..2 {
+            let end = &end_infos[end_index];
+            let near_s = if end_index == 0 { 0.0 } else { 1.0 };
+            for side in 0..2 {
+                let side_geometry = body
+                    .edge(end.side_edges[side])
+                    .map_err(|_| BlendError::Missing)?;
+                let Some((root_s, side_t, contact)) = solve_curved_end_root(
+                    &rails[side],
+                    domain,
+                    &side_geometry.curve,
+                    side_geometry.range,
+                    end.plane_normal,
+                    end.plane_origin,
+                    near_s,
+                    4.0 * radius,
+                    tol,
+                ) else {
+                    return Ok(None);
+                };
+                roots[end_index][side] = root_s;
+                side_params[end_index][side] = side_t;
+                contacts[end_index][side] = contact;
+            }
+        }
+        if !(roots[0][0] < roots[1][0] && roots[0][1] < roots[1][1]) {
+            return Ok(None);
+        }
+        Ok(Some(OpenCurvedAttempt {
+            sections,
+            params,
+            surface,
+            rails,
+            roots,
+            side_params,
+            contacts,
+        }))
     };
-    let Some((sections, params, endpoint_q0, endpoint_q1)) = sample_with_margin(0.0)? else {
-        return Ok(None);
-    };
-    let (strip_surface, rails) = curved_strip_surface(&sections, &params, radius, tol)?;
-
-    let mut roots = [[0.0f64; 2]; 2];
-    let mut side_params = [[0.0f64; 2]; 2];
-    let mut contacts = [[Point3::origin(); 2]; 2];
-    for end_index in 0..2 {
-        let end = &end_infos[end_index];
-        let near_s = if end_index == 0 {
-            endpoint_q0
-        } else {
-            endpoint_q1
-        };
-        for side in 0..2 {
-            let side_geometry = body
-                .edge(end.side_edges[side])
-                .map_err(|_| BlendError::Missing)?;
-            let Some((root_s, side_t, contact)) = solve_curved_end_root(
-                &rails[side],
-                (0.0, 1.0),
-                &side_geometry.curve,
-                side_geometry.range,
-                end.plane_normal,
-                end.plane_origin,
-                near_s,
-                tol,
-            ) else {
-                return Ok(None);
-            };
-            roots[end_index][side] = root_s;
-            side_params[end_index][side] = side_t;
-            contacts[end_index][side] = contact;
+    let mut margins = vec![0.0];
+    if max_extension > 1.0e-9 {
+        let mut margin = max_extension.clamp(1.0e-4, 0.01);
+        while margin < max_extension * 0.999 {
+            margins.push(margin);
+            margin = (margin * 2.0).min(max_extension);
+        }
+        margins.push(max_extension);
+    }
+    let mut chosen = None;
+    for (index, margin) in margins.into_iter().enumerate() {
+        match attempt(margin) {
+            Ok(Some(attempt_result)) => {
+                chosen = Some(attempt_result);
+                break;
+            }
+            Ok(None) => continue,
+            Err(error) if index == 0 => return Err(error),
+            Err(_) => continue,
         }
     }
-    if !(roots[0][0] < roots[1][0] && roots[0][1] < roots[1][1]) {
+    let Some(OpenCurvedAttempt {
+        sections,
+        params,
+        surface: strip_surface,
+        rails,
+        roots,
+        side_params,
+        contacts,
+    }) = chosen
+    else {
         return Ok(None);
-    }
+    };
 
     let mut end_arc_curves = Vec::with_capacity(2);
     for end_index in 0..2 {
@@ -17397,14 +17630,21 @@ fn try_blend_open_curved_edge(
         .into_iter()
         .map(|(edge, _, _, sense)| EdgeUse { edge, sense })
         .collect();
+    let (strip_u0, strip_u1, _, _) = strip_surface.uv_bounds();
     let (_, du, dv) = strip_surface
-        .point_and_derivatives(0.5, 0.5)
+        .point_and_derivatives(0.5 * (strip_u0 + strip_u1), 0.5)
         .map_err(|_| BlendError::Missing)?;
     let positive = du
         .cross(&dv)
         .try_normalize(1.0e-9)
         .ok_or_else(|| BlendError::Degenerate("degenerate curved strip normal".to_string()))?;
-    let mid_section = &sections[middle];
+    let mid_index = params
+        .iter()
+        .enumerate()
+        .min_by(|a, b| (a.1 - 0.5).abs().total_cmp(&(b.1 - 0.5).abs()))
+        .map(|(index, _)| index)
+        .unwrap_or(sections.len() / 2);
+    let mid_section = &sections[mid_index];
     let contact0 = (mid_section.contacts[0] - mid_section.center)
         .try_normalize(1.0e-9)
         .ok_or_else(|| BlendError::Degenerate("degenerate curved strip contact".to_string()))?;
@@ -17592,27 +17832,59 @@ fn try_blend_closed_curved_rim(
         if found.is_none() {
             return Ok(None);
         }
-        let outer_points = face_outer_loop_points(body, face, tol).ok_or(BlendError::Missing)?;
-        let mut centroid = Vector3::zeros();
-        for point in &outer_points {
-            centroid += point.coords;
-        }
-        centroid /= outer_points.len() as f64;
-        let mut into = centroid - mid_point.coords;
-        into -= out * into.dot(&out);
-        into -= mid_tangent * into.dot(&mid_tangent);
-        interior[side] = into
+        let along = if selected_sense[side].is_forward() {
+            mid_tangent
+        } else {
+            -mid_tangent
+        };
+        interior[side] = out
+            .cross(&along)
             .try_normalize(1.0e-9)
             .ok_or_else(|| BlendError::Degenerate("degenerate rim face interior".to_string()))?;
     }
-    let c1 = outward[1].dot(&interior[0]);
-    let c2 = outward[0].dot(&interior[1]);
-    let convex = if c1 < -1.0e-6 && c2 < -1.0e-6 {
-        true
-    } else if c1 > 1.0e-6 && c2 > 1.0e-6 {
-        false
-    } else {
-        return Ok(None);
+    let classify = |ints: &[Vector3<f64>; 2]| -> Option<bool> {
+        let c1 = outward[1].dot(&ints[0]);
+        let c2 = outward[0].dot(&ints[1]);
+        if c1 < -1.0e-6 && c2 < -1.0e-6 {
+            Some(true)
+        } else if c1 > 1.0e-6 && c2 > 1.0e-6 {
+            Some(false)
+        } else {
+            None
+        }
+    };
+    let convex = match classify(&interior) {
+        Some(convex) => convex,
+        None => {
+            let mut fallback = [Vector3::zeros(); 2];
+            let mut fallback_ok = true;
+            for side in 0..2 {
+                let Some(points) = face_outer_loop_points(body, adjacent[side], tol) else {
+                    fallback_ok = false;
+                    break;
+                };
+                let mut centroid = Vector3::zeros();
+                for point in &points {
+                    centroid += point.coords;
+                }
+                centroid /= points.len() as f64;
+                let mut into = centroid - mid_point.coords;
+                into -= outward[side] * into.dot(&outward[side]);
+                into -= mid_tangent * into.dot(&mid_tangent);
+                let Some(direction) = into.try_normalize(1.0e-9) else {
+                    fallback_ok = false;
+                    break;
+                };
+                fallback[side] = direction;
+            }
+            if !fallback_ok {
+                return Ok(None);
+            }
+            let Some(convex) = classify(&fallback) else {
+                return Ok(None);
+            };
+            convex
+        }
     };
     let k = if convex { -radius } else { radius };
 
