@@ -17771,15 +17771,63 @@ fn try_blend_closed_curved_rim(
             .surface
             .clone(),
     ];
-    let plane_side = match (
-        surface_plane(&surfaces[0]).is_some(),
-        surface_plane(&surfaces[1]).is_some(),
-    ) {
-        (true, false) => 0usize,
-        (false, true) => 1usize,
-        _ => return Ok(None),
+    let seam_candidates_for_side = |side: usize| -> Option<Vec<EdgeId>> {
+        let face = adjacent[side];
+        let loops = face_loops.get(&face)?;
+        let mut candidates = Vec::new();
+        for loop_ in loops {
+            let n_uses = loop_.uses.len();
+            for index in 0..n_uses {
+                if loop_.uses[index].edge != edge {
+                    continue;
+                }
+                for candidate in [
+                    loop_.uses[(index + n_uses - 1) % n_uses].edge,
+                    loop_.uses[(index + 1) % n_uses].edge,
+                ] {
+                    if candidate == edge {
+                        continue;
+                    }
+                    if body
+                        .edge(candidate)
+                        .map(|geometry| geometry.degenerated)
+                        .unwrap_or(true)
+                    {
+                        continue;
+                    }
+                    if !candidates.contains(&candidate) {
+                        candidates.push(candidate);
+                    }
+                }
+            }
+        }
+        Some(candidates)
     };
-    let wall_side = 1 - plane_side;
+    let side_candidates = [
+        seam_candidates_for_side(0).ok_or(BlendError::Missing)?,
+        seam_candidates_for_side(1).ok_or(BlendError::Missing)?,
+    ];
+    let has_candidates = [
+        !side_candidates[0].is_empty(),
+        !side_candidates[1].is_empty(),
+    ];
+    let wall_side = match has_candidates {
+        [true, false] => 0usize,
+        [false, true] => 1usize,
+        [true, true] => {
+            let planar = [
+                surface_plane(&surfaces[0]).is_some(),
+                surface_plane(&surfaces[1]).is_some(),
+            ];
+            if planar[0] != planar[1] {
+                if planar[0] { 1 } else { 0 }
+            } else {
+                return Ok(None);
+            }
+        }
+        [false, false] => return Ok(None),
+    };
+    let plane_side = 1 - wall_side;
     let plane_face = adjacent[plane_side];
     let wall_face = adjacent[wall_side];
 

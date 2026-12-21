@@ -2349,4 +2349,59 @@ mod tests {
             "area={area} expected 106867"
         );
     }
+
+    /// Closed intersection loops between two cylinder walls: neither side is
+    /// planar, so the rim face with the surface seam is the wall face and the
+    /// other cylinder face carries the second rail.
+    #[test]
+    fn cylinder_cut_closed_rim_fillets_match_reference_areas() {
+        for (edge_name, expected) in [("s_1", 72564.2), ("s_4", 72440.6)] {
+            let mut s = Session::new();
+            crate::primitives::pcylinder(&mut s, &["s1".into(), "5".into(), "15".into()]).unwrap();
+            crate::primitives::pcylinder(&mut s, &["s2".into(), "3".into(), "15".into()]).unwrap();
+            crate::transform::trotate(
+                &mut s,
+                &[
+                    "s2".into(),
+                    "0".into(),
+                    "0".into(),
+                    "0".into(),
+                    "1".into(),
+                    "0".into(),
+                    "0".into(),
+                    "90".into(),
+                ],
+            )
+            .unwrap();
+            crate::transform::ttranslate(
+                &mut s,
+                &["s2".into(), "0".into(), "7".into(), "7".into()],
+            )
+            .unwrap();
+            crate::transform::ttranslate(
+                &mut s,
+                &["s1".into(), "s2".into(), "5".into(), "5".into(), "0".into()],
+            )
+            .unwrap();
+            crate::booleans::bcut(&mut s, &["s".into(), "s1".into(), "s2".into()]).unwrap();
+            crate::transform::tscale(
+                &mut s,
+                &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+            )
+            .unwrap();
+            crate::shapes::nexplode(&mut s, &["s".into(), "e".into()]).unwrap();
+            blend(
+                &mut s,
+                &["result".into(), "s".into(), "5".into(), edge_name.into()],
+            )
+            .unwrap();
+            let body = s.shape("result").unwrap();
+            let area = ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t())
+                .unwrap();
+            assert!(
+                (area - expected).abs() < expected * 1.0e-2,
+                "{edge_name}: area={area} expected={expected}"
+            );
+        }
+    }
 }

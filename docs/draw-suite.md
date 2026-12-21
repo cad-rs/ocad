@@ -710,3 +710,20 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1; corrected profile
   下 `stock_divergence=2` 不变)。新增通过 `E5`、`E9`、`G5`、`G9`、`J3`、`O3`、
   `T5`；与前一片报告 diff 7 个 fail→ok，无回归。
+
+## 36. 2026-12-21 第三十二轮: 闭合曲棱环缘双非平面相邻面
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **闭合曲棱环缘角色选择**: `try_blend_closed_curved_rim` 不再要求一侧平面一侧
+  非平面，改从两面各自环中寻找与所选闭合棱相邻的非退化边作为接缝候选；
+  只有一侧有候选时取该侧为 wall 面，两侧都有且一平面一非平面时仍取非平面，
+  之后沿用标签接缝边、轨线最小化接缝交点、裁短接缝边与截面圆弧闭合条带面。
+- **修复**: `K2` 72564.2、`K3` 72440.6（两正交圆柱相贯的闭合样条交线，
+  相邻面均为 Cylinder）。
+- **测试**: `ocad-draw --lib blend` 35→36 passed（新增两交线面积回归，采用
+  `checkprops` 的 1% 容差）；`ocad-draw --lib` 204 passed。
+- **结果**: 上一片 137 ok / 75 failed / 12 skipped -> 本轮 **139 ok / 73 failed /
+  12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1; corrected profile
+  下 `stock_divergence=2` 不变)。新增通过 `K2`、`K3`；与前一片报告 diff 2 个
+  fail→ok，无回归。
