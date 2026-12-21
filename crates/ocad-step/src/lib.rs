@@ -18,6 +18,7 @@ pub mod assembly_tree;
 pub mod brep;
 pub mod csg_write;
 pub mod document;
+pub mod document_validation;
 pub mod error;
 pub mod fea;
 pub mod fea_mesh;
@@ -79,6 +80,10 @@ pub use csg_write::{write_csg_step, write_csg_step_with_external};
 pub use document::{
     DocumentDomain, raw_entity_bodies, raw_entity_body, write_document, write_document_with_domain,
     write_document_with_domains, write_document_with_entities,
+};
+pub use document_validation::{
+    DocumentIssue, DocumentIssueKind, DocumentIssueSeverity, DocumentValidationReport,
+    validate_document,
 };
 pub use error::StepError;
 pub use fea::{

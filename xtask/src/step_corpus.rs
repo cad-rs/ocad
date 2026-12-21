@@ -68,6 +68,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         "kinematics" => cmd_kinematics(&args[1..]),
         "write-roundtrip" => cmd_write_roundtrip(&args[1..]),
         "document-roundtrip" => cmd_document_roundtrip(&args[1..]),
+        "document-validation" => cmd_document_validation(&args[1..]),
         "mesh" => crate::step_mesh::run(&args[1..]),
         "coverage" => crate::step_coverage::run(&args[1..]),
         other => Err(format!("unknown step-corpus command {other}; {}", usage())),
@@ -88,6 +89,7 @@ fn usage() -> String {
      \n  kinematics [--dir DIR] [--out FILE] [--filter TEXT] [--nist] [--occt] [--occt-dir DIR]\
      \n  write-roundtrip [--dir DIR] [--out FILE] [--filter TEXT] [--nist] [--occt] [--occt-dir DIR] [--assembly] [--dump DIR]\
      \n  document-roundtrip [--dir DIR] [--out FILE] [--filter TEXT] [--nist] [--occt] [--occt-dir DIR]\
+     \n  document-validation [--dir DIR] [--out FILE] [--filter TEXT] [--nist] [--occt] [--occt-dir DIR]\
      \n  mesh   [--dir DIR] [--out FILE] [--filter TEXT] [--tolerance T] [--tolerances a,b,c] [--nist] [--write-meshes DIR]\n         [--reference-tolerance T] [--ref-dir DIR] [--occt-root DIR] [--refresh-reference] [--no-reference]"
         .into()
 }
@@ -853,6 +855,105 @@ fn document_roundtrip_part(path: &Path) -> Result<(usize, usize), String> {
         return Err("raw entity table changed through document round trip".to_string());
     }
     Ok((first.entities.len(), written.len()))
+}
+
+fn cmd_document_validation(args: &[String]) -> Result<(), String> {
+    let mut dir = default_dir();
+    let mut out: Option<PathBuf> = None;
+    let mut filter: Option<String> = None;
+    let mut with_nist = false;
+    let mut with_occt = false;
+    let mut occt_dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => dir = PathBuf::from(take_value(args, &mut i, "--dir")?),
+            "--out" => out = Some(PathBuf::from(take_value(args, &mut i, "--out")?)),
+            "--filter" => filter = Some(take_value(args, &mut i, "--filter")?),
+            "--nist" => with_nist = true,
+            "--occt" => with_occt = true,
+            "--occt-dir" => occt_dir = Some(PathBuf::from(take_value(args, &mut i, "--occt-dir")?)),
+            other => return Err(format!("unknown document-validation argument {other}")),
+        }
+        i += 1;
+    }
+    let source = corpus_source(with_nist, with_occt, occt_dir)?;
+    let out_path = out.unwrap_or_else(|| {
+        dir.join("report").join(match &source {
+            CorpusSource::Nist => "document_validation_nist.tsv",
+            CorpusSource::Occt(_) => "document_validation_occt.tsv",
+            CorpusSource::Repo => "document_validation.tsv",
+        })
+    });
+    let parts = corpus_parts(&dir, &source)?;
+    let mut rows = Vec::new();
+    let mut clean = 0usize;
+    let mut errors = 0usize;
+    let mut warnings = 0usize;
+    for part in &parts {
+        if let Some(filter) = &filter {
+            if !part.rel.contains(filter.as_str()) {
+                continue;
+            }
+        }
+        let row = match document_validation_part(&part.path) {
+            Ok((entity_count, error_count, warning_count)) => {
+                clean += usize::from(error_count == 0);
+                errors += error_count;
+                warnings += warning_count;
+                format!(
+                    "{}\t{}\t{}\t{}\t{}",
+                    part.rel, part.kind, entity_count, error_count, warning_count
+                )
+            }
+            Err(message) => {
+                errors += 1;
+                format!(
+                    "{}\t{}\t0\t1\t0\t{}",
+                    part.rel,
+                    part.kind,
+                    message.replace(['\t', '\n'], " ")
+                )
+            }
+        };
+        rows.push(row);
+    }
+    fs::create_dir_all(out_path.parent().unwrap_or_else(|| Path::new(".")))
+        .map_err(|e| format!("cannot create report directory: {e}"))?;
+    let mut text = String::from("part\tkind\tentities\terrors\twarnings\terror\n");
+    for row in rows {
+        text.push_str(&row);
+        text.push('\n');
+    }
+    fs::write(&out_path, text).map_err(|e| format!("cannot write {}: {e}", out_path.display()))?;
+    println!(
+        "step-corpus document-validation: files={} clean={} errors={} warnings={}",
+        parts.len(),
+        clean,
+        errors,
+        warnings
+    );
+    println!("wrote {}", out_path.display());
+    Ok(())
+}
+
+fn document_validation_part(path: &Path) -> Result<(usize, usize, usize), String> {
+    let bytes = fs::read(path).map_err(|e| format!("read: {e}"))?;
+    let mut driver = ocad_step::Driver::new();
+    let mut mapper = ocad_step::GeometryMapper::new();
+    driver
+        .feed(&bytes, &mut mapper)
+        .map_err(|e| format!("parse: {e}"))?;
+    driver
+        .finish(&mut mapper)
+        .map_err(|e| format!("parse: {e}"))?;
+    let file = mapper.finalize().map_err(|e| format!("map: {e}"))?;
+    let report = ocad_step::validate_document(&file);
+    Ok((
+        file.entities.len(),
+        report.error_count(),
+        report.warning_count(),
+    ))
 }
 
 fn cmd_import(args: &[String]) -> Result<(), String> {
