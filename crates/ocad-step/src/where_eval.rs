@@ -6,6 +6,8 @@
 //! `QUERY`, `USEDIN`, schema-local function calls and derived-attribute
 //! values are reported as unknown instead of being guessed.
 
+use std::collections::BTreeSet;
+
 use crate::geom::MappedFile;
 use crate::parser::Param;
 use crate::schema::{Schema, SchemaEntity};
@@ -721,22 +723,39 @@ impl Ctx<'_> {
                     let Some(representation) = self.schema.entity("representation") else {
                         return Value::Unknown;
                     };
-                    let mut out = Vec::new();
-                    if let Some(usages) = self.inverse.get(&target) {
+                    let representation_item = self.schema.entity("representation_item");
+                    let founded_item = self.schema.entity("founded_item");
+                    let mut queue = std::collections::VecDeque::from([target]);
+                    let mut seen = BTreeSet::new();
+                    let mut out = BTreeSet::new();
+                    while let Some(id) = queue.pop_front() {
+                        if !seen.insert(id) {
+                            continue;
+                        }
+                        let Some(usages) = self.inverse.get(&id) else {
+                            continue;
+                        };
                         for usage in usages {
+                            let Some(actual) = self.schema.entity(usage.keyword) else {
+                                continue;
+                            };
                             if usage.attr == "items"
-                                && self.schema.entity(usage.keyword).is_some_and(|actual| {
-                                    self.schema.is_subtype(actual, representation)
-                                })
+                                && self.schema.is_subtype(actual, representation)
                             {
-                                out.push(Value::Ref(usage.entity));
+                                out.insert(usage.entity);
+                            } else if representation_item
+                                .is_some_and(|base| self.schema.is_subtype(actual, base))
+                                || founded_item
+                                    .is_some_and(|base| self.schema.is_subtype(actual, base))
+                            {
+                                queue.push_back(usage.entity);
                             }
                         }
                     }
                     if out.is_empty() {
                         Value::Unknown
                     } else {
-                        Value::List(out)
+                        Value::List(out.into_iter().map(Value::Ref).collect())
                     }
                 }
                 _ => Value::Unknown,
