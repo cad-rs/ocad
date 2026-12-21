@@ -17896,6 +17896,183 @@ fn try_blend_patch_network(
         if edge_a == edge_b {
             return Ok(None);
         }
+        struct SmoothJoin {
+            corner_a: f64,
+            corner_b: f64,
+            points: [Point3<f64>; 2],
+            side_map: [usize; 2],
+        }
+        // Tangent selected edges carry identical contact rails across a seam
+        // vertex, so their strips meet directly without a corner face.
+        let smooth_join = (|| -> Option<SmoothJoin> {
+            let corner_a = if end_a == 0 { 0.0 } else { 1.0 };
+            let corner_b = if end_b == 0 { 0.0 } else { 1.0 };
+            let tangent_a = blend_edge_tangent_at_vertex(body, edge_data[edge_a].edge, vertex)?;
+            let tangent_b = blend_edge_tangent_at_vertex(body, edge_data[edge_b].edge, vertex)?;
+            if tangent_a.dot(&tangent_b) > -0.99995 {
+                return None;
+            }
+            let points_a = [
+                edge_data[edge_a].rails[0].point(corner_a).ok()?,
+                edge_data[edge_a].rails[1].point(corner_a).ok()?,
+            ];
+            let points_b = [
+                edge_data[edge_b].rails[0].point(corner_b).ok()?,
+                edge_data[edge_b].rails[1].point(corner_b).ok()?,
+            ];
+            let limit = 100.0 * tol;
+            let identity_ok = (points_a[0] - points_b[0]).norm() <= limit
+                && (points_a[1] - points_b[1]).norm() <= limit;
+            let swapped_ok = (points_a[0] - points_b[1]).norm() <= limit
+                && (points_a[1] - points_b[0]).norm() <= limit;
+            let sides = match (identity_ok, swapped_ok) {
+                (true, false) => [0, 1],
+                (false, true) => [1, 0],
+                (true, true) => {
+                    let direct =
+                        (points_a[0] - points_b[0]).norm() + (points_a[1] - points_b[1]).norm();
+                    let swapped =
+                        (points_a[0] - points_b[1]).norm() + (points_a[1] - points_b[0]).norm();
+                    if direct <= swapped { [0, 1] } else { [1, 0] }
+                }
+                (false, false) => return None,
+            };
+            Some(SmoothJoin {
+                corner_a,
+                corner_b,
+                points: points_a,
+                side_map: sides,
+            })
+        })();
+        if let Some(SmoothJoin {
+            corner_a,
+            corner_b,
+            points: points_a,
+            side_map,
+        }) = smooth_join
+        {
+            let Some((curve, _controls)) = patch_across_bezier(
+                &edge_data[edge_a].surface,
+                corner_a,
+                corner_a,
+                points_a[0],
+                points_a[1],
+                tol,
+            ) else {
+                return Ok(None);
+            };
+            let vertices = [
+                builder.add_vertex_with_tolerance(points_a[0], t.linear),
+                builder.add_vertex_with_tolerance(points_a[1], t.linear),
+            ];
+            let boundary_edge = builder
+                .add_edge_unchecked(
+                    curve.clone(),
+                    (0.0, 1.0),
+                    vertices[0],
+                    vertices[1],
+                    t.linear,
+                )
+                .map_err(map_build_error)?;
+            let boundary_geom = LoopEdgeGeom {
+                edge: boundary_edge,
+                start: vertices[0],
+                end: vertices[1],
+                curve,
+                range: (0.0, 1.0),
+            };
+            for side in 0..2 {
+                let data = &mut edge_data[edge_a];
+                data.contacts[end_a][side] = points_a[side];
+                data.params[end_a][side] = corner_a;
+                data.contact_vertices[end_a][side] = Some(vertices[side]);
+            }
+            edge_data[edge_a].boundary[end_a] = vec![boundary_geom.clone()];
+            for side_a in 0..2 {
+                let side_b = side_map[side_a];
+                let data = &mut edge_data[edge_b];
+                data.contacts[end_b][side_b] = points_a[side_a];
+                data.params[end_b][side_b] = corner_b;
+                data.contact_vertices[end_b][side_b] = Some(vertices[side_a]);
+            }
+            edge_data[edge_b].boundary[end_b] = vec![boundary_geom];
+            if let Some(incident) = body.topo().vertex_edges(vertex) {
+                let corner_point = body.point(vertex).map_err(|_| BlendError::Missing)?;
+                for &candidate in incident {
+                    if candidate == edge_data[edge_a].edge
+                        || candidate == edge_data[edge_b].edge
+                        || selected.contains(&candidate)
+                    {
+                        continue;
+                    }
+                    let Some(candidate_faces) = edge_faces.get(&candidate) else {
+                        continue;
+                    };
+                    let mut target_side = None;
+                    for side_a in 0..2 {
+                        let side_b = side_map[side_a];
+                        let matches = candidate_faces
+                            .contains(&edge_data[edge_a].adjacency[side_a])
+                            || candidate_faces.contains(&edge_data[edge_b].adjacency[side_b]);
+                        if matches {
+                            if target_side.is_some_and(|existing| existing != side_a) {
+                                return Ok(None);
+                            }
+                            target_side = Some(side_a);
+                        }
+                    }
+                    let Some(target_side) = target_side else {
+                        continue;
+                    };
+                    let candidate_geometry =
+                        body.edge(candidate).map_err(|_| BlendError::Missing)?;
+                    if candidate_geometry.degenerated {
+                        continue;
+                    }
+                    let candidate_start = body.topo().edge_start(candidate);
+                    let candidate_end = body.topo().edge_end(candidate);
+                    if candidate_start == candidate_end {
+                        continue;
+                    }
+                    let start_point = candidate_geometry
+                        .curve
+                        .point(candidate_geometry.range.0)
+                        .map_err(|_| BlendError::Missing)?;
+                    let end_point = candidate_geometry
+                        .curve
+                        .point(candidate_geometry.range.1)
+                        .map_err(|_| BlendError::Missing)?;
+                    let (old_t, other_t) = if (corner_point - start_point).norm() <= 10.0 * tol {
+                        (candidate_geometry.range.0, candidate_geometry.range.1)
+                    } else if (corner_point - end_point).norm() <= 10.0 * tol {
+                        (candidate_geometry.range.1, candidate_geometry.range.0)
+                    } else {
+                        continue;
+                    };
+                    // The unselected seam edge ends at the shifted contact point.
+                    let target_point = points_a[target_side];
+                    let Some(new_t) = trimmed_edge_parameter(
+                        &candidate_geometry.curve,
+                        old_t,
+                        other_t,
+                        target_point,
+                        tol,
+                    ) else {
+                        if (target_point - corner_point).norm() <= 100.0 * tol {
+                            continue;
+                        }
+                        return Ok(None);
+                    };
+                    if trim_entries
+                        .insert((candidate, vertex), (new_t, vertices[target_side]))
+                        .is_some()
+                    {
+                        return Ok(None);
+                    }
+                }
+            }
+            continue;
+        }
         let incident_edges: Vec<EdgeId> = body
             .topo()
             .vertex_edges(vertex)
@@ -17964,6 +18141,312 @@ fn try_blend_patch_network(
             return Ok(None);
         };
         let same_selected_convexity = edge_data[edge_a].convex == edge_data[edge_b].convex;
+        if !same_selected_convexity {
+            // Opposite-convexity strips trim against each other along their
+            // common-face rail intersection; a three-edge patch closes the
+            // gap to the third face.
+            let (
+                concave_index,
+                concave_end,
+                convex_index,
+                convex_end,
+                concave_side_common,
+                convex_side_common,
+            ) = if !edge_data[edge_a].convex {
+                (edge_a, end_a, edge_b, end_b, side_common_a, side_common_b)
+            } else {
+                (edge_b, end_b, edge_a, end_a, side_common_b, side_common_a)
+            };
+            let concave_side_outer = 1 - concave_side_common;
+            let convex_side_outer = 1 - convex_side_common;
+            let concave_corner = if concave_end == 0 { 0.0 } else { 1.0 };
+            let convex_corner = if convex_end == 0 { 0.0 } else { 1.0 };
+            let concave_rails = edge_data[concave_index].rails.clone();
+            let convex_rails = edge_data[convex_index].rails.clone();
+            let Some((concave_param, convex_param, point_common)) = patch_rail_intersection(
+                &concave_rails[concave_side_common],
+                concave_rails[concave_side_common].domain(),
+                concave_corner,
+                &convex_rails[convex_side_common],
+                convex_rails[convex_side_common].domain(),
+                convex_corner,
+                tol,
+            ) else {
+                return Ok(None);
+            };
+            let in_segment = |parameter: f64, corner: f64| {
+                if corner > 0.5 {
+                    parameter <= corner + 1.0e-6
+                } else {
+                    parameter >= corner - 1.0e-6
+                }
+            };
+            if !in_segment(concave_param, concave_corner)
+                || !in_segment(convex_param, convex_corner)
+            {
+                return Ok(None);
+            }
+            let Some(point_concave_outer) =
+                concave_rails[concave_side_outer].point(concave_param).ok()
+            else {
+                return Ok(None);
+            };
+            let Some(point_convex_outer) =
+                convex_rails[convex_side_outer].point(convex_corner).ok()
+            else {
+                return Ok(None);
+            };
+            let Some(third_param) = trimmed_edge_parameter(
+                &third_geom.curve,
+                third_old_t,
+                third_other_t,
+                point_convex_outer,
+                tol,
+            ) else {
+                return Ok(None);
+            };
+            let v_concave_outer = builder.add_vertex_with_tolerance(point_concave_outer, t.linear);
+            let v_common = builder.add_vertex_with_tolerance(point_common, t.linear);
+            let v_convex_outer = builder.add_vertex_with_tolerance(point_convex_outer, t.linear);
+
+            let concave_surface = edge_data[concave_index].surface.clone();
+            let convex_surface = edge_data[convex_index].surface.clone();
+            let mut section_points = Vec::with_capacity(17);
+            let v_outer_f = concave_side_outer as f64;
+            let v_common_f = concave_side_common as f64;
+            for index in 0..=16 {
+                let fraction = index as f64 / 16.0;
+                let v = v_outer_f + (v_common_f - v_outer_f) * fraction;
+                let Some(point) = concave_surface.point(concave_param, v).ok() else {
+                    return Ok(None);
+                };
+                section_points.push(point);
+            }
+            section_points[0] = point_concave_outer;
+            let Some(last) = section_points.last_mut() else {
+                return Ok(None);
+            };
+            *last = point_common;
+            let Some(section_curve) = uniform_interpolating_curve(&section_points) else {
+                return Ok(None);
+            };
+            let section_edge = match builder.add_edge_unchecked(
+                section_curve.clone(),
+                (0.0, 1.0),
+                v_concave_outer,
+                v_common,
+                t.linear,
+            ) {
+                Ok(edge) => edge,
+                Err(error) => return Err(map_build_error(error)),
+            };
+
+            let mut diagonal_points = Vec::with_capacity(17);
+            let convex_common_f = convex_side_common as f64;
+            let convex_outer_f = convex_side_outer as f64;
+            for index in 0..=16 {
+                let fraction = index as f64 / 16.0;
+                let u = convex_param + (convex_corner - convex_param) * fraction;
+                let v = convex_common_f + (convex_outer_f - convex_common_f) * fraction;
+                let Some(point) = convex_surface.point(u, v).ok() else {
+                    return Ok(None);
+                };
+                diagonal_points.push(point);
+            }
+            diagonal_points[0] = point_common;
+            let Some(last) = diagonal_points.last_mut() else {
+                return Ok(None);
+            };
+            *last = point_convex_outer;
+            let Some(diagonal_curve) = uniform_interpolating_curve(&diagonal_points) else {
+                return Ok(None);
+            };
+            let diagonal_edge = match builder.add_edge_unchecked(
+                diagonal_curve.clone(),
+                (0.0, 1.0),
+                v_common,
+                v_convex_outer,
+                t.linear,
+            ) {
+                Ok(edge) => edge,
+                Err(error) => return Err(map_build_error(error)),
+            };
+
+            let outer_face = edge_data[concave_index].adjacency[concave_side_outer];
+            let outer_surface = body
+                .face(outer_face)
+                .map_err(|_| BlendError::Missing)?
+                .surface
+                .clone();
+            let Some((face_curve, face_range)) =
+                face_projected_curve(&outer_surface, point_concave_outer, point_convex_outer, tol)
+            else {
+                return Ok(None);
+            };
+            let face_edge = match builder.add_edge_unchecked(
+                face_curve.clone(),
+                face_range,
+                v_concave_outer,
+                v_convex_outer,
+                t.linear,
+            ) {
+                Ok(edge) => edge,
+                Err(error) => return Err(map_build_error(error)),
+            };
+
+            {
+                let data = &mut edge_data[concave_index];
+                for side in 0..2 {
+                    if side == concave_side_outer {
+                        data.contacts[concave_end][side] = point_concave_outer;
+                        data.contact_vertices[concave_end][side] = Some(v_concave_outer);
+                    } else {
+                        data.contacts[concave_end][side] = point_common;
+                        data.contact_vertices[concave_end][side] = Some(v_common);
+                    }
+                    data.params[concave_end][side] = concave_param;
+                }
+                data.boundary[concave_end] = vec![LoopEdgeGeom {
+                    edge: section_edge,
+                    start: v_concave_outer,
+                    end: v_common,
+                    curve: section_curve.clone(),
+                    range: (0.0, 1.0),
+                }];
+            }
+            {
+                let data = &mut edge_data[convex_index];
+                data.contacts[convex_end][convex_side_common] = point_common;
+                data.params[convex_end][convex_side_common] = convex_param;
+                data.contact_vertices[convex_end][convex_side_common] = Some(v_common);
+                data.contacts[convex_end][convex_side_outer] = point_convex_outer;
+                data.params[convex_end][convex_side_outer] = convex_corner;
+                data.contact_vertices[convex_end][convex_side_outer] = Some(v_convex_outer);
+                data.boundary[convex_end] = vec![LoopEdgeGeom {
+                    edge: diagonal_edge,
+                    start: v_common,
+                    end: v_convex_outer,
+                    curve: diagonal_curve.clone(),
+                    range: (0.0, 1.0),
+                }];
+            }
+            if trim_entries
+                .insert((third_edge, vertex), (third_param, v_convex_outer))
+                .is_some()
+            {
+                return Ok(None);
+            }
+            insertions.push(NetworkInsertion {
+                face: outer_face,
+                anchor_edge: edge_data[concave_index].edge,
+                anchor_vertex: vertex,
+                forward: vec![face_edge],
+            });
+
+            let Some(bottom) = resample_uniform_curve(&section_curve, (0.0, 1.0), 17) else {
+                return Ok(None);
+            };
+            let Some(top) = resample_uniform_curve(&face_curve, face_range, 17) else {
+                return Ok(None);
+            };
+            let Some(right) = resample_uniform_curve(&diagonal_curve, (0.0, 1.0), 17) else {
+                return Ok(None);
+            };
+            let left = {
+                let Curve3::Spline(right_spline) = &right else {
+                    return Ok(None);
+                };
+                let controls = right_spline
+                    .controls()
+                    .iter()
+                    .map(|_| {
+                        nalgebra::Vector4::new(
+                            point_concave_outer.x,
+                            point_concave_outer.y,
+                            point_concave_outer.z,
+                            1.0,
+                        )
+                    })
+                    .collect();
+                match ocad_geom::BSplineCurve::try_new(
+                    right_spline.degree(),
+                    right_spline.knots().to_vec(),
+                    controls,
+                ) {
+                    Ok(spline) => Curve3::Spline(spline),
+                    Err(_) => return Ok(None),
+                }
+            };
+            let Some(corner_surface) = exact_coons_patch(&bottom, &top, &left, &right) else {
+                return Ok(None);
+            };
+            let face_midpoint = face_curve.point(0.5 * (face_range.0 + face_range.1)).ok();
+            let Some(face_midpoint) = face_midpoint else {
+                return Ok(None);
+            };
+            let Some(face_uv) = ocad_topoalgo::surface_to_uv(&outer_surface, face_midpoint).ok()
+            else {
+                return Ok(None);
+            };
+            let Some((_, face_du, face_dv)) = outer_surface
+                .point_and_derivatives(face_uv.0, face_uv.1)
+                .ok()
+            else {
+                return Ok(None);
+            };
+            let Some(face_raw) = face_du.cross(&face_dv).try_normalize(1.0e-9) else {
+                return Ok(None);
+            };
+            let desired = body
+                .face_outward_normal(outer_face, face_raw)
+                .try_normalize(1.0e-9);
+            let Some(desired) = desired else {
+                return Ok(None);
+            };
+            let Some((_, corner_du, corner_dv)) =
+                corner_surface.point_and_derivatives(0.5, 0.5).ok()
+            else {
+                return Ok(None);
+            };
+            let Some(corner_natural) = corner_du.cross(&corner_dv).try_normalize(1.0e-9) else {
+                return Ok(None);
+            };
+            let corner_sense = corner_natural.dot(&desired) >= 0.0;
+            let corner_edges = vec![
+                LoopEdgeGeom {
+                    edge: section_edge,
+                    start: v_concave_outer,
+                    end: v_common,
+                    curve: section_curve,
+                    range: (0.0, 1.0),
+                },
+                LoopEdgeGeom {
+                    edge: diagonal_edge,
+                    start: v_common,
+                    end: v_convex_outer,
+                    curve: diagonal_curve,
+                    range: (0.0, 1.0),
+                },
+                LoopEdgeGeom {
+                    edge: face_edge,
+                    start: v_concave_outer,
+                    end: v_convex_outer,
+                    curve: face_curve,
+                    range: face_range,
+                },
+            ];
+            let Some(corner_uses) =
+                oriented_face_loop(&corner_edges, &corner_surface, corner_sense, (0.5, 0.5))
+            else {
+                return Ok(None);
+            };
+            pending_corner_faces.push(NetworkFaceSpec {
+                surface: corner_surface,
+                face_sense: corner_sense,
+                uses: corner_uses,
+            });
+            continue;
+        }
         let tri_corner = same_selected_convexity
             && edge_convexity(body, third_edge, tol) == Some(!edge_data[edge_a].convex);
         let mitre_plan = if same_selected_convexity {
@@ -24853,6 +25336,22 @@ fn blend_vertex_face_tangency(
         let Some(other_faces) = edge_faces.get(&other) else {
             return false;
         };
+        if other_faces.len() == 1 {
+            // A periodic face's seam is smooth by construction, not a crease.
+            let face = other_faces[0];
+            let seam = body.topo().face_loops(face).is_some_and(|loops| {
+                loops
+                    .iter()
+                    .flat_map(|loop_| loop_.uses.iter())
+                    .filter(|use_| use_.edge == other)
+                    .count()
+                    >= 2
+            });
+            if seam {
+                continue;
+            }
+            return false;
+        }
         if other_faces.len() != 2 {
             return false;
         }

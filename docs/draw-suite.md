@@ -1302,3 +1302,40 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   剩余 12 失败: 开放壳多第三面端点（V2、V4）；多曲棱网络缝边自由端（P7）；
   非局部/复杂交互（U2、Q6）；奇异锥顶（H8、H9）；TODO 期望面积 0 不完整参考
   测试（Q3、Q8、U7、W7、Y7）。
+
+## 61. 2026-12-22 第五十八轮: 周期面缝切向链、光滑接缝拼接与异凸凹曲棱角片
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **周期面缝切向链传播** (`crates/ocad-modeling/src/blend.rs::blend_vertex_face_tangency`):
+  当顶点处除当前/候选棱外的邻边只属于一个面、且在该周期面环中使用两次时，
+  它是光滑构造缝而非折痕，跳过该邻边，不再阻止切向链扩展。P7 中左圆柱与右
+  圆柱顶弧分别跨缝顶点扩展到完整切向链（s_5→s_10、s_13→s_15），与参考
+  `ChFi3d_Builder_CnCrn` 在切向棱顶点跳过求交直接拼接的语义一致。
+- **度2切向顶点光滑拼接** (`try_blend_patch_network`):
+  两条选中棱在顶点切向相反、两侧接触轨线端点重合（支持同序或交换面序配对）
+  时，用 `patch_across_bezier` 生成跨条带端截线并共享两侧接触顶点，使相邻
+  条带直接共边；同时把该顶点处的未选缝边/第三边用 `trimmed_edge_parameter`
+  裁到偏移接触点并写入 `trim_entries`，保持原支撑面环闭合。
+- **异凸凹曲棱两棱角片** (`try_blend_patch_network`):
+  对公共面唯一、两条选中棱一凹一凸的度2顶点：用 `patch_rail_intersection`
+  求公共面上两接触轨线交点 V2 及两棱裁剪参数；凹条带在 V1(外侧轨线同参数点)
+  ~V2 处按截面裁剪并生成截线边；凸条带公共侧裁到 V2、外侧止于 V3(原顶点外
+  轨线接触点)，沿凸条带曲面参数对角线 V2~V3 生成边；在凹条带外侧支撑面上用
+  `face_projected_curve` 生成 V1~V3 投影边并插入原面环，同时把第三边裁到 V3；
+  三条边界曲线经退化四边形 Coons（第四边退化为 V1 常量样条）构造角片曲面。
+  对应参考 `ChFi3d_Builder_C2` 异凹凸退回 `PerformMoreThreeCorner`、
+  `ChFi3d_Builder_CnCrn` 的 Hermite/投影边界曲线与 Plate 角片流程；本实现
+  以退化 Coons 替代约束板核。
+- **修复/验证**: `P7` fail→ok（`I5678.draw` 两相交圆柱半径50，选中
+  s_4/s_5/s_13 半径5 同时圆角，结果面积 99978.5 对比参考 99977，checkshape
+  有效）。
+- **测试**: `ocad-draw --lib blend` 新增
+  `restored_mixed_convexity_curved_network_matches_reference_area`（P7 面积与
+  checkshape），66→67 passed；`ocad-modeling --lib` 114 passed；
+  `cargo test --workspace`、clippy、fmt、layers 通过。
+- **结果**: 上一片 208 ok / 12 failed / 1 skipped / stock_divergence=5 ->
+  本轮 **209 ok / 11 failed / 1 skipped** (command=0 data=1 viewer=0;
+  stock_divergence=5: C8、D1、J6、J8、X4)，diff 1 个 fail→ok、无回归。
+  剩余 11 失败: 开放壳多第三面端点（V2、V4）；非局部/复杂交互（U2、Q6）；
+  奇异锥顶（H8、H9）；TODO 期望面积 0 不完整参考测试（Q3、Q8、U7、W7、Y7）。

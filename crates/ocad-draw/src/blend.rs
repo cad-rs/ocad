@@ -4129,4 +4129,49 @@ mod tests {
         let check = crate::checks::checkshape(&mut s, &["result".into()]).unwrap();
         assert!(check.contains("valid"), "checkshape={check}");
     }
+
+    /// Two curved top-rim edges of opposite convexity meet on a shared
+    /// seam vertex; the tangent chains propagate across both seams and the
+    /// mixed-convexity vertex closes through a three-edge corner patch.
+    #[test]
+    fn restored_mixed_convexity_curved_network_matches_reference_area() {
+        let Some(root) = crate::corpus::data_root() else {
+            return;
+        };
+        let path = root.join("brep").join("I5678.draw");
+        if !path.exists() {
+            return;
+        }
+        let mut s = Session::new();
+        crate::restore::restore(&mut s, &[path.to_string_lossy().into_owned(), "s".into()])
+            .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &[
+                "result".into(),
+                "s".into(),
+                "5".into(),
+                "s_4".into(),
+                "5".into(),
+                "s_5".into(),
+                "5".into(),
+                "s_13".into(),
+            ],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area = shell_surface_area(&body);
+        assert!(
+            (area - 99977.0).abs() < 99977.0 * 1.0e-2,
+            "mixed-convexity curved network: area={area} expected 99977"
+        );
+        let check = crate::checks::checkshape(&mut s, &["result".into()]).unwrap();
+        assert!(check.contains("valid"), "checkshape={check}");
+    }
 }
