@@ -3780,4 +3780,106 @@ mod tests {
         let check = crate::checks::checkshape(&mut s, &["result".into()]).unwrap();
         assert!(check.contains("valid"), "checkshape={check}");
     }
+
+    /// A second blend selects an edge created by the first: the result
+    /// face and edge storage must follow the reference shell-block walk so
+    /// `explode E` names the same arc.
+    #[test]
+    fn box_sequential_blend_edge_order_matches_reference_area() {
+        let mut s = Session::new();
+        crate::commands::box_cmd(&mut s, &["b".into(), "5".into(), "5".into(), "5".into()])
+            .unwrap();
+        explode(&mut s, &["b".into(), "E".into()]).unwrap();
+        blend(&mut s, &["s".into(), "b".into(), "2".into(), "b_6".into()]).unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &["result".into(), "s".into(), "2".into(), "s_10".into()],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 133.982).abs() < 0.01,
+            "sequential box blend: area={area} expected 133.982"
+        );
+    }
+
+    /// The reference tangent-chain walk also orders a restored solid's
+    /// first blend so a follow-up blend on three exploded edges selects the
+    /// same arcs and cylinders.
+    #[test]
+    fn restored_sequential_blend_edge_order_matches_reference_area() {
+        let Some(root) = crate::corpus::data_root() else {
+            return;
+        };
+        let path = root.join("brep").join("CCV_1_o12gsr.rle");
+        if !path.exists() {
+            return;
+        }
+        let mut s = Session::new();
+        crate::restore::restore(&mut s, &[path.to_string_lossy().into_owned(), "tmp".into()])
+            .unwrap();
+        explode(&mut s, &["tmp".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &["s".into(), "tmp".into(), "5".into(), "tmp_5".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &[
+                "result".into(),
+                "s".into(),
+                "10".into(),
+                "s_1".into(),
+                "10".into(),
+                "s_5".into(),
+                "10".into(),
+                "s_7".into(),
+            ],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area = shell_surface_area(&body);
+        assert!(
+            (area - 6483.21).abs() < 6483.21 * 1.0e-2,
+            "restored sequential blend: area={area} expected 6483.21"
+        );
+        let check = crate::checks::checkshape(&mut s, &["result".into()]).unwrap();
+        assert!(check.contains("valid"), "checkshape={check}");
+    }
+
+    /// A fused cylinder's result shell-block walk controls the edge names
+    /// used by a follow-up blend on the intersection circle.
+    #[test]
+    fn fused_cylinder_edge_order_matches_reference_area() {
+        let mut s = Session::new();
+        crate::commands::box_cmd(&mut s, &["b".into(), "5".into(), "5".into(), "5".into()])
+            .unwrap();
+        explode(&mut s, &["b".into(), "E".into()]).unwrap();
+        blend(&mut s, &["b".into(), "b".into(), "1".into(), "b_6".into()]).unwrap();
+        crate::primitives::pcylinder(&mut s, &["c".into(), "1".into(), "10".into()]).unwrap();
+        crate::transform::ttranslate(
+            &mut s,
+            &["c".into(), "2.5".into(), "2.5".into(), "2.5".into()],
+        )
+        .unwrap();
+        crate::booleans::bfuse(&mut s, &["s".into(), "c".into(), "b".into()]).unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &["result".into(), "s".into(), "1".into(), "s_2".into()],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 192.343).abs() < 192.343 * 1.0e-2,
+            "fused cylinder blend: area={area} expected 192.343"
+        );
+    }
 }

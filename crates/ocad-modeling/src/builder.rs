@@ -182,7 +182,12 @@ pub fn boolean_with_builder(
         }
     }
     let (body, _stages) = Builder::new(&engine, op, *t).build_with_history_stage_by_stage()?;
-    Ok(body)
+    Ok(crate::blend::reorder_reference_body(
+        &body,
+        &[a, b],
+        Some((0, FaceId(0))),
+        None,
+    ))
 }
 
 /// The plane and outward normal of a one-face solid (the `halfspace`

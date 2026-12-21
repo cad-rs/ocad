@@ -75,14 +75,14 @@ pub fn box_body(lo: [f64; 3], hi: [f64; 3]) -> Body {
     // (corners in CCW loop order seen from outside, outward normal)
     let faces: [([usize; 4], [f64; 3]); 6] = [
         ([0, 4, 7, 3], [-1.0, 0.0, 0.0]),
-        ([1, 2, 6, 5], [1.0, 0.0, 0.0]),
+        ([5, 1, 2, 6], [1.0, 0.0, 0.0]),
         ([0, 1, 5, 4], [0.0, -1.0, 0.0]),
         ([2, 3, 7, 6], [0.0, 1.0, 0.0]),
-        ([3, 2, 1, 0], [0.0, 0.0, -1.0]),
-        ([4, 5, 6, 7], [0.0, 0.0, 1.0]),
+        ([0, 3, 2, 1], [0.0, 0.0, -1.0]),
+        ([7, 4, 5, 6], [0.0, 0.0, 1.0]),
     ];
     let mut out_faces = Vec::new();
-    for (order, outward) in faces {
+    for (face_index, (order, _outward)) in faces.into_iter().enumerate() {
         let mut uses = Vec::new();
         for w in order.windows(2) {
             let (e, fwd) = edge_of(&edges, w[0], w[1]);
@@ -96,9 +96,6 @@ pub fn box_body(lo: [f64; 3], hi: [f64; 3]) -> Body {
             edge: e,
             sense: ocad_topo::Sense::from_bool(fwd),
         });
-        // The parametrization follows the stored loop (STEP-style); the
-        // sense flag records whether that parametrization normal agrees
-        // with the outward direction.
         let p0 = Point3::new(
             corners[order[0]][0],
             corners[order[0]][1],
@@ -116,19 +113,31 @@ pub fn box_body(lo: [f64; 3], hi: [f64; 3]) -> Body {
         );
         let u = (p1 - p0).normalize();
         let w = (p3 - p0).normalize();
-        let n_out = Vector3::new(outward[0], outward[1], outward[2]);
-        let sense = u.cross(&w).dot(&n_out) > 0.0;
+        let (plane, plane_normal) = reference_box_plane(face_index, lo, hi);
+        let sense = u.cross(&w).dot(&plane_normal) > 0.0;
         let face = b
-            .add_face(
-                Surface::Plane(plane_from(order, &corners)),
-                sense,
-                vec![Loop { uses }],
-                &t,
-            )
+            .add_face(Surface::Plane(plane), sense, vec![Loop { uses }], &t)
             .unwrap();
         out_faces.push(face);
     }
     finish(b, out_faces)
+}
+
+/// The reference box face plane frames: both faces of each axis pair keep
+/// the positive axis normal and the same in-plane axes.
+fn reference_box_plane(face_index: usize, lo: [f64; 3], hi: [f64; 3]) -> (Plane, Vector3<f64>) {
+    let x = Vector3::new(1.0, 0.0, 0.0);
+    let y = Vector3::new(0.0, 1.0, 0.0);
+    let z = Vector3::new(0.0, 0.0, 1.0);
+    let (origin, u, v, normal) = match face_index {
+        0 => (Point3::new(lo[0], lo[1], lo[2]), z, -y, x),
+        1 => (Point3::new(hi[0], lo[1], lo[2]), z, -y, x),
+        2 => (Point3::new(lo[0], lo[1], lo[2]), z, x, y),
+        3 => (Point3::new(lo[0], hi[1], lo[2]), z, x, y),
+        4 => (Point3::new(lo[0], lo[1], lo[2]), x, y, z),
+        _ => (Point3::new(lo[0], lo[1], hi[2]), x, y, z),
+    };
+    (Plane::try_new(origin, u, v).unwrap(), normal)
 }
 
 fn edge_of(
@@ -142,31 +151,6 @@ fn edge_of(
         }
     }
     unreachable!("box edge {a}-{c}");
-}
-
-/// The face plane from its first three loop corners; the parametrization
-/// follows the loop so the sense flag records outward agreement.
-fn plane_from(order: [usize; 4], corners: &[[f64; 3]]) -> Plane {
-    let p0 = Point3::new(
-        corners[order[0]][0],
-        corners[order[0]][1],
-        corners[order[0]][2],
-    );
-    let p1 = Point3::new(
-        corners[order[1]][0],
-        corners[order[1]][1],
-        corners[order[1]][2],
-    );
-    let p3 = Point3::new(
-        corners[order[3]][0],
-        corners[order[3]][1],
-        corners[order[3]][2],
-    );
-    let u = (p1 - p0).normalize();
-    let w = (p3 - p0).normalize();
-    // The loops wind CCW around the outward normal, so u x w = outward and
-    // sense true agrees.
-    Plane::try_new(p0, u, w).unwrap()
 }
 
 /// A vertical cylinder `r` at `(cx, cy)` spanning `z0..z1`, built the way

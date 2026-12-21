@@ -1128,3 +1128,39 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   corrected profile 下 `stock_divergence=4`: C8、D1、J6、J8)，语料计数无变化、
   无回归；`H8`/`H9` 的建模失败从“退化接触法向”推进到端点截面不收敛（顶点端
   面法向截面在锥顶退化，仍需参考端部/顶点补片处理），其余 22 失败分类同上一片。
+## 55. 2026-12-21 第五十一/五十二轮: 参考拓扑块遍历排序
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **参考面/边存储序重排** (`crates/ocad-modeling/src/blend.rs::reorder_reference_body`):
+  blend 与通用布尔结果按参考连通块构造顺序重排面与全局边存储序。结果面按同曲面
+  与边界支持曲线匹配到源面；源面旧棱顺序按 `FaceGeometry::sense` 换成参考
+  `explode` 遍历序（`sense=true` 首边保留、其余反向；`sense=false` 保持）；修改面
+  以参考输入序中第一条被裁剪旧棱作为起始边，对结果面环做连通块 BFS（新交线邻边
+  优先入队，复现参考 wire 存储的非环序列枚举），再以第一被修改面为起点对结果面
+  做连通块 BFS；最终按面顺序及各面参考边顺序收集全局边序，同时保留原有环 uses 与
+  几何/容差/pcurve。对应参考 `TopOpeBRepBuild_BlockBuilder::MakeBlock` 的连通块
+  BFS、`FaceBuilder` 的 WireEdgeSet 块边序、`FillShape`/`SplitShapes` 起始元素
+  顺序与 `MakeShells` 面块输出序。
+- **原语盒面系与环起点** (`crates/ocad-draw/src/bodies.rs::box_body`): box 六面改为
+  参考 `BRepPrimAPI_MakeBox` 探针的 `+axis` 法向与面内坐标轴（min 侧面
+  `sense=false`），并按参考边起点旋转面环，使参考遍历序换算一致。
+- **布尔结果排序** (`crates/ocad-modeling/src/builder.rs::boolean_with_builder`):
+  通用 SplitEngine/Builder 布尔结果套用同一块遍历排序，使 `bfuse`/`bcut` 后
+  `explode E` 的索引与参考对齐。
+- **修复**: `Q4`、`K4`、`Q7`、`Y6` fail→ok（二次 blend 选到相同圆弧/边；Q4 面积
+  192.343、K4 19893.8、Q7 133.982、Y6 6483.21 均在容差内）；`X1` 也选中参考圆弧
+  边，但该例参考会沿切向连续直边传播同一半径圆角（生成两个半径 15 圆柱面与曲边
+  补片），当前 `try_blend_open_curved_edge` 只处理选中单曲棱，面积仍为 64892.8
+  而非 60963.9。
+- **测试**: `ocad-draw --lib blend` 新增 `box_sequential_blend_edge_order_matches_reference_area`、
+  `restored_sequential_blend_edge_order_matches_reference_area`、
+  `fused_cylinder_edge_order_matches_reference_area`（58→61 passed）；
+  `ocad-modeling --lib` 82 passed（顺序圆角单测改按几何定位底面圆边以适应参考边序），
+  fmt/clippy/layers 通过。
+- **结果**: 上一片 199 ok / 22 failed / 1 skipped / stock_divergence=4 ->
+  本轮 **203 ok / 18 failed / 1 skipped** (command=0 data=1 viewer=0;
+  corrected profile 下 `stock_divergence=4`: C8、D1、J6、J8)，diff 4 个
+  fail→ok、无回归。剩余 18 失败分类: 大半径/非局部或切向链传播（X1、U2、Q6、X4、
+  Y4）；开放壳/多曲棱网络（P3、P7、I4、R1、V2、V4）；旋转曲面奇异极点与锥顶
+  （H8、H9）；TODO 期望面积为 0 的不完整参考测试（Q3、Q8、U7、W7、Y7）。

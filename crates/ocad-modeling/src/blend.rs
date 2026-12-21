@@ -40,7 +40,7 @@
 //! The geometry is pure and deterministic: inputs are immutable, every
 //! output is a new [`Body`], and failures are typed.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use nalgebra::{Point3, Vector3};
 use ocad_brep::{Body, Curve3, Surface};
@@ -204,6 +204,577 @@ fn normalized_trimmed_body(body: &Body) -> Option<Body> {
     Some(builder.build())
 }
 
+/// Reorders a blend result the way the reference build walks a shell block:
+/// breadth-first over faces sharing an edge from the first selected-edge
+/// face, with each modified face's wire edges in its block-breadth-first
+/// order from the first split old edge. Edges are stored by first occurrence.
+pub(crate) fn reorder_reference_body(
+    body: &Body,
+    sources: &[&Body],
+    start_source: Option<(usize, FaceId)>,
+    selected_start_hint: Option<Point3<f64>>,
+) -> Body {
+    let topo = body.topo();
+    let face_count = topo.len_faces();
+    if face_count == 0 || sources.is_empty() {
+        return body.clone();
+    }
+    let scale = sources
+        .iter()
+        .map(|source| scale_of(source))
+        .fold(scale_of(body), f64::max);
+    let point_tol = (scale * 1.0e-7).max(1.0e-9);
+    let curve_support =
+        |curve: &Curve3| -> Curve3 { unwrap_trimmed_curve(curve).unwrap_or_else(|| curve.clone()) };
+    let same_support = |a: &Curve3, b: &Curve3| -> bool {
+        let a = curve_support(a);
+        let b = curve_support(b);
+        if a == b {
+            return true;
+        }
+        match (&a, &b) {
+            (Curve3::Line(la), Curve3::Line(lb)) => {
+                let cross = la.derivative().cross(&lb.derivative()).norm();
+                if cross > 1.0e-7 {
+                    return false;
+                }
+                let delta = lb.origin() - la.origin();
+                (delta - la.derivative() * delta.dot(&la.derivative())).norm() <= point_tol
+            }
+            (Curve3::Circle(ca), Curve3::Circle(cb)) => {
+                (ca.center() - cb.center()).norm() <= point_tol
+                    && (ca.radius() - cb.radius()).abs() <= point_tol
+                    && (ca.x_dir().cross(&cb.x_dir()).norm() <= 1.0e-7
+                        && ca.x_dir().dot(&cb.x_dir()).abs() >= 1.0 - 1.0e-7
+                        || ca.x_dir().dot(&cb.x_dir()).abs() >= 1.0 - 1.0e-7)
+            }
+            _ => false,
+        }
+    };
+    let edge_endpoints = |body: &Body, edge: EdgeId| -> Option<(Point3<f64>, Point3<f64>)> {
+        let geometry = body.edge(edge).ok()?;
+        Some((
+            geometry.curve.point(geometry.range.0).ok()?,
+            geometry.curve.point(geometry.range.1).ok()?,
+        ))
+    };
+    let same_point = |a: Point3<f64>, b: Point3<f64>| (a - b).norm() <= point_tol;
+
+    let mut result_input: Vec<Option<(usize, FaceId)>> = vec![None; face_count];
+    for (f, slot) in result_input.iter_mut().enumerate() {
+        let face = FaceId(f as u32);
+        let Ok(geometry) = body.face(face) else {
+            continue;
+        };
+        let mut best: Option<(usize, usize, FaceId)> = None;
+        for (source_index, source) in sources.iter().enumerate() {
+            let source_topo = source.topo();
+            for i in 0..source_topo.len_faces() {
+                let source_face = FaceId(i as u32);
+                let Ok(source_geometry) = source.face(source_face) else {
+                    continue;
+                };
+                if source_geometry.surface != geometry.surface {
+                    continue;
+                }
+                let mut score = 0usize;
+                for lp in topo.face_loops(face).unwrap_or(&[]) {
+                    for use_ in &lp.uses {
+                        let Ok(edge_geometry) = body.edge(use_.edge) else {
+                            continue;
+                        };
+                        let matches = source_topo
+                            .face_loops(source_face)
+                            .unwrap_or(&[])
+                            .iter()
+                            .flat_map(|slp| slp.uses.iter())
+                            .any(|source_use| {
+                                source
+                                    .edge(source_use.edge)
+                                    .ok()
+                                    .is_some_and(|g| same_support(&edge_geometry.curve, &g.curve))
+                            });
+                        if matches {
+                            score += 1;
+                        }
+                    }
+                }
+                if best.is_none_or(|(best_score, _, _)| score > best_score) {
+                    best = Some((score, source_index, source_face));
+                }
+            }
+        }
+        if let Some((_, source_index, source_face)) = best {
+            *slot = Some((source_index, source_face));
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct OldMatch {
+        input_index: usize,
+        split: bool,
+    }
+    let mut face_loops_new: Vec<Vec<Loop>> = Vec::with_capacity(face_count);
+    let mut face_loops_original: Vec<Vec<Loop>> = Vec::with_capacity(face_count);
+
+    for (f, input_face) in result_input.iter().copied().enumerate() {
+        let face = FaceId(f as u32);
+        let Some(source_loops) = topo.face_loops(face).map(|loops| loops.to_vec()) else {
+            return body.clone();
+        };
+        let match_body = input_face.map(|(source_index, _)| sources[source_index]);
+        let mut input_face_edges: Vec<EdgeId> = Vec::new();
+        if let (Some((source_index, in_face)), Some(_)) = (input_face, match_body) {
+            let input = sources[source_index];
+            let input_topo = input.topo();
+            let input_sense = input
+                .face(in_face)
+                .map(|geometry| geometry.sense)
+                .unwrap_or(true);
+            for lp in input_topo.face_loops(in_face).unwrap_or(&[]) {
+                let mut order: Vec<EdgeId> = Vec::with_capacity(lp.uses.len());
+                if input_sense {
+                    if let Some(first) = lp.uses.first() {
+                        order.push(first.edge);
+                        for use_ in lp.uses.iter().skip(1).rev() {
+                            order.push(use_.edge);
+                        }
+                    }
+                } else {
+                    order.extend(lp.uses.iter().map(|use_| use_.edge));
+                }
+                for edge in order {
+                    if !input_face_edges.contains(&edge) {
+                        input_face_edges.push(edge);
+                    }
+                }
+            }
+        }
+        let selected_start = selected_start_hint;
+
+        face_loops_original.push(source_loops.clone());
+        let mut per_loop_new_uses: Vec<Vec<EdgeUse>> = Vec::new();
+        for lp in &source_loops {
+            let mut matches: Vec<Option<OldMatch>> = Vec::with_capacity(lp.uses.len());
+            for use_ in &lp.uses {
+                let mut matched = None;
+                if let Ok(edge_geometry) = body.edge(use_.edge) {
+                    if let Some((r0, r1)) = edge_endpoints(body, use_.edge) {
+                        let mut fallback = None;
+                        for (idx, &in_edge) in input_face_edges.iter().enumerate() {
+                            let Some(input) = match_body else {
+                                break;
+                            };
+                            let Ok(in_geometry) = input.edge(in_edge) else {
+                                continue;
+                            };
+                            if !same_support(&edge_geometry.curve, &in_geometry.curve) {
+                                continue;
+                            }
+                            let Some((i0, i1)) = edge_endpoints(input, in_edge) else {
+                                continue;
+                            };
+                            let same = (same_point(r0, i0) && same_point(r1, i1))
+                                || (same_point(r0, i1) && same_point(r1, i0));
+                            if same {
+                                matched = Some(OldMatch {
+                                    input_index: idx,
+                                    split: false,
+                                });
+                                break;
+                            }
+                            if fallback.is_none() {
+                                fallback = Some(OldMatch {
+                                    input_index: idx,
+                                    split: true,
+                                });
+                            }
+                        }
+                        if matched.is_none() {
+                            matched = fallback;
+                        }
+                    }
+                }
+                matches.push(matched);
+            }
+
+            let unchanged = !lp.uses.is_empty()
+                && matches.iter().all(|m| matches!(m, Some(m) if !m.split))
+                && matches.len() == input_face_edges.len()
+                && matches
+                    .iter()
+                    .filter_map(|m| m.map(|m| m.input_index))
+                    .collect::<BTreeSet<_>>()
+                    .len()
+                    == input_face_edges.len();
+            let ordered_indices: Vec<usize> = if unchanged {
+                let mut order = vec![0usize; lp.uses.len()];
+                for (result_idx, m) in matches.iter().enumerate() {
+                    if let Some(old) = m {
+                        order[old.input_index] = result_idx;
+                    }
+                }
+                order
+            } else {
+                let mut vertex_uses: BTreeMap<VertexId, Vec<usize>> = BTreeMap::new();
+                for (idx, use_) in lp.uses.iter().enumerate() {
+                    if let (Some(s), Some(e)) =
+                        (topo.edge_start(use_.edge), topo.edge_end(use_.edge))
+                    {
+                        vertex_uses.entry(s).or_default().push(idx);
+                        if e != s {
+                            vertex_uses.entry(e).or_default().push(idx);
+                        }
+                    }
+                }
+                let start_idx = if input_face.is_some() {
+                    let mut best: Option<(usize, usize)> = None;
+                    for (idx, m) in matches.iter().enumerate() {
+                        if let Some(old) = m {
+                            if old.split
+                                && best.is_none_or(|(old_idx, _)| old.input_index < old_idx)
+                            {
+                                best = Some((old.input_index, idx));
+                            }
+                        }
+                    }
+                    if let Some((_, idx)) = best {
+                        idx
+                    } else {
+                        matches.iter().position(|m| m.is_none()).unwrap_or(0)
+                    }
+                } else if let Some(target) = selected_start {
+                    let mut best: Option<(f64, usize)> = None;
+                    for (idx, use_) in lp.uses.iter().enumerate() {
+                        if let Ok(geometry) = body.edge(use_.edge) {
+                            let mid = (geometry.range.0 + geometry.range.1) * 0.5;
+                            if let Ok(point) = geometry.curve.point(mid) {
+                                let distance = (point - target).norm();
+                                if best.is_none_or(|(d, _)| distance < d) {
+                                    best = Some((distance, idx));
+                                }
+                            }
+                        }
+                    }
+                    best.map(|(_, idx)| idx).unwrap_or(0)
+                } else {
+                    0
+                };
+                let mut seen = vec![false; lp.uses.len()];
+                let mut queue = VecDeque::new();
+                let mut order = Vec::with_capacity(lp.uses.len());
+                seen[start_idx] = true;
+                queue.push_back(start_idx);
+                while let Some(idx) = queue.pop_front() {
+                    order.push(idx);
+                    let use_ = lp.uses[idx];
+                    let (mut first, mut second) = if use_.sense.is_forward() {
+                        (topo.edge_start(use_.edge), topo.edge_end(use_.edge))
+                    } else {
+                        (topo.edge_end(use_.edge), topo.edge_start(use_.edge))
+                    };
+                    let endpoint_has_new = |vertex: Option<VertexId>| -> bool {
+                        vertex
+                            .and_then(|v| vertex_uses.get(&v))
+                            .is_some_and(|list| {
+                                list.iter()
+                                    .any(|&j| j != idx && !seen[j] && matches[j].is_none())
+                            })
+                    };
+                    if idx == start_idx && !endpoint_has_new(first) && endpoint_has_new(second) {
+                        std::mem::swap(&mut first, &mut second);
+                    }
+                    for vertex in [first, second].into_iter().flatten() {
+                        if let Some(list) = vertex_uses.get(&vertex) {
+                            let mut ordered = list.clone();
+                            ordered.sort_by_key(|&j| matches[j].is_some());
+                            for next in ordered {
+                                if !seen[next] {
+                                    seen[next] = true;
+                                    queue.push_back(next);
+                                }
+                            }
+                        }
+                    }
+                }
+                for (idx, &was_seen) in seen.iter().enumerate() {
+                    if !was_seen {
+                        order.push(idx);
+                    }
+                }
+                order
+            };
+            let new_uses = ordered_indices
+                .iter()
+                .map(|&idx| lp.uses[idx])
+                .collect::<Vec<_>>();
+            per_loop_new_uses.push(new_uses);
+        }
+        let new_loops = per_loop_new_uses
+            .into_iter()
+            .map(|uses| Loop { uses })
+            .collect::<Vec<_>>();
+        face_loops_new.push(new_loops);
+    }
+
+    let mut edge_faces: Vec<Vec<FaceId>> = vec![Vec::new(); topo.len_edges()];
+    for (f, loops) in face_loops_new.iter().enumerate() {
+        let face = FaceId(f as u32);
+        let mut seen_on_face = BTreeSet::new();
+        for lp in loops {
+            for use_ in &lp.uses {
+                if seen_on_face.insert(use_.edge) {
+                    edge_faces[use_.edge.0 as usize].push(face);
+                }
+            }
+        }
+    }
+    let mut seen = vec![false; face_count];
+    let mut face_order = Vec::with_capacity(face_count);
+    let mut queue = VecDeque::new();
+    let start_face = start_source
+        .and_then(|wanted| {
+            result_input
+                .iter()
+                .position(|mapped| *mapped == Some(wanted))
+                .map(|f| FaceId(f as u32))
+        })
+        .unwrap_or(FaceId(0));
+    let mut starts = vec![start_face];
+    for f in 0..face_count {
+        starts.push(FaceId(f as u32));
+    }
+    for s in starts {
+        if f_inside(&seen, s) {
+            continue;
+        }
+        seen[s.0 as usize] = true;
+        queue.push_back(s);
+        while let Some(face) = queue.pop_front() {
+            face_order.push(face);
+            for lp in &face_loops_new[face.0 as usize] {
+                for use_ in &lp.uses {
+                    for &neighbor in &edge_faces[use_.edge.0 as usize] {
+                        if !seen[neighbor.0 as usize] {
+                            seen[neighbor.0 as usize] = true;
+                            queue.push_back(neighbor);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if face_order.len() != face_count {
+        return body.clone();
+    }
+
+    let mut face_remap = vec![FaceId(0); face_count];
+    for (new_index, &old_face) in face_order.iter().enumerate() {
+        face_remap[old_face.0 as usize] = FaceId(new_index as u32);
+    }
+
+    let mut edge_order = Vec::new();
+    let mut edge_seen = vec![false; topo.len_edges()];
+    for &face in &face_order {
+        for lp in &face_loops_new[face.0 as usize] {
+            for use_ in &lp.uses {
+                let idx = use_.edge.0 as usize;
+                if !edge_seen[idx] {
+                    edge_seen[idx] = true;
+                    edge_order.push(use_.edge);
+                }
+            }
+        }
+    }
+    if edge_order.len() != topo.len_edges() {
+        return body.clone();
+    }
+    let mut edge_remap = vec![EdgeId(0); edge_order.len()];
+    for (new_index, &old_edge) in edge_order.iter().enumerate() {
+        edge_remap[old_edge.0 as usize] = EdgeId(new_index as u32);
+    }
+
+    let mut vertex_order = Vec::new();
+    let mut vertex_seen = vec![false; topo.len_vertices()];
+    for &edge in &edge_order {
+        for vertex in [topo.edge_start(edge), topo.edge_end(edge)]
+            .into_iter()
+            .flatten()
+        {
+            let idx = vertex.0 as usize;
+            if !vertex_seen[idx] {
+                vertex_seen[idx] = true;
+                vertex_order.push(vertex);
+            }
+        }
+    }
+    if vertex_order.len() != topo.len_vertices() {
+        return body.clone();
+    }
+    let mut vertex_remap = vec![VertexId(0); vertex_order.len()];
+    for (new_index, &old_vertex) in vertex_order.iter().enumerate() {
+        vertex_remap[old_vertex.0 as usize] = VertexId(new_index as u32);
+    }
+
+    let base = Tolerances::spike();
+    let mut builder = BodyBuilder::new();
+    for &vertex in &vertex_order {
+        let Ok(point) = body.point(vertex) else {
+            return body.clone();
+        };
+        let tolerance = body.vertex_tolerance(vertex).unwrap_or(base.linear);
+        builder.add_vertex_with_tolerance(point, tolerance);
+    }
+    for &edge in &edge_order {
+        let (Some(start), Some(end)) = (topo.edge_start(edge), topo.edge_end(edge)) else {
+            return body.clone();
+        };
+        let Ok(geometry) = body.edge(edge) else {
+            return body.clone();
+        };
+        let new_start = vertex_remap[start.0 as usize];
+        let new_end = vertex_remap[end.0 as usize];
+        if geometry.degenerated {
+            if builder.add_degenerated_edge(new_start, &base).is_err() {
+                return body.clone();
+            }
+            continue;
+        }
+        if builder
+            .add_edge_unchecked(
+                geometry.curve.clone(),
+                geometry.range,
+                new_start,
+                new_end,
+                geometry.tolerance,
+            )
+            .is_err()
+        {
+            return body.clone();
+        }
+    }
+    for &face in &face_order {
+        let Ok(geometry) = body.face(face) else {
+            return body.clone();
+        };
+        let source_loops = &face_loops_original[face.0 as usize];
+        let loops = source_loops
+            .iter()
+            .map(|lp| Loop {
+                uses: lp
+                    .uses
+                    .iter()
+                    .map(|use_| EdgeUse {
+                        edge: edge_remap[use_.edge.0 as usize],
+                        sense: use_.sense,
+                    })
+                    .collect(),
+            })
+            .collect::<Vec<_>>();
+        let tolerances = Tolerances {
+            linear: geometry.tolerance,
+            angular: base.angular,
+        };
+        let new_face = builder.add_face_unchecked(
+            geometry.surface.clone(),
+            geometry.sense,
+            loops,
+            &tolerances,
+        );
+        if builder.set_face_window(new_face, geometry.window).is_err() {
+            return body.clone();
+        }
+        if !geometry.outer.is_empty()
+            && builder
+                .set_face_outer(new_face, geometry.outer.clone())
+                .is_err()
+        {
+            return body.clone();
+        }
+        for pcurve in &geometry.pcurves {
+            let edge = edge_remap[pcurve.edge.0 as usize];
+            if builder
+                .add_face_pcurve_with_sense(
+                    new_face,
+                    edge,
+                    pcurve.curve.clone(),
+                    pcurve.range,
+                    pcurve.sense,
+                )
+                .is_err()
+            {
+                return body.clone();
+            }
+        }
+        face_remap[face.0 as usize] = new_face;
+    }
+    let mut shell_remap = Vec::new();
+    for i in 0..topo.len_shells() {
+        let shell = ShellId(i as u32);
+        let Some(faces) = topo.shell_faces(shell) else {
+            return body.clone();
+        };
+        let remapped = faces
+            .iter()
+            .map(|use_| FaceUse {
+                face: face_remap[use_.face.0 as usize],
+                sense: use_.sense,
+            })
+            .collect::<Vec<_>>();
+        let tolerance = body.shell_tolerance(shell).unwrap_or(base.linear);
+        let tolerances = Tolerances {
+            linear: tolerance,
+            angular: base.angular,
+        };
+        let Ok(new_shell) = builder.add_shell(remapped, &tolerances) else {
+            return body.clone();
+        };
+        shell_remap.push(new_shell);
+    }
+    for i in 0..topo.len_solids() {
+        let solid = SolidId(i as u32);
+        let Some(shell) = topo.solid_shell(solid) else {
+            return body.clone();
+        };
+        let Some(&main) = shell_remap.get(shell.0 as usize) else {
+            return body.clone();
+        };
+        let Some(voids) = topo.solid_voids(solid) else {
+            return body.clone();
+        };
+        let Some(voids) = voids
+            .iter()
+            .map(|void| shell_remap.get(void.0 as usize).copied())
+            .collect::<Option<Vec<_>>>()
+        else {
+            return body.clone();
+        };
+        if builder.add_solid_with_voids(main, voids).is_err() {
+            return body.clone();
+        }
+    }
+    let mut out = builder.build();
+    out.orientation = body.orientation;
+    out
+}
+
+fn f_inside(seen: &[bool], face: FaceId) -> bool {
+    seen.get(face.0 as usize).copied().unwrap_or(true)
+}
+
+fn first_face_on_edges(body: &Body, edges: &[EdgeId]) -> Option<FaceId> {
+    let selected: BTreeSet<EdgeId> = edges.iter().copied().collect();
+    for f in 0..body.topo().len_faces() {
+        let face = FaceId(f as u32);
+        for lp in body.topo().face_loops(face).unwrap_or(&[]) {
+            if lp.uses.iter().any(|use_| selected.contains(&use_.edge)) {
+                return Some(face);
+            }
+        }
+    }
+    None
+}
+
 /// Builds a constant-radius fillet along `edges` (O-401, first slice).
 pub fn fillet(
     body: &Body,
@@ -218,7 +789,19 @@ pub fn fillet(
     }
     let normalized = normalized_trimmed_body(body);
     let target = normalized.as_ref().unwrap_or(body);
-    blend_dispatch(target, edges, BlendSpec::Fillet { radius }, tolerances)
+    let start = first_face_on_edges(target, edges);
+    let selected_start = edges.first().and_then(|edge| {
+        let geometry = target.edge(*edge).ok()?;
+        geometry.curve.point(geometry.range.0).ok()
+    });
+    blend_dispatch(target, edges, BlendSpec::Fillet { radius }, tolerances).map(|result| {
+        reorder_reference_body(
+            &result,
+            &[target],
+            start.map(|face| (0, face)),
+            selected_start,
+        )
+    })
 }
 
 /// Builds a chamfer along `edges` (O-402, first slice).
@@ -247,7 +830,19 @@ pub fn chamfer(
     }
     let normalized = normalized_trimmed_body(body);
     let target = normalized.as_ref().unwrap_or(body);
-    blend_dispatch(target, edges, BlendSpec::Chamfer(spec), tolerances)
+    let start = first_face_on_edges(target, edges);
+    let selected_start = edges.first().and_then(|edge| {
+        let geometry = target.edge(*edge).ok()?;
+        geometry.curve.point(geometry.range.0).ok()
+    });
+    blend_dispatch(target, edges, BlendSpec::Chamfer(spec), tolerances).map(|result| {
+        reorder_reference_body(
+            &result,
+            &[target],
+            start.map(|face| (0, face)),
+            selected_start,
+        )
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -31288,8 +31883,23 @@ mod cylinder_rim_tests {
         let t = Tolerances::spike();
         let original = std::f64::consts::PI * 45.0;
         let first = fillet(&base, &[EdgeId(0)], 1.0, &t).unwrap();
+        let bottom_rim = |body: &Body, center: Point3<f64>| -> EdgeId {
+            (0..body.topo().len_edges() as u32)
+                .map(EdgeId)
+                .find(|&edge| {
+                    body.edge(edge).is_ok_and(|geometry| match &geometry.curve {
+                        Curve3::Circle(circle) => {
+                            (circle.radius() - 3.0).abs() < 1.0e-9
+                                && (circle.center() - center).norm() < 1.0e-9
+                        }
+                        _ => false,
+                    })
+                })
+                .unwrap()
+        };
         assert!(fillet(&first, &[EdgeId(1)], 0.5, &t).is_err());
-        let second = fillet(&first, &[EdgeId(0)], 1.5, &t).unwrap();
+        let first_bottom = bottom_rim(&first, Point3::new(0.0, 0.0, 0.0));
+        let second = fillet(&first, &[first_bottom], 1.5, &t).unwrap();
         let expected = original - rim_fillet_removed(3.0, 1.0) - rim_fillet_removed(3.0, 1.5);
         let got = volume(&second, &t);
         assert!(
@@ -31301,7 +31911,8 @@ mod cylinder_rim_tests {
         assert_eq!(second.topo().len_faces(), 5);
 
         let chamfered = chamfer(&base, &[EdgeId(0)], ChamferSpec::Symmetric(1.0), &t).unwrap();
-        let mixed = fillet(&chamfered, &[EdgeId(0)], 1.5, &t).unwrap();
+        let chamfer_bottom = bottom_rim(&chamfered, Point3::new(0.0, 0.0, 0.0));
+        let mixed = fillet(&chamfered, &[chamfer_bottom], 1.5, &t).unwrap();
         let expected_mixed =
             original - rim_chamfer_removed(3.0, 1.0, 1.0) - rim_fillet_removed(3.0, 1.5);
         let got_mixed = volume(&mixed, &t);
@@ -31311,7 +31922,13 @@ mod cylinder_rim_tests {
         );
         assert_eq!(mixed.topo().len_faces(), 5);
 
-        let twice = chamfer(&chamfered, &[EdgeId(0)], ChamferSpec::Symmetric(0.5), &t).unwrap();
+        let twice = chamfer(
+            &chamfered,
+            &[chamfer_bottom],
+            ChamferSpec::Symmetric(0.5),
+            &t,
+        )
+        .unwrap();
         let expected_twice =
             original - rim_chamfer_removed(3.0, 1.0, 1.0) - rim_chamfer_removed(3.0, 0.5, 0.5);
         let got_twice = volume(&twice, &t);
@@ -31324,7 +31941,9 @@ mod cylinder_rim_tests {
         let rigid = ocad_math::Rigid3::new(rotation, Vector3::new(4.0, -3.0, 2.0));
         let transformed = ocad_build::transformed_body(&base, &rigid);
         let top = fillet(&transformed, &[EdgeId(0)], 1.0, &t).unwrap();
-        let both = fillet(&top, &[EdgeId(0)], 1.5, &t).unwrap();
+        let transformed_bottom = rigid.apply_point(Point3::new(0.0, 0.0, 0.0));
+        let top_bottom = bottom_rim(&top, transformed_bottom);
+        let both = fillet(&top, &[top_bottom], 1.5, &t).unwrap();
         let expected_both = original - rim_fillet_removed(3.0, 1.0) - rim_fillet_removed(3.0, 1.5);
         let got_both = volume(&both, &t);
         assert!(
