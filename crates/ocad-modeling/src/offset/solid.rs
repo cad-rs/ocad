@@ -4714,10 +4714,37 @@ pub(super) fn offset_solid_round_with_records(
     options: &OffsetOptions,
     tolerances: &Tolerances,
 ) -> Result<(Body, Vec<OffsetSheetRecord>), OffsetError> {
-    if !distance.is_finite() || distance <= tolerances.linear {
+    if !distance.is_finite() {
+        return Err(OffsetError::InvalidInput {
+            reason: "round offset distance must be finite",
+        });
+    }
+    if distance < -tolerances.linear {
+        if body
+            .solid(SolidId(0))
+            .is_ok_and(|solid| !solid.voids.is_empty())
+        {
+            return Err(OffsetError::UnsupportedGeometry {
+                entity: EntityRef::Solid(SolidId(0)),
+                kind: "round inward join on a voided solid",
+            });
+        }
+        if has_concave_edge(body, tolerances)? {
+            return Err(OffsetError::UnsupportedGeometry {
+                entity: EntityRef::Solid(SolidId(0)),
+                kind: "round inward join with concave edges",
+            });
+        }
+        let sharp_options = OffsetOptions {
+            join: OffsetJoin::Sharp,
+            certify: options.certify,
+        };
+        return super::offset_solid_with_records(body, distance, &sharp_options, tolerances);
+    }
+    if distance <= tolerances.linear {
         return Err(OffsetError::UnsupportedGeometry {
             entity: EntityRef::Solid(SolidId(0)),
-            kind: "round join needs a positive outward distance",
+            kind: "round join needs a non-zero distance",
         });
     }
     if body
@@ -4843,6 +4870,84 @@ fn map_blend_error(error: crate::blend::BlendError) -> OffsetError {
             entity: EntityRef::Solid(SolidId(0)),
         },
     }
+}
+
+fn has_concave_edge(body: &Body, tolerances: &Tolerances) -> Result<bool, OffsetError> {
+    let mut uses: BTreeMap<EdgeId, Vec<(FaceId, Sense)>> = BTreeMap::new();
+    for face_index in 0..body.topo().len_faces() as u32 {
+        let face = FaceId(face_index);
+        let loops = body
+            .topo()
+            .face_loops(face)
+            .ok_or(OffsetError::MissingGeometry {
+                entity: EntityRef::Face(face),
+            })?;
+        for loop_ in loops {
+            for use_ in &loop_.uses {
+                uses.entry(use_.edge).or_default().push((face, use_.sense));
+            }
+        }
+    }
+    for (edge, entries) in uses {
+        if entries.len() != 2 || entries[0].0 == entries[1].0 {
+            continue;
+        }
+        let geometry = body.edge(edge).map_err(|_| OffsetError::MissingGeometry {
+            entity: EntityRef::Edge(edge),
+        })?;
+        if geometry.degenerated {
+            continue;
+        }
+        let mid = 0.5 * (geometry.range.0 + geometry.range.1);
+        let point = geometry
+            .curve
+            .point(mid)
+            .map_err(|_| OffsetError::MissingGeometry {
+                entity: EntityRef::Edge(edge),
+            })?;
+        let tangent = geometry
+            .curve
+            .derivative(mid)
+            .map_err(|_| OffsetError::MissingGeometry {
+                entity: EntityRef::Edge(edge),
+            })?;
+        let tangent_len = tangent.norm();
+        if !(tangent_len.is_finite() && tangent_len > tolerances.linear) {
+            continue;
+        }
+        let tangent = tangent / tangent_len;
+        let mut sides = Vec::new();
+        for &(face, sense) in &entries {
+            let face_geometry = body.face(face).map_err(|_| OffsetError::MissingGeometry {
+                entity: EntityRef::Face(face),
+            })?;
+            let natural = super::base_surface_normal(&face_geometry.surface, point, tolerances)?;
+            let normal = match &face_geometry.surface {
+                Surface::Plane(_) | Surface::Cylinder(_) | Surface::Cone(_) => {
+                    natural * outward_natural_sign(body, face, face_geometry, tolerances)?
+                }
+                _ => body.face_outward_normal(face, natural),
+            };
+            let direction = if sense.is_forward() {
+                tangent
+            } else {
+                -tangent
+            };
+            sides.push((normal, normal.cross(&direction)));
+        }
+        if sides.len() != 2 {
+            continue;
+        }
+        let (n1, _) = sides[0];
+        let (n2, interior2) = sides[1];
+        if n1.cross(&n2).norm() <= tolerances.angular {
+            continue;
+        }
+        if interior2.dot(&n1) >= 0.0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn convex_edges(body: &Body, tolerances: &Tolerances) -> Result<Vec<EdgeId>, OffsetError> {

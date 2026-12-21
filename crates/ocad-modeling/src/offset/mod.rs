@@ -3825,6 +3825,20 @@ mod solid_tests {
             (measured - expected).abs() < 1.0e-4,
             "round cylinder volume={measured} expected={expected}"
         );
+
+        let inward_box = offset_solid(&box_body, -0.5, &round(), &tols()).unwrap();
+        let measured = volume(&inward_box);
+        assert!(
+            (measured - 1.0 * 2.0 * 3.0).abs() < 1.0e-5,
+            "inward round box volume={measured}"
+        );
+        let inward_cyl = offset_solid(&cylinder, -0.25, &round(), &tols()).unwrap();
+        let measured = volume(&inward_cyl);
+        let expected = PI * 1.75_f64.powi(2) * 4.5;
+        assert!(
+            (measured - expected).abs() < 1.0e-4,
+            "inward round cylinder volume={measured} expected={expected}"
+        );
     }
 
     #[test]
