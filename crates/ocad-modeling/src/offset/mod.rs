@@ -811,8 +811,9 @@ fn validate_closed_result(body: &Body, tolerances: &Tolerances) -> Result<f64, O
         })?;
         if geometry.degenerated {
             if entries.len() != 1 {
-                return Err(OffsetError::InvalidResult {
-                    reason: "degenerate solid edge overused",
+                return Err(OffsetError::WallsTouch {
+                    face: entries.first().map(|(face, _)| *face),
+                    edge: Some(*edge),
                 });
             }
             continue;
@@ -820,8 +821,9 @@ fn validate_closed_result(body: &Body, tolerances: &Tolerances) -> Result<f64, O
         let forward = entries.iter().filter(|(_, sense)| *sense).count();
         let backward = entries.len() - forward;
         if entries.len() != 2 || forward != 1 || backward != 1 {
-            return Err(OffsetError::InvalidResult {
-                reason: "solid edge is not used twice with opposite senses",
+            return Err(OffsetError::WallsTouch {
+                face: entries.first().map(|(face, _)| *face),
+                edge: Some(*edge),
             });
         }
     }
@@ -3838,6 +3840,47 @@ mod solid_tests {
         assert!(
             (measured - expected).abs() < 1.0e-4,
             "inward round cylinder volume={measured} expected={expected}"
+        );
+    }
+
+    #[test]
+    fn round_shell_box_closed_cavity_volumes() {
+        let box_body = box_solid([0.0, 0.0, 0.0], 2.0, 3.0, 4.0).unwrap();
+        let mut radius_options = shell_options();
+        radius_options.join = OffsetJoin::Round;
+        let inward = shell(&box_body, &[], 0.5, &radius_options, &tols()).unwrap();
+        let measured = volume(&inward);
+        assert!(
+            (measured - 18.0).abs() < 1.0e-4,
+            "inward round shell volume={measured}"
+        );
+        let mut outward_options = radius_options.clone();
+        outward_options.outward = true;
+        let outward = shell(&box_body, &[], 0.5, &outward_options, &tols()).unwrap();
+        let measured = volume(&outward);
+        let expected = (24.0 + 52.0 * 0.5 + PI * 9.0 * 0.25 + 4.0 / 3.0 * PI * 0.125) - 24.0;
+        assert!(
+            (measured - expected).abs() < 1.0e-4,
+            "outward round shell volume={measured} expected={expected}"
+        );
+
+        let cylinder = cylinder_solid(2.0, 5.0).unwrap();
+        let inward = shell(&cylinder, &[], 0.5, &radius_options, &tols()).unwrap();
+        let measured = volume(&inward);
+        assert!(
+            (measured - 11.0 * PI).abs() < 1.0e-4,
+            "inward round cylinder shell volume={measured}"
+        );
+        let outward = shell(&cylinder, &[], 0.5, &outward_options, &tols()).unwrap();
+        let measured = volume(&outward);
+        let outer = PI * 4.0 * 5.0
+            + (2.0 * PI * 2.0 * 5.0 + 2.0 * PI * 4.0) * 0.5
+            + PI * (5.0 + PI * 2.0) * 0.25
+            + 4.0 / 3.0 * PI * 0.125;
+        let expected = outer - PI * 4.0 * 5.0;
+        assert!(
+            (measured - expected).abs() < 1.0e-4,
+            "outward round cylinder shell volume={measured} expected={expected}"
         );
     }
 

@@ -2519,12 +2519,6 @@ pub fn shell(
             reason: "shell thickness must be finite and positive",
         });
     }
-    if options.join != OffsetJoin::Sharp {
-        return Err(OffsetError::UnsupportedGeometry {
-            entity: EntityRef::Face(FaceId(0)),
-            kind: "round join",
-        });
-    }
     let solid = body
         .solid(SolidId(0))
         .map_err(|_| OffsetError::InvalidInput {
@@ -2602,6 +2596,56 @@ fn shell_operation(
         join: options.join,
         certify: false,
     };
+    if options.join == OffsetJoin::Round {
+        if !open_faces.is_empty() || !options.per_face.is_empty() {
+            return Err(OffsetError::UnsupportedGeometry {
+                entity: EntityRef::Face(FaceId(0)),
+                kind: "round shell with open faces or per-face thickness",
+            });
+        }
+        let round_options = OffsetOptions {
+            join: OffsetJoin::Round,
+            certify: false,
+        };
+        let original_volume =
+            ocad_topoalgo::solid_volume(body, SolidId(0), tolerances).map_err(|_| {
+                OffsetError::InvalidResult {
+                    reason: "shell input volume could not be measured",
+                }
+            })?;
+        let (outer, cavity, result_volume) = if options.outward {
+            let outer = super::offset_solid(body, thickness, &round_options, tolerances)?;
+            let outer_volume = ocad_topoalgo::solid_volume(&outer, SolidId(0), tolerances)
+                .map_err(|_| OffsetError::NoCavity { thickness })?;
+            (outer, body.clone(), outer_volume - original_volume)
+        } else {
+            let inner = super::offset_solid(body, -thickness, &round_options, tolerances).map_err(
+                |error| match error {
+                    OffsetError::NoMaterial { .. }
+                    | OffsetError::Collapsed { .. }
+                    | OffsetError::Folded { .. } => OffsetError::NoCavity { thickness },
+                    other => other,
+                },
+            )?;
+            let inner_volume = ocad_topoalgo::solid_volume(&inner, SolidId(0), tolerances)
+                .map_err(|_| OffsetError::NoCavity { thickness })?;
+            (body.clone(), inner, original_volume - inner_volume)
+        };
+        if !(result_volume.is_finite() && result_volume > tolerances.linear) {
+            return Err(OffsetError::NoCavity { thickness });
+        }
+        let result = combine_solid_with_void(&outer, &cavity, tolerances)?;
+        let measured =
+            ocad_topoalgo::solid_volume(&result, SolidId(0), tolerances).map_err(|_| {
+                OffsetError::InvalidResult {
+                    reason: "round shell result volume could not be measured",
+                }
+            })?;
+        if !(measured.is_finite() && measured > tolerances.linear) {
+            return Err(OffsetError::NoCavity { thickness });
+        }
+        return Ok(result);
+    }
     if open_faces.is_empty() {
         let mut displacements = BTreeMap::new();
         for (&face, &value) in &face_thickness {
