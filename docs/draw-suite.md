@@ -1020,3 +1020,36 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   `stock_divergence=3` 由 2 增至 3: `J8`)。新增通过 I1、I2、I3、I5、I6、I7、I8、
   J9、Y9；I4 仍失败（多曲棱同步角），Y8 缺数据集文件。OCCT TKFillet/MakePipe
   GTest 已按协议只作场景调研，不复写/不翻译其 LGPL 测试代码。
+
+## 51. 2026-12-21 第四十七轮: 曲棱残段匹配、切线链消费跳过与退化端边映射
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **曲棱残段匹配** (`crates/ocad-draw/src/blend.rs::find_target_edge`):
+  顺序多选回退中前一次 blend 会裁剪后续选棱端点；原直线/圆残段匹配之外，
+  新增通用载体残段匹配：对目标边采样投影到源曲线窗口，要求全部样本落在源曲线
+  容差内并按目标边长取最大重叠候选。这样椭圆等任意载体在端点被裁剪后仍可被
+  定位，且不依赖目标圆弧/椭圆载体的参数基方向。
+- **切线链消费跳过** (`crates/ocad-draw/src/blend.rs::blend`): 上一次选择的
+  切线链传播可能已把后续选中的棱并入条带；若该棱在初始目标中有效存在、而在
+  当前结果中已被消费（`find_target_edge` 无匹配），顺序回退跳过它，匹配参考
+  同时选棱的语义。
+- **退化端边映射** (`crates/ocad-modeling/src/blend.rs::try_blend_smooth_chain`):
+  光滑链边界顶点上属于某支撑面的退化零长边此前被跳过，重建拓扑时缺少顶点映射
+  报 `entity has no bound geometry`；现按边所属支撑面侧映射到对应轨线边界顶点，
+  使 H3 的第二条椭圆棱链重建成功。
+- **参考积分偏差** (`mitcad_overrides.json`): `blend/simple/J6` 记入
+  `stock-divergence`：参考粗 eps `sprops` 期望 79953.8，参考默认 `sprops`
+  为 77932.8，本实现精确面积 77931.1。
+- **修复**: `H3` fail→ok；`J6` fail→stock-divergence。
+- **测试**: `ocad-draw --lib blend` 新增
+  `revolved_ellipse_three_edge_chain_matches_reference_area`（H3 425726 相对
+  1% 容差与 `checkshape`）；draw blend 55→56 passed，`ocad-modeling --lib`
+  81 passed。
+- **结果**: 上一片 196 ok / 26 failed / 1 skipped / stock_divergence=3 ->
+  本轮 **197 ok / 24 failed / 1 skipped** (command=0 data=1 viewer=0;
+  corrected profile 下 `stock_divergence=4`: C8、D1、J6、J8)。其余 24 失败
+  分类: 布尔/混合结果 `explode` 边序与参考差异导致二次选错边（K4、Q4、Q7、
+  X1、Y6）；开放壳/多曲棱网络（P3、P7、I4、R1、V2、V4、V7）；非局部闭曲棱
+  圆角拓扑（T8、U2）；旋转曲面奇异极点/复杂轮廓（H8、H9、Q6、X4、Y4）；
+  TODO 期望面积为 0 的不完整参考测试（Q3、Q8、U7、W7、Y7）。

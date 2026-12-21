@@ -24610,9 +24610,6 @@ fn try_blend_smooth_chain(
                 continue;
             }
             let geometry = body.edge(edge).map_err(|_| BlendError::Missing)?;
-            if geometry.degenerated {
-                continue;
-            }
             let owner_side = boundary_faces.and_then(|faces| {
                 let edge_face_list = edge_faces.get(&edge)?;
                 let a = edge_face_list.contains(&faces[0]);
@@ -24625,6 +24622,12 @@ fn try_blend_smooth_chain(
                     None
                 }
             });
+            if geometry.degenerated {
+                let side = owner_side.unwrap_or(0);
+                trim_entries.insert((edge, vertex), (0.0, boundary_vertices[key][side]));
+                matched_sides[side] = true;
+                continue;
+            }
             let mut best: Option<(usize, f64, f64)> = None;
             for side in 0..2 {
                 if owner_side.is_some_and(|owner| owner != side) {

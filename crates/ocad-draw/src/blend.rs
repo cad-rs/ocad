@@ -174,6 +174,70 @@ fn find_target_edge(body: &Body, edge_shape: &Body) -> Option<ocad_topo::EdgeId>
             }
         }
     }
+    // A previous blend can also trim a curved edge on an arbitrary carrier;
+    // match a residual target sub-curve lying on the source curve window.
+    let mut source_samples = Vec::with_capacity(5);
+    for k in 0..=4 {
+        let t = source_range.0 + (source_range.1 - source_range.0) * k as f64 / 4.0;
+        if let Ok(point) = source.curve.point(t) {
+            source_samples.push(point);
+        }
+    }
+    if source_samples.len() >= 2 {
+        let source_scale = source_samples
+            .iter()
+            .map(|point| (*point - p0).norm())
+            .fold(0.0f64, f64::max)
+            .max(1.0);
+        let tol = 1.0e-6 * source_scale;
+        let mut best_curve: Option<(f64, ocad_topo::EdgeId)> = None;
+        for i in 0..topo.len_edges() as u32 {
+            let id = ocad_topo::EdgeId(i);
+            let Ok(g) = body.edge(id) else {
+                continue;
+            };
+            if g.degenerated {
+                continue;
+            }
+            let mut inside = true;
+            let mut previous: Option<Point3<f64>> = None;
+            let mut length = 0.0f64;
+            let mut min_t = f64::INFINITY;
+            let mut max_t = f64::NEG_INFINITY;
+            for k in 0..=8 {
+                let t = g.range.0 + (g.range.1 - g.range.0) * k as f64 / 8.0;
+                let Ok(point) = g.curve.point(t) else {
+                    inside = false;
+                    break;
+                };
+                let Ok((source_t, distance)) =
+                    ocad_geom::project::curve_closest_point(&source.curve, source_range, point)
+                else {
+                    inside = false;
+                    break;
+                };
+                if distance > tol {
+                    inside = false;
+                    break;
+                }
+                min_t = min_t.min(source_t);
+                max_t = max_t.max(source_t);
+                if let Some(prev) = previous {
+                    length += (point - prev).norm();
+                }
+                previous = Some(point);
+            }
+            if !inside || max_t - min_t <= 1.0e-9 || length <= tol {
+                continue;
+            }
+            if best_curve.is_none_or(|(best_length, _)| length > best_length) {
+                best_curve = Some((length, id));
+            }
+        }
+        if let Some((_, id)) = best_curve {
+            return Some(id);
+        }
+    }
     let _ = source_range;
     best.map(|(_, id)| id).or(endpoint_fallback)
 }
@@ -613,10 +677,27 @@ pub fn blend(session: &mut Session, args: &[String]) -> Result<String, String> {
             }
         }
     }
+    // Earlier selected edges can consume a later one through tangent-chain
+    // propagation; skip a later edge that was present initially and is now
+    // covered by the blended result.
+    let initially_present: Vec<bool> = selections
+        .iter()
+        .map(|(_, shape)| {
+            shape
+                .as_ref()
+                .is_some_and(|shape| find_target_edge(&target, shape).is_some())
+        })
+        .collect();
     let mut result = target.clone();
     let mut applied = false;
-    for (radius, edge_shape) in &selections {
+    for (index, (radius, edge_shape)) in selections.iter().enumerate() {
         if let Some(edge_shape) = edge_shape {
+            if applied
+                && initially_present[index]
+                && find_target_edge(&result, edge_shape).is_none()
+            {
+                continue;
+            }
             result = make_fillet(&result, edge_shape, *radius)?;
             applied = true;
         }
@@ -3512,6 +3593,111 @@ mod tests {
         assert!(
             (area - 1.77169e6).abs() < 1.77169e6 * 1.0e-2,
             "nonplanar third face chain: area={area} expected 1.77169e6"
+        );
+        let check = crate::checks::checkshape(&mut s, &["result".into()]).unwrap();
+        assert!(check.contains("valid"), "checkshape={check}");
+    }
+
+    /// A partial revolution of an elliptical profile whose three selected
+    /// edges meet through a tangent chain at the pole: the chain consumes
+    /// the later line edge and the rebuilt solid stays within the reference
+    /// area tolerance.
+    #[test]
+    fn revolved_ellipse_three_edge_chain_matches_reference_area() {
+        let mut s = Session::new();
+        crate::curves::ellipse(
+            &mut s,
+            &[
+                "w1".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "15".into(),
+                "10".into(),
+            ],
+        )
+        .unwrap();
+        crate::shapes::mkedge(
+            &mut s,
+            &["w1".into(), "w1".into(), "0".into(), "pi/2".into()],
+        )
+        .unwrap();
+        crate::transform::trotate(
+            &mut s,
+            &[
+                "w1".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "1".into(),
+                "0".into(),
+                "0".into(),
+                "90".into(),
+            ],
+        )
+        .unwrap();
+        crate::topology::polyline(
+            &mut s,
+            &[
+                "w2".into(),
+                "0".into(),
+                "0".into(),
+                "10".into(),
+                "0".into(),
+                "0".into(),
+                "-10".into(),
+                "25".into(),
+                "0".into(),
+                "-10".into(),
+                "15".into(),
+                "0".into(),
+                "0".into(),
+            ],
+        )
+        .unwrap();
+        crate::boptest::wire(&mut s, &["w".into(), "w1".into(), "w2".into()]).unwrap();
+        crate::topology::mkplane(&mut s, &["w".into(), "w".into()]).unwrap();
+        crate::revol::revol(
+            &mut s,
+            &[
+                "s".into(),
+                "w".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "1".into(),
+                "270".into(),
+            ],
+        )
+        .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &[
+                "result".into(),
+                "s".into(),
+                "10".into(),
+                "s_1".into(),
+                "10".into(),
+                "s_4".into(),
+                "10".into(),
+                "s_9".into(),
+            ],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 425726.0).abs() < 425726.0 * 1.0e-2,
+            "area={area} expected 425726"
         );
         let check = crate::checks::checkshape(&mut s, &["result".into()]).unwrap();
         assert!(check.contains("valid"), "checkshape={check}");
