@@ -11,7 +11,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use nalgebra::Point3;
+use nalgebra::{Point3, Vector3};
+use ocad_math::Tolerances;
 
 use crate::access::{
     first_string, has_group, keyword_has_group, number_of, reference_at, reference_of,
@@ -63,6 +64,42 @@ impl ValidationQuantity {
     }
 }
 
+/// Relative tolerance used when comparing a stated validation figure with the
+/// measured bodies.
+pub const VALIDATION_RELATIVE_TOLERANCE: f64 = 1e-3;
+
+/// Outcome of comparing one stated validation item with the imported bodies.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ValidationCheckStatus {
+    /// The measured bodies agree with the stated figure within tolerance.
+    Matched,
+    /// The measured bodies do not agree with the stated figure.
+    Mismatched,
+    /// The figure could not be measured (missing target, unmeasured body or
+    /// unsupported tessellation/measurement).
+    Unchecked,
+}
+
+/// One stated validation item compared against the bodies of its product
+/// definition.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValidationCheck {
+    /// `PROPERTY_DEFINITION_REPRESENTATION` entity id.
+    pub pdr_entity: u64,
+    /// `PROPERTY_DEFINITION` entity id.
+    pub property_entity: u64,
+    /// Resolved product definition, when the target names a part shape.
+    pub product_definition: Option<u64>,
+    /// Stated quantity in millimetres.
+    pub quantity: ValidationQuantity,
+    /// Measured quantity when available.
+    pub measured: Option<ValidationQuantity>,
+    /// Comparison outcome.
+    pub status: ValidationCheckStatus,
+    /// Human-readable explanation.
+    pub message: String,
+}
+
 /// One representation item carrying a validation quantity.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ValidationItemRecord {
@@ -110,6 +147,376 @@ impl MappedFile {
     /// Geometric validation properties parsed from this file.
     pub fn validation(&self) -> &ValidationModel {
         &self.validation
+    }
+
+    /// Compares every stated validation item against the bodies imported for
+    /// its product definition. Values are compared in millimetres with a
+    /// relative tolerance of [`VALIDATION_RELATIVE_TOLERANCE`].
+    pub fn check_validation(&self, t: &Tolerances) -> Vec<ValidationCheck> {
+        let mut out = Vec::new();
+        for property in &self.validation.properties {
+            let definition = property.product_definition;
+            let measured = definition.map(|definition| measure_definition(self, definition, t));
+            let label = property
+                .description
+                .as_deref()
+                .filter(|text| !text.trim().is_empty())
+                .unwrap_or("validation figure");
+            for item in &property.items {
+                let skip = |reason: &str| ValidationCheck {
+                    pdr_entity: property.pdr_entity,
+                    property_entity: property.property_entity,
+                    product_definition: definition,
+                    quantity: item.quantity,
+                    measured: None,
+                    status: ValidationCheckStatus::Unchecked,
+                    message: format!("{label}: {reason}"),
+                };
+                if !matches!(property.target, ValidationTarget::ProductDefinitionShape(_)) {
+                    out.push(skip(
+                        "shape aspect target is not compared with whole part bodies",
+                    ));
+                    continue;
+                }
+                let Some(definition) = definition else {
+                    out.push(skip("target is not a product definition shape"));
+                    continue;
+                };
+                let Some(measured) = &measured else {
+                    out.push(skip("part bodies could not be read"));
+                    continue;
+                };
+                let check = compare_quantity(property, item.quantity, measured, label, definition);
+                out.push(check);
+            }
+        }
+        out
+    }
+}
+
+struct MeasuredPart {
+    solid_volume: f64,
+    solid_area: f64,
+    sheet_area: f64,
+    solid_centroid: Option<Point3<f64>>,
+    sheet_centroid: Option<Point3<f64>>,
+    solid_has_voids: bool,
+    solid_unmeasured: bool,
+    sheet_unmeasured: bool,
+    has_solids: bool,
+    has_sheets: bool,
+}
+
+fn measure_definition(file: &MappedFile, definition: u64, t: &Tolerances) -> MeasuredPart {
+    let mut part = MeasuredPart {
+        solid_volume: 0.0,
+        solid_area: 0.0,
+        sheet_area: 0.0,
+        solid_centroid: Some(Point3::origin()),
+        sheet_centroid: Some(Point3::origin()),
+        solid_has_voids: false,
+        solid_unmeasured: false,
+        sheet_unmeasured: false,
+        has_solids: false,
+        has_sheets: false,
+    };
+    let Ok(bodies) = file.definition_bodies_with_sources(definition, t) else {
+        part.solid_unmeasured = true;
+        part.sheet_unmeasured = true;
+        return part;
+    };
+    let mut solid_weight = 0.0;
+    let mut solid_moment = Vector3::zeros();
+    let mut sheet_weight = 0.0;
+    let mut sheet_moment = Vector3::zeros();
+    for mapped in bodies {
+        let body = &mapped.body;
+        let solids = body.topo().len_solids();
+        if solids > 0 {
+            part.has_solids = true;
+            let mut volume = 0.0;
+            let mut area = 0.0;
+            for index in 0..solids {
+                let solid = ocad_topo::SolidId(index as u32);
+                match ocad_topoalgo::solid_volume(body, solid, t) {
+                    Ok(value) => volume += value,
+                    Err(_) => part.solid_unmeasured = true,
+                }
+                match ocad_topoalgo::solid_area(body, solid, t) {
+                    Ok(value) => area += value,
+                    Err(_) => part.solid_unmeasured = true,
+                }
+                if let Ok(data) = body.solid(solid)
+                    && !data.voids.is_empty()
+                {
+                    part.solid_has_voids = true;
+                }
+            }
+            let volume = volume.abs();
+            part.solid_volume += volume;
+            part.solid_area += area;
+            match mesh_centroid(body, true) {
+                Some(centroid) if volume > 0.0 => {
+                    solid_moment += centroid.coords * volume;
+                    solid_weight += volume;
+                }
+                _ => part.solid_centroid = None,
+            }
+        } else if body.topo().len_shells() > 0 {
+            part.has_sheets = true;
+            let mut area = 0.0;
+            for index in 0..body.topo().len_shells() {
+                let shell = ocad_topo::ShellId(index as u32);
+                if let Some(faces) = body.topo().shell_faces(shell) {
+                    for use_ in faces {
+                        match ocad_topoalgo::measure::face_area(body, use_, t) {
+                            Ok(value) => area += value,
+                            Err(_) => part.sheet_unmeasured = true,
+                        }
+                    }
+                }
+            }
+            part.sheet_area += area;
+            match mesh_centroid(body, false) {
+                Some(centroid) if area > 0.0 => {
+                    sheet_moment += centroid.coords * area;
+                    sheet_weight += area;
+                }
+                _ => part.sheet_centroid = None,
+            }
+        }
+    }
+    part.solid_centroid = if solid_weight > 0.0 && part.solid_centroid.is_some() {
+        Some(Point3::from(solid_moment / solid_weight))
+    } else {
+        None
+    };
+    part.sheet_centroid = if sheet_weight > 0.0 && part.sheet_centroid.is_some() {
+        Some(Point3::from(sheet_moment / sheet_weight))
+    } else {
+        None
+    };
+    part
+}
+
+fn mesh_centroid(body: &ocad_brep::Body, volume_weighted: bool) -> Option<Point3<f64>> {
+    let mut min = Vector3::from_element(f64::INFINITY);
+    let mut max = Vector3::from_element(f64::NEG_INFINITY);
+    for index in 0..body.topo().len_vertices() {
+        let point = body.point(ocad_topo::VertexId(index as u32)).ok()?;
+        min = min.inf(&point.coords);
+        max = max.sup(&point.coords);
+    }
+    let size = (max - min).norm();
+    if !size.is_finite() || size <= 0.0 {
+        return None;
+    }
+    let params = ocad_tess::TessellationParams::new((size * 1e-4).max(1e-9), 0.1);
+    let mesh = ocad_tess::tessellate_body(body, &params).ok()?;
+    if !mesh.errors.is_empty() {
+        return None;
+    }
+    if volume_weighted {
+        let mut volume = 0.0;
+        let mut moment = Vector3::zeros();
+        for triangle in &mesh.triangles {
+            let a = Point3::from(mesh.vertices.get(triangle[0] as usize).copied()?);
+            let b = Point3::from(mesh.vertices.get(triangle[1] as usize).copied()?);
+            let c = Point3::from(mesh.vertices.get(triangle[2] as usize).copied()?);
+            let six_volume = a.coords.dot(&b.coords.cross(&c.coords));
+            if !six_volume.is_finite() {
+                return None;
+            }
+            let tetra = six_volume / 6.0;
+            volume += tetra;
+            moment += (a.coords + b.coords + c.coords) * (tetra / 4.0);
+        }
+        if volume.abs() <= 1e-18 {
+            return None;
+        }
+        Some(Point3::from(moment / volume))
+    } else {
+        let mut area = 0.0;
+        let mut moment = Vector3::zeros();
+        for triangle in &mesh.triangles {
+            let a = Point3::from(mesh.vertices.get(triangle[0] as usize).copied()?);
+            let b = Point3::from(mesh.vertices.get(triangle[1] as usize).copied()?);
+            let c = Point3::from(mesh.vertices.get(triangle[2] as usize).copied()?);
+            let tri_area = (b.coords - a.coords).cross(&(c.coords - a.coords)).norm() / 2.0;
+            if !tri_area.is_finite() {
+                return None;
+            }
+            area += tri_area;
+            moment += (a.coords + b.coords + c.coords) * (tri_area / 3.0);
+        }
+        if area <= 1e-18 {
+            return None;
+        }
+        Some(Point3::from(moment / area))
+    }
+}
+
+fn compare_quantity(
+    property: &ValidationPropertyRecord,
+    quantity: ValidationQuantity,
+    measured: &MeasuredPart,
+    label: &str,
+    definition: u64,
+) -> ValidationCheck {
+    let base = |measured_quantity: Option<ValidationQuantity>,
+                status: ValidationCheckStatus,
+                message: String| ValidationCheck {
+        pdr_entity: property.pdr_entity,
+        property_entity: property.property_entity,
+        product_definition: Some(definition),
+        quantity,
+        measured: measured_quantity,
+        status,
+        message,
+    };
+    let scalar = |stated: f64, actual: f64, unit: &str| {
+        let tolerance = (VALIDATION_RELATIVE_TOLERANCE * stated.abs()).max(1e-9);
+        let difference = (actual - stated).abs();
+        let matched = difference <= tolerance;
+        let measured_quantity = match quantity {
+            ValidationQuantity::VolumeMm3(_) => ValidationQuantity::VolumeMm3(actual),
+            ValidationQuantity::SurfaceAreaMm2(_) => ValidationQuantity::SurfaceAreaMm2(actual),
+            ValidationQuantity::WettedAreaMm2(_) => ValidationQuantity::WettedAreaMm2(actual),
+            ValidationQuantity::SheetAreaMm2(_) => ValidationQuantity::SheetAreaMm2(actual),
+            _ => quantity,
+        };
+        let message = if matched {
+            format!("{label}: {unit} {actual:.6} matches stated {stated:.6}")
+        } else {
+            format!(
+                "{label}: stated {unit} {stated:.6}; measured {actual:.6} ({:.3}% off)",
+                100.0 * difference / stated.abs().max(1e-12)
+            )
+        };
+        base(
+            Some(measured_quantity),
+            if matched {
+                ValidationCheckStatus::Matched
+            } else {
+                ValidationCheckStatus::Mismatched
+            },
+            message,
+        )
+    };
+    let centroid = |stated: Point3<f64>, actual: Option<Point3<f64>>, size: f64, sheet: bool| {
+        let Some(actual) = actual else {
+            return base(
+                None,
+                ValidationCheckStatus::Unchecked,
+                format!("{label}: centroid could not be measured"),
+            );
+        };
+        let tolerance = (VALIDATION_RELATIVE_TOLERANCE * size).max(1e-9);
+        let difference = (actual - stated).norm();
+        let matched = difference <= tolerance;
+        let measured_quantity = if sheet {
+            ValidationQuantity::SheetCentroidMm(actual)
+        } else {
+            ValidationQuantity::CentroidMm(actual)
+        };
+        let message = if matched {
+            format!(
+                "{label}: centroid ({:.4},{:.4},{:.4}) matches stated ({:.4},{:.4},{:.4})",
+                actual.x, actual.y, actual.z, stated.x, stated.y, stated.z
+            )
+        } else {
+            format!(
+                "{label}: stated centroid ({:.4},{:.4},{:.4}) mm; measured ({:.4},{:.4},{:.4}) mm ({difference:.4} mm off)",
+                stated.x, stated.y, stated.z, actual.x, actual.y, actual.z
+            )
+        };
+        base(
+            Some(measured_quantity),
+            if matched {
+                ValidationCheckStatus::Matched
+            } else {
+                ValidationCheckStatus::Mismatched
+            },
+            message,
+        )
+    };
+    match quantity {
+        ValidationQuantity::VolumeMm3(stated) => {
+            if measured.solid_unmeasured {
+                base(
+                    None,
+                    ValidationCheckStatus::Unchecked,
+                    format!("{label}: solid could not be measured"),
+                )
+            } else if !measured.has_solids {
+                base(
+                    None,
+                    ValidationCheckStatus::Unchecked,
+                    format!("{label}: no solid bodies"),
+                )
+            } else {
+                scalar(stated, measured.solid_volume, "mm³")
+            }
+        }
+        ValidationQuantity::SurfaceAreaMm2(stated) => {
+            if measured.solid_unmeasured {
+                base(
+                    None,
+                    ValidationCheckStatus::Unchecked,
+                    format!("{label}: solid could not be measured"),
+                )
+            } else if !measured.has_solids {
+                base(
+                    None,
+                    ValidationCheckStatus::Unchecked,
+                    format!("{label}: no solid bodies"),
+                )
+            } else {
+                scalar(stated, measured.solid_area, "mm²")
+            }
+        }
+        ValidationQuantity::WettedAreaMm2(stated) => {
+            if measured.solid_has_voids {
+                base(
+                    None,
+                    ValidationCheckStatus::Unchecked,
+                    format!("{label}: solids have voids"),
+                )
+            } else if measured.solid_unmeasured || !measured.has_solids {
+                base(
+                    None,
+                    ValidationCheckStatus::Unchecked,
+                    format!("{label}: no single-shell solids"),
+                )
+            } else {
+                scalar(stated, measured.solid_area, "mm²")
+            }
+        }
+        ValidationQuantity::SheetAreaMm2(stated) => {
+            if measured.sheet_unmeasured {
+                base(
+                    None,
+                    ValidationCheckStatus::Unchecked,
+                    format!("{label}: sheet could not be measured"),
+                )
+            } else if !measured.has_sheets {
+                base(
+                    None,
+                    ValidationCheckStatus::Unchecked,
+                    format!("{label}: no sheet bodies"),
+                )
+            } else {
+                scalar(stated, measured.sheet_area, "mm²")
+            }
+        }
+        ValidationQuantity::CentroidMm(stated) => {
+            let size = measured.solid_volume.max(0.0).cbrt();
+            centroid(stated, measured.solid_centroid, size, false)
+        }
+        ValidationQuantity::SheetCentroidMm(stated) => {
+            let size = measured.sheet_area.max(0.0).sqrt();
+            centroid(stated, measured.sheet_centroid, size, true)
+        }
     }
 }
 
@@ -562,6 +969,66 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             ValidationTarget::ProductDefinitionShape(13)
         );
         assert_eq!(back.validation.properties[0].product_definition, None);
+    }
+
+    #[test]
+    fn validation_check_compares_stated_figures_with_measured_box() {
+        let body = ocad_build::prim::box_solid([0.0, 0.0, 0.0], 10.0, 20.0, 30.0).unwrap();
+        let text = crate::write::write_step(&[&body], &StepWriteOptions::default()).unwrap();
+        let mut file = parse(&text);
+        let (&pds, &definition) = file
+            .assembly
+            .product_definition_shapes
+            .iter()
+            .next()
+            .expect("product definition shape");
+        file.validation.properties.push(ValidationPropertyRecord {
+            pdr_entity: 900,
+            property_entity: 901,
+            representation_entity: 902,
+            name: Some("geometric validation property".to_string()),
+            description: Some("box figures".to_string()),
+            representation_name: None,
+            target: ValidationTarget::ProductDefinitionShape(pds),
+            product_definition: Some(definition),
+            context: None,
+            items: vec![
+                ValidationItemRecord {
+                    entity_id: 903,
+                    name: Some("volume measure".to_string()),
+                    quantity: ValidationQuantity::VolumeMm3(6000.0),
+                },
+                ValidationItemRecord {
+                    entity_id: 904,
+                    name: Some("surface area measure".to_string()),
+                    quantity: ValidationQuantity::SurfaceAreaMm2(2200.0),
+                },
+                ValidationItemRecord {
+                    entity_id: 905,
+                    name: Some("centre point".to_string()),
+                    quantity: ValidationQuantity::CentroidMm(Point3::new(5.0, 10.0, 15.0)),
+                },
+            ],
+        });
+        let checks = file.check_validation(&Tolerances::spike());
+        assert_eq!(checks.len(), 3);
+        for check in &checks {
+            assert_eq!(
+                check.status,
+                ValidationCheckStatus::Matched,
+                "{}",
+                check.message
+            );
+        }
+        file.validation.properties[0].items[0].quantity = ValidationQuantity::VolumeMm3(7000.0);
+        let checks = file.check_validation(&Tolerances::spike());
+        assert_eq!(checks[0].status, ValidationCheckStatus::Mismatched);
+        assert!(matches!(
+            checks[0].measured,
+            Some(ValidationQuantity::VolumeMm3(value)) if (value - 6000.0).abs() < 1e-6
+        ));
+        assert_eq!(checks[1].status, ValidationCheckStatus::Matched);
+        assert_eq!(checks[2].status, ValidationCheckStatus::Matched);
     }
 
     #[test]
