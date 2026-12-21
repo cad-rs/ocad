@@ -178,6 +178,8 @@ pub struct StepPart {
     /// Optional transparency in `0..=1` (0 opaque, 1 invisible); requires
     /// `colour` and is written as a surface rendering property.
     pub transparency: Option<f64>,
+    /// Optional names for the body's topology entities.
+    pub labels: crate::source::BodyLabels,
 }
 
 impl<'a> From<&'a Body> for StepPart {
@@ -187,7 +189,16 @@ impl<'a> From<&'a Body> for StepPart {
             name: String::new(),
             colour: None,
             transparency: None,
+            labels: crate::source::BodyLabels::default(),
         }
+    }
+}
+
+impl StepPart {
+    /// Attaches topology names resolved from a source file.
+    pub fn with_labels(mut self, labels: crate::source::BodyLabels) -> Self {
+        self.labels = labels;
+        self
     }
 }
 
@@ -475,7 +486,7 @@ impl Context {
             } else {
                 let mut writer =
                     BodyWriter::new(&mut self.builder, self.context_2d, self.options.schema);
-                writer.write_body(&part.body, &part.name)?
+                writer.write_body(&part.body, &part.name, &part.labels)?
             };
             let mut part_items = Vec::with_capacity(body_items.len());
             for (item, is_solid) in body_items {
@@ -1107,7 +1118,12 @@ impl<'a> BodyWriter<'a> {
         }
     }
 
-    fn write_body(&mut self, body: &Body, name: &str) -> Result<Vec<(u64, bool)>, WriteError> {
+    fn write_body(
+        &mut self,
+        body: &Body,
+        name: &str,
+        labels: &crate::source::BodyLabels,
+    ) -> Result<Vec<(u64, bool)>, WriteError> {
         let topo = body.topo();
         if topo.len_solids() == 0 && topo.len_shells() == 0 {
             return self.write_loose_body(body);
@@ -1118,7 +1134,13 @@ impl<'a> BodyWriter<'a> {
                 .point(VertexId(index as u32))
                 .map_err(|_| WriteError::Missing("vertex point"))?;
             let location = self.builder.point(point)?;
-            let vertex = self.builder.add(format!("VERTEX_POINT('',#{location})"));
+            let vertex_name = labels
+                .vertex(VertexId(index as u32))
+                .map(escape_text)
+                .unwrap_or_default();
+            let vertex = self
+                .builder
+                .add(format!("VERTEX_POINT('{vertex_name}',#{location})"));
             self.vertex_ids.push(vertex);
         }
         // Surfaces first: a pcurve references its face's surface, and an
@@ -1174,8 +1196,9 @@ impl<'a> BodyWriter<'a> {
                 (Ok(q), Ok(ps), Ok(pe)) => (q - ps).norm() <= (q - pe).norm(),
                 _ => true,
             };
+            let edge_name = labels.edge(edge_id).map(escape_text).unwrap_or_default();
             let edge = self.builder.add(format!(
-                "EDGE_CURVE('',#{start_id},#{end_id},#{curve},{})",
+                "EDGE_CURVE('{edge_name}',#{start_id},#{end_id},#{curve},{})",
                 logical(same_sense)
             ));
             self.edge_ids.push(Some(edge));
@@ -1188,14 +1211,20 @@ impl<'a> BodyWriter<'a> {
                     .unwrap_or(false)
             });
         for (index, &(surface, _, _)) in surface_ids.iter().enumerate() {
-            let face = self.write_face(body, FaceId(index as u32), surface, all_faces_inverted)?;
+            let face = self.write_face(
+                body,
+                FaceId(index as u32),
+                surface,
+                all_faces_inverted,
+                labels,
+            )?;
             self.face_ids.push(face);
         }
         self.shell_refs.clear();
         self.shell_refs.resize_with(topo.len_shells(), || None);
         for index in 0..topo.len_shells() {
             let shell_id = ShellId(index as u32);
-            let entity = self.write_shell(body, shell_id)?;
+            let entity = self.write_shell(body, shell_id, labels)?;
             self.shell_refs[index] = Some(entity);
         }
         let mut items = Vec::new();
@@ -1207,11 +1236,13 @@ impl<'a> BodyWriter<'a> {
                 .map_err(|_| WriteError::Missing("solid"))?;
             let outer = self.shell_reference(solid.shell)?;
             used_shells.push(solid.shell);
+            let solid_name = labels
+                .solid(solid_id)
+                .map(escape_text)
+                .unwrap_or_else(|| escape_text(name));
             let item = if solid.voids.is_empty() {
-                self.builder.add(format!(
-                    "MANIFOLD_SOLID_BREP('{}',#{outer})",
-                    escape_text(name)
-                ))
+                self.builder
+                    .add(format!("MANIFOLD_SOLID_BREP('{solid_name}',#{outer})"))
             } else {
                 let mut void_refs = Vec::with_capacity(solid.voids.len());
                 for void in &solid.voids {
@@ -1219,8 +1250,7 @@ impl<'a> BodyWriter<'a> {
                     used_shells.push(*void);
                 }
                 self.builder.add(format!(
-                    "BREP_WITH_VOIDS('{}',#{outer},({}))",
-                    escape_text(name),
+                    "BREP_WITH_VOIDS('{solid_name}',#{outer},({}))",
                     refs(&void_refs)
                 ))
             };
@@ -1748,6 +1778,7 @@ impl<'a> BodyWriter<'a> {
         face_id: FaceId,
         surface: u64,
         all_faces_inverted: bool,
+        labels: &crate::source::BodyLabels,
     ) -> Result<u64, WriteError> {
         let geometry = body
             .face(face_id)
@@ -1811,8 +1842,9 @@ impl<'a> BodyWriter<'a> {
                 );
             }
         }
+        let face_name = labels.face(face_id).map(escape_text).unwrap_or_default();
         Ok(self.builder.add(format!(
-            "ADVANCED_FACE('',({}),#{surface},{})",
+            "ADVANCED_FACE('{face_name}',({}),#{surface},{})",
             refs(&bounds),
             logical(face_sense)
         )))
@@ -1838,7 +1870,12 @@ impl<'a> BodyWriter<'a> {
             .add(format!("EDGE_LOOP('',({}))", refs(&oriented))))
     }
 
-    fn write_shell(&mut self, body: &Body, shell_id: ShellId) -> Result<ShellEntity, WriteError> {
+    fn write_shell(
+        &mut self,
+        body: &Body,
+        shell_id: ShellId,
+        labels: &crate::source::BodyLabels,
+    ) -> Result<ShellEntity, WriteError> {
         let faces = body
             .topo()
             .shell_faces(shell_id)
@@ -1863,9 +1900,10 @@ impl<'a> BodyWriter<'a> {
         }
         let closed = shell_is_closed(body, faces.iter().map(|f| f.face))?;
         let keyword = if closed { "CLOSED_SHELL" } else { "OPEN_SHELL" };
+        let shell_name = labels.shell(shell_id).map(escape_text).unwrap_or_default();
         let base = self
             .builder
-            .add(format!("{keyword}('',({}))", refs(&face_refs)));
+            .add(format!("{keyword}('{shell_name}',({}))", refs(&face_refs)));
         let reference = if reversed.unwrap_or(false) && !faces.is_empty() {
             let oriented_keyword = if closed {
                 "ORIENTED_CLOSED_SHELL"
@@ -3190,6 +3228,7 @@ mod tests {
             name: "plate 'A' Ω".to_string(),
             colour: Some([0.25, 0.5, 0.75]),
             transparency: None,
+            labels: Default::default(),
         };
         let text = write_parts(&[part], &StepWriteOptions::default()).unwrap();
         let mut driver = Driver::new();
@@ -3236,6 +3275,7 @@ mod tests {
             name: String::new(),
             colour: Some([1.5, 0.0, 0.0]),
             transparency: None,
+            labels: Default::default(),
         };
         assert_eq!(
             write_parts(&[part], &StepWriteOptions::default()),
@@ -3247,6 +3287,7 @@ mod tests {
             name: String::new(),
             colour: Some([0.25, 0.5, 0.75]),
             transparency: Some(1.5),
+            labels: Default::default(),
         };
         assert_eq!(
             write_parts(&[part], &StepWriteOptions::default()),
@@ -3258,6 +3299,7 @@ mod tests {
             name: String::new(),
             colour: None,
             transparency: Some(0.5),
+            labels: Default::default(),
         };
         assert_eq!(
             write_parts(&[part], &StepWriteOptions::default()),
@@ -3273,6 +3315,7 @@ mod tests {
             name: "glass".to_string(),
             colour: Some([0.25, 0.5, 0.75]),
             transparency: Some(0.4),
+            labels: Default::default(),
         };
         let text = write_parts(&[part], &StepWriteOptions::default()).unwrap();
         assert!(text.contains("SURFACE_STYLE_TRANSPARENT("));
@@ -4110,6 +4153,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 name: "base".to_string(),
                 colour: None,
                 transparency: None,
+                labels: Default::default(),
             }],
             children: vec![StepOccurrence {
                 child: StepProduct {
@@ -4120,6 +4164,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                         name: "post".to_string(),
                         colour: None,
                         transparency: None,
+                        labels: Default::default(),
                     }],
                     children: Vec::new(),
                 },

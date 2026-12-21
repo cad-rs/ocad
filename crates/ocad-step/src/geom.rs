@@ -1819,6 +1819,12 @@ impl MappedFile {
         self.counts.values().sum()
     }
 
+    /// Names of one imported body's topology entities, resolved through
+    /// `source` from the preserved STEP item names.
+    pub fn body_labels(&self, source: &crate::source::BodySource) -> crate::source::BodyLabels {
+        source.labels(&self.metadata.item_names)
+    }
+
     /// The natural parameter window of a `RECTANGULAR_TRIMMED_SURFACE`
     /// record, in the basis surface's parameters.
     pub fn surface_window(&self, surface: u64) -> Option<(f64, f64, f64, f64)> {

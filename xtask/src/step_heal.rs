@@ -46,6 +46,7 @@ pub fn healthy_box_text() -> String {
         name: String::new(),
         colour: None,
         transparency: None,
+        labels: Default::default(),
     };
     ocad_step::write_parts(&[part], &StepWriteOptions::default()).unwrap()
 }
@@ -497,6 +498,7 @@ pub fn heal_case(case: &str, text: &str) -> (CaseRow, String) {
         name: String::new(),
         colour: None,
         transparency: None,
+        labels: Default::default(),
     };
     let out = match ocad_step::write_parts(&[part], &StepWriteOptions::default()) {
         Ok(text) => text,

@@ -10367,6 +10367,47 @@ ENDSEC;\nEND-ISO-10303-21;\n",
     }
 
     #[test]
+    fn named_topology_round_trips_through_source_labels() {
+        let text = QUAD_SHELLS
+            .replace("#5=VERTEX_POINT('',#1);", "#5=VERTEX_POINT('v0',#1);")
+            .replace(
+                "#22=EDGE_CURVE('',#5,#6,#18,.T.);",
+                "#22=EDGE_CURVE('e22',#5,#6,#18,.T.);",
+            )
+            .replace(
+                "#34=ADVANCED_FACE('',(#31),#33,.T.);",
+                "#34=ADVANCED_FACE('face34',(#31),#33,.T.);",
+            )
+            .replace(
+                "#35=OPEN_SHELL('',(#34));",
+                "#35=OPEN_SHELL('shell35',(#34));",
+            );
+        let file = parse_text(&text);
+        let mapped = file
+            .definition_bodies_with_sources(43, &Tolerances::spike())
+            .unwrap();
+        let labels = file.body_labels(&mapped[0].source);
+        assert_eq!(labels.vertex(VertexId(0)), Some("v0"));
+        assert_eq!(labels.edge(EdgeId(0)), Some("e22"));
+        assert_eq!(labels.face(FaceId(0)), Some("face34"));
+        assert_eq!(labels.shell(ocad_topo::ShellId(0)), Some("shell35"));
+        let part = crate::write::StepPart::from(&mapped[0].body).with_labels(labels.clone());
+        let written =
+            crate::write::write_parts(&[part], &crate::write::StepWriteOptions::default()).unwrap();
+        assert!(written.contains("VERTEX_POINT('v0',#"));
+        assert!(written.contains("EDGE_CURVE('e22',#"));
+        assert!(written.contains("ADVANCED_FACE('face34',"));
+        assert!(written.contains("OPEN_SHELL('shell35',"));
+        let back = parse_text(&written);
+        let product = &back.assembly().products[0];
+        let mapped_back = back
+            .definition_bodies_with_sources(product.definition, &Tolerances::spike())
+            .unwrap();
+        let labels_back = back.body_labels(&mapped_back[0].source);
+        assert_eq!(labels, labels_back);
+    }
+
+    #[test]
     fn definition_bodies_with_sources_map_step_topology_and_pmi_attachments() {
         let text = QUAD_SHELLS.replace(
             "ENDSEC;\nEND-ISO-10303-21;\n",
@@ -11636,6 +11677,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             name: String::new(),
             colour: None,
             transparency: None,
+            labels: Default::default(),
         };
         let out =
             crate::write::write_parts(&[part], &crate::write::StepWriteOptions::default()).unwrap();
@@ -12001,6 +12043,7 @@ ENDSEC;\nEND-ISO-10303-21;\n",
                     name: String::new(),
                     colour: None,
                     transparency: None,
+                    labels: Default::default(),
                 }],
                 &crate::write::StepWriteOptions::default(),
             )

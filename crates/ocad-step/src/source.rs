@@ -8,6 +8,8 @@
 //! reader creates itself (seams, welded tessellation vertices, polygon-loop
 //! edges and transformed replicas).
 
+use std::collections::BTreeMap;
+
 use ocad_topo::{EdgeId, FaceId, ShellId, SolidId, VertexId};
 
 /// One kernel topology entity referenced by its STEP entity id.
@@ -48,6 +50,23 @@ pub struct BodySource {
 }
 
 impl BodySource {
+    /// Resolves the STEP item names of this source's topology entities.
+    pub fn labels(&self, names: &BTreeMap<u64, String>) -> BodyLabels {
+        let pick = |values: &[Option<u64>]| -> Vec<Option<String>> {
+            values
+                .iter()
+                .map(|source| source.and_then(|id| names.get(&id)).cloned())
+                .collect()
+        };
+        BodyLabels {
+            vertices: pick(&self.vertices),
+            edges: pick(&self.edges),
+            faces: pick(&self.faces),
+            shells: pick(&self.shells),
+            solids: pick(&self.solids),
+        }
+    }
+
     /// A source with only the top-level item id (builders that do not map
     /// their synthetic topology back to STEP records).
     pub fn item_only(item: u64) -> Self {
@@ -104,6 +123,60 @@ impl BodySource {
             return Some(SourceTopology::Solid(SolidId(index)));
         }
         None
+    }
+}
+
+/// Names of one body's topology entities, in kernel topology id order.
+/// Each entry is the non-empty STEP item name of the source entity, when
+/// present.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BodyLabels {
+    /// Names per vertex.
+    pub vertices: Vec<Option<String>>,
+    /// Names per edge.
+    pub edges: Vec<Option<String>>,
+    /// Names per face.
+    pub faces: Vec<Option<String>>,
+    /// Names per shell.
+    pub shells: Vec<Option<String>>,
+    /// Names per solid.
+    pub solids: Vec<Option<String>>,
+}
+
+impl BodyLabels {
+    /// Name of a vertex.
+    pub fn vertex(&self, vertex: VertexId) -> Option<&str> {
+        self.vertices
+            .get(vertex.0 as usize)
+            .and_then(|name| name.as_deref())
+    }
+
+    /// Name of an edge.
+    pub fn edge(&self, edge: EdgeId) -> Option<&str> {
+        self.edges
+            .get(edge.0 as usize)
+            .and_then(|name| name.as_deref())
+    }
+
+    /// Name of a face.
+    pub fn face(&self, face: FaceId) -> Option<&str> {
+        self.faces
+            .get(face.0 as usize)
+            .and_then(|name| name.as_deref())
+    }
+
+    /// Name of a shell.
+    pub fn shell(&self, shell: ShellId) -> Option<&str> {
+        self.shells
+            .get(shell.0 as usize)
+            .and_then(|name| name.as_deref())
+    }
+
+    /// Name of a solid.
+    pub fn solid(&self, solid: SolidId) -> Option<&str> {
+        self.solids
+            .get(solid.0 as usize)
+            .and_then(|name| name.as_deref())
     }
 }
 
