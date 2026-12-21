@@ -24676,7 +24676,16 @@ fn try_blend_smooth_chain(
         side_edges: [Option<EdgeId>; 2],
         vertex: VertexId,
     }
+    struct BoundaryConnector {
+        key: usize,
+        side: usize,
+        old_edge: EdgeId,
+        old_vertex: VertexId,
+        edge: EdgeId,
+        support_face: FaceId,
+    }
     let mut endpoint_thirds: Vec<EndpointThird> = Vec::new();
+    let mut boundary_connectors: Vec<BoundaryConnector> = Vec::new();
     let mut trim_entries: BTreeMap<(EdgeId, VertexId), (f64, VertexId)> = BTreeMap::new();
     let match_tolerance = (scale * 1.0e-5).max(100.0 * tol);
     for key in 0..physical_boundaries {
@@ -24686,6 +24695,10 @@ fn try_blend_smooth_chain(
             .vertex_edges(vertex)
             .ok_or(BlendError::Missing)?;
         let mut matched_sides = [false; 2];
+        let has_degenerate_incident = incident.iter().any(|&candidate| {
+            body.edge(candidate)
+                .is_ok_and(|geometry| geometry.degenerated)
+        });
         let boundary_faces = if single_closed_group || (!closed && key == 0) {
             Some(chain[0].faces)
         } else if !closed && key == n_seg {
@@ -24736,6 +24749,59 @@ fn try_blend_smooth_chain(
             let accept = local_match.max(radius * 2.0);
             if distance > accept {
                 return Ok(None);
+            }
+            let range_lo = geometry.range.0.min(geometry.range.1);
+            let range_hi = geometry.range.0.max(geometry.range.1);
+            let parameter_tol = 1.0e-6 * (range_hi - range_lo).max(1.0);
+            let at_endpoint = (param - range_lo).abs() <= parameter_tol
+                || (param - range_hi).abs() <= parameter_tol;
+            if distance > local_match
+                && at_endpoint
+                && !has_degenerate_incident
+                && let Some(support_faces) = boundary_faces
+            {
+                let original_point = body.point(vertex).map_err(|_| BlendError::Missing)?;
+                let original_vertex = if let Some(existing) = vertex_map[vertex.0 as usize] {
+                    existing
+                } else {
+                    let vertex_tolerance = body.vertex_tolerance(vertex).unwrap_or(t.linear);
+                    let created =
+                        builder.add_vertex_with_tolerance(original_point, vertex_tolerance);
+                    vertex_map[vertex.0 as usize] = Some(created);
+                    created
+                };
+                let target_point = boundary_points[key][side];
+                let delta = target_point - original_point;
+                let length = delta.norm();
+                if length > tol {
+                    let direction = delta / length;
+                    let line = Line3::try_new(original_point, direction).map_err(|_| {
+                        BlendError::Degenerate("degenerate boundary connector".to_string())
+                    })?;
+                    let edge_tolerance = Tolerances {
+                        linear: boundary_linear_tol[key][side].max(t.linear),
+                        angular: t.angular,
+                    };
+                    let connector = builder
+                        .add_edge(
+                            Curve3::Line(line),
+                            (0.0, length),
+                            original_vertex,
+                            boundary_vertices[key][side],
+                            &edge_tolerance,
+                        )
+                        .map_err(map_build_error)?;
+                    boundary_connectors.push(BoundaryConnector {
+                        key,
+                        side,
+                        old_edge: edge,
+                        old_vertex: vertex,
+                        edge: connector,
+                        support_face: support_faces[side],
+                    });
+                    matched_sides[side] = true;
+                    continue;
+                }
             }
             if distance > boundary_linear_tol[key][side] {
                 boundary_linear_tol[key][side] = distance * 1.5 + 1.0e-9;
@@ -24967,7 +25033,56 @@ fn try_blend_smooth_chain(
                     });
                 }
             }
+            let use_directed_vertices = |edge_use: &EdgeUse| -> Option<(VertexId, VertexId)> {
+                let start = body.topo().edge_start(edge_use.edge)?;
+                let end = body.topo().edge_end(edge_use.edge)?;
+                Some(if edge_use.sense.is_forward() {
+                    (start, end)
+                } else {
+                    (end, start)
+                })
+            };
             let mut insertions: Vec<(usize, EdgeId, Sense)> = Vec::new();
+            for connector in boundary_connectors
+                .iter()
+                .filter(|connector| connector.support_face == face)
+            {
+                let mut inserted = false;
+                for use_index in 0..n_uses {
+                    let edge_use = &old_loop.uses[use_index];
+                    if edge_use.edge != connector.old_edge {
+                        continue;
+                    }
+                    let Some((directed_start, directed_end)) = use_directed_vertices(edge_use)
+                    else {
+                        continue;
+                    };
+                    if directed_end == connector.old_vertex {
+                        let next = &old_loop.uses[(use_index + 1) % n_uses];
+                        if use_directed_vertices(next)
+                            .is_some_and(|(next_start, _)| next_start == connector.old_vertex)
+                        {
+                            insertions.push((use_index, connector.edge, Sense::Forward));
+                            inserted = true;
+                            break;
+                        }
+                    }
+                    if directed_start == connector.old_vertex {
+                        let previous_index = (use_index + n_uses - 1) % n_uses;
+                        let previous = &old_loop.uses[previous_index];
+                        if use_directed_vertices(previous)
+                            .is_some_and(|(_, previous_end)| previous_end == connector.old_vertex)
+                        {
+                            insertions.push((previous_index, connector.edge, Sense::Reversed));
+                            inserted = true;
+                            break;
+                        }
+                    }
+                }
+                if !inserted {
+                    return Ok(None);
+                }
+            }
             for third in &endpoint_thirds {
                 if third.face != face {
                     continue;
@@ -25024,12 +25139,24 @@ fn try_blend_smooth_chain(
                     let Some(&arc_edge) = arc_edges.get(&third.key) else {
                         return Ok(None);
                     };
+                    if let Some(connector) = boundary_connectors
+                        .iter()
+                        .find(|connector| connector.key == third.key && connector.side == side_prev)
+                    {
+                        insertions.push((use_index, connector.edge, Sense::Forward));
+                    }
                     let sense = if side_prev == 0 {
                         Sense::Forward
                     } else {
                         Sense::Reversed
                     };
                     insertions.push((use_index, arc_edge, sense));
+                    if let Some(connector) = boundary_connectors
+                        .iter()
+                        .find(|connector| connector.key == third.key && connector.side == side_next)
+                    {
+                        insertions.push((use_index, connector.edge, Sense::Reversed));
+                    }
                     inserted = true;
                     break;
                 }

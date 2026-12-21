@@ -1082,3 +1082,28 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   X1、Y6）；开放壳/多曲棱网络（P3、P7、I4、R1、V2、V4、V7）；闭曲棱非局部
   拓扑与交互（U2）；旋转曲面奇异极点/复杂轮廓（H8、H9、Q6、X4、Y4）；
   TODO 期望面积为 0 的不完整参考测试（Q3、Q8、U7、W7、Y7）。
+
+## 53. 2026-12-21 第四十九轮: 开放壳光滑链端点缺口连接边
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **端点缺口连接边** (`crates/ocad-modeling/src/blend.rs::try_blend_smooth_chain`):
+  开放光滑链边界处，若接触点投影到相邻非链棱被钳制在该棱参数端点且距离超过
+  `local_match`（接触落在棱端点之外），此前仍把该棱重建顶点移到接触点，导致
+  旧棱曲线终点与拓扑顶点之间留下几何缺口（面积积分丢失缺口区域）。现检测该
+  夹持情况并保留原顶点与原棱几何，在该顶点与轨线/端弧接触顶点之间生成共享
+  `BoundaryConnector` 连接边：在支撑面环中插到相邻棱与链替换轨线之间，在第三
+  面环中按 `connector_prev -> arc -> connector_next` 顺序插入；连接边由两端点
+  直线近似。含退化关联棱的顶点跳过此路径，保留既有的退化端边映射（H3 不回退）。
+- **修复**: `V7` fail→ok：`8_J1.draw` 开放壳曲棱圆角不再受短/缺侧棱投影夹持影响，
+  实体壳面积与参考 1.65112e6 在 1% 容差内一致，`H3` 保持通过。
+- **测试**: `ocad-draw --lib blend` 新增
+  `restored_open_shell_boundary_connector_matches_reference_area`（V7）；
+  draw blend 57→58 passed，`ocad-modeling --lib` 81 passed。
+- **结果**: 上一片 198 ok / 23 failed / 1 skipped / stock_divergence=4 ->
+  本轮 **199 ok / 22 failed / 1 skipped** (command=0 data=1 viewer=0;
+  corrected profile 下 `stock_divergence=4`: C8、D1、J6、J8)。其余 22 失败
+  分类: 布尔/混合结果 `explode` 边序与参考差异导致二次选错边（K4、Q4、Q7、
+  X1、Y6）；开放壳/多曲棱网络（P3、P7、I4、R1、V2、V4）；闭曲棱非局部拓扑与
+  交互（U2）；旋转曲面奇异极点/复杂轮廓（H8、H9、Q6、X4、Y4）；TODO 期望面积
+  为 0 的不完整参考测试（Q3、Q8、U7、W7、Y7）。
