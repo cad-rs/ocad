@@ -240,6 +240,8 @@ enum Expr {
     },
     Usedin(Box<Expr>, String),
     Xor(Box<Expr>, Box<Expr>),
+    SetDifference(Box<Expr>, Box<Expr>),
+    SetIntersection(Box<Expr>, Box<Expr>),
     BagToSet(Box<Expr>),
     UsingRepresentations(Box<Expr>),
     Attr {
@@ -334,10 +336,26 @@ impl Parser {
     }
 
     fn parse_and(&mut self) -> Option<Expr> {
-        let mut left = self.parse_compare()?;
+        let mut left = self.parse_set()?;
         while self.eat_ident("and") {
-            let right = self.parse_compare()?;
+            let right = self.parse_set()?;
             left = Expr::And(Box::new(left), Box::new(right));
+        }
+        Some(left)
+    }
+
+    fn parse_set(&mut self) -> Option<Expr> {
+        let mut left = self.parse_compare()?;
+        loop {
+            if self.eat_punct('-') {
+                let right = self.parse_compare()?;
+                left = Expr::SetDifference(Box::new(left), Box::new(right));
+            } else if self.eat_punct('*') {
+                let right = self.parse_compare()?;
+                left = Expr::SetIntersection(Box::new(left), Box::new(right));
+            } else {
+                break;
+            }
         }
         Some(left)
     }
@@ -702,6 +720,22 @@ impl Ctx<'_> {
                 (Value::Bool(a), Value::Bool(b)) => Value::Bool(a != b),
                 _ => Value::Unknown,
             },
+            Expr::SetDifference(a, b) => match (self.eval(a), self.eval(b)) {
+                (Value::List(left), Value::List(right)) => Value::List(
+                    left.into_iter()
+                        .filter(|item| !right.iter().any(|other| values_equal(item, other)))
+                        .collect(),
+                ),
+                _ => Value::Unknown,
+            },
+            Expr::SetIntersection(a, b) => match (self.eval(a), self.eval(b)) {
+                (Value::List(left), Value::List(right)) => Value::List(
+                    left.into_iter()
+                        .filter(|item| right.iter().any(|other| values_equal(item, other)))
+                        .collect(),
+                ),
+                _ => Value::Unknown,
+            },
             Expr::BagToSet(value) => match self.eval(value) {
                 Value::List(items) => {
                     let mut out: Vec<Value> = Vec::new();
@@ -1037,6 +1071,30 @@ mod tests {
                 entity,
                 params,
                 "sizeof(bag_to_set([1,1,2])) = 2"
+            ),
+            Outcome::True
+        );
+        assert_eq!(
+            evaluate(
+                schema,
+                &file,
+                &inverse,
+                1,
+                entity,
+                params,
+                "sizeof([1,2,3] - [2]) = 2"
+            ),
+            Outcome::True
+        );
+        assert_eq!(
+            evaluate(
+                schema,
+                &file,
+                &inverse,
+                1,
+                entity,
+                params,
+                "sizeof([1,2] * [2,3]) = 1"
             ),
             Outcome::True
         );
