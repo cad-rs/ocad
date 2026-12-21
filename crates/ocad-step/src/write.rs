@@ -578,30 +578,109 @@ pub fn write_mapped_document_step(
             domain_rows.insert(id, body);
         }
     }
-    let mut pending = Vec::new();
-    for body in domain_rows.values() {
-        let mut refs = Vec::new();
-        crate::document::body_references(body, &mut refs);
-        pending.extend(refs);
-    }
     rows.extend(domain_rows);
-    while let Some(id) = pending.pop() {
-        if rows.contains_key(&id) || remap.contains_key(&id) {
-            continue;
-        }
-        if !file.entities.contains_key(&id) {
-            continue;
-        }
-        let Some(raw_body) = crate::document::raw_entity_body(file, id)? else {
+    let mut brep_roots = Vec::new();
+    for topology in &build.geometry.bodies {
+        let Some(source) = &topology.source else {
             continue;
         };
-        let rewritten = crate::document::rewrite_references(&raw_body, &remap);
-        let mut refs = Vec::new();
-        crate::document::body_references(&rewritten, &mut refs);
-        pending.extend(refs);
-        rows.insert(id, rewritten);
+        brep_roots.extend(source.vertices.iter().flatten().copied());
+        brep_roots.extend(source.points.iter().flatten().copied());
+        brep_roots.extend(source.edges.iter().flatten().copied());
+        brep_roots.extend(source.faces.iter().flatten().copied());
+        brep_roots.extend(source.face_surfaces.iter().flatten().copied());
+        brep_roots.extend(source.shells.iter().flatten().copied());
+        brep_roots.extend(source.solids.iter().flatten().copied());
+        if source.item != 0 {
+            brep_roots.push(source.item);
+        }
     }
+    let brep_raw = raw_reference_closure(&raw, brep_roots);
+    let product_raw: std::collections::BTreeSet<u64> = file
+        .entities
+        .iter()
+        .filter(|(_, entity)| is_product_structure_keyword(&entity.keyword))
+        .map(|(id, _)| *id)
+        .collect();
+    let mut preserved = std::collections::BTreeMap::new();
+    for (id, body) in &raw {
+        if rows.contains_key(id)
+            || remap.contains_key(id)
+            || brep_raw.contains(id)
+            || product_raw.contains(id)
+        {
+            continue;
+        }
+        preserved.insert(*id, crate::document::rewrite_references(body, &remap));
+    }
+    loop {
+        let candidate_ids: std::collections::BTreeSet<u64> = preserved.keys().copied().collect();
+        let mut dropped = Vec::new();
+        for (id, body) in &preserved {
+            let mut refs = Vec::new();
+            crate::document::body_references(body, &mut refs);
+            for referenced in refs {
+                if rows.contains_key(&referenced) || candidate_ids.contains(&referenced) {
+                    continue;
+                }
+                if file.entities.contains_key(&referenced) {
+                    dropped.push(*id);
+                    break;
+                }
+            }
+        }
+        if dropped.is_empty() {
+            break;
+        }
+        for id in dropped {
+            preserved.remove(&id);
+        }
+    }
+    rows.extend(preserved);
     crate::document::write_document_bodies(file, &rows, &effective)
+}
+
+fn raw_reference_closure(
+    raw: &std::collections::BTreeMap<u64, String>,
+    roots: impl IntoIterator<Item = u64>,
+) -> std::collections::BTreeSet<u64> {
+    let mut visited = std::collections::BTreeSet::new();
+    let mut queue: Vec<u64> = roots.into_iter().collect();
+    while let Some(id) = queue.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let Some(body) = raw.get(&id) else {
+            continue;
+        };
+        let mut refs = Vec::new();
+        crate::document::body_references(body, &mut refs);
+        queue.extend(refs);
+    }
+    visited
+}
+
+fn is_product_structure_keyword(keyword: &str) -> bool {
+    keyword.split('&').any(|group| {
+        matches!(
+            group,
+            "application_context"
+                | "application_protocol_definition"
+                | "product"
+                | "product_context"
+                | "product_definition"
+                | "product_definition_formation"
+                | "product_definition_formation_with_specified_source"
+                | "product_definition_shape"
+                | "shape_definition_representation"
+                | "next_assembly_usage_occurrence"
+                | "context_dependent_shape_representation"
+                | "item_defined_transformation"
+                | "representation_relationship_with_transformation"
+                | "shape_representation_relationship"
+                | "product_related_product_category"
+        )
+    })
 }
 
 fn is_empty_domain_error(domain: crate::document::DocumentDomain, message: &'static str) -> bool {

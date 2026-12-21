@@ -10700,6 +10700,7 @@ ENDSEC;\nEND-ISO-10303-21;\n",
 #75=SURFACE_STYLE_USAGE(.POSITION.,#74);\n\
 #76=PRESENTATION_STYLE_ASSIGNMENT((#75));\n\
 #77=STYLED_ITEM('paint',(#76),#34);\n\
+#99=FUTURE_RECORD('kept',#34);\n\
 ",
         );
         let file = parse_text(&text);
@@ -10744,6 +10745,12 @@ ENDSEC;\nEND-ISO-10303-21;\n",
                 .get(&styled_target)
                 .map(|entity| entity.keyword.as_str()),
             Some("advanced_face")
+        );
+        let unknown = back.entities.get(&99).expect("unknown raw record kept");
+        assert_eq!(unknown.keyword, "future_record");
+        assert_eq!(
+            unknown.params.get(1),
+            Some(&crate::parser::Param::Reference(styled_target))
         );
     }
 
