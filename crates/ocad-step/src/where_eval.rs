@@ -256,6 +256,8 @@ enum Expr {
     GetPropertyDefinitionRepresentations(Box<Expr>),
     GetShapeAspectPropertyDefinitionRepresentations(Box<Expr>),
     GetShapeAspects(Box<Expr>),
+    MemberOf(Box<Expr>, Box<Expr>),
+    SpaceDimension(Box<Expr>),
     Attr {
         names: Vec<String>,
         indices: Vec<Expr>,
@@ -494,6 +496,22 @@ impl Parser {
                     let value = self.parse_expr()?;
                     self.eat_punct(')');
                     Some(Expr::BagToSet(Box::new(value)))
+                }
+                "member_of" => {
+                    self.eat_punct('(');
+                    let item = self.parse_expr()?;
+                    if !self.eat_punct(',') {
+                        return None;
+                    }
+                    let set = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::MemberOf(Box::new(item), Box::new(set)))
+                }
+                "space_dimension" => {
+                    self.eat_punct('(');
+                    let value = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::SpaceDimension(Box::new(value)))
                 }
                 "get_property_definition_representations" => {
                     self.eat_punct('(');
@@ -793,6 +811,22 @@ impl Ctx<'_> {
                 self.property_definition_representations(value, true)
             }
             Expr::GetShapeAspects(value) => self.shape_aspects(value),
+            Expr::MemberOf(item, set) => {
+                let item = self.eval(item);
+                match self.eval(set) {
+                    Value::List(items) => {
+                        Value::Bool(items.iter().any(|other| values_equal(&item, other)))
+                    }
+                    _ => Value::Unknown,
+                }
+            }
+            Expr::SpaceDimension(value) => match self.eval(value) {
+                Value::Ref(representation) => match self.ref_attr(representation, "context") {
+                    Value::Ref(context) => self.ref_attr(context, "coordinate_space_dimension"),
+                    _ => Value::Unknown,
+                },
+                _ => Value::Unknown,
+            },
             Expr::UsingRepresentations(value) => match self.eval(value) {
                 Value::Ref(target) => {
                     let Some(representation) = self.schema.entity("representation") else {
@@ -1067,7 +1101,19 @@ impl Ctx<'_> {
         let Some(entity) = self.file.entities.get(&target) else {
             return Value::Unknown;
         };
-        if self.file.complex_groups.contains_key(&target) {
+        if let Some(groups) = self.file.complex_groups.get(&target) {
+            for (keyword, params) in groups {
+                let Some(entity) = self.schema.entity(keyword) else {
+                    continue;
+                };
+                if let Some(index) = entity
+                    .own_attributes
+                    .iter()
+                    .position(|attr| attr.name == name)
+                {
+                    return params.get(index).map(param_value).unwrap_or(Value::Unset);
+                }
+            }
             return Value::Unknown;
         }
         let Some(schema_entity) = self.schema.entity(&entity.keyword) else {
@@ -1276,6 +1322,19 @@ mod tests {
                 params,
                 None,
                 "sizeof([1,2] * [2,3]) = 1"
+            ),
+            Outcome::True
+        );
+        assert_eq!(
+            evaluate(
+                schema,
+                &file,
+                &inverse,
+                1,
+                entity,
+                params,
+                None,
+                "member_of(1,[1,2])"
             ),
             Outcome::True
         );
