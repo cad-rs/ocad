@@ -1587,10 +1587,13 @@ fn sphere_face_area(
 /// Face area on a non-planar spline surface: Green's identity in the
 /// surface's parameter plane,
 /// `integral_D |Su x Sv| du dv = sum_loops integral_boundary F(u, v) dv`
-/// with `F(u, v) = integral_{u_min}^{u} |Su x Sv| dxi`, evaluated by Gauss
-/// quadrature along the sampled uv image of each loop. This mirrors the
-/// reference's Gauss surface integral over the face domain, replacing its
-/// pcurve walk with the edges' projected uv polylines.
+/// with `F(u, v) = integral_{u_min}^{u} |Su x Sv| dxi`, integrated over the
+/// edge uv image with Gauss quadrature split at interior u knots. Periodic
+/// axes unwrap to the nearest branch along each loop traversal and a
+/// periodic u extends the antiderivative by whole-period integrals, so a
+/// seam-crossing face measures the same as an interior window. This mirrors
+/// the reference's Gauss surface integral over the face domain, replacing
+/// its pcurve walk with the edges' projected uv image.
 fn spline_face_area(
     body: &Body,
     face: ocad_topo::FaceId,
@@ -1602,93 +1605,149 @@ fn spline_face_area(
     {
         return Err(MeasureError::Unsupported);
     }
+    let u_period = spline.u_period();
+    let v_period = spline.v_period();
     let order = 8usize;
     let xs = ocad_math::gauss_points::gauss_points(order);
     let ws = ocad_math::gauss_points::gauss_weights(order);
-    let seg_order = 3usize;
-    let seg_xs = ocad_math::gauss_points::gauss_points(seg_order);
-    let seg_ws = ocad_math::gauss_points::gauss_weights(seg_order);
     let density = |u: f64, v: f64| -> Result<f64, MeasureError> {
-        let u = u.clamp(u0, u1);
-        let v = v.clamp(v0, v1);
+        let (u, v) = spline.wrap_parameters(u, v);
+        let u = if u_period.is_some() {
+            u
+        } else {
+            u.clamp(u0, u1)
+        };
+        let v = if v_period.is_some() {
+            v
+        } else {
+            v.clamp(v0, v1)
+        };
         let (_, du, dv) = spline
             .point_and_derivatives(u, v)
             .map_err(|_| MeasureError::Unsupported)?;
         Ok(du.cross(&dv).norm())
     };
-    let potential = |u: f64, v: f64| -> Result<f64, MeasureError> {
-        let span = u - u0;
-        if span.abs() <= 1.0e-15 * (u1 - u0).max(1.0) {
+    let integrate_u = |a: f64, b: f64, v: f64| -> Result<f64, MeasureError> {
+        if b <= a {
             return Ok(0.0);
         }
-        let half = 0.5 * span;
-        let mid = u0 + half;
+        let mut breaks = vec![a];
+        let mut knots: Vec<f64> = spline
+            .knots_u()
+            .iter()
+            .copied()
+            .filter(|&k| k > a && k < b)
+            .collect();
+        knots.sort_by(f64::total_cmp);
+        knots.dedup();
+        breaks.extend(knots);
+        breaks.push(b);
         let mut total = 0.0;
-        for (&x, &w) in xs.iter().zip(ws.iter()) {
-            let xi = mid + half * x;
-            total += w * density(xi, v)?;
+        for pair in breaks.windows(2) {
+            let (seg_a, seg_b) = (pair[0], pair[1]);
+            if seg_b <= seg_a {
+                continue;
+            }
+            let mid = 0.5 * (seg_a + seg_b);
+            let half = 0.5 * (seg_b - seg_a);
+            for (&x, &w) in xs.iter().zip(&ws) {
+                total += w * density(mid + half * x, v)? * half;
+            }
         }
-        Ok(half * total)
+        Ok(total)
+    };
+    let potential = |u: f64, v: f64| -> Result<f64, MeasureError> {
+        if let Some(period) = u_period {
+            let turns = ((u - u0) / period).floor();
+            let residual = u - (u0 + turns * period);
+            let mut total = turns * integrate_u(u0, u1, v)?;
+            if residual > 0.0 {
+                total += integrate_u(u0, u0 + residual, v)?;
+            }
+            Ok(total)
+        } else {
+            let u = u.clamp(u0, u1);
+            if (u - u0).abs() <= 1.0e-15 * (u1 - u0).max(1.0) {
+                Ok(0.0)
+            } else {
+                integrate_u(u0, u, v)
+            }
+        }
     };
     let loops = body.topo().face_loops(face).ok_or(MeasureError::Missing)?;
+    let nearest = |x: f64, anchor: f64, lo: f64, hi: f64, period: Option<f64>| match period {
+        Some(p) if p > 0.0 => x + ((anchor - x) / p).round() * p,
+        _ => x.clamp(lo, hi),
+    };
     let mut integral = 0.0;
     for loop_ in loops {
-        let mut first: Option<(f64, f64)> = None;
-        let mut prev: Option<(f64, f64)> = None;
-        for use_ in &loop_.uses {
-            let edge = body.edge(use_.edge).map_err(|_| MeasureError::Missing)?;
+        let mut cursor: Option<(f64, f64)> = None;
+        for edge_use in &loop_.uses {
+            let edge = body
+                .edge(edge_use.edge)
+                .map_err(|_| MeasureError::Missing)?;
             if edge.degenerated {
                 continue;
             }
-            let (t0, t1) = edge.range;
-            let (start, end) = if use_.sense.is_forward() {
-                (t0, t1)
+            let forward = edge_use.sense.is_forward();
+            let (pa, pb) = crate::domain::traversal_endpoints(&edge.curve, edge.range, forward)
+                .map_err(domain_map)?;
+            let (ura, vra) = surface_to_uv(&surface, pa).map_err(domain_map)?;
+            let (urp, vrp) = surface_to_uv(&surface, pb).map_err(domain_map)?;
+            let mut prev_u = match cursor {
+                Some((cu, _)) => nearest(ura, cu, u0, u1, u_period),
+                None => nearest(ura, ura, u0, u1, u_period),
+            };
+            let mut prev_v = match cursor {
+                Some((_, cv)) => nearest(vra, cv, v0, v1, v_period),
+                None => nearest(vra, vra, v0, v1, v_period),
+            };
+            let (lo, hi) = if edge.range.0 <= edge.range.1 {
+                (edge.range.0, edge.range.1)
             } else {
-                (t1, t0)
+                (edge.range.1, edge.range.0)
             };
-            if (end - start).abs() <= 1.0e-15 {
-                continue;
-            }
-            let samples = match &edge.curve {
-                Curve3::Line(_) => 8usize,
-                Curve3::Circle(_) => 16usize,
-                _ => 16usize,
+            let mut nodes = boundary_edge_quadrature(&edge.curve, lo, hi);
+            nodes.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let direction = if forward {
+                (edge.range.1 - edge.range.0).signum()
+            } else {
+                (edge.range.0 - edge.range.1).signum()
             };
-            for k in 0..=samples {
-                let t = start + (end - start) * (k as f64) / (samples as f64);
-                let p = edge.curve.point(t).map_err(|_| MeasureError::Missing)?;
-                let (u, v) = surface_to_uv_seeded(&surface, p, prev).map_err(domain_map)?;
-                let q = (u.clamp(u0, u1), v.clamp(v0, v1));
-                if let Some(p0) = prev {
-                    let (du, dv) = (q.0 - p0.0, q.1 - p0.1);
-                    if du.abs() + dv.abs() > 1.0e-14 {
-                        let mut seg = 0.0;
-                        for (&x, &w) in seg_xs.iter().zip(seg_ws.iter()) {
-                            let s = 0.5 * (x + 1.0);
-                            let u = p0.0 + s * du;
-                            let v = p0.1 + s * dv;
-                            seg += w * potential(u, v)?;
-                        }
-                        integral += 0.5 * dv * seg;
-                    }
-                } else {
-                    first = Some(q);
-                }
-                prev = Some(q);
+            if direction < 0.0 {
+                nodes.reverse();
             }
-        }
-        if let (Some(p0), Some(p1)) = (prev, first) {
-            let (du, dv) = (p1.0 - p0.0, p1.1 - p0.1);
-            if du.abs() + dv.abs() > 1.0e-14 {
-                let mut seg = 0.0;
-                for (&x, &w) in seg_xs.iter().zip(seg_ws.iter()) {
-                    let s = 0.5 * (x + 1.0);
-                    let u = p0.0 + s * du;
-                    let v = p0.1 + s * dv;
-                    seg += w * potential(u, v)?;
+            let mut edge_integral = 0.0;
+            for (t, weight) in nodes {
+                let point = edge.curve.point(t).map_err(|_| MeasureError::Missing)?;
+                let dp = edge
+                    .curve
+                    .derivative(t)
+                    .map_err(|_| MeasureError::Missing)?;
+                let seed = Some((prev_u.clamp(u0, u1), prev_v.clamp(v0, v1)));
+                let (raw_u, raw_v) =
+                    surface_to_uv_seeded(&surface, point, seed).map_err(domain_map)?;
+                let u = nearest(raw_u, prev_u, u0, u1, u_period);
+                let v = nearest(raw_v, prev_v, v0, v1, v_period);
+                prev_u = u;
+                prev_v = v;
+                let (_, su, sv) = spline
+                    .point_and_derivatives(u, v)
+                    .map_err(|_| MeasureError::Missing)?;
+                let (g00, g01, g11) = (su.dot(&su), su.dot(&sv), sv.dot(&sv));
+                let det = g00 * g11 - g01 * g01;
+                if !det.is_finite() || det <= 1.0e-30 {
+                    return Err(MeasureError::Unsupported);
                 }
-                integral += 0.5 * dv * seg;
+                let (a, b) = (su.dot(&dp), sv.dot(&dp));
+                let dv_dt = (g00 * b - g01 * a) / det;
+                edge_integral += weight * potential(u, v)? * dv_dt;
             }
+            integral += direction * edge_integral;
+            cursor = Some((
+                nearest(urp, prev_u, u0, u1, u_period),
+                nearest(vrp, prev_v, v0, v1, v_period),
+            ));
         }
     }
     Ok(integral.abs())
@@ -3217,6 +3276,19 @@ mod tests {
         assert!(
             (volume - expected).abs() < 1e-7,
             "spline cylinder volume {volume}"
+        );
+        let area = face_area(
+            &cylinder,
+            &FaceUse {
+                face: wall,
+                sense: Sense::Forward,
+            },
+            &tols(),
+        )
+        .unwrap();
+        assert!(
+            (area - expected).abs() < 1e-7,
+            "spline cylinder wall area {area}"
         );
     }
 
