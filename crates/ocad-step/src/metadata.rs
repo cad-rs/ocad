@@ -305,6 +305,8 @@ pub struct LayerRecord {
 pub struct GroupRecord {
     /// `GROUP` entity id.
     pub id: u64,
+    /// Source entity keyword (for example `group` or `class`).
+    pub keyword: String,
     /// Group name.
     pub name: String,
     /// Optional description/tag payload.
@@ -316,6 +318,8 @@ pub struct GroupRecord {
 pub struct AppliedGroupAssignmentRecord {
     /// Assignment entity id.
     pub id: u64,
+    /// Source entity keyword (for example `applied_group_assignment`).
+    pub keyword: String,
     /// Referenced `GROUP` entity id.
     pub group: Option<u64>,
     /// Assigned item entity ids in written order.
@@ -327,6 +331,8 @@ pub struct AppliedGroupAssignmentRecord {
 pub struct GroupRelationshipRecord {
     /// Relationship entity id.
     pub id: u64,
+    /// Source entity keyword (for example `group_relationship`).
+    pub keyword: String,
     /// Relationship name.
     pub name: Option<String>,
     /// Optional relationship description.
@@ -905,6 +911,33 @@ fn resolve_text_style(
 
 /// Extracts presentation metadata from the buffered instances and complex
 /// entity groups. Called once from [`crate::geom::GeometryMapper::finalize`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GroupKind {
+    Group,
+    Assignment,
+    Relationship,
+}
+
+fn group_kind(keyword: &str) -> Option<GroupKind> {
+    for schema in [crate::schema::ap214(), crate::schema::ap242()] {
+        let Some(entity) = schema.entity(keyword) else {
+            continue;
+        };
+        for (name, kind) in [
+            ("group", GroupKind::Group),
+            ("group_assignment", GroupKind::Assignment),
+            ("group_relationship", GroupKind::Relationship),
+        ] {
+            if let Some(base) = schema.entity(name) {
+                if schema.is_subtype(entity, base) {
+                    return Some(kind);
+                }
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn extract_metadata(
     instances: &BTreeMap<u64, Entity>,
     complex_groups: &BTreeMap<u64, Vec<(String, Vec<Param>)>>,
@@ -946,39 +979,47 @@ pub(crate) fn extract_metadata(
         if !simple {
             continue;
         }
-        match keyword {
-            "group" => {
-                let name = text_or_empty(params.first());
-                if !name.is_empty() {
-                    let description = match params.get(1) {
-                        Some(Param::Str(value)) if !value.is_empty() => Some(value.clone()),
-                        _ => None,
-                    };
-                    metadata.groups.push(GroupRecord {
+        if let Some(kind) = group_kind(keyword) {
+            match kind {
+                GroupKind::Group => {
+                    let name = text_or_empty(params.first());
+                    if !name.is_empty() {
+                        let description = match params.get(1) {
+                            Some(Param::Str(value)) if !value.is_empty() => Some(value.clone()),
+                            _ => None,
+                        };
+                        metadata.groups.push(GroupRecord {
+                            id,
+                            keyword: keyword.to_string(),
+                            name,
+                            description,
+                        });
+                    }
+                }
+                GroupKind::Assignment => {
+                    metadata
+                        .group_assignments
+                        .push(AppliedGroupAssignmentRecord {
+                            id,
+                            keyword: keyword.to_string(),
+                            group: reference_at(params, 0),
+                            items: list_references(params.get(1)),
+                        });
+                }
+                GroupKind::Relationship => {
+                    metadata.group_relationships.push(GroupRelationshipRecord {
                         id,
-                        name,
-                        description,
+                        keyword: keyword.to_string(),
+                        name: string_at(params, 0),
+                        description: string_at(params, 1),
+                        relating_group: reference_at(params, 2),
+                        related_group: reference_at(params, 3),
                     });
                 }
             }
-            "applied_group_assignment" => {
-                metadata
-                    .group_assignments
-                    .push(AppliedGroupAssignmentRecord {
-                        id,
-                        group: reference_at(params, 0),
-                        items: list_references(params.get(1)),
-                    });
-            }
-            "group_relationship" => {
-                metadata.group_relationships.push(GroupRelationshipRecord {
-                    id,
-                    name: string_at(params, 0),
-                    description: string_at(params, 1),
-                    relating_group: reference_at(params, 2),
-                    related_group: reference_at(params, 3),
-                });
-            }
+            continue;
+        }
+        match keyword {
             "colour_rgb" => {
                 let name = text_or_empty(params.first());
                 let values = (
@@ -1635,6 +1676,50 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         );
         assert_eq!(back.document_groups(), groups);
         assert!(back.entities.contains_key(&99));
+    }
+
+    #[test]
+    fn group_subtypes_are_extracted_as_groups() {
+        let text = "ISO-10303-21;\nHEADER;\n\
+FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));ENDSEC;\nDATA;\n\
+#1=CLASS('class-group','class-desc');\n\
+#2=PRODUCT_CONCEPT_FEATURE_CATEGORY_USAGE(#1,(#3));\n\
+#3=PRODUCT('p','n','',(#4));\n\
+#4=PRODUCT_CONTEXT('',#5,'mechanical');\n\
+#5=APPLICATION_CONTEXT('core');\n\
+#6=CHANGE_COMPOSITION_RELATIONSHIP('rel','desc',#1,#1);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        assert_eq!(file.metadata.groups.len(), 1);
+        assert_eq!(file.metadata.groups[0].name, "class-group");
+        assert_eq!(
+            file.metadata.groups[0].description.as_deref(),
+            Some("class-desc")
+        );
+        assert_eq!(file.metadata.group_assignments.len(), 1);
+        assert_eq!(file.group_members(1), vec![3]);
+        assert_eq!(file.metadata.group_relationships.len(), 1);
+        assert_eq!(file.metadata.group_relationships[0].relating_group, Some(1));
+        assert_eq!(file.metadata.group_relationships[0].related_group, Some(1));
+        let written = crate::document::write_document_with_domain(
+            &file,
+            crate::document::DocumentDomain::Groups,
+            &StepWriteOptions::default(),
+        )
+        .unwrap();
+        assert!(written.contains("CLASS('class-group'"));
+        assert!(written.contains("PRODUCT_CONCEPT_FEATURE_CATEGORY_USAGE("));
+        assert!(written.contains("CHANGE_COMPOSITION_RELATIONSHIP("));
+        let back = parse_text(&written);
+        assert_eq!(back.metadata.groups, file.metadata.groups);
+        assert_eq!(
+            back.metadata.group_assignments,
+            file.metadata.group_assignments
+        );
+        assert_eq!(
+            back.metadata.group_relationships,
+            file.metadata.group_relationships
+        );
     }
 
     #[test]

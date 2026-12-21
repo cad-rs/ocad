@@ -113,7 +113,13 @@ impl GroupWriter<'_> {
                 Some(value) if !value.is_empty() => self.text(value)?,
                 _ => "$".to_string(),
             };
-            self.add_record(record.id, format!("GROUP({name},{description})"))?;
+            self.add_record(
+                record.id,
+                format!(
+                    "{}({name},{description})",
+                    record.keyword.to_ascii_uppercase()
+                ),
+            )?;
         }
         for assignment in &model.group_assignments {
             let group = match assignment.group {
@@ -128,7 +134,10 @@ impl GroupWriter<'_> {
                 .join(",");
             self.add_record(
                 assignment.id,
-                format!("APPLIED_GROUP_ASSIGNMENT({group},({items}))"),
+                format!(
+                    "{}({group},({items}))",
+                    assignment.keyword.to_ascii_uppercase()
+                ),
             )?;
         }
         for relationship in &model.group_relationships {
@@ -147,7 +156,10 @@ impl GroupWriter<'_> {
             };
             self.add_record(
                 relationship.id,
-                format!("GROUP_RELATIONSHIP({name},{description},{relating},{related})"),
+                format!(
+                    "{}({name},{description},{relating},{related})",
+                    relationship.keyword.to_ascii_uppercase()
+                ),
             )?;
         }
         Ok(())
