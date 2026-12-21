@@ -73,7 +73,10 @@ pub use brep::{
     surface_curve_swept_face_solid_body, swept_disk_solid_body,
 };
 pub use csg_write::{write_csg_step, write_csg_step_with_external};
-pub use document::{raw_entity_bodies, raw_entity_body, write_document};
+pub use document::{
+    DocumentDomain, raw_entity_bodies, raw_entity_body, write_document, write_document_with_domain,
+    write_document_with_domains, write_document_with_entities,
+};
 pub use error::StepError;
 pub use fea::{
     FeaAnalysisItemRecord, FeaArbitraryCoordinateSystemRecord, FeaBoundaryVariableValueRecord,

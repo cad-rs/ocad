@@ -449,6 +449,8 @@ pub struct PmiDatum {
 /// One annotation-plane association recovered from the file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PmiAnnotationPlane {
+    /// Association entity id (`DRAUGHTING_MODEL_ITEM_ASSOCIATION`).
+    pub entity_id: u64,
     /// Owning PMI entity id (dimension/tolerance/datum).
     pub owner_entity_id: u64,
     /// Plane origin in millimetres.
@@ -1932,6 +1934,7 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
             definition
         };
         out.annotation_planes.push(PmiAnnotationPlane {
+            entity_id: entity.id,
             owner_entity_id,
             origin: frame.origin,
             normal: frame.normal,

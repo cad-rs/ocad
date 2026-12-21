@@ -90,6 +90,24 @@ pub fn write_kinematics_step_with_external(
     options: &StepWriteOptions,
     external: &BTreeMap<u64, String>,
 ) -> Result<String, WriteError> {
+    let (_, rows) = kinematics_rows_with_external(model, options, external)?;
+    let mut out = String::new();
+    write_file_header(&mut out, options, "ocad kinematics export");
+    for (id, body) in &rows {
+        let _ = writeln!(out, "#{id}={body};");
+    }
+    write_file_footer(&mut out);
+    Ok(out)
+}
+
+/// Returns the domain-owned rows (model records and synthesized domain helpers)
+/// with raw external rows omitted; shared-document writers merge these into the
+/// preserved source table without replacing unrelated records.
+fn kinematics_rows_with_external(
+    model: &KinematicsModel,
+    options: &StepWriteOptions,
+    external: &BTreeMap<u64, String>,
+) -> Result<(BTreeSet<u64>, BTreeMap<u64, String>), WriteError> {
     if model_is_empty(model) {
         return Err(WriteError::Invalid("empty kinematics model"));
     }
@@ -115,7 +133,27 @@ pub fn write_kinematics_step_with_external(
         geometry: GeometryPlaceholders::default(),
     };
     writer.emit_records(model)?;
-    writer.finish()
+    let defined = writer.rows.keys().copied().collect::<BTreeSet<u64>>();
+    let rows = writer.finish_rows()?;
+    Ok((defined, rows))
+}
+
+/// Returns the domain-owned rows (model records and synthesized domain helpers)
+/// with raw external rows omitted; shared-document writers merge these into the
+/// preserved source table without replacing unrelated records.
+pub(crate) fn kinematics_entities_with_external(
+    model: &KinematicsModel,
+    options: &StepWriteOptions,
+    external: &BTreeMap<u64, String>,
+) -> Result<BTreeMap<u64, String>, WriteError> {
+    let (defined, rows) = kinematics_rows_with_external(model, options, external)?;
+    let mut out = BTreeMap::new();
+    for (id, body) in rows {
+        if defined.contains(&id) || !external.contains_key(&id) {
+            out.insert(id, body);
+        }
+    }
+    Ok(out)
 }
 
 fn model_is_empty(model: &KinematicsModel) -> bool {
@@ -516,7 +554,7 @@ impl KinematicsWriter<'_> {
         format!("({})", refs.join(","))
     }
 
-    fn finish(mut self) -> Result<String, WriteError> {
+    fn finish_rows(mut self) -> Result<BTreeMap<u64, String>, WriteError> {
         let mut max_id = self.rows.keys().next_back().copied().unwrap_or(0);
         for &id in self.roles.keys().chain(self.external.keys()) {
             max_id = max_id.max(id);
@@ -540,13 +578,7 @@ impl KinematicsWriter<'_> {
             let body = self.placeholder(role)?;
             self.rows.insert(id, body);
         }
-        let mut out = String::new();
-        write_file_header(&mut out, self.options, "ocad kinematics export");
-        for (id, body) in &self.rows {
-            let _ = writeln!(out, "#{id}={body};");
-        }
-        write_file_footer(&mut out);
-        Ok(out)
+        Ok(self.rows)
     }
 
     fn placeholder(&mut self, role: RefRole) -> Result<String, WriteError> {
