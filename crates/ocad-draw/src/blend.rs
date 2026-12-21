@@ -3702,4 +3702,40 @@ mod tests {
         let check = crate::checks::checkshape(&mut s, &["result".into()]).unwrap();
         assert!(check.contains("valid"), "checkshape={check}");
     }
+
+    /// A restored pipe fused into a box face: the closed circular rim is
+    /// filleted between a plane and a closed rational B-spline pipe wall;
+    /// the section contacts stay in the tangent-normal plane.
+    #[test]
+    fn restored_closed_rim_on_pipe_wall_matches_reference_area() {
+        let Some(root) = crate::corpus::data_root() else {
+            return;
+        };
+        let path = root.join("brep").join("CFI_6_g12fhd.rle");
+        if !path.exists() {
+            return;
+        }
+        let mut s = Session::new();
+        crate::restore::restore(&mut s, &[path.to_string_lossy().into_owned(), "s".into()])
+            .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &["s".into(), "0".into(), "0".into(), "0".into(), "1".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &["result".into(), "s".into(), "6".into(), "s_13".into()],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area = shell_surface_area(&body);
+        assert!(
+            (area - 4838.12).abs() < 4838.12 * 1.0e-2,
+            "closed curved rim: area={area} expected 4838.12"
+        );
+        let check = crate::checks::checkshape(&mut s, &["result".into()]).unwrap();
+        assert!(check.contains("valid"), "checkshape={check}");
+    }
 }

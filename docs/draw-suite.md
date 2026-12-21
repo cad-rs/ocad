@@ -1053,3 +1053,32 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   X1、Y6）；开放壳/多曲棱网络（P3、P7、I4、R1、V2、V4、V7）；非局部闭曲棱
   圆角拓扑（T8、U2）；旋转曲面奇异极点/复杂轮廓（H8、H9、Q6、X4、Y4）；
   TODO 期望面积为 0 的不完整参考测试（Q3、Q8、U7、W7、Y7）。
+
+## 52. 2026-12-21 第四十八轮: 参考投影法向截面求解与恢复实体端点容差
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **参考投影法向截面约束** (`crates/ocad-modeling/src/blend.rs::solve_section_ball`):
+  通用滚动球截面求解改为参考 `BlendFunc_ConstRad::ComputeValues` 的形式：两接触点
+  都位于过脊线点、以脊线切向为法向的截面平面内，球心由截面内**投影并归一化的
+  曲面法向**偏移半径得到，球心差在截面基底两分量上为零；法向关于 UV 的导数按
+  投影归一化链式求导，残差的解析雅可比保持 4x4。此前只在球心处施加截面平面
+  约束、沿完整三维法向偏移，导致非垂直脊线切向的曲面法向在切向有分量时接触点
+  偏离截面平面。
+- **恢复实体端点容差** (`try_blend_open_curved_edge` / `edge_convexity`):
+  曲线端点与拓扑顶点匹配容差纳入存储的顶点/边容差（`vertex_tolerance`、
+  `geometry.tolerance`），不再只看 `10 * match_tol`；`8_J1.draw` 中容差 0.1 的
+  恢复边端点因而可通过（V7 由命令报错变为面积差 -1.23%，仍受第三面自由端裁剪
+  范围限制）。
+- **修复**: `T8` fail→ok：平面-闭合有理 B-spline 管壁闭曲棱圆角按参考截面语义
+  构造后面积与参考一致。
+- **测试**: `ocad-draw --lib blend` 新增
+  `restored_closed_rim_on_pipe_wall_matches_reference_area`（T8 4838.12，1% 容差
+  与 `checkshape`）；draw blend 56→57 passed，`ocad-modeling --lib` 81 passed。
+- **结果**: 上一片 197 ok / 24 failed / 1 skipped / stock_divergence=4 ->
+  本轮 **198 ok / 23 failed / 1 skipped** (command=0 data=1 viewer=0;
+  corrected profile 下 `stock_divergence=4`: C8、D1、J6、J8)。其余 23 失败
+  分类: 布尔/混合结果 `explode` 边序与参考差异导致二次选错边（K4、Q4、Q7、
+  X1、Y6）；开放壳/多曲棱网络（P3、P7、I4、R1、V2、V4、V7）；闭曲棱非局部
+  拓扑与交互（U2）；旋转曲面奇异极点/复杂轮廓（H8、H9、Q6、X4、Y4）；
+  TODO 期望面积为 0 的不完整参考测试（Q3、Q8、U7、W7、Y7）。

@@ -12519,50 +12519,129 @@ fn solve_section_ball(
     radius: f64,
     tol: f64,
 ) -> Result<CurvedSectionBall, BlendError> {
+    struct ContactEval {
+        point: Point3<f64>,
+        center: Point3<f64>,
+        point_du: Vector3<f64>,
+        point_dv: Vector3<f64>,
+        center_du: Vector3<f64>,
+        center_dv: Vector3<f64>,
+    }
     let plane_normal = plane_normal
         .try_normalize(1.0e-9)
         .ok_or_else(|| BlendError::Degenerate("degenerate curl section plane".to_string()))?;
+    let helper = if plane_normal.x.abs() < 0.9 {
+        Vector3::x()
+    } else {
+        Vector3::y()
+    };
+    let axis_u = plane_normal
+        .cross(&helper)
+        .try_normalize(1.0e-9)
+        .ok_or_else(|| BlendError::Degenerate("degenerate section basis".to_string()))?;
+    let axis_v = plane_normal
+        .cross(&axis_u)
+        .try_normalize(1.0e-9)
+        .ok_or_else(|| BlendError::Degenerate("degenerate section basis".to_string()))?;
+    let eval_contact =
+        |surface: &Surface, sign: f64, uv: (f64, f64)| -> Result<ContactEval, BlendError> {
+            let (point, point_du, point_dv) = surface_partials_extended(surface, uv.0, uv.1)?;
+            let normal = circle_face_normal(surface, sign, uv).ok_or_else(|| {
+                BlendError::Degenerate("degenerate blend contact normal".to_string())
+            })?;
+            let project = |vector: Vector3<f64>| -> Vector3<f64> {
+                vector - plane_normal * vector.dot(&plane_normal)
+            };
+            let raw_projected = project(normal);
+            let projected_norm = raw_projected.try_normalize(1.0e-9).ok_or_else(|| {
+                BlendError::Degenerate("degenerate blend contact normal".to_string())
+            })?;
+            let normal_derivative = |along_u: bool| -> Vector3<f64> {
+                let step = 1.0e-5 * (1.0 + uv.0.abs().max(uv.1.abs()));
+                let plus = if along_u {
+                    (uv.0 + step, uv.1)
+                } else {
+                    (uv.0, uv.1 + step)
+                };
+                let minus = if along_u {
+                    (uv.0 - step, uv.1)
+                } else {
+                    (uv.0, uv.1 - step)
+                };
+                match (
+                    circle_face_normal(surface, sign, plus),
+                    circle_face_normal(surface, sign, minus),
+                ) {
+                    (Some(np), Some(nm)) => (np - nm) / (2.0 * step),
+                    (Some(np), None) => (np - normal) / step,
+                    (None, Some(nm)) => (normal - nm) / step,
+                    (None, None) => Vector3::zeros(),
+                }
+            };
+            let raw_norm = raw_projected.norm();
+            let projected_derivative = |dn: Vector3<f64>| -> Vector3<f64> {
+                if raw_norm <= 1.0e-12 {
+                    return Vector3::zeros();
+                }
+                let projected_dn = project(dn);
+                (projected_dn - projected_norm * projected_norm.dot(&projected_dn)) / raw_norm
+            };
+            let center_du = point_du + projected_derivative(normal_derivative(true)) * k;
+            let center_dv = point_dv + projected_derivative(normal_derivative(false)) * k;
+            Ok(ContactEval {
+                point,
+                center: Point3::from(point.coords + projected_norm * k),
+                point_du,
+                point_dv,
+                center_du,
+                center_dv,
+            })
+        };
     let mut uv = guess;
     let scale = 1.0 + plane_point.coords.norm() + radius;
     let mut converged = false;
+    let residual_of = |a: &ContactEval, b: &ContactEval| -> nalgebra::Vector4<f64> {
+        let center_diff = a.center - b.center;
+        nalgebra::Vector4::new(
+            (a.point - plane_point).dot(&plane_normal),
+            (b.point - plane_point).dot(&plane_normal),
+            center_diff.dot(&axis_u),
+            center_diff.dot(&axis_v),
+        )
+    };
     for iteration in 0..80 {
-        let a = circle_offset_eval(&surfaces[0], orient_sign[0], k, uv[0])?;
-        let b = circle_offset_eval(&surfaces[1], orient_sign[1], k, uv[1])?;
-        let residual = nalgebra::Vector4::new(
-            a.0.x - b.0.x,
-            a.0.y - b.0.y,
-            a.0.z - b.0.z,
-            (a.0 - plane_point).dot(&plane_normal),
-        );
+        let a = eval_contact(&surfaces[0], orient_sign[0], uv[0])?;
+        let b = eval_contact(&surfaces[1], orient_sign[1], uv[1])?;
+        let residual = residual_of(&a, &b);
         if residual.norm() <= 1.0e-10 * scale {
             converged = true;
             break;
         }
         let matrix = nalgebra::Matrix4::new(
-            a.2.x,
-            a.3.x,
-            -b.2.x,
-            -b.3.x,
-            a.2.y,
-            a.3.y,
-            -b.2.y,
-            -b.3.y,
-            a.2.z,
-            a.3.z,
-            -b.2.z,
-            -b.3.z,
-            plane_normal.dot(&a.2),
-            plane_normal.dot(&a.3),
+            a.point_du.dot(&plane_normal),
+            a.point_dv.dot(&plane_normal),
             0.0,
             0.0,
+            0.0,
+            0.0,
+            b.point_du.dot(&plane_normal),
+            b.point_dv.dot(&plane_normal),
+            a.center_du.dot(&axis_u),
+            a.center_dv.dot(&axis_u),
+            -b.center_du.dot(&axis_u),
+            -b.center_dv.dot(&axis_u),
+            a.center_du.dot(&axis_v),
+            a.center_dv.dot(&axis_v),
+            -b.center_du.dot(&axis_v),
+            -b.center_dv.dot(&axis_v),
         );
         let Some(step) = matrix.lu().solve(&(-residual)) else {
             return Err(BlendError::Degenerate(
                 "singular curved blend section".to_string(),
             ));
         };
-        let len_a = (a.2 * step[0] + a.3 * step[1]).norm();
-        let len_b = (b.2 * step[2] + b.3 * step[3]).norm();
+        let len_a = (a.center_du * step[0] + a.center_dv * step[1]).norm();
+        let len_b = (b.center_du * step[2] + b.center_dv * step[3]).norm();
         let len = len_a.max(len_b);
         let limit = 2.0 * radius.max(tol);
         let factor = if len > limit { limit / len } else { 1.0 };
@@ -12589,17 +12668,20 @@ fn solve_section_ball(
             "the curved blend section did not converge".to_string(),
         ));
     }
-    let a = circle_offset_eval(&surfaces[0], orient_sign[0], k, uv[0])?;
-    let b = circle_offset_eval(&surfaces[1], orient_sign[1], k, uv[1])?;
-    let center = Point3::from((a.0.coords + b.0.coords) * 0.5);
-    if (a.0 - b.0).norm() > 10.0 * tol || (a.0 - plane_point).dot(&plane_normal).abs() > 10.0 * tol
+    let a = eval_contact(&surfaces[0], orient_sign[0], uv[0])?;
+    let b = eval_contact(&surfaces[1], orient_sign[1], uv[1])?;
+    let check_tol = 10.0 * (tol + radius * 1.0e-7);
+    if (a.center - b.center).norm() > check_tol
+        || (a.point - plane_point).dot(&plane_normal).abs() > check_tol
+        || (b.point - plane_point).dot(&plane_normal).abs() > check_tol
     {
         return Err(BlendError::Degenerate(
             "the curved blend section missed its plane".to_string(),
         ));
     }
-    for contact in [a.1, b.1] {
-        if ((contact - center).norm() - radius).abs() > 10.0 * tol {
+    let center = Point3::from((a.center.coords + b.center.coords) * 0.5);
+    for contact in [a.point, b.point] {
+        if ((contact - center).norm() - radius).abs() > check_tol {
             return Err(BlendError::Degenerate(
                 "the curved blend contact is off the ball".to_string(),
             ));
@@ -12608,7 +12690,7 @@ fn solve_section_ball(
     Ok(CurvedSectionBall {
         center,
         uvs: uv,
-        contacts: [a.1, b.1],
+        contacts: [a.point, b.point],
     })
 }
 
@@ -15734,13 +15816,19 @@ fn edge_convexity(body: &Body, edge: EdgeId, tol: f64) -> Option<bool> {
         .try_normalize(1.0e-9)?;
     let curve_start = geometry.curve.point(range.0).ok()?;
     let curve_end = geometry.curve.point(range.1).ok()?;
+    let endpoint_tol = 10.0 * tol
+        + body
+            .vertex_tolerance(start_v)
+            .unwrap_or(0.0)
+            .max(body.vertex_tolerance(end_v).unwrap_or(0.0))
+            .max(geometry.tolerance);
     let directed_tangent = if closed
-        || ((p_start - curve_start).norm() <= 10.0 * tol
-            && (p_end - curve_end).norm() <= 10.0 * tol)
+        || ((p_start - curve_start).norm() <= endpoint_tol
+            && (p_end - curve_end).norm() <= endpoint_tol)
     {
         raw_tangent
-    } else if (p_start - curve_end).norm() <= 10.0 * tol
-        && (p_end - curve_start).norm() <= 10.0 * tol
+    } else if (p_start - curve_end).norm() <= endpoint_tol
+        && (p_end - curve_start).norm() <= endpoint_tol
     {
         -raw_tangent
     } else {
@@ -25137,12 +25225,18 @@ fn try_blend_open_curved_edge(
         .map_err(|_| BlendError::Missing)?;
     let scale = scale_of(body);
     let tol = match_tol(t, scale);
-    let (t_start, t_end) = if (curve_start - start_point).norm() <= 10.0 * tol
-        && (curve_end - end_point).norm() <= 10.0 * tol
+    let endpoint_tol = 10.0 * tol
+        + body
+            .vertex_tolerance(start_v)
+            .unwrap_or(0.0)
+            .max(body.vertex_tolerance(end_v).unwrap_or(0.0))
+            .max(geometry.tolerance);
+    let (t_start, t_end) = if (curve_start - start_point).norm() <= endpoint_tol
+        && (curve_end - end_point).norm() <= endpoint_tol
     {
         (geometry.range.0, geometry.range.1)
-    } else if (curve_start - end_point).norm() <= 10.0 * tol
-        && (curve_end - start_point).norm() <= 10.0 * tol
+    } else if (curve_start - end_point).norm() <= endpoint_tol
+        && (curve_end - start_point).norm() <= endpoint_tol
     {
         (geometry.range.1, geometry.range.0)
     } else {
