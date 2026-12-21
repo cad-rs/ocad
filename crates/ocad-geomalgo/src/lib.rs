@@ -8,6 +8,7 @@ pub mod curve_curve;
 pub mod extrema;
 pub mod gcc_ana;
 pub mod implicit;
+pub mod offset;
 pub mod param_surface;
 pub mod surface_surface;
 
@@ -19,6 +20,11 @@ pub use gcc_ana::circ_2d_3_tan::{
 pub use gcc_ana::circ_2d_3_tan::{
     circle_line_line, circle_line_point, circle_point_point, line_point_point, three_circles,
     three_lines, three_points, two_circles_line, two_circles_point, two_lines_point,
+};
+pub use offset::{
+    Bernstein2, MAX_BERNSTEIN_DEGREE, MAX_ROUNDS, MAX_SPANS, OffsetAccuracy, OffsetDefinition,
+    OffsetNet, OffsetNetError, OffsetNetOptions, elber_cohen_bound, offset_bspline,
+    offset_bspline_with_options,
 };
 pub use param_surface::{
     ParamSurface, march_imp_param, march_imp_param_in, march_param_pair, march_param_pair_from,

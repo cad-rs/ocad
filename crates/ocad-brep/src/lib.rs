@@ -17,6 +17,10 @@ use ocad_geom::{
 };
 use ocad_topo::{EdgeId, FaceId, Sense, ShellId, SolidId, Topology, VertexId};
 
+mod offset_support;
+
+pub use offset_support::SurfaceAccuracy;
+
 fn scaled_point(center: Point3<f64>, factor: f64, point: Point3<f64>) -> Point3<f64> {
     center + (point - center) * factor
 }
@@ -731,7 +735,7 @@ impl Surface {
                     radial * (-s.minor_radius() * sv) + s.z_dir() * (s.minor_radius() * cv),
                 ))
             }
-            Surface::Offset(s) => offset_surface_derivatives(s, u, v),
+            Surface::Offset(s) => offset_support::offset_derivatives(s, u, v),
         }
     }
 }
@@ -754,67 +758,6 @@ impl Surface {
             }
         }
     }
-}
-
-/// The offset surface's partials: `S' = B' + d * n'` — the basis
-/// partials plus the normal-field derivative (a central difference of
-/// the recursive basis cross product over the domain's own parameter
-/// spans; the projection of the cross-product derivative onto the
-/// tangent plane of the unit normal).
-fn offset_surface_derivatives(
-    s: &OffsetSurface,
-    u: f64,
-    v: f64,
-) -> Result<(nalgebra::Vector3<f64>, nalgebra::Vector3<f64>), BodyError> {
-    let (bu, bv) = s.basis.derivatives(u, v)?;
-    let w = bu.cross(&bv);
-    let wlen = w.norm();
-    if wlen <= 1.0e-30 {
-        return Err(BodyError::Evaluation);
-    }
-    let n = w / wlen;
-    let cross_at = |uu: f64, vv: f64| -> Result<nalgebra::Vector3<f64>, BodyError> {
-        let (a, b) = s.basis.derivatives(uu, vv)?;
-        Ok(a.cross(&b))
-    };
-    let finite_span = |lo: f64, hi: f64| -> f64 {
-        if lo.is_finite() && hi.is_finite() {
-            (hi - lo).abs().max(1.0e-6)
-        } else {
-            1.0
-        }
-    };
-    let (u0, u1, v0, v1) = s.basis.uv_bounds();
-    let (hu, hv) = (1.0e-5 * finite_span(u0, u1), 1.0e-5 * finite_span(v0, v1));
-    let deriv = |axis: usize,
-                 base: f64,
-                 h: f64,
-                 other: f64,
-                 lo: f64,
-                 hi: f64|
-     -> Result<nalgebra::Vector3<f64>, BodyError> {
-        let eval = |x: f64| -> Result<nalgebra::Vector3<f64>, BodyError> {
-            if axis == 0 {
-                cross_at(x, other)
-            } else {
-                cross_at(other, x)
-            }
-        };
-        if base - h >= lo && base + h <= hi {
-            Ok((eval(base + h)? - eval(base - h)?) / (2.0 * h))
-        } else if base + h <= hi {
-            Ok((eval(base + h)? - eval(base)?) / h)
-        } else if base - h >= lo {
-            Ok((eval(base)? - eval(base - h)?) / h)
-        } else {
-            Err(BodyError::Evaluation)
-        }
-    };
-    let wu = deriv(0, u, hu, v, u0, u1)?;
-    let wv = deriv(1, v, hv, u, v0, v1)?;
-    let nu = (wu - n * n.dot(&wu)) / wlen;
-    let nv = (wv - n * n.dot(&wv)) / wlen;
-    Ok((bu + nu * s.distance, bv + nv * s.distance))
 }
 
 /// An offset surface (the reference's offset surface): the basis surface pushed by
@@ -854,6 +797,25 @@ impl OffsetSurface {
     pub fn domain(&self) -> Result<UvDomain, BodyError> {
         let (u0, u1, v0, v1) = self.basis.uv_bounds();
         Ok(((u0, u1), (v0, v1)))
+    }
+
+    /// Collapses nested offset carriers into one offset of the original
+    /// basis with the sum of the signed distances.
+    ///
+    /// Distances add along the shared natural normal; callers must reject
+    /// intermediate orientation reversals or degeneracies before using the
+    /// collapsed form.
+    pub fn flattened(&self) -> Result<Self, BodyError> {
+        let (basis, distance) = offset_support::flattened_offset(self)?;
+        Ok(Self { basis, distance })
+    }
+
+    /// Minimal accuracy record for this offset definition.
+    ///
+    /// The offset definition itself is exact; working nets built over it
+    /// carry their own certified or uncertified error record.
+    pub fn accuracy(&self) -> SurfaceAccuracy {
+        SurfaceAccuracy::Exact
     }
 
     /// The surface under a rigid transform: the basis moves as a surface,
