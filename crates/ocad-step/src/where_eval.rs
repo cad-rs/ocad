@@ -42,6 +42,7 @@ pub(crate) fn evaluate(
         file,
         entity,
         params,
+        vars: std::collections::BTreeMap::new(),
     };
     match ctx.eval(&ast) {
         Value::Bool(true) => Outcome::True,
@@ -156,6 +157,11 @@ enum Expr {
     Typeof(Box<Expr>),
     Hiindex(Box<Expr>),
     Loindex(Box<Expr>),
+    Query {
+        var: String,
+        collection: Box<Expr>,
+        predicate: Box<Expr>,
+    },
     Attr {
         names: Vec<String>,
         indices: Vec<Expr>,
@@ -354,6 +360,70 @@ impl Parser {
                     self.eat_punct(')');
                     Some(Expr::Loindex(Box::new(e)))
                 }
+                "query" => {
+                    self.eat_punct('(');
+                    let var = match self.next()? {
+                        Tok::Ident(name) => name,
+                        _ => return None,
+                    };
+                    if !self.eat_punct('<') || !self.eat_punct('*') {
+                        return None;
+                    }
+                    let mut collection_tokens = Vec::new();
+                    let mut depth = 0i32;
+                    while let Some(token) = self.peek().cloned() {
+                        if token == Tok::Punct('|') && depth == 0 {
+                            self.pos += 1;
+                            break;
+                        }
+                        match &token {
+                            Tok::Punct('(') => depth += 1,
+                            Tok::Punct(')') => depth -= 1,
+                            _ => {}
+                        }
+                        collection_tokens.push(token);
+                        self.pos += 1;
+                    }
+                    let mut predicate_tokens = Vec::new();
+                    let mut depth = 1i32;
+                    while let Some(token) = self.next() {
+                        match &token {
+                            Tok::Punct('(') => {
+                                depth += 1;
+                                predicate_tokens.push(token);
+                            }
+                            Tok::Punct(')') => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                                predicate_tokens.push(token);
+                            }
+                            _ => predicate_tokens.push(token),
+                        }
+                    }
+                    let mut collection_parser = Parser {
+                        tokens: collection_tokens,
+                        pos: 0,
+                    };
+                    let collection = collection_parser.parse_expr()?;
+                    if collection_parser.pos != collection_parser.tokens.len() {
+                        return None;
+                    }
+                    let mut predicate_parser = Parser {
+                        tokens: predicate_tokens,
+                        pos: 0,
+                    };
+                    let predicate = predicate_parser.parse_expr()?;
+                    if predicate_parser.pos != predicate_parser.tokens.len() {
+                        return None;
+                    }
+                    Some(Expr::Query {
+                        var,
+                        collection: Box::new(collection),
+                        predicate: Box::new(predicate),
+                    })
+                }
                 _ => {
                     if matches!(self.peek(), Some(Tok::Punct('('))) {
                         self.pos += 1;
@@ -424,6 +494,7 @@ struct Ctx<'a> {
     file: &'a MappedFile,
     entity: &'a SchemaEntity,
     params: &'a [Param],
+    vars: std::collections::BTreeMap<String, Value>,
 }
 
 impl Ctx<'_> {
@@ -466,6 +537,38 @@ impl Ctx<'_> {
                 Value::List(items) => items.first().cloned().unwrap_or(Value::Unknown),
                 _ => Value::Unknown,
             },
+            Expr::Query {
+                var,
+                collection,
+                predicate,
+            } => {
+                let Value::List(items) = self.eval(collection) else {
+                    return Value::Unknown;
+                };
+                let mut matched = Vec::new();
+                let mut unknown = false;
+                for item in items {
+                    let mut vars = self.vars.clone();
+                    vars.insert(var.clone(), item.clone());
+                    let ctx = Ctx {
+                        schema: self.schema,
+                        file: self.file,
+                        entity: self.entity,
+                        params: self.params,
+                        vars,
+                    };
+                    match ctx.eval(predicate) {
+                        Value::Bool(true) => matched.push(item),
+                        Value::Bool(false) => {}
+                        _ => unknown = true,
+                    }
+                }
+                if unknown {
+                    Value::Unknown
+                } else {
+                    Value::List(matched)
+                }
+            }
             Expr::Attr { names, indices } => self.resolve_attr(names, indices),
             Expr::Value(v) => v.clone(),
             Expr::List(items) => Value::List(items.iter().map(|x| self.eval(x)).collect()),
@@ -524,27 +627,31 @@ impl Ctx<'_> {
         let Some(first) = names.first() else {
             return Value::Unknown;
         };
-        let Some(attr) = self
-            .entity
-            .attributes
-            .iter()
-            .find(|attr| attr.name == first.as_str())
-        else {
-            return Value::Unknown;
+        let mut value = if let Some(value) = self.vars.get(first) {
+            value.clone()
+        } else {
+            let Some(attr) = self
+                .entity
+                .attributes
+                .iter()
+                .find(|attr| attr.name == first.as_str())
+            else {
+                return Value::Unknown;
+            };
+            if attr.derived {
+                return Value::Derived;
+            }
+            let index = self
+                .entity
+                .attributes
+                .iter()
+                .position(|a| a.name == first.as_str())
+                .unwrap_or(usize::MAX);
+            if index >= self.params.len() {
+                return Value::Unset;
+            }
+            param_value(&self.params[index])
         };
-        if attr.derived {
-            return Value::Derived;
-        }
-        let index = self
-            .entity
-            .attributes
-            .iter()
-            .position(|a| a.name == first.as_str())
-            .unwrap_or(usize::MAX);
-        if index >= self.params.len() {
-            return Value::Unset;
-        }
-        let mut value = param_value(&self.params[index]);
         for name in &names[1..] {
             value = match value {
                 Value::Ref(target) => self.ref_attr(target, name),

@@ -1020,6 +1020,27 @@ mod tests {
     }
 
     #[test]
+    fn set_difference_query_is_unevaluated() {
+        let text = format!("{AP214_HEADER}#1=SURFACE_SIDE_STYLE('x',(#1));\n{FOOTER}");
+        let report = validate(&text);
+        assert_eq!(report.where_rules_failed, 0, "{:?}", report.issues);
+        assert_eq!(report.where_rules_evaluated, 0);
+    }
+
+    #[test]
+    fn query_where_rule_is_evaluated() {
+        let text = format!("{AP214_HEADER}#1=DIRECTION('',(0.,0.,0.));\n{FOOTER}");
+        let report = validate(&text);
+        assert!(report.where_rules_failed > 0);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.kind == SchemaIssueKind::WhereRuleFailed)
+        );
+    }
+
+    #[test]
     fn exists_where_rule_is_evaluated() {
         let text = format!("{AP214_HEADER}#1=PERSON('x',$,'y',$,$,$);\n{FOOTER}");
         let report = validate(&text);
