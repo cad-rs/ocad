@@ -131,6 +131,16 @@ fn placement_frame(
         });
     }
     let entity = instances.get(&id)?;
+    if entity
+        .keyword
+        .split('&')
+        .any(|group| group.eq_ignore_ascii_case("camera_model_d3"))
+    {
+        if let Some(Param::Reference(view)) = entity.params.get(1) {
+            return placement_frame(instances, file, *view);
+        }
+        return None;
+    }
     if !entity
         .keyword
         .split('&')
@@ -361,6 +371,27 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(camera.mapping_source, Some(8));
         assert_eq!(camera.mapping_target, Some(6));
         assert!(camera.name.is_none());
+    }
+
+    #[test]
+    fn camera_model_mapping_origin_resolves_to_view_reference_system() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=CAMERA_MODEL_D3('cam',#4,$);\n\
+#6=SHAPE_REPRESENTATION('src',(),$);\n\
+#7=REPRESENTATION_MAP(#5,#6);\n\
+#8=MAPPED_ITEM('placed',#7,#4);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let item = &file.mappings().mapped_items[0];
+        let MappingTransform::ThreeD(transform) = item.transform.unwrap() else {
+            panic!("expected 3D transform");
+        };
+        let p = transform.apply_point(nalgebra::Point3::new(0.0, 0.0, 0.0));
+        assert!(p.coords.norm() < 1e-12);
     }
 
     #[test]
