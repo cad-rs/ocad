@@ -2821,4 +2821,163 @@ mod tests {
             "restored curved end arc: area={area} expected 67334.8"
         );
     }
+
+    /// Two convex edges meeting at one vertex of a curved prism: the strips
+    /// are trimmed by a traced mitre seam, with an extra cut curve on the
+    /// face beyond the third edge when the two outer rails meet it apart.
+    #[test]
+    fn two_edge_curved_prism_corners_match_reference_areas() {
+        let mut s = Session::new();
+        let args: Vec<String> = [
+            "w1", "5", "0", "0", "0", "20", "0", "0", "20", "5", "0", "25", "10", "0", "10", "20",
+            "0",
+        ]
+        .iter()
+        .map(|value| value.to_string())
+        .collect();
+        crate::polecurves::beziercurve(&mut s, &args).unwrap();
+        crate::shapes::mkedge(&mut s, &["w1".into(), "w1".into()]).unwrap();
+        crate::topology::polyline(
+            &mut s,
+            &[
+                "w2".into(),
+                "10".into(),
+                "20".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+            ],
+        )
+        .unwrap();
+        crate::boptest::wire(&mut s, &["w".into(), "w1".into(), "w2".into()]).unwrap();
+        crate::topology::mkplane(&mut s, &["w".into(), "w".into()]).unwrap();
+        crate::topology::prism(
+            &mut s,
+            &["s".into(), "w".into(), "0".into(), "2".into(), "10".into()],
+        )
+        .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &[
+                "result".into(),
+                "s".into(),
+                "10".into(),
+                "s_6".into(),
+                "10".into(),
+                "s_1".into(),
+            ],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 105974.0).abs() < 105974.0 * 1.0e-2,
+            "bezier prism two-edge corner: area={area} expected 105974"
+        );
+
+        let mut s = Session::new();
+        let parabola: Vec<String> = ["w1", "0", "0", "0", "1", "0", "0", "0", "0", "1", "50"]
+            .iter()
+            .map(|value| value.to_string())
+            .collect();
+        crate::curves::parabola(&mut s, &parabola).unwrap();
+        crate::shapes::mkedge(
+            &mut s,
+            &["w1".into(), "w1".into(), "-100".into(), "100".into()],
+        )
+        .unwrap();
+        crate::topology::polyline(
+            &mut s,
+            &[
+                "w2".into(),
+                "0".into(),
+                "-100".into(),
+                "50".into(),
+                "0".into(),
+                "100".into(),
+                "50".into(),
+            ],
+        )
+        .unwrap();
+        crate::boptest::wire(&mut s, &["w".into(), "w1".into(), "w2".into()]).unwrap();
+        crate::topology::mkplane(&mut s, &["w".into(), "w".into()]).unwrap();
+        crate::topology::prism(
+            &mut s,
+            &[
+                "s".into(),
+                "w".into(),
+                "20".into(),
+                "0".into(),
+                "100".into(),
+            ],
+        )
+        .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &[
+                "result".into(),
+                "s".into(),
+                "10".into(),
+                "s_2".into(),
+                "10".into(),
+                "s_6".into(),
+            ],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 4_895_180.0).abs() < 4_895_180.0 * 1.0e-2,
+            "parabola prism two-edge corner: area={area} expected 4895180"
+        );
+    }
+
+    #[test]
+    fn restored_two_edge_curved_corner_fillet_matches_reference_area() {
+        let Some(root) = crate::corpus::data_root() else {
+            return;
+        };
+        let path = root.join("brep").join("CCV_1_c12gsf.rle");
+        if !path.exists() {
+            return;
+        }
+        let mut s = Session::new();
+        crate::restore::restore(&mut s, &[path.to_string_lossy().into_owned(), "s".into()])
+            .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &[
+                "result".into(),
+                "s".into(),
+                "0.2".into(),
+                "s_2".into(),
+                "0.2".into(),
+                "s_1".into(),
+            ],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 11.5416).abs() < 11.5416 * 1.0e-2,
+            "restored two-edge curved corner: area={area} expected 11.5416"
+        );
+    }
 }

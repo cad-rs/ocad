@@ -865,3 +865,24 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1; corrected profile
   下 `stock_divergence=2` 不变)。新增通过 `O6`；与前一片报告 diff 1 个
   fail→ok，无回归。
+
+## 44. 2026-12-21 第四十轮: 双棱共享角 mitre 与超越第三棱的切割曲线
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **双棱 mitre**: `try_blend_patch_corner` 支持两条同凸性相邻棱交于价 3
+  顶点：公共面轨线相交求起点 C，第三未选棱参与终止；条带外延按中截面
+  接触距离自适应，放宽窄楔角截面阈值；沿条带横截面追踪两样条面交线
+  (`trace_two_edge_seam`) 至条带2外轨，并二分精化端点 Q。
+- **Exit 切割曲线**: 两外轨与第三棱交点不重合时，在另一条带面上追踪与
+  命中外侧面的交线 (`trace_surface_face_arc`) 得 Q->P 额外切割边，裁剪
+  第三棱并把切割边插入命中外侧面环；条带面用 `oriented_face_loop` 按
+  法向定向闭合。
+- **修复**: `G4` (105974)、`F9` (4.89518e6)、`W4` (11.5416)。
+- **测试**: `ocad-draw --lib blend` 44→46 passed（新增 G4/F9 双棱角与
+  W4 数据集回归，1% 面积容差）；`ocad-modeling --lib` 81 passed，clippy
+  与 `cargo xtask layers` 通过。
+- **结果**: 上一片 161 ok / 51 failed / 12 skipped -> 本轮 **164 ok / 48 failed /
+  12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1; corrected profile
+  下 `stock_divergence=2` 不变)。新增通过 `F9`、`G4`、`W4`；与前一片报告
+  diff 3 个 fail→ok，无回归。
