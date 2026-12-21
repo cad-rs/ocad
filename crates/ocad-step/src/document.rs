@@ -6,7 +6,7 @@
 //! complex-instance group split and parameter tree survives a read/write
 //! cycle, including records no structured extractor consumes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::geom::MappedFile;
@@ -85,6 +85,9 @@ pub fn write_document_with_domain(
 /// source document. Domain writers keep source entity ids and receive the raw
 /// source table as their external map, so references to geometry and other
 /// domains resolve to the preserved records instead of synthesized placeholders.
+/// Unreferenced raw rows connected to a rewritten domain are pruned, and a
+/// source representation context keeps its units: the writers emit values in
+/// the source length unit instead of adding a competing context.
 pub fn write_document_with_domains(
     file: &MappedFile,
     domains: &[DocumentDomain],
@@ -94,16 +97,33 @@ pub fn write_document_with_domains(
     if domains.is_empty() {
         return write_document(file, options);
     }
-    let mut external = raw_entity_bodies(file)?;
+    let raw = raw_entity_bodies(file)?;
+    let source_has_context = file.entities.values().any(|entity| {
+        entity.keyword.split('&').any(|group| {
+            group == "geometric_representation_context" || group == "representation_context"
+        })
+    });
+    let mut domain_options = options.clone();
+    if source_has_context && let Some(unit) = source_length_unit(file.units.length_to_mm) {
+        domain_options.length_unit = unit;
+    }
+    let mut external = raw.clone();
     let mut overrides = BTreeMap::new();
+    let mut generated_keywords = BTreeSet::new();
     let mut seen = Vec::new();
     for &domain in domains {
         if seen.contains(&domain) {
             continue;
         }
         seen.push(domain);
-        let rows = domain_entities(file, domain, options, &external)?;
+        let mut rows = domain_entities(file, domain, &domain_options, &external)?;
+        if source_has_context {
+            filter_synthetic_context(&mut rows)?;
+        }
         for (id, body) in rows {
+            let mut row_keywords = BTreeSet::new();
+            body_keyword_groups(&body, &mut row_keywords)?;
+            generated_keywords.extend(row_keywords);
             if let Some(previous) = overrides.get(&id) {
                 if previous != &body {
                     return Err(WriteError::Invalid(
@@ -116,7 +136,310 @@ pub fn write_document_with_domains(
             }
         }
     }
-    write_document_with_entities(file, &overrides, options)
+    let stale = stale_domain_rows(file, &raw, &overrides, &generated_keywords)?;
+    let mut bodies = raw;
+    for id in stale {
+        bodies.remove(&id);
+    }
+    for (id, body) in &overrides {
+        bodies.insert(*id, body.clone());
+    }
+    write_document_bodies(file, &bodies, options)
+}
+
+fn source_length_unit(mm_per_unit: f64) -> Option<crate::write::StepLengthUnit> {
+    use crate::write::StepLengthUnit;
+    [
+        StepLengthUnit::Millimetre,
+        StepLengthUnit::Centimetre,
+        StepLengthUnit::Metre,
+        StepLengthUnit::Inch,
+        StepLengthUnit::Foot,
+    ]
+    .into_iter()
+    .find(|unit| {
+        let factor = unit.mm_per_unit();
+        (mm_per_unit - factor).abs() <= 1e-9 * factor.max(1.0)
+    })
+}
+
+fn filter_synthetic_context(rows: &mut BTreeMap<u64, String>) -> Result<(), WriteError> {
+    let mut refs: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    let mut context_rows = Vec::new();
+    for (id, body) in rows.iter() {
+        let mut keywords = BTreeSet::new();
+        body_keyword_groups(body, &mut keywords)?;
+        if keywords.contains("geometric_representation_context")
+            || keywords.contains("representation_context")
+        {
+            context_rows.push(*id);
+        }
+        let mut targets = Vec::new();
+        body_references(body, &mut targets);
+        refs.insert(*id, targets);
+    }
+    if context_rows.is_empty() {
+        return Ok(());
+    }
+    let kept_referenced: BTreeSet<u64> = rows
+        .keys()
+        .filter(|id| !context_rows.contains(id))
+        .flat_map(|id| refs.get(id).into_iter().flatten().copied())
+        .collect();
+    let mut candidates = BTreeSet::new();
+    let mut queue = Vec::new();
+    for id in context_rows {
+        if kept_referenced.contains(&id) {
+            continue;
+        }
+        rows.remove(&id);
+        queue.push(id);
+    }
+    while let Some(id) = queue.pop() {
+        for &target in refs.get(&id).into_iter().flatten() {
+            if rows.contains_key(&target) && candidates.insert(target) {
+                queue.push(target);
+            }
+        }
+    }
+    loop {
+        let referenced_by_kept: BTreeSet<u64> = rows
+            .keys()
+            .filter(|id| !candidates.contains(id))
+            .flat_map(|id| refs.get(id).into_iter().flatten().copied())
+            .collect();
+        let kept: Vec<u64> = candidates
+            .iter()
+            .copied()
+            .filter(|id| referenced_by_kept.contains(id))
+            .collect();
+        if kept.is_empty() {
+            break;
+        }
+        for id in kept {
+            candidates.remove(&id);
+        }
+    }
+    for id in candidates {
+        rows.remove(&id);
+    }
+    Ok(())
+}
+
+fn stale_domain_rows(
+    file: &MappedFile,
+    raw: &BTreeMap<u64, String>,
+    overrides: &BTreeMap<u64, String>,
+    generated_keywords: &BTreeSet<String>,
+) -> Result<BTreeSet<u64>, WriteError> {
+    let domain_like = |id: u64| -> bool {
+        file.entities.get(&id).is_some_and(|entity| {
+            entity
+                .keyword
+                .split('&')
+                .any(|group| generated_keywords.contains(group))
+        })
+    };
+    let included = |id: u64| overrides.contains_key(&id) || domain_like(id);
+    let mut adjacency: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for (id, body) in raw {
+        if !included(*id) {
+            continue;
+        }
+        let mut refs = Vec::new();
+        body_references(body, &mut refs);
+        for referenced in refs {
+            if raw.contains_key(&referenced) && included(referenced) {
+                adjacency.entry(*id).or_default().push(referenced);
+                adjacency.entry(referenced).or_default().push(*id);
+            }
+        }
+    }
+    let mut component = BTreeSet::new();
+    let mut queue: Vec<u64> = raw
+        .keys()
+        .copied()
+        .filter(|id| overrides.contains_key(id))
+        .collect();
+    component.extend(queue.iter().copied());
+    while let Some(id) = queue.pop() {
+        if let Some(neighbors) = adjacency.get(&id) {
+            for &neighbor in neighbors {
+                if component.insert(neighbor) {
+                    queue.push(neighbor);
+                }
+            }
+        }
+    }
+    let generated_bodies: BTreeSet<String> = overrides
+        .values()
+        .map(|body| body.trim().trim_end_matches(';').to_string())
+        .collect();
+    let mut candidates: BTreeSet<u64> = component
+        .into_iter()
+        .filter(|id| !overrides.contains_key(id) && domain_like(*id))
+        .collect();
+    for (id, body) in raw {
+        if !overrides.contains_key(id)
+            && domain_like(*id)
+            && generated_bodies.contains(body.trim().trim_end_matches(';'))
+        {
+            candidates.insert(*id);
+        }
+    }
+    let mut reachable = BTreeSet::new();
+    let mut queue = Vec::new();
+    for &id in raw.keys() {
+        let is_context = file.entities.get(&id).is_some_and(|entity| {
+            entity.keyword.split('&').any(|group| {
+                group == "geometric_representation_context" || group == "representation_context"
+            })
+        });
+        if (is_context || !candidates.contains(&id))
+            && !overrides.contains_key(&id)
+            && reachable.insert(id)
+        {
+            queue.push(id);
+        }
+    }
+    for &id in overrides.keys() {
+        if reachable.insert(id) {
+            queue.push(id);
+        }
+    }
+    while let Some(id) = queue.pop() {
+        let Some(body) = overrides.get(&id).or_else(|| raw.get(&id)) else {
+            continue;
+        };
+        let mut refs = Vec::new();
+        body_references(body, &mut refs);
+        for referenced in refs {
+            if raw.contains_key(&referenced) && reachable.insert(referenced) {
+                queue.push(referenced);
+            }
+        }
+    }
+    Ok(candidates
+        .into_iter()
+        .filter(|id| !reachable.contains(id))
+        .collect())
+}
+
+fn body_keyword_groups(body: &str, out: &mut BTreeSet<String>) -> Result<(), WriteError> {
+    let bytes = body.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+        index += 1;
+    }
+    if index >= bytes.len() {
+        return Err(WriteError::Invalid("empty entity body"));
+    }
+    if bytes[index] != b'(' {
+        let start = index;
+        while index < bytes.len() && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+        {
+            index += 1;
+        }
+        if index == start {
+            return Err(WriteError::Invalid("entity body has no keyword"));
+        }
+        out.insert(body[start..index].to_ascii_lowercase());
+        return Ok(());
+    }
+    index += 1;
+    loop {
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if index >= bytes.len() {
+            return Err(WriteError::Invalid("unterminated complex entity body"));
+        }
+        if bytes[index] == b')' {
+            return Ok(());
+        }
+        let start = index;
+        while index < bytes.len() && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+        {
+            index += 1;
+        }
+        if index == start {
+            return Err(WriteError::Invalid("malformed complex entity group"));
+        }
+        out.insert(body[start..index].to_ascii_lowercase());
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if index >= bytes.len() || bytes[index] != b'(' {
+            return Err(WriteError::Invalid(
+                "complex entity group has no parameters",
+            ));
+        }
+        let mut depth = 0usize;
+        let mut quote = false;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            if quote {
+                if byte == b'\'' {
+                    if index + 1 < bytes.len() && bytes[index + 1] == b'\'' {
+                        index += 1;
+                    } else {
+                        quote = false;
+                    }
+                }
+            } else if byte == b'\'' {
+                quote = true;
+            } else if byte == b'(' {
+                depth += 1;
+            } else if byte == b')' {
+                depth -= 1;
+                if depth == 0 {
+                    index += 1;
+                    break;
+                }
+            }
+            index += 1;
+        }
+    }
+}
+
+fn body_references(body: &str, out: &mut Vec<u64>) {
+    let bytes = body.as_bytes();
+    let mut index = 0usize;
+    let mut quote = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if quote {
+            if byte == b'\'' {
+                if index + 1 < bytes.len() && bytes[index + 1] == b'\'' {
+                    index += 1;
+                } else {
+                    quote = false;
+                }
+            }
+            index += 1;
+            continue;
+        }
+        if byte == b'\'' {
+            quote = true;
+            index += 1;
+            continue;
+        }
+        if byte == b'#' {
+            let start = index + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > start
+                && let Ok(id) = body[start..end].parse::<u64>()
+            {
+                out.push(id);
+            }
+            index = end;
+            continue;
+        }
+        index += 1;
+    }
 }
 
 fn domain_entities(
@@ -354,6 +677,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 .unwrap();
         assert!(written.contains("#20=FUTURE_RECORD('kept',#2);"));
         assert!(written.contains("LENGTH_MEASURE(75.0)"));
+        assert!(!written.contains("#7=SHAPE_DIMENSION_REPRESENTATION"));
         let back = parse(&written);
         assert_eq!(back.pmi.dimensions.len(), 1);
         assert_eq!(back.pmi.dimensions[0].nominal_mm, Some(75.0));
@@ -362,6 +686,48 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             back.entities.get(&20).map(|entity| entity.keyword.as_str()),
             Some("future_record")
         );
+        assert!(!back.entities.contains_key(&7));
+        assert!(!back.entities.contains_key(&9));
+        let again =
+            write_document_with_domain(&back, DocumentDomain::Pmi, &StepWriteOptions::default())
+                .unwrap();
+        let second = parse(&again);
+        assert_eq!(second.pmi, back.pmi);
+        assert_eq!(second.entities.len(), back.entities.len());
+    }
+
+    const INCH_PMI_FIXTURE: &str = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#2=DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.);\n\
+#3=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#1);\n\
+#4=( CONVERSION_BASED_UNIT('INCH',#3) LENGTH_UNIT() NAMED_UNIT(#2) );\n\
+#5=( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) );\n\
+#6=( NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT() );\n\
+#7=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#4,#5,#6)) REPRESENTATION_CONTEXT('','3D') );\n\
+#8=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#9=SHAPE_ASPECT('','',#8,.T.);\n\
+#10=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#9,#8,#8);\n\
+#11=( LENGTH_MEASURE_WITH_UNIT() MEASURE_REPRESENTATION_ITEM() MEASURE_WITH_UNIT(POSITIVE_LENGTH_MEASURE(2.),#4) REPRESENTATION_ITEM('nominal value') );\n\
+#12=DIMENSIONAL_SIZE(#9,'width');\n\
+#13=SHAPE_DIMENSION_REPRESENTATION('',(#11),#7);\n\
+#14=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#12,#13);\n\
+#20=FUTURE_RECORD('kept',#12);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+
+    #[test]
+    fn document_domain_rewrite_respects_source_length_unit() {
+        let file = parse(INCH_PMI_FIXTURE);
+        assert!((file.units.length_to_mm - 25.4).abs() < 1e-12);
+        assert_eq!(file.pmi.dimensions.len(), 1);
+        assert!((file.pmi.dimensions[0].nominal_mm.unwrap() - 50.8).abs() < 1e-9);
+        let written =
+            write_document_with_domain(&file, DocumentDomain::Pmi, &StepWriteOptions::default())
+                .unwrap();
+        let back = parse(&written);
+        assert!((back.units.length_to_mm - 25.4).abs() < 1e-12);
+        assert!(back.entities.contains_key(&7));
+        assert_eq!(back.pmi.dimensions.len(), 1);
+        assert!((back.pmi.dimensions[0].nominal_mm.unwrap() - 50.8).abs() < 1e-9);
     }
 
     const COMBINED_FIXTURE: &str = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
