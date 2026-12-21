@@ -461,6 +461,15 @@ pub fn surface_to_uv_seeded(
             {
                 return Err(DomainError::Unsupported);
             }
+            let u_period = s.u_period();
+            let v_period = s.v_period();
+            let fold = |x: f64, lo: f64, hi: f64, period: Option<f64>| match period {
+                Some(p) if p > 0.0 => {
+                    let w = lo + (x - lo).rem_euclid(p);
+                    if w >= hi { lo } else { w }
+                }
+                _ => x.clamp(lo, hi),
+            };
             let refine = |mut u: f64, mut v: f64| -> (f64, f64, f64) {
                 for _ in 0..32 {
                     let Ok((q, du, dv)) = s.point_and_derivatives(u, v) else {
@@ -481,8 +490,8 @@ pub fn surface_to_uv_seeded(
                     }
                     let step_u = (g11 * rhs0 - g01 * rhs1) / det;
                     let step_v = (g00 * rhs1 - g01 * rhs0) / det;
-                    u = (u + step_u).clamp(u0, u1);
-                    v = (v + step_v).clamp(v0, v1);
+                    u = fold(u + step_u, u0, u1, u_period);
+                    v = fold(v + step_v, v0, v1, v_period);
                     if step_u.abs() + step_v.abs() <= 1.0e-14 {
                         break;
                     }
@@ -491,7 +500,7 @@ pub fn surface_to_uv_seeded(
                 (u, v, dist)
             };
             if let Some((su, sv)) = seed {
-                let (u, v, dist) = refine(su.clamp(u0, u1), sv.clamp(v0, v1));
+                let (u, v, dist) = refine(fold(su, u0, u1, u_period), fold(sv, v0, v1, v_period));
                 if dist <= 1.0e-10 * (1.0 + p.coords.norm()) {
                     return Ok((u, v));
                 }
