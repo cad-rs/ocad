@@ -162,11 +162,12 @@ pub use metadata::{
 };
 pub use parser::{Driver, Entity, EntitySink, Param};
 pub use pmi::{
-    AngularSelection, MaterialRequirement, PmiAnnotationPlane, PmiAttachment, PmiAttachmentTarget,
-    PmiCharacterizedItem, PmiDatum, PmiDatumReference, PmiDatumTarget, PmiDimension, PmiFrame,
-    PmiGeometricTolerance, PmiGeometricToleranceRelationship, PmiItemUsage, PmiLimitsAndFits,
-    PmiMeasureQualification, PmiModel, PmiQualifier, PmiShapeAspect, PmiShapeAspectRelationship,
-    PmiValueFormat, PmiValueRange, ShapeAspectKind, ToleranceKind, ZoneDefinition, ZoneShape,
+    AngularSelection, MaterialRequirement, PmiAnnotationPlane, PmiAttachment, PmiAttachmentAnchor,
+    PmiAttachmentTarget, PmiCharacterizedItem, PmiDatum, PmiDatumReference, PmiDatumTarget,
+    PmiDimension, PmiFrame, PmiGeometricTolerance, PmiGeometricToleranceRelationship,
+    PmiGeometryAnchor, PmiItemUsage, PmiLimitsAndFits, PmiMeasureQualification, PmiModel,
+    PmiQualifier, PmiShapeAspect, PmiShapeAspectRelationship, PmiValueFormat, PmiValueRange,
+    ShapeAspectKind, ToleranceKind, ZoneDefinition, ZoneShape,
 };
 pub use pmi_write::{write_pmi_step, write_pmi_step_with_external};
 pub use source::{BodyGroup, BodyLabels, BodySource, MappedBody, SourceTopology};

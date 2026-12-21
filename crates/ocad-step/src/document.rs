@@ -147,7 +147,7 @@ pub fn write_document_with_domains(
     write_document_bodies(file, &bodies, options)
 }
 
-fn source_length_unit(mm_per_unit: f64) -> Option<crate::write::StepLengthUnit> {
+pub(crate) fn source_length_unit(mm_per_unit: f64) -> Option<crate::write::StepLengthUnit> {
     use crate::write::StepLengthUnit;
     [
         StepLengthUnit::Millimetre,
@@ -507,6 +507,57 @@ pub fn raw_entity_body(file: &MappedFile, id: u64) -> Result<Option<String>, Wri
     let mut out = String::new();
     write_entity_body(file, entity, &mut out)?;
     Ok(Some(out))
+}
+
+/// Serializes the raw entities reachable from `roots` through reference
+/// parameters, including the roots themselves when present.
+pub(crate) fn raw_entity_closure(
+    file: &MappedFile,
+    roots: impl IntoIterator<Item = u64>,
+) -> Result<BTreeMap<u64, String>, WriteError> {
+    let mut reachable = BTreeSet::new();
+    let mut queue: Vec<u64> = roots.into_iter().collect();
+    while let Some(id) = queue.pop() {
+        if !reachable.insert(id) {
+            continue;
+        }
+        let Some(entity) = file.entities.get(&id) else {
+            continue;
+        };
+        let mut refs = Vec::new();
+        param_references(&entity.params, &mut refs);
+        for referenced in refs {
+            if file.entities.contains_key(&referenced) && !reachable.contains(&referenced) {
+                queue.push(referenced);
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    for id in reachable {
+        if let Some(entity) = file.entities.get(&id) {
+            let mut body = String::new();
+            write_entity_body(file, entity, &mut body)?;
+            out.insert(id, body);
+        }
+    }
+    Ok(out)
+}
+
+fn param_references(params: &[Param], out: &mut Vec<u64>) {
+    for param in params {
+        match param {
+            Param::Reference(id) => out.push(*id),
+            Param::List(items) => param_references(items, out),
+            Param::Typed(_, inner) => {
+                if let Param::Reference(id) = inner.as_ref() {
+                    out.push(*id);
+                } else if let Param::List(items) = inner.as_ref() {
+                    param_references(items, out);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Serializes every raw DATA entity body keyed by entity id in id order.

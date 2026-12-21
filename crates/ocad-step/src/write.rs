@@ -439,28 +439,28 @@ pub fn write_mapped_pmi_step(
             .map_err(|error| WriteError::Import(error.to_string()))?
             .ok_or(WriteError::Invalid("assembly root"))?
     } else {
-        let product = file
-            .assembly()
-            .products
-            .first()
-            .ok_or(WriteError::Invalid("product definition"))?;
-        let parts = file
-            .definition_bodies_with_sources(product.definition, t)
-            .map_err(|error| WriteError::Import(error.to_string()))?
-            .into_iter()
-            .map(|mapped| StepPart {
-                labels: file.body_labels(&mapped.source),
-                groups: file.body_groups(&mapped.source),
-                source: Some(mapped.source),
-                body: mapped.body,
-                name: String::new(),
-                colour: None,
-                transparency: None,
-            })
-            .collect::<Vec<_>>();
-        if parts.is_empty() {
-            return Err(WriteError::NoBodies);
+        let mut chosen = None;
+        for product in &file.assembly().products {
+            let parts = file
+                .definition_bodies_with_sources(product.definition, t)
+                .map_err(|error| WriteError::Import(error.to_string()))?
+                .into_iter()
+                .map(|mapped| StepPart {
+                    labels: file.body_labels(&mapped.source),
+                    groups: file.body_groups(&mapped.source),
+                    source: Some(mapped.source),
+                    body: mapped.body,
+                    name: String::new(),
+                    colour: None,
+                    transparency: None,
+                })
+                .collect::<Vec<_>>();
+            if !parts.is_empty() {
+                chosen = Some((product, parts));
+                break;
+            }
         }
+        let (product, parts) = chosen.ok_or(WriteError::NoBodies)?;
         let mut root = StepProduct::from_parts(
             if product.name.is_empty() {
                 options.product_name.clone()
@@ -472,8 +472,52 @@ pub fn write_mapped_pmi_step(
         root.share_key = Some(product.definition);
         root
     };
-    let base = crate::pmi_write::model_max_id(&file.pmi);
-    let geometry = write_assembly_with_topology_at(&root, options, base)?;
+    let mut attached_items = std::collections::BTreeSet::new();
+    for dimension in &file.pmi.dimensions {
+        attached_items.extend(
+            dimension
+                .attachments
+                .iter()
+                .map(|attachment| attachment.identified_item),
+        );
+    }
+    for tolerance in &file.pmi.geometric_tolerances {
+        attached_items.extend(
+            tolerance
+                .attachments
+                .iter()
+                .map(|attachment| attachment.identified_item),
+        );
+    }
+    for datum in &file.pmi.datums {
+        attached_items.extend(
+            datum
+                .attachments
+                .iter()
+                .map(|attachment| attachment.identified_item),
+        );
+    }
+    let isolated_roots: Vec<u64> = attached_items
+        .into_iter()
+        .filter(|id| file.entities.contains_key(id) && !product_has_source(&root, *id))
+        .collect();
+    let anchors = crate::document::raw_entity_closure(file, isolated_roots)?;
+    let anchor_max = anchors.keys().next_back().copied().unwrap_or(0);
+    let base = crate::pmi_write::model_max_id(&file.pmi).max(anchor_max);
+    let mut effective_options = options.clone();
+    if !anchors.is_empty()
+        && let Some(unit) = crate::document::source_length_unit(file.units.length_to_mm)
+    {
+        effective_options.length_unit = unit;
+    }
+    let mut geometry = write_assembly_with_topology_at(&root, &effective_options, base)?;
+    for (id, body) in anchors {
+        if geometry.entities.insert(id, body).is_some() {
+            return Err(WriteError::Invalid(
+                "PMI isolated anchor id collides with written geometry",
+            ));
+        }
+    }
     let pairs: Vec<(&crate::source::BodySource, &WrittenTopology)> = geometry
         .bodies
         .iter()
@@ -486,7 +530,18 @@ pub fn write_mapped_pmi_step(
         Some(&file.assembly().product_definition_shapes),
         &geometry,
     );
-    crate::pmi_write::write_pmi_step_with_external(&model, options, &geometry.entities)
+    crate::pmi_write::write_pmi_step_with_external(&model, &effective_options, &geometry.entities)
+}
+
+fn product_has_source(product: &StepProduct, entity_id: u64) -> bool {
+    product.parts.iter().any(|part| {
+        part.source
+            .as_ref()
+            .is_some_and(|source| source.find(entity_id).is_some())
+    }) || product
+        .children
+        .iter()
+        .any(|occurrence| product_has_source(&occurrence.child, entity_id))
 }
 
 fn remap_pmi_to_written(

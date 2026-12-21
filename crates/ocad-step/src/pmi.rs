@@ -461,6 +461,31 @@ pub struct PmiAnnotationPlane {
     pub x_direction: Vector3<f64>,
 }
 
+/// Geometry target of a PMI attachment that is not B-rep topology.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PmiGeometryAnchor {
+    /// Isolated `CARTESIAN_POINT` item, in millimetres.
+    Point(Point3<f64>),
+    /// Isolated curve item with evaluated window endpoints, in millimetres.
+    Curve {
+        /// Curve window start point, when the carrier resolves.
+        start: Option<Point3<f64>>,
+        /// Curve window end point, when the carrier resolves.
+        end: Option<Point3<f64>>,
+    },
+}
+
+/// A PMI attachment bound to a preserved isolated geometry item.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PmiAttachmentAnchor {
+    /// `SHAPE_ASPECT` entity id.
+    pub shape_aspect: u64,
+    /// Identified geometric item entity id.
+    pub identified_item: u64,
+    /// Resolved isolated point or curve anchor.
+    pub anchor: PmiGeometryAnchor,
+}
+
 /// All semantic PMI records extracted from one file.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PmiModel {
@@ -532,6 +557,67 @@ impl PmiModel {
                         identified_item: attachment.identified_item,
                         body,
                         topology,
+                    });
+                }
+            }
+        };
+        for dimension in &self.dimensions {
+            visit(&dimension.attachments, &mut out);
+        }
+        for tolerance in &self.geometric_tolerances {
+            visit(&tolerance.attachments, &mut out);
+        }
+        for datum in &self.datums {
+            visit(&datum.attachments, &mut out);
+        }
+        out
+    }
+
+    /// Resolves every attachment whose identified item is an isolated point or
+    /// curve outside the imported B-rep bodies. Attachments already bound to
+    /// body topology are skipped; isolated point and curve items resolve to
+    /// their millimetre coordinates and trimmed window endpoints.
+    pub fn isolated_attachment_anchors(
+        &self,
+        file: &MappedFile,
+        bodies: &[MappedBody],
+    ) -> Vec<PmiAttachmentAnchor> {
+        let mut out = Vec::new();
+        let visit = |attachments: &[PmiAttachment], out: &mut Vec<PmiAttachmentAnchor>| {
+            for attachment in attachments {
+                if attachment.resolve(bodies).is_some() {
+                    continue;
+                }
+                let id = attachment.identified_item;
+                let anchor = if let Some(MappedPoint::P3(point)) = file.model.point(id) {
+                    Some(PmiGeometryAnchor::Point(*point))
+                } else if let Some(curve) = file.model.curve(id) {
+                    let finite = |point: Option<Point3<f64>>| {
+                        point.filter(|point| {
+                            point.x.is_finite() && point.y.is_finite() && point.z.is_finite()
+                        })
+                    };
+                    let (start, end) = match curve {
+                        crate::geom::MappedCurve::Trimmed { basis, u1, u2, .. } => (
+                            finite(crate::geom::mapped_curve_point(basis, *u1)),
+                            finite(crate::geom::mapped_curve_point(basis, *u2)),
+                        ),
+                        _ => crate::brep::mapped_curve_to_curve3(curve)
+                            .map(|curve| {
+                                let (lo, hi) = curve.domain();
+                                (finite(curve.point(lo).ok()), finite(curve.point(hi).ok()))
+                            })
+                            .unwrap_or((None, None)),
+                    };
+                    Some(PmiGeometryAnchor::Curve { start, end })
+                } else {
+                    None
+                };
+                if let Some(anchor) = anchor {
+                    out.push(PmiAttachmentAnchor {
+                        shape_aspect: attachment.shape_aspect,
+                        identified_item: id,
+                        anchor,
                     });
                 }
             }

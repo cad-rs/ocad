@@ -10565,6 +10565,118 @@ ENDSEC;\nEND-ISO-10303-21;\n",
         );
     }
 
+    fn mapped_pmi_anchor_fixture(identified: u64, extra: &str) -> String {
+        let usage = format!("#49=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#48,#47,#{identified});");
+        let tail = format!("{extra}ENDSEC;\nEND-ISO-10303-21;\n");
+        QUAD_SHELLS
+            .replace(
+                "#34=ADVANCED_FACE('',(#31),#33,.T.);",
+                "#34=ADVANCED_FACE('face34',(#31),#33,.T.);",
+            )
+            .replace(
+                "ENDSEC;\nEND-ISO-10303-21;\n",
+                &format!(
+                    "#47=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#48=SHAPE_ASPECT('','',#47,.T.);\n\
+{usage}\n\
+#50=( LENGTH_MEASURE_WITH_UNIT() MEASURE_REPRESENTATION_ITEM() MEASURE_WITH_UNIT(POSITIVE_LENGTH_MEASURE(50.),#51) REPRESENTATION_ITEM('nominal value') );\n\
+#51=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#52=( PLANE_ANGLE_UNIT() NAMED_UNIT(*) SI_UNIT($,.RADIAN.) );\n\
+#53=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#51,#52)) REPRESENTATION_CONTEXT('C','3D') );\n\
+#54=SHAPE_DIMENSION_REPRESENTATION('',(#50),#53);\n\
+#55=DIMENSIONAL_SIZE(#48,'anchor size');\n\
+#56=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#55,#54);\n\
+{tail}",
+                ),
+            )
+    }
+
+    #[test]
+    fn mapped_pmi_writer_preserves_isolated_point_anchor() {
+        let text = mapped_pmi_anchor_fixture(
+            61,
+            "#61=CARTESIAN_POINT('Isolated Point 1',(12.5,-3.25,7.0));\n\
+",
+        );
+        let file = parse_text(&text);
+        let product = &file.assembly().products[0];
+        let bodies = file
+            .definition_bodies_with_sources(product.definition, &Tolerances::spike())
+            .unwrap();
+        assert!(file.pmi.attachment_targets(&bodies).is_empty());
+        let anchors = file.pmi.isolated_attachment_anchors(&file, &bodies);
+        assert_eq!(anchors.len(), 1);
+        let crate::pmi::PmiGeometryAnchor::Point(point) = anchors[0].anchor else {
+            panic!("expected isolated point anchor");
+        };
+        assert!((point - Point3::new(12.5, -3.25, 7.0)).norm() < 1e-12);
+        let written = crate::write::write_mapped_pmi_step(
+            &file,
+            &Tolerances::spike(),
+            &crate::write::StepWriteOptions::default(),
+        )
+        .unwrap();
+        let back = parse_text(&written);
+        assert!(back.unsupported.is_empty(), "{:?}", back.unsupported);
+        let entity = back.entities.get(&61).expect("isolated point preserved");
+        assert_eq!(entity.keyword, "cartesian_point");
+        assert!(written.contains("CARTESIAN_POINT('Isolated Point 1',(12.5,-3.25,7.0))"));
+        let back_product = &back.assembly().products[0];
+        let back_bodies = back
+            .definition_bodies_with_sources(back_product.definition, &Tolerances::spike())
+            .unwrap();
+        assert_eq!(
+            back.pmi.isolated_attachment_anchors(&back, &back_bodies),
+            anchors
+        );
+    }
+
+    #[test]
+    fn mapped_pmi_writer_preserves_isolated_trimmed_curve_anchor() {
+        let text = mapped_pmi_anchor_fixture(
+            74,
+            "#70=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#71=DIRECTION('',(1.,0.,0.));\n\
+#72=VECTOR('',#71,1.);\n\
+#73=LINE('',#70,#72);\n\
+#74=TRIMMED_CURVE('Isolated Curve',#73,(PARAMETER_VALUE(0.)),(PARAMETER_VALUE(10.)),.T.,.PARAMETER.);\n\
+",
+        );
+        let file = parse_text(&text);
+        let product = &file.assembly().products[0];
+        let bodies = file
+            .definition_bodies_with_sources(product.definition, &Tolerances::spike())
+            .unwrap();
+        let anchors = file.pmi.isolated_attachment_anchors(&file, &bodies);
+        assert_eq!(anchors.len(), 1);
+        assert!(matches!(
+            anchors[0].anchor,
+            crate::pmi::PmiGeometryAnchor::Curve {
+                start: Some(_),
+                end: Some(_)
+            }
+        ));
+        let written = crate::write::write_mapped_pmi_step(
+            &file,
+            &Tolerances::spike(),
+            &crate::write::StepWriteOptions::default(),
+        )
+        .unwrap();
+        let back = parse_text(&written);
+        assert!(back.unsupported.is_empty(), "{:?}", back.unsupported);
+        for id in [70, 71, 72, 73, 74] {
+            assert!(back.entities.contains_key(&id), "anchor dependency {id}");
+        }
+        let back_product = &back.assembly().products[0];
+        let back_bodies = back
+            .definition_bodies_with_sources(back_product.definition, &Tolerances::spike())
+            .unwrap();
+        assert_eq!(
+            back.pmi.isolated_attachment_anchors(&back, &back_bodies),
+            anchors
+        );
+    }
+
     #[test]
     fn mapped_pmi_writer_maps_assembly_shape_aspects_to_child_definition() {
         let text = QUAD_SHELLS
