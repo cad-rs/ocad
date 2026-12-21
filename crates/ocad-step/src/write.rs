@@ -254,6 +254,12 @@ pub struct WrittenStep {
     pub text: String,
     /// Written topology maps in part write order.
     pub bodies: Vec<WrittenTopology>,
+    /// Every emitted DATA entity body keyed by its written id.
+    pub entities: std::collections::BTreeMap<u64, String>,
+    /// Written root product definition id.
+    pub root_definition: u64,
+    /// Written root product-definition shape id.
+    pub root_definition_shape: u64,
 }
 
 /// One assembly node: a named product, its own geometry, and the children
@@ -359,11 +365,85 @@ pub fn write_parts_with_topology(
     parts: &[StepPart],
     options: &StepWriteOptions,
 ) -> Result<WrittenStep, WriteError> {
+    write_parts_with_topology_at(parts, options, 0)
+}
+
+fn write_parts_with_topology_at(
+    parts: &[StepPart],
+    options: &StepWriteOptions,
+    base: u64,
+) -> Result<WrittenStep, WriteError> {
     if parts.is_empty() {
         return Err(WriteError::NoBodies);
     }
     let root = StepProduct::from_parts(options.product_name.clone(), parts.to_vec());
-    write_assembly_with_topology(&root, options)
+    write_assembly_with_topology_at(&root, options, base)
+}
+
+/// Writes B-rep geometry and a PMI model into one STEP document. The
+/// geometry is emitted above the PMI model's id range, PMI attachment
+/// `identified_item` references are remapped through `sources` and the
+/// geometry's written topology ids, and the PMI writer keeps the emitted
+/// geometry rows as external entities so attachments reference the real
+/// written faces, edges and vertices.
+pub fn write_parts_with_pmi(
+    parts: &[StepPart],
+    sources: &[crate::source::BodySource],
+    pmi: &crate::pmi::PmiModel,
+    options: &StepWriteOptions,
+) -> Result<String, WriteError> {
+    if sources.len() != parts.len() {
+        return Err(WriteError::Invalid(
+            "one body source is required per written part",
+        ));
+    }
+    let base = crate::pmi_write::model_max_id(pmi);
+    let geometry = write_parts_with_topology_at(parts, options, base)?;
+    let mut model = pmi.clone();
+    for shape_aspect in &mut model.shape_aspects {
+        if shape_aspect.of_shape.is_some() {
+            shape_aspect.of_shape = Some(geometry.root_definition_shape);
+        }
+    }
+    let remap = |id: &mut u64| {
+        for (source, topology) in sources.iter().zip(&geometry.bodies) {
+            if let Some(entity) = source.find(*id)
+                && let Some(written) = topology.step_id(entity)
+            {
+                *id = written;
+                return;
+            }
+        }
+    };
+    for dimension in &mut model.dimensions {
+        for attachment in &mut dimension.attachments {
+            remap(&mut attachment.identified_item);
+        }
+    }
+    for tolerance in &mut model.geometric_tolerances {
+        for attachment in &mut tolerance.attachments {
+            remap(&mut attachment.identified_item);
+        }
+    }
+    for datum in &mut model.datums {
+        for attachment in &mut datum.attachments {
+            remap(&mut attachment.identified_item);
+        }
+        for target in &mut datum.targets {
+            remap(&mut target.feature_entity_id);
+        }
+    }
+    for usage in &mut model.item_usages {
+        for item in &mut usage.identified_items {
+            remap(item);
+        }
+    }
+    for range in &mut model.value_ranges {
+        for item in &mut range.items {
+            remap(item);
+        }
+    }
+    crate::pmi_write::write_pmi_step_with_external(&model, options, &geometry.entities)
 }
 
 /// Writes a product tree as a deterministic STEP file.
@@ -391,6 +471,14 @@ pub fn write_assembly_with_topology(
     root: &StepProduct,
     options: &StepWriteOptions,
 ) -> Result<WrittenStep, WriteError> {
+    write_assembly_with_topology_at(root, options, 0)
+}
+
+fn write_assembly_with_topology_at(
+    root: &StepProduct,
+    options: &StepWriteOptions,
+    base: u64,
+) -> Result<WrittenStep, WriteError> {
     if options.tessellated {
         if options.schema == StepSchema::Ap203 {
             return Err(WriteError::Invalid(
@@ -406,14 +494,20 @@ pub fn write_assembly_with_topology(
         }
     }
     let uncertainty = product_tolerance(root).max(1e-6);
-    let mut ctx = Context::new(options, uncertainty)?;
-    ctx.write_product(root, false)?;
+    let mut ctx = Context::new_at(options, uncertainty, base)?;
+    let written_root = ctx.write_product(root, false)?;
     if !ctx.any_geometry {
         return Err(WriteError::NoBodies);
     }
     let bodies = std::mem::take(&mut ctx.topologies);
-    let text = ctx.finish()?;
-    Ok(WrittenStep { text, bodies })
+    let (text, entities) = ctx.finish()?;
+    Ok(WrittenStep {
+        text,
+        bodies,
+        entities,
+        root_definition: written_root.definition,
+        root_definition_shape: written_root.definition_shape,
+    })
 }
 
 /// The largest tolerance across a product subtree's bodies; written as the
@@ -467,6 +561,8 @@ impl PlacementTarget {
 struct WrittenProduct {
     /// `PRODUCT_DEFINITION` id.
     definition: u64,
+    /// `PRODUCT_DEFINITION_SHAPE` id.
+    definition_shape: u64,
     /// Shape representation id (the child side of an occurrence).
     representation: u64,
     /// Identity placement axis carried by a child representation.
@@ -494,11 +590,16 @@ struct Context {
 }
 
 impl Context {
-    fn new(options: &StepWriteOptions, uncertainty_value: f64) -> Result<Self, WriteError> {
+    fn new_at(
+        options: &StepWriteOptions,
+        uncertainty_value: f64,
+        base: u64,
+    ) -> Result<Self, WriteError> {
         validate_write_options(options)?;
         let unit = options.length_unit;
         let mut builder = Builder {
             unit_scale: unit.mm_per_unit(),
+            base,
             ..Builder::default()
         };
         let schema = options.schema;
@@ -653,6 +754,7 @@ impl Context {
         }
         Ok(WrittenProduct {
             definition,
+            definition_shape: shape,
             representation,
             origin_axis,
             name: product.name.clone(),
@@ -996,17 +1098,20 @@ impl Context {
         Ok(styled)
     }
 
-    fn finish(self) -> Result<String, WriteError> {
+    fn finish(self) -> Result<(String, BTreeMap<u64, String>), WriteError> {
         let options = &self.options;
         let mut out = String::new();
+        let mut entities = BTreeMap::new();
         write_file_header(&mut out, options, "ocad step export");
         for (index, row) in self.builder.rows.iter().enumerate() {
             if let Some(row) = row {
-                let _ = writeln!(out, "#{}={};", index + 1, row);
+                let id = self.builder.base + index as u64 + 1;
+                let _ = writeln!(out, "#{id}={row};");
+                entities.insert(id, row.clone());
             }
         }
         write_file_footer(&mut out);
-        Ok(out)
+        Ok((out, entities))
     }
 }
 
@@ -1017,6 +1122,8 @@ impl Context {
 #[derive(Default)]
 struct Builder {
     rows: Vec<Option<String>>,
+    /// First allocated entity id minus one (zero for ordinary writers).
+    base: u64,
     point_ids: BTreeMap<[u64; 3], u64>,
     point2_ids: BTreeMap<[u64; 2], u64>,
     direction2_ids: BTreeMap<[u64; 2], u64>,
@@ -1033,7 +1140,7 @@ struct Builder {
 
 impl Builder {
     fn add(&mut self, text: String) -> u64 {
-        let id = self.rows.len() as u64 + 1;
+        let id = self.base + self.rows.len() as u64 + 1;
         self.rows.push(Some(text));
         id
     }

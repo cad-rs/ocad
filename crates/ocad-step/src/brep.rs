@@ -10435,6 +10435,65 @@ ENDSEC;\nEND-ISO-10303-21;\n",
     }
 
     #[test]
+    fn combined_geometry_and_pmi_writer_keeps_real_topology_attachments() {
+        let text = QUAD_SHELLS
+            .replace(
+                "#34=ADVANCED_FACE('',(#31),#33,.T.);",
+                "#34=ADVANCED_FACE('face34',(#31),#33,.T.);",
+            )
+            .replace(
+                "ENDSEC;\nEND-ISO-10303-21;\n",
+                "#47=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#48=SHAPE_ASPECT('','',#47,.T.);\n\
+#49=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#48,#47,#34);\n\
+#50=( LENGTH_MEASURE_WITH_UNIT() MEASURE_REPRESENTATION_ITEM() MEASURE_WITH_UNIT(POSITIVE_LENGTH_MEASURE(50.),#51) REPRESENTATION_ITEM('nominal value') );\n\
+#51=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#52=( PLANE_ANGLE_UNIT() NAMED_UNIT(*) SI_UNIT($,.RADIAN.) );\n\
+#53=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#51,#52)) REPRESENTATION_CONTEXT('C','3D') );\n\
+#54=SHAPE_DIMENSION_REPRESENTATION('',(#50),#53);\n\
+#55=DIMENSIONAL_SIZE(#48,'face size');\n\
+#56=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#55,#54);\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+            );
+        let file = parse_text(&text);
+        let mapped = file
+            .definition_bodies_with_sources(43, &Tolerances::spike())
+            .unwrap();
+        let labels = file.body_labels(&mapped[0].source);
+        let part = crate::write::StepPart::from(&mapped[0].body).with_labels(labels);
+        let written = crate::write::write_parts_with_pmi(
+            &[part],
+            std::slice::from_ref(&mapped[0].source),
+            &file.pmi,
+            &crate::write::StepWriteOptions::default(),
+        )
+        .unwrap();
+        assert!(written.contains("ADVANCED_FACE('face34',"));
+        assert!(written.contains("DIMENSIONAL_SIZE("));
+        let back = parse_text(&written);
+        assert!(back.unsupported.is_empty(), "{:?}", back.unsupported);
+        let product = &back.assembly().products[0];
+        let bodies = back
+            .definition_bodies_with_sources(product.definition, &Tolerances::spike())
+            .unwrap();
+        assert_eq!(bodies.len(), 1);
+        let labels_back = back.body_labels(&bodies[0].source);
+        assert_eq!(labels_back.face(FaceId(0)), Some("face34"));
+        let targets = back.pmi.attachment_targets(&bodies);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].topology, SourceTopology::Face(FaceId(0)));
+        let of_shape = back.pmi.shape_aspects[0]
+            .of_shape
+            .expect("shape aspect keeps a product definition shape");
+        assert_eq!(
+            back.entities
+                .get(&of_shape)
+                .map(|entity| entity.keyword.as_str()),
+            Some("product_definition_shape")
+        );
+    }
+
+    #[test]
     fn definition_bodies_with_sources_map_step_topology_and_pmi_attachments() {
         let text = QUAD_SHELLS.replace(
             "ENDSEC;\nEND-ISO-10303-21;\n",

@@ -132,7 +132,7 @@ fn bump_qualifiers(max: &mut u64, qualifiers: &[PmiQualifier]) {
     }
 }
 
-fn model_max_id(model: &PmiModel) -> u64 {
+pub(crate) fn model_max_id(model: &PmiModel) -> u64 {
     let mut max = 0u64;
     for dimension in &model.dimensions {
         bump(&mut max, dimension.entity_id);
