@@ -20507,7 +20507,7 @@ fn blend_planar(
             .filter(|e| selected.contains(e))
             .collect();
         if !sel.is_empty() {
-            if incident.len() != 3 {
+            if incident.len() < 3 || (incident.len() != 3 && sel.len() != 1) {
                 return Err(BlendError::Unsupported(
                     "blends at vertices of more than three edges are not built yet".to_string(),
                 ));
@@ -20517,7 +20517,7 @@ fn blend_planar(
                 .filter_map(|e| edge_recs.get(e))
                 .flat_map(|r| r.faces.iter().copied())
                 .collect();
-            if incident_faces.len() != 3 {
+            if incident_faces.len() < 3 || (incident_faces.len() != 3 && sel.len() != 1) {
                 return Err(BlendError::Unsupported(
                     "a blended vertex must join three faces".to_string(),
                 ));
@@ -20540,6 +20540,57 @@ fn blend_planar(
             (v, fs)
         })
         .collect();
+    let fan_cycle = |vertex: VertexId,
+                     selected_edge: EdgeId,
+                     first_face: FaceId,
+                     last_face: FaceId|
+     -> Result<(Vec<FaceId>, Vec<EdgeId>), BlendError> {
+        let mut faces_cycle = vec![first_face];
+        let mut edges_cycle = Vec::new();
+        let mut current = first_face;
+        let mut previous = selected_edge;
+        let limit = vertex_edges_all.get(&vertex).map_or(0, |edges| edges.len()) + 1;
+        for _ in 0..limit {
+            let &(ea, eb) = face_vertex_edges
+                .get(&(current, vertex))
+                .ok_or(BlendError::Missing)?;
+            let crossing = if ea == previous {
+                eb
+            } else if eb == previous {
+                ea
+            } else {
+                return Err(BlendError::Unsupported(
+                    "a high-valence blend end does not run round its fan".to_string(),
+                ));
+            };
+            edges_cycle.push(crossing);
+            let rec = edge_recs.get(&crossing).ok_or(BlendError::Missing)?;
+            let next = if rec.faces[0] == current {
+                rec.faces[1]
+            } else if rec.faces[1] == current {
+                rec.faces[0]
+            } else {
+                return Err(BlendError::Unsupported(
+                    "a high-valence blend edge is off its face".to_string(),
+                ));
+            };
+            if next == last_face {
+                faces_cycle.push(next);
+                return Ok((faces_cycle, edges_cycle));
+            }
+            if faces_cycle.contains(&next) {
+                return Err(BlendError::Unsupported(
+                    "a high-valence blend fan does not reach its second face".to_string(),
+                ));
+            }
+            faces_cycle.push(next);
+            current = next;
+            previous = crossing;
+        }
+        Err(BlendError::Unsupported(
+            "a high-valence blend fan does not close".to_string(),
+        ))
+    };
 
     // Solve trim points on unselected edges and face corners from rail/edge
     // line intersections.
@@ -20605,6 +20656,146 @@ fn blend_planar(
                     .push(point);
                 let _ = positions_here;
             }
+        }
+    }
+    // High-valence planar free end: the strip cut crosses the fan of
+    // faces between its two support faces. Solve the crossing of every
+    // fan edge with the fillet cylinder and trim those edges there.
+    for (&vertex, sel) in &touched_vertices {
+        if sel.len() != 1 {
+            continue;
+        }
+        let incident = vertex_edges_all.get(&vertex).ok_or(BlendError::Missing)?;
+        if incident.len() <= 3 {
+            continue;
+        }
+        let edge = sel[0];
+        let blend = blends.get(&edge).ok_or(BlendError::Missing)?;
+        let BlendGeom::Cylinder {
+            axis_point,
+            axis,
+            radius,
+            ..
+        } = &blend.geom
+        else {
+            return Err(BlendError::Unsupported(
+                "a high-valence chamfer end is not built yet".to_string(),
+            ));
+        };
+        if !blend.convex {
+            return Err(BlendError::Unsupported(
+                "a concave high-valence blend end is not built yet".to_string(),
+            ));
+        }
+        let axis_unit = axis
+            .try_normalize(1.0e-9)
+            .ok_or_else(|| BlendError::Degenerate("degenerate blend axis".into()))?;
+        let vertex_point = body.point(vertex).map_err(|_| BlendError::Missing)?;
+        let (fan_faces, fan_edges) = fan_cycle(vertex, edge, blend.faces[0], blend.faces[1])?;
+        if fan_faces.len() < 3 || fan_edges.len() < 2 {
+            return Err(BlendError::Unsupported(
+                "a high-valence blend end has no fan faces".to_string(),
+            ));
+        }
+        let first_edge = fan_edges[0];
+        let last_edge = *fan_edges.last().ok_or(BlendError::Missing)?;
+        let p_first = *trim_candidates
+            .get(&(first_edge, vertex))
+            .and_then(|list| list.first())
+            .ok_or_else(|| {
+                BlendError::Unsupported("the first fan edge is not trimmed by the rail".to_string())
+            })?;
+        let p_last = *trim_candidates
+            .get(&(last_edge, vertex))
+            .and_then(|list| list.first())
+            .ok_or_else(|| {
+                BlendError::Unsupported("the last fan edge is not trimmed by the rail".to_string())
+            })?;
+        let radial_of = |point: Point3<f64>| -> Result<Vector3<f64>, BlendError> {
+            let rel = point - axis_point;
+            let axial = rel.dot(&axis_unit);
+            let radial = rel - axis_unit * axial;
+            radial.try_normalize(1.0e-9).ok_or_else(|| {
+                BlendError::Degenerate("a fan trim point is on the blend axis".to_string())
+            })
+        };
+        let radial0 = radial_of(p_first)?;
+        let radial1 = radial_of(p_last)?;
+        let signed_angle = |a: &Vector3<f64>, b: &Vector3<f64>| -> f64 {
+            ocad_math::deterministic::atan2(a.cross(b).dot(&axis_unit), a.dot(b))
+        };
+        let delta = signed_angle(&radial0, &radial1);
+        if delta.abs() <= 1.0e-9 {
+            return Err(BlendError::Unsupported(
+                "a high-valence blend arc is degenerate".to_string(),
+            ));
+        }
+        for &crossing in fan_edges
+            .iter()
+            .skip(1)
+            .take(fan_edges.len().saturating_sub(2))
+        {
+            if trim_candidates.contains_key(&(crossing, vertex)) {
+                continue;
+            }
+            let rec = edge_recs.get(&crossing).ok_or(BlendError::Missing)?;
+            let (origin, direction) = if rec.start == vertex {
+                (rec.p0, rec.dir)
+            } else if rec.end == vertex {
+                (Point3::from(rec.p0.coords + rec.dir * rec.length), -rec.dir)
+            } else {
+                return Err(BlendError::Unsupported(
+                    "a fan edge does not reach the blend vertex".to_string(),
+                ));
+            };
+            let rel = origin - axis_point;
+            let perp = rel - axis_unit * rel.dot(&axis_unit);
+            let direction_perp = direction - axis_unit * direction.dot(&axis_unit);
+            let a = direction_perp.norm_squared();
+            if a <= 1.0e-18 {
+                return Err(BlendError::Unsupported(
+                    "a fan edge runs along the blend axis".to_string(),
+                ));
+            }
+            let b = 2.0 * perp.dot(&direction_perp);
+            let c = perp.norm_squared() - radius * radius;
+            let discriminant = b * b - 4.0 * a * c;
+            if discriminant < -1.0e-12 {
+                return Err(BlendError::Unsupported(
+                    "the blend strip misses a high-valence fan edge".to_string(),
+                ));
+            }
+            let root = discriminant.max(0.0).sqrt();
+            let mut chosen: Option<(f64, Point3<f64>)> = None;
+            for parameter in [(-b - root) / (2.0 * a), (-b + root) / (2.0 * a)] {
+                if parameter < -tol || parameter > rec.length + tol {
+                    continue;
+                }
+                let point = Point3::from(origin.coords + direction * parameter);
+                let radial = radial_of(point)?;
+                let angle = signed_angle(&radial0, &radial);
+                let on_arc = if delta > 0.0 {
+                    angle >= -1.0e-6 && angle <= delta + 1.0e-6
+                } else {
+                    angle <= 1.0e-6 && angle >= delta - 1.0e-6
+                };
+                if !on_arc {
+                    continue;
+                }
+                let distance = (point - vertex_point).norm();
+                if chosen.is_none_or(|(best, _)| distance < best) {
+                    chosen = Some((distance, point));
+                }
+            }
+            let Some((_, point)) = chosen else {
+                return Err(BlendError::Unsupported(
+                    "the blend strip cut misses a high-valence fan edge".to_string(),
+                ));
+            };
+            trim_candidates
+                .entry((crossing, vertex))
+                .or_default()
+                .push(point);
         }
     }
     for ((edge, vertex), candidates) in &trim_candidates {
@@ -20810,66 +21001,132 @@ fn blend_planar(
             1 => {
                 let edge = sel[0];
                 let blend = blends.get(&edge).ok_or(BlendError::Missing)?;
-                let k0 = rail_key(blend, blend.faces[0], vertex, &selected, &face_vertex_edges)?;
-                let k1 = rail_key(blend, blend.faces[1], vertex, &selected, &face_vertex_edges)?;
-                let p0 = key_point(k0, &positions, body)?;
-                let p1 = key_point(k1, &positions, body)?;
-                let end_face = vertex_faces
+                let high_valence = vertex_faces
                     .get(&vertex)
-                    .ok_or(BlendError::Missing)?
-                    .iter()
-                    .copied()
-                    .find(|f| !blend.faces.contains(f))
-                    .ok_or_else(|| {
-                        BlendError::Unsupported("the end face of a blend was not found".into())
-                    })?;
-                let (curve, range) = match &blend.geom {
-                    BlendGeom::Cylinder {
+                    .is_some_and(|faces| faces.len() > 3);
+                if high_valence {
+                    let BlendGeom::Cylinder {
                         axis_point,
                         axis,
                         radius,
                         ..
-                    } => {
-                        let frec = faces.get(&end_face).ok_or(BlendError::Missing)?;
+                    } = &blend.geom
+                    else {
+                        return Err(BlendError::Unsupported(
+                            "a high-valence chamfer end is not built yet".to_string(),
+                        ));
+                    };
+                    let (fan_faces, fan_edges) =
+                        fan_cycle(vertex, edge, blend.faces[0], blend.faces[1])?;
+                    if fan_faces.len() < 3 {
+                        return Err(BlendError::Unsupported(
+                            "a high-valence blend end has no fan faces".to_string(),
+                        ));
+                    }
+                    let mut path = Vec::with_capacity(fan_edges.len().saturating_sub(1));
+                    for index in 1..fan_faces.len() - 1 {
+                        let face = fan_faces[index];
+                        let k_from = VertexKey::Trim(fan_edges[index - 1], vertex);
+                        let k_to = VertexKey::Trim(fan_edges[index], vertex);
+                        let p_from = *positions.get(&k_from).ok_or(BlendError::Missing)?;
+                        let p_to = *positions.get(&k_to).ok_or(BlendError::Missing)?;
+                        let frec = faces.get(&face).ok_or(BlendError::Missing)?;
                         let Surface::Plane(plane) = &frec.surface else {
                             return Err(BlendError::Missing);
                         };
-                        cylinder_plane_arc(
+                        let (curve, range) = cylinder_plane_arc(
                             *axis_point,
                             *axis,
                             *radius,
                             frec.normal,
                             plane.origin(),
-                            p0,
-                            p1,
+                            p_from,
+                            p_to,
                             vertex_point,
                             tol,
-                        )?
+                        )?;
+                        let built = add_built_edge(
+                            &mut builder,
+                            &mut vertex_ids,
+                            k_from,
+                            k_to,
+                            curve,
+                            range,
+                            t,
+                        )?;
+                        let id = built.id;
+                        built_edges.insert(id, built);
+                        path.push(DirectedSeg {
+                            edge: id,
+                            from: k_from,
+                            to: k_to,
+                        });
                     }
-                    BlendGeom::Plane { .. } => {
-                        let (curve, len) = line_curve(p0, p1, tol)?;
-                        (curve, (0.0, len))
-                    }
-                };
-                let built = add_built_edge(
-                    &mut builder,
-                    &mut vertex_ids,
-                    k0,
-                    k1,
-                    curve.clone(),
-                    range,
-                    t,
-                )?;
-                let id = built.id;
-                built_edges.insert(id, built);
-                end_paths.insert(
-                    (edge, vertex),
-                    vec![DirectedSeg {
-                        edge: id,
-                        from: k0,
-                        to: k1,
-                    }],
-                );
+                    end_paths.insert((edge, vertex), path);
+                } else {
+                    let k0 =
+                        rail_key(blend, blend.faces[0], vertex, &selected, &face_vertex_edges)?;
+                    let k1 =
+                        rail_key(blend, blend.faces[1], vertex, &selected, &face_vertex_edges)?;
+                    let p0 = key_point(k0, &positions, body)?;
+                    let p1 = key_point(k1, &positions, body)?;
+                    let end_face = vertex_faces
+                        .get(&vertex)
+                        .ok_or(BlendError::Missing)?
+                        .iter()
+                        .copied()
+                        .find(|f| !blend.faces.contains(f))
+                        .ok_or_else(|| {
+                            BlendError::Unsupported("the end face of a blend was not found".into())
+                        })?;
+                    let (curve, range) = match &blend.geom {
+                        BlendGeom::Cylinder {
+                            axis_point,
+                            axis,
+                            radius,
+                            ..
+                        } => {
+                            let frec = faces.get(&end_face).ok_or(BlendError::Missing)?;
+                            let Surface::Plane(plane) = &frec.surface else {
+                                return Err(BlendError::Missing);
+                            };
+                            cylinder_plane_arc(
+                                *axis_point,
+                                *axis,
+                                *radius,
+                                frec.normal,
+                                plane.origin(),
+                                p0,
+                                p1,
+                                vertex_point,
+                                tol,
+                            )?
+                        }
+                        BlendGeom::Plane { .. } => {
+                            let (curve, len) = line_curve(p0, p1, tol)?;
+                            (curve, (0.0, len))
+                        }
+                    };
+                    let built = add_built_edge(
+                        &mut builder,
+                        &mut vertex_ids,
+                        k0,
+                        k1,
+                        curve.clone(),
+                        range,
+                        t,
+                    )?;
+                    let id = built.id;
+                    built_edges.insert(id, built);
+                    end_paths.insert(
+                        (edge, vertex),
+                        vec![DirectedSeg {
+                            edge: id,
+                            from: k0,
+                            to: k1,
+                        }],
+                    );
+                }
             }
             2 => {
                 let e0 = sel[0];
@@ -21885,17 +22142,20 @@ fn path_between(
     from: VertexKey,
     to: VertexKey,
 ) -> Result<Vec<DirectedSeg>, BlendError> {
-    let forward =
-        path.first().is_some_and(|s| s.from == from) && path.last().is_some_and(|s| s.to == to);
-    if forward {
-        return Ok(path.to_vec());
-    }
-    let backward =
-        path.first().is_some_and(|s| s.from == to) && path.last().is_some_and(|s| s.to == from);
-    if backward {
-        let mut rev = path.to_vec();
-        reverse_segs(&mut rev);
-        return Ok(rev);
+    for start in 0..path.len() {
+        for end in start..path.len() {
+            if end > start && path[end - 1].to != path[end].from {
+                break;
+            }
+            if path[start].from == from && path[end].to == to {
+                return Ok(path[start..=end].to_vec());
+            }
+            if path[start].from == to && path[end].to == from {
+                let mut reverse = path[start..=end].to_vec();
+                reverse_segs(&mut reverse);
+                return Ok(reverse);
+            }
+        }
     }
     Err(BlendError::InvalidResult(
         "an end curve does not meet its rails".to_string(),

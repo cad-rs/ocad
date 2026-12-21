@@ -765,3 +765,26 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1; corrected profile
   下 `stock_divergence=2` 不变)。新增通过 `C2`、`C6`、`E6`、`E8`、`F3`、`F5`；
   与前一片报告 diff 6 个 fail→ok，无回归。
+
+## 39. 2026-12-21 第三十五轮: 平面高价位顶点扇面端链
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **高价位顶点扇面遍历**: `blend_planar` 顶点校验放宽为单选棱时允许顶点
+  关联边/面数大于 3（仍至少 3）；新增 `fan_cycle` 从 `blend.faces[0]` 起
+  绕顶点、跳过选中棱沿两面环逐边走到 `blend.faces[1]`，返回中间面序列与
+  穿越边序列。
+- **扇面裁剪与端链**: 凸棱圆柱圆角取首尾扇边既有轨线裁剪点相对圆角柱轴
+  的径向，按绕轴有向小弧角确定截面弧区间，对每条中间扇边直线与圆角柱求交
+  （二次方程，筛选位于边范围且落在截面弧内的根，取距顶点最近根）并插入
+  裁剪候选。单棱端路径对高价位顶点逐中间面用 `cylinder_plane_arc` 构造
+  相邻裁剪点间柱-平面交弧并串成端链；`path_between` 泛化为可从整条端路径
+  提取正向或反向连续子段。
+- **修复**: `V3`、`V5`、`X8`。
+- **测试**: `ocad-draw --lib blend` 39→40 passed（新增高价位扇面端链数据集
+  回归，采用 1% 面积容差）；`ocad-draw --lib` 208 passed，
+  `ocad-modeling --lib` 81 passed，`cargo xtask layers` 通过。
+- **结果**: 上一片 146 ok / 66 failed / 12 skipped -> 本轮 **149 ok / 63 failed /
+  12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1; corrected profile
+  下 `stock_divergence=2` 不变)。新增通过 `V3`、`V5`、`X8`；与前一片报告 diff
+  3 个 fail→ok，无回归。

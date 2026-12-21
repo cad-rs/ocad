@@ -2548,4 +2548,40 @@ mod tests {
             "area={area} expected 40663.6"
         );
     }
+
+    /// A restored glued block whose selected edge ends at a five-edge vertex:
+    /// the fillet cut crosses the fan faces between the two support faces.
+    #[test]
+    fn restored_high_valence_planar_end_fan_matches_reference_area() {
+        for (file, expected) in [("CFI_8_e1_fhw.rle", 33506.8), ("CFI_5_i12fgn.rle", 24551.4)] {
+            let Some(root) = crate::corpus::data_root() else {
+                return;
+            };
+            let path = root.join("brep").join(file);
+            if !path.exists() {
+                continue;
+            }
+            let mut s = Session::new();
+            crate::restore::restore(&mut s, &[path.to_string_lossy().into_owned(), "s".into()])
+                .unwrap();
+            crate::transform::tscale(
+                &mut s,
+                &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+            )
+            .unwrap();
+            explode(&mut s, &["s".into(), "E".into()]).unwrap();
+            blend(
+                &mut s,
+                &["result".into(), "s".into(), "5".into(), "s_2".into()],
+            )
+            .unwrap();
+            let body = s.shape("result").unwrap();
+            let area = ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t())
+                .unwrap();
+            assert!(
+                (area - expected).abs() < expected * 1.0e-2,
+                "{file}: area={area} expected={expected}"
+            );
+        }
+    }
 }
