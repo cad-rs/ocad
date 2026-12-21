@@ -372,6 +372,7 @@ pub fn validate_schema(file: &MappedFile, schema: &Schema) -> SchemaValidationRe
                 *id,
                 schema_entity,
                 &entity.params,
+                &[],
                 rule.expression,
             ) {
                 where_eval::Outcome::True => where_rules_evaluated += 1,
@@ -388,6 +389,41 @@ pub fn validate_schema(file: &MappedFile, schema: &Schema) -> SchemaValidationRe
                     });
                 }
                 where_eval::Outcome::Unknown => {}
+            }
+        }
+    }
+    for (id, groups) in &file.complex_groups {
+        let complex_types: Vec<&str> = groups.iter().map(|(keyword, _)| keyword.as_str()).collect();
+        for (keyword, params) in groups {
+            let Some(schema_entity) = schema.entity(keyword) else {
+                continue;
+            };
+            for rule in schema_entity.where_rules {
+                match where_eval::evaluate(
+                    schema,
+                    file,
+                    &inverse,
+                    *id,
+                    schema_entity,
+                    params,
+                    &complex_types,
+                    rule.expression,
+                ) {
+                    where_eval::Outcome::True => where_rules_evaluated += 1,
+                    where_eval::Outcome::False => {
+                        where_rules_evaluated += 1;
+                        where_rules_failed += 1;
+                        issues.push(SchemaIssue {
+                            entity: Some(*id),
+                            entity_type: schema_entity.name.to_string(),
+                            attribute: None,
+                            severity: SchemaIssueSeverity::Warning,
+                            kind: SchemaIssueKind::WhereRuleFailed,
+                            detail: format!("{}: {}", rule.label, rule.expression),
+                        });
+                    }
+                    where_eval::Outcome::Unknown => {}
+                }
             }
         }
     }

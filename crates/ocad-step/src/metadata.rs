@@ -1715,6 +1715,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         );
         let back = parse_text(&written);
         assert_eq!(back.metadata.groups, file.metadata.groups);
+        let report = crate::schema::validate_schema_for_file(&file);
+        assert!(report.where_rules_evaluated > 0);
     }
 
     #[test]

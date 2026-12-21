@@ -101,6 +101,7 @@ pub(crate) fn evaluate(
     entity_id: u64,
     entity: &SchemaEntity,
     params: &[Param],
+    complex_types: &[&str],
     expression: &str,
 ) -> Outcome {
     let tokens = tokenize(expression);
@@ -118,6 +119,7 @@ pub(crate) fn evaluate(
         entity_id,
         entity,
         params,
+        complex_types,
         vars: std::collections::BTreeMap::new(),
     };
     match ctx.eval(&ast) {
@@ -661,6 +663,7 @@ struct Ctx<'a> {
     entity_id: u64,
     entity: &'a SchemaEntity,
     params: &'a [Param],
+    complex_types: &'a [&'a str],
     vars: std::collections::BTreeMap<String, Value>,
 }
 
@@ -724,6 +727,7 @@ impl Ctx<'_> {
                         entity_id: self.entity_id,
                         entity: self.entity,
                         params: self.params,
+                        complex_types: self.complex_types,
                         vars,
                     };
                     match ctx.eval(predicate) {
@@ -938,7 +942,7 @@ impl Ctx<'_> {
     fn typeof_value(&self, expr: &Expr) -> Value {
         if let Expr::Attr { names, indices } = expr {
             if names.len() == 1 && names[0] == "self" && indices.is_empty() {
-                return Value::List(self.type_names(self.entity.name));
+                return Value::List(self.self_type_names());
             }
             let value = self.resolve_attr(names, indices);
             if let Value::Ref(target) = value {
@@ -950,6 +954,22 @@ impl Ctx<'_> {
             }
         }
         Value::Unknown
+    }
+
+    fn self_type_names(&self) -> Vec<Value> {
+        let names: Vec<String> = if self.complex_types.is_empty() {
+            vec![self.entity.name.to_string()]
+        } else {
+            self.complex_types
+                .iter()
+                .map(|name| name.to_ascii_lowercase())
+                .collect()
+        };
+        let mut out = Vec::new();
+        for name in names {
+            out.extend(self.type_names(&name));
+        }
+        out
     }
 
     fn type_names(&self, name: &str) -> Vec<Value> {
@@ -1176,6 +1196,7 @@ mod tests {
                 2,
                 entity,
                 params,
+                &[],
                 "sizeof(get_shape_aspects(self)) = 1"
             ),
             Outcome::True
@@ -1194,7 +1215,16 @@ mod tests {
         let params = &file.entities.get(&1).unwrap().params;
         let inverse = build_inverse(schema, &file);
         assert_eq!(
-            evaluate(schema, &file, &inverse, 1, entity, params, "true xor false"),
+            evaluate(
+                schema,
+                &file,
+                &inverse,
+                1,
+                entity,
+                params,
+                &[],
+                "true xor false"
+            ),
             Outcome::True
         );
         assert_eq!(
@@ -1205,6 +1235,7 @@ mod tests {
                 1,
                 entity,
                 params,
+                &[],
                 "sizeof(bag_to_set([1,1,2])) = 2"
             ),
             Outcome::True
@@ -1217,6 +1248,7 @@ mod tests {
                 1,
                 entity,
                 params,
+                &[],
                 "sizeof([1,2,3] - [2]) = 2"
             ),
             Outcome::True
@@ -1229,6 +1261,7 @@ mod tests {
                 1,
                 entity,
                 params,
+                &[],
                 "sizeof([1,2] * [2,3]) = 1"
             ),
             Outcome::True
