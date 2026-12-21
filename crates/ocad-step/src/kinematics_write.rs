@@ -524,7 +524,7 @@ impl KinematicsWriter<'_> {
     }
 
     fn length_real(&self, value: f64) -> Result<String, WriteError> {
-        real(value / self.options.length_unit.mm_per_unit())
+        real(value / self.options.mm_per_unit())
     }
 
     fn remember(&mut self, id: u64, role: RefRole) -> String {
@@ -677,8 +677,7 @@ impl KinematicsWriter<'_> {
         if let Some(units) = self.units {
             return Ok(units);
         }
-        let unit = self.options.length_unit;
-        let units = add_writer_units(unit, 1e-6, |text| self.alloc_extra(text))?;
+        let units = add_writer_units(self.options, 1e-6, |text| self.alloc_extra(text))?;
         self.units = Some(units);
         Ok(units)
     }

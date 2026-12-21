@@ -870,7 +870,7 @@ impl PmiWriter<'_> {
 
     fn length_measure_simple(&mut self, mm: f64) -> Result<String, WriteError> {
         let units = self.ensure_units()?;
-        let raw = real(mm / self.options.length_unit.mm_per_unit())?;
+        let raw = real(mm / self.options.mm_per_unit())?;
         let id = self.alloc_extra(format!(
             "LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE({raw}),#{})",
             units.length
@@ -980,7 +980,7 @@ impl PmiWriter<'_> {
             }
             (Some(mm_value), None) => {
                 let units = self.ensure_units()?;
-                let raw = real(mm_value / self.options.length_unit.mm_per_unit())?;
+                let raw = real(mm_value / self.options.mm_per_unit())?;
                 Ok(Some(self.measure_text(
                     "LENGTH_MEASURE_WITH_UNIT",
                     &format!("LENGTH_MEASURE({raw})"),
@@ -1131,7 +1131,7 @@ impl PmiWriter<'_> {
     }
 
     fn point_row(&mut self, point: Point3<f64>) -> Result<u64, WriteError> {
-        let scale = self.options.length_unit.mm_per_unit();
+        let scale = self.options.mm_per_unit();
         let x = real(point.x / scale)?;
         let y = real(point.y / scale)?;
         let z = real(point.z / scale)?;
@@ -1211,8 +1211,7 @@ impl PmiWriter<'_> {
         if let Some(units) = self.units {
             return Ok(units);
         }
-        let unit = self.options.length_unit;
-        let units = add_writer_units(unit, 1e-6, |text| self.alloc_extra(text))?;
+        let units = add_writer_units(self.options, 1e-6, |text| self.alloc_extra(text))?;
         self.units = Some(units);
         Ok(units)
     }

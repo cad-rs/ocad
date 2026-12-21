@@ -225,7 +225,7 @@ fn model_max_id(file: &MappedFile) -> u64 {
 
 impl TessellatedWriter<'_> {
     fn emit_records(&mut self) -> Result<(), WriteError> {
-        let scale = self.options.length_unit.mm_per_unit();
+        let scale = self.options.mm_per_unit();
         for list in &self.file.coordinates_lists {
             let mut rows = Vec::with_capacity(list.points.len());
             for point in &list.points {
@@ -398,8 +398,7 @@ impl TessellatedWriter<'_> {
         if let Some(units) = self.units {
             return Ok(units);
         }
-        let unit = self.options.length_unit;
-        let units = add_writer_units(unit, 1e-6, |text| self.alloc_extra(text))?;
+        let units = add_writer_units(self.options, 1e-6, |text| self.alloc_extra(text))?;
         self.units = Some(units);
         Ok(units)
     }

@@ -506,7 +506,7 @@ impl MappingWriter<'_> {
     fn frame_body(&mut self, frame: PlacementFrame) -> Result<String, WriteError> {
         match frame {
             PlacementFrame::Three(rigid) => {
-                let unit_scale = self.options.length_unit.mm_per_unit();
+                let unit_scale = self.options.mm_per_unit();
                 let tx = real(rigid.translation.x / unit_scale)?;
                 let ty = real(rigid.translation.y / unit_scale)?;
                 let tz = real(rigid.translation.z / unit_scale)?;
@@ -583,8 +583,7 @@ impl MappingWriter<'_> {
         if let Some(units) = self.units {
             return Ok(units);
         }
-        let unit = self.options.length_unit;
-        let units = add_writer_units(unit, 1e-6, |text| self.alloc_extra(text))?;
+        let units = add_writer_units(self.options, 1e-6, |text| self.alloc_extra(text))?;
         self.units = Some(units);
         Ok(units)
     }

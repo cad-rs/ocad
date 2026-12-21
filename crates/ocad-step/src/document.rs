@@ -108,8 +108,8 @@ pub fn write_document_with_domains(
         })
     });
     let mut domain_options = options.clone();
-    if source_has_context && let Some(unit) = source_length_unit(file.units.length_to_mm) {
-        domain_options.length_unit = unit;
+    if source_has_context {
+        apply_source_length_unit(&mut domain_options, file.units.length_to_mm);
     }
     let mut external = raw.clone();
     let mut overrides = BTreeMap::new();
@@ -149,6 +149,19 @@ pub fn write_document_with_domains(
         bodies.insert(*id, body.clone());
     }
     write_document_bodies(file, &bodies, options)
+}
+
+pub(crate) fn apply_source_length_unit(options: &mut StepWriteOptions, mm_per_unit: f64) {
+    if !mm_per_unit.is_finite() || mm_per_unit <= 0.0 {
+        return;
+    }
+    if let Some(unit) = source_length_unit(mm_per_unit) {
+        options.length_unit = unit;
+        options.custom_length_scale_mm = None;
+    } else {
+        options.length_unit = crate::write::StepLengthUnit::Millimetre;
+        options.custom_length_scale_mm = Some(mm_per_unit);
+    }
 }
 
 pub(crate) fn source_length_unit(mm_per_unit: f64) -> Option<crate::write::StepLengthUnit> {
@@ -903,6 +916,39 @@ ENDSEC;\nEND-ISO-10303-21;\n";
 #9=MAPPED_ITEM('placed',#8,#6);\n\
 #99=FUTURE_RECORD('kept',#9);\n\
 ENDSEC;\nEND-ISO-10303-21;\n";
+
+    const CUSTOM_UNIT_FIXTURE: &str = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#2=DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.);\n\
+#3=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(2.5),#1);\n\
+#4=( CONVERSION_BASED_UNIT('CUSTOM',#3) LENGTH_UNIT() NAMED_UNIT(#2) );\n\
+#5=( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) );\n\
+#7=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#4,#5)) REPRESENTATION_CONTEXT('','3D') );\n\
+#8=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#9=SHAPE_ASPECT('','',#8,.T.);\n\
+#10=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#9,#8,#8);\n\
+#11=( LENGTH_MEASURE_WITH_UNIT() MEASURE_REPRESENTATION_ITEM() MEASURE_WITH_UNIT(POSITIVE_LENGTH_MEASURE(2.),#4) REPRESENTATION_ITEM('nominal value') );\n\
+#12=DIMENSIONAL_SIZE(#9,'width');\n\
+#13=SHAPE_DIMENSION_REPRESENTATION('',(#11),#7);\n\
+#14=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#12,#13);\n\
+#20=FUTURE_RECORD('kept',#12);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+
+    #[test]
+    fn document_domain_rewrite_respects_custom_length_unit() {
+        let file = parse(CUSTOM_UNIT_FIXTURE);
+        assert!((file.units.length_to_mm - 2.5).abs() < 1e-12);
+        assert_eq!(file.pmi.dimensions.len(), 1);
+        assert!((file.pmi.dimensions[0].nominal_mm.unwrap() - 5.0).abs() < 1e-9);
+        let written =
+            write_document_with_domain(&file, DocumentDomain::Pmi, &StepWriteOptions::default())
+                .unwrap();
+        let back = parse(&written);
+        assert!((back.units.length_to_mm - 2.5).abs() < 1e-12);
+        assert!(back.entities.contains_key(&7));
+        assert_eq!(back.pmi.dimensions.len(), 1);
+        assert!((back.pmi.dimensions[0].nominal_mm.unwrap() - 5.0).abs() < 1e-9);
+    }
 
     #[test]
     fn document_mapping_rewrite_updates_rows_and_preserves_geometry() {

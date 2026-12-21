@@ -938,8 +938,7 @@ impl StyleWriter<'_> {
 
     fn context_body(&mut self) -> Result<String, WriteError> {
         if self.units.is_none() {
-            let unit = self.options.length_unit;
-            let units = add_writer_units(unit, 1e-6, |text| self.alloc_extra(text))?;
+            let units = add_writer_units(self.options, 1e-6, |text| self.alloc_extra(text))?;
             self.units = Some(units);
         }
         let units = self.units.ok_or(WriteError::Invalid("missing units"))?;

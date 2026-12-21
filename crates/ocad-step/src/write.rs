@@ -139,6 +139,10 @@ pub struct StepWriteOptions {
     /// The linear unit the file measures in (kernel values are always
     /// millimetres).
     pub length_unit: StepLengthUnit,
+    /// Optional custom millimetres per file unit overriding `length_unit`
+    /// when rewriting a source document whose unit is outside the standard
+    /// variants.
+    pub custom_length_scale_mm: Option<f64>,
     /// Emit bodies as native tessellated representations (`TESSELLATED_SOLID`
     /// or `TESSELLATED_SHELL` with `TRIANGULATED_FACE` and `COORDINATES_LIST`)
     /// instead of B-rep geometry.
@@ -159,10 +163,20 @@ impl Default for StepWriteOptions {
             author: String::new(),
             organization: String::new(),
             length_unit: StepLengthUnit::Millimetre,
+            custom_length_scale_mm: None,
             tessellated: false,
             tessellation_linear_mm: 0.1,
             tessellation_angular_rad: 0.5,
         }
+    }
+}
+
+impl StepWriteOptions {
+    /// Millimetres per file length unit, using the custom scale override when
+    /// present.
+    pub fn mm_per_unit(&self) -> f64 {
+        self.custom_length_scale_mm
+            .unwrap_or_else(|| self.length_unit.mm_per_unit())
     }
 }
 
@@ -814,10 +828,8 @@ fn build_mapped_pmi(
         base = base.max(file.entities.keys().next_back().copied().unwrap_or(0));
     }
     let mut effective_options = options.clone();
-    if (align_units_always || !anchors.is_empty())
-        && let Some(unit) = crate::document::source_length_unit(file.units.length_to_mm)
-    {
-        effective_options.length_unit = unit;
+    if align_units_always || !anchors.is_empty() {
+        crate::document::apply_source_length_unit(&mut effective_options, file.units.length_to_mm);
     }
     let mut geometry = write_assembly_with_topology_at(&root, &effective_options, base)?;
     for (id, body) in anchors {
@@ -1071,9 +1083,8 @@ impl Context {
         base: u64,
     ) -> Result<Self, WriteError> {
         validate_write_options(options)?;
-        let unit = options.length_unit;
         let mut builder = Builder {
-            unit_scale: unit.mm_per_unit(),
+            unit_scale: options.mm_per_unit(),
             base,
             ..Builder::default()
         };
@@ -1087,7 +1098,7 @@ impl Context {
             schema.protocol(),
             schema.protocol_year()
         ));
-        let units = add_writer_units(unit, uncertainty_value, |text| builder.add(text))?;
+        let units = add_writer_units(options, uncertainty_value, |text| builder.add(text))?;
         let context = builder.add(format!(
             "(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{})) GLOBAL_UNIT_ASSIGNED_CONTEXT((#{},#{},#{})) REPRESENTATION_CONTEXT('',''))",
             units.uncertainty, units.length, units.angle, units.solid_angle
@@ -3391,6 +3402,14 @@ fn validate_text(value: &str) -> Result<(), WriteError> {
 
 /// Validates the string fields shared by both writers.
 pub(crate) fn validate_write_options(options: &StepWriteOptions) -> Result<(), WriteError> {
+    if let Some(scale) = options.custom_length_scale_mm {
+        if !scale.is_finite() {
+            return Err(WriteError::NonFinite("custom length unit scale"));
+        }
+        if scale <= 0.0 {
+            return Err(WriteError::Invalid("custom length unit scale"));
+        }
+    }
     validate_text(&options.file_name)?;
     validate_text(&options.product_name)?;
     validate_text(&options.timestamp)?;
@@ -3435,34 +3454,47 @@ pub(crate) struct WriterUnits {
 /// conversion base of inch/foot files, avoiding an unreferenced entity in
 /// centimetre and metre files.
 pub(crate) fn add_writer_units(
-    length_unit: StepLengthUnit,
+    options: &StepWriteOptions,
     uncertainty_mm: f64,
     mut add: impl FnMut(String) -> u64,
 ) -> Result<WriterUnits, WriteError> {
-    let length = match length_unit {
-        StepLengthUnit::Millimetre => {
-            add("(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.))".into())
-        }
-        StepLengthUnit::Centimetre => {
-            add("(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.CENTI.,.METRE.))".into())
-        }
-        StepLengthUnit::Metre => add("(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT($,.METRE.))".into()),
-        StepLengthUnit::Inch | StepLengthUnit::Foot => {
-            let millimetre = add("(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.))".into());
-            let scale = real(length_unit.mm_per_unit())?;
-            let measure = add(format!(
-                "LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE({scale}),#{millimetre})"
-            ));
-            let exponents = add("DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.)".into());
-            add(format!(
-                "(CONVERSION_BASED_UNIT('{}',#{measure}) LENGTH_UNIT() NAMED_UNIT(#{exponents}))",
-                length_unit.conversion_name()
-            ))
+    let length = if let Some(scale_mm) = options.custom_length_scale_mm {
+        let millimetre = add("(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.))".into());
+        let scale = real(scale_mm)?;
+        let measure = add(format!(
+            "LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE({scale}),#{millimetre})"
+        ));
+        let exponents = add("DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.)".into());
+        add(format!(
+            "(CONVERSION_BASED_UNIT('USER_UNIT',#{measure}) LENGTH_UNIT() NAMED_UNIT(#{exponents}))"
+        ))
+    } else {
+        match options.length_unit {
+            StepLengthUnit::Millimetre => {
+                add("(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.))".into())
+            }
+            StepLengthUnit::Centimetre => {
+                add("(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.CENTI.,.METRE.))".into())
+            }
+            StepLengthUnit::Metre => add("(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT($,.METRE.))".into()),
+            StepLengthUnit::Inch | StepLengthUnit::Foot => {
+                let millimetre =
+                    add("(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.))".into());
+                let scale = real(options.length_unit.mm_per_unit())?;
+                let measure = add(format!(
+                    "LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE({scale}),#{millimetre})"
+                ));
+                let exponents = add("DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.)".into());
+                add(format!(
+                    "(CONVERSION_BASED_UNIT('{}',#{measure}) LENGTH_UNIT() NAMED_UNIT(#{exponents}))",
+                    options.length_unit.conversion_name()
+                ))
+            }
         }
     };
     let angle = add("(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.))".into());
     let solid_angle = add("(NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT())".into());
-    let uncertainty_text = real(uncertainty_mm / length_unit.mm_per_unit())?;
+    let uncertainty_text = real(uncertainty_mm / options.mm_per_unit())?;
     let uncertainty = add(format!(
         "UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE({uncertainty_text}),#{length},'distance_accuracy_value','')"
     ));
@@ -5779,6 +5811,31 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert!((max.x - 8.0).abs() < 1e-6, "{min:?}..{max:?}");
         assert!((max.y - 5.0).abs() < 1e-6, "{min:?}..{max:?}");
         assert!((max.z - 7.0).abs() < 1e-6, "{min:?}..{max:?}");
+    }
+
+    #[test]
+    fn custom_length_scale_round_trips_through_the_reader() {
+        let body = box_solid([0.0, 0.0, 0.0], 12.5, 7.5, 5.0).unwrap();
+        let expected_points = sorted_points(&body);
+        let options = StepWriteOptions {
+            custom_length_scale_mm: Some(2.5),
+            ..StepWriteOptions::default()
+        };
+        let text = write_step(&[&body], &options).unwrap();
+        assert!(text.contains("CONVERSION_BASED_UNIT('USER_UNIT',#"));
+        let file = parse_step_text(&text);
+        assert!((file.units.length_to_mm - 2.5).abs() < 1e-9);
+        let bodies = file
+            .instantiated_bodies(&Tolerances::spike())
+            .expect("custom unit bodies re-read");
+        assert_eq!(sorted_points(&bodies[0]), expected_points);
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let options = StepWriteOptions {
+                custom_length_scale_mm: Some(bad),
+                ..StepWriteOptions::default()
+            };
+            assert!(write_step(&[&body], &options).is_err(), "scale {bad}");
+        }
     }
 
     #[test]

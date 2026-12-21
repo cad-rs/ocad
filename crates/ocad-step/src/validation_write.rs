@@ -263,7 +263,7 @@ impl ValidationWriter<'_> {
         &self,
         point: nalgebra::Point3<f64>,
     ) -> Result<(String, String, String), WriteError> {
-        let scale = self.options.length_unit.mm_per_unit();
+        let scale = self.options.mm_per_unit();
         Ok((
             real(point.x / scale)?,
             real(point.y / scale)?,
@@ -316,8 +316,7 @@ impl ValidationWriter<'_> {
         if let Some(units) = self.units {
             return Ok(units);
         }
-        let unit = self.options.length_unit;
-        let units = add_writer_units(unit, 1e-6, |text| self.alloc_extra(text))?;
+        let units = add_writer_units(self.options, 1e-6, |text| self.alloc_extra(text))?;
         self.units = Some(units);
         Ok(units)
     }

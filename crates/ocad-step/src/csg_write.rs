@@ -143,7 +143,7 @@ fn model_max_id(file: &MappedFile) -> u64 {
 
 impl CsgWriter<'_> {
     fn emit_records(&mut self) -> Result<(), WriteError> {
-        let scale = self.options.length_unit.mm_per_unit();
+        let scale = self.options.mm_per_unit();
         for primitive in &self.file.csg_primitives {
             let name = self.string_opt(primitive.name.as_deref());
             let body = match (&primitive.placement, &primitive.shape) {
@@ -363,7 +363,7 @@ impl CsgWriter<'_> {
             self.references.insert(point);
             return Ok(format!("#{point}"));
         };
-        let scale = self.options.length_unit.mm_per_unit();
+        let scale = self.options.mm_per_unit();
         let x = real(coords.x / scale)?;
         let y = real(coords.y / scale)?;
         let z = real(coords.z / scale)?;
@@ -375,7 +375,7 @@ impl CsgWriter<'_> {
         &mut self,
         points_mm: &[nalgebra::Point3<f64>],
     ) -> Result<String, WriteError> {
-        let scale = self.options.length_unit.mm_per_unit();
+        let scale = self.options.mm_per_unit();
         let mut refs = Vec::with_capacity(points_mm.len());
         for point in points_mm {
             let x = real(point.x / scale)?;
@@ -415,7 +415,7 @@ impl CsgWriter<'_> {
             return Ok(format!("#{}", domain.id));
         }
         let corner = self.point_ref(domain.corner)?;
-        let scale = self.options.length_unit.mm_per_unit();
+        let scale = self.options.mm_per_unit();
         let x = real(domain.x_mm / scale)?;
         let y = real(domain.y_mm / scale)?;
         let z = real(domain.z_mm / scale)?;
@@ -428,7 +428,7 @@ impl CsgWriter<'_> {
         origin: nalgebra::Point3<f64>,
         direction: nalgebra::Vector3<f64>,
     ) -> Result<String, WriteError> {
-        let scale = self.options.length_unit.mm_per_unit();
+        let scale = self.options.mm_per_unit();
         let ox = real(origin.x / scale)?;
         let oy = real(origin.y / scale)?;
         let oz = real(origin.z / scale)?;
@@ -446,7 +446,7 @@ impl CsgWriter<'_> {
         axis: nalgebra::Vector3<f64>,
         ref_dir: nalgebra::Vector3<f64>,
     ) -> Result<String, WriteError> {
-        let scale = self.options.length_unit.mm_per_unit();
+        let scale = self.options.mm_per_unit();
         let ox = real(origin.x / scale)?;
         let oy = real(origin.y / scale)?;
         let oz = real(origin.z / scale)?;
@@ -492,8 +492,7 @@ impl CsgWriter<'_> {
         if let Some(units) = self.units {
             return Ok(units);
         }
-        let unit = self.options.length_unit;
-        let units = add_writer_units(unit, 1e-6, |text| self.alloc_extra(text))?;
+        let units = add_writer_units(self.options, 1e-6, |text| self.alloc_extra(text))?;
         self.units = Some(units);
         Ok(units)
     }
