@@ -3865,6 +3865,40 @@ mod solid_tests {
                 Surface::Cone(_)
             ))
         );
+
+        let apex = ocad_build::prim::cone_solid(1.0, 0.0, 2.0).unwrap();
+        let d = 0.2_f64;
+        let round_apex = offset_solid(&apex, d, &round(), &tols()).unwrap();
+        let measured = volume(&round_apex);
+        let (r, h) = (1.0_f64, 2.0_f64);
+        let slant = (r * r + h * h).sqrt();
+        let alpha = (r / h).atan();
+        let base_volume = PI * r * r * h / 3.0;
+        let area = PI * r * r + PI * r * slant;
+        let mean = PI * h + PI * r * (PI / 2.0 + alpha);
+        let expected = base_volume + area * d + mean * d * d + 4.0 / 3.0 * PI * d * d * d;
+        assert!(
+            (measured - expected).abs() < 1.0e-4,
+            "round apex cone volume={measured} expected={expected}"
+        );
+        let surfaces: Vec<String> = (0..round_apex.topo().len_faces() as u32)
+            .map(
+                |index| match round_apex.face(FaceId(index)).unwrap().surface {
+                    Surface::Plane(_) => "plane".to_string(),
+                    Surface::Torus(_) => "torus".to_string(),
+                    Surface::Cone(_) => "cone".to_string(),
+                    Surface::Sphere(_) => "sphere".to_string(),
+                    _ => "other".to_string(),
+                },
+            )
+            .collect();
+        assert_eq!(surfaces.len(), 4);
+        for expected_kind in ["plane", "torus", "cone", "sphere"] {
+            assert!(
+                surfaces.iter().any(|kind| kind == expected_kind),
+                "missing {expected_kind} face in {surfaces:?}"
+            );
+        }
     }
 
     #[test]

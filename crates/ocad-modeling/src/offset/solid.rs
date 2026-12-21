@@ -14,7 +14,7 @@ use ocad_brep::{Body, Curve3, FaceGeometry, Surface};
 use ocad_build::BodyBuilder;
 use ocad_geom::{Circle3, Line3, Plane};
 use ocad_math::Tolerances;
-use ocad_math::deterministic::tan;
+use ocad_math::deterministic::{cos, sin, tan};
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, SolidId, VertexId};
 use ocad_topoalgo::solid_volume;
 
@@ -3897,6 +3897,430 @@ fn thicken_between(
     thicken_single_face(body, targets[0], d1, d2, options, tolerances)
 }
 
+struct ApexConeInfo {
+    apex: Point3<f64>,
+    axis: Vector3<f64>,
+    x_dir: Vector3<f64>,
+    y_dir: Vector3<f64>,
+    semi_angle: f64,
+    v_base: f64,
+    radius: f64,
+    cone_face: FaceId,
+    plane_face: FaceId,
+    base_edge: EdgeId,
+    apex_vertex: Option<VertexId>,
+}
+
+fn detect_apex_cone(body: &Body, tolerances: &Tolerances) -> Option<ApexConeInfo> {
+    if body.topo().len_solids() != 1 || body.topo().len_shells() != 1 {
+        return None;
+    }
+    let solid = body.solid(SolidId(0)).ok()?;
+    if !solid.voids.is_empty() || body.topo().len_faces() != 2 {
+        return None;
+    }
+    let mut cone_face = None;
+    let mut plane_face = None;
+    for index in 0..2u32 {
+        let face = FaceId(index);
+        let geometry = body.face(face).ok()?;
+        match &geometry.surface {
+            Surface::Cone(cone) => {
+                if cone_face.is_some() {
+                    return None;
+                }
+                cone_face = Some((face, cone.clone()));
+            }
+            Surface::Plane(plane) => {
+                if plane_face.is_some() {
+                    return None;
+                }
+                plane_face = Some((face, plane.clone()));
+            }
+            _ => return None,
+        }
+    }
+    let (cone_face_id, cone) = cone_face?;
+    let (plane_face_id, plane) = plane_face?;
+    let semi = cone.semi_angle();
+    if !(semi > tolerances.angular && semi < std::f64::consts::FRAC_PI_2 - tolerances.angular) {
+        return None;
+    }
+    let axis = cone.axis();
+    let x_dir = cone.x_dir();
+    let y_dir = cone.y_dir();
+    let z_dir = -axis;
+    if x_dir.cross(&y_dir).dot(&z_dir) <= 1.0 - 1.0e-9 {
+        return None;
+    }
+    let base_outward = body.face_outward_normal(plane_face_id, plane.normal());
+    if base_outward.dot(&axis) <= 0.999 {
+        return None;
+    }
+    let apex = cone.apex();
+    let v_base = (plane.origin() - apex).dot(&axis);
+    if !(v_base.is_finite() && v_base > tolerances.linear) {
+        return None;
+    }
+    let radius = v_base * tan(semi);
+    if !(radius.is_finite() && radius > tolerances.linear) {
+        return None;
+    }
+    let mut base_edge = None;
+    for loop_ in body.topo().face_loops(plane_face_id)? {
+        for use_ in &loop_.uses {
+            if !body.edge(use_.edge).ok()?.degenerated {
+                base_edge = Some(use_.edge);
+                break;
+            }
+        }
+        if base_edge.is_some() {
+            break;
+        }
+    }
+    let mut apex_vertex = None;
+    for loop_ in body.topo().face_loops(cone_face_id)? {
+        for use_ in &loop_.uses {
+            if let Ok(edge) = body.edge(use_.edge)
+                && edge.degenerated
+            {
+                apex_vertex = body.topo().edge_start(use_.edge);
+                break;
+            }
+        }
+        if apex_vertex.is_some() {
+            break;
+        }
+    }
+    Some(ApexConeInfo {
+        apex,
+        axis,
+        x_dir,
+        y_dir,
+        semi_angle: semi,
+        v_base,
+        radius,
+        cone_face: cone_face_id,
+        plane_face: plane_face_id,
+        base_edge: base_edge?,
+        apex_vertex,
+    })
+}
+
+fn build_rounded_apex_cone(
+    info: &ApexConeInfo,
+    distance: f64,
+    tolerances: &Tolerances,
+) -> Result<Body, OffsetError> {
+    let half_pi = std::f64::consts::FRAC_PI_2;
+    let alpha = info.semi_angle;
+    let sin_a = sin(alpha);
+    let cos_a = cos(alpha);
+    let axis = info.axis;
+    let z_dir = -axis;
+    let x = info.x_dir;
+    let y = info.y_dir;
+    let base_center = info.apex + axis * info.v_base;
+    let radius = info.radius;
+    let center0 = base_center + axis * distance;
+    let center1 = base_center - axis * (distance * sin_a);
+    let radius1 = radius + distance * cos_a;
+    let center2 = info.apex - axis * (distance * sin_a);
+    let radius2 = distance * cos_a;
+    let apex_offset = info.apex - axis * (distance / sin_a);
+    let face_tol = tolerances.linear;
+    let build_tol = Tolerances {
+        linear: face_tol,
+        angular: tolerances.angular,
+    };
+    let mut builder = BodyBuilder::new();
+    let add_circle = |builder: &mut BodyBuilder,
+                      center: Point3<f64>,
+                      circle_x: Vector3<f64>,
+                      circle_y: Vector3<f64>,
+                      circle_radius: f64|
+     -> Result<(VertexId, EdgeId), OffsetError> {
+        let circle = Circle3::try_new(center, circle_x, circle_y, circle_radius).map_err(|_| {
+            OffsetError::InvalidResult {
+                reason: "rounded apex cone circle is invalid",
+            }
+        })?;
+        let vertex = builder.add_vertex_with_tolerance(circle.point(0.0), face_tol);
+        let edge = builder
+            .add_edge(
+                Curve3::Circle(circle),
+                (0.0, std::f64::consts::TAU),
+                vertex,
+                vertex,
+                &build_tol,
+            )
+            .map_err(|_| OffsetError::InvalidResult {
+                reason: "rounded apex cone circle construction failed",
+            })?;
+        Ok((vertex, edge))
+    };
+    let (v0, e0) = add_circle(&mut builder, center0, x, y, radius)?;
+    let (v1, e1) = add_circle(&mut builder, center1, x, y, radius1)?;
+    let (v2, e2) = add_circle(&mut builder, center2, x, y, radius2)?;
+    // Base-rim torus seam arc in the meridian plane u = 0.
+    let seam_center = base_center + x * radius;
+    let torus_seam_circle = Circle3::try_new(seam_center, x, z_dir, distance).map_err(|_| {
+        OffsetError::InvalidResult {
+            reason: "rounded apex cone torus seam arc is invalid",
+        }
+    })?;
+    let e_tseam = builder
+        .add_edge(
+            Curve3::Circle(torus_seam_circle),
+            (-half_pi, alpha),
+            v0,
+            v1,
+            &build_tol,
+        )
+        .map_err(|_| OffsetError::InvalidResult {
+            reason: "rounded apex cone torus seam construction failed",
+        })?;
+    // Lateral offset cone seam ruling from the torus tangent circle to the
+    // spherical cap tangent circle.
+    let p1 = builder
+        .peek()
+        .point(v1)
+        .map_err(|_| OffsetError::InvalidResult {
+            reason: "rounded apex cone vertex missing",
+        })?;
+    let p2 = builder
+        .peek()
+        .point(v2)
+        .map_err(|_| OffsetError::InvalidResult {
+            reason: "rounded apex cone vertex missing",
+        })?;
+    let ruling = p2 - p1;
+    let ruling_len = ruling.norm();
+    if !(ruling_len.is_finite() && ruling_len > tolerances.linear) {
+        return Err(OffsetError::InvalidResult {
+            reason: "rounded apex cone seam collapsed",
+        });
+    }
+    let cone_seam_line =
+        Line3::try_new(p1, ruling / ruling_len).map_err(|_| OffsetError::InvalidResult {
+            reason: "rounded apex cone cone seam invalid",
+        })?;
+    let e_cseam = builder
+        .add_edge(
+            Curve3::Line(cone_seam_line),
+            (0.0, ruling_len),
+            v1,
+            v2,
+            &build_tol,
+        )
+        .map_err(|_| OffsetError::InvalidResult {
+            reason: "rounded apex cone cone seam construction failed",
+        })?;
+    // Faces: base disk, base rim torus band, offset cone band, apex sphere cap.
+    let base_plane = Plane::try_new(center0, x, y).map_err(|_| OffsetError::InvalidResult {
+        reason: "rounded apex cone base plane invalid",
+    })?;
+    let base_face = builder
+        .add_face(
+            Surface::Plane(base_plane.clone()),
+            false,
+            vec![Loop {
+                uses: vec![EdgeUse {
+                    edge: e0,
+                    sense: Sense::Reversed,
+                }],
+            }],
+            &build_tol,
+        )
+        .map_err(|_| OffsetError::InvalidResult {
+            reason: "rounded apex cone base face construction failed",
+        })?;
+    let torus =
+        ocad_geom::Torus::try_new(base_center, x, y, z_dir, radius, distance).map_err(|_| {
+            OffsetError::InvalidResult {
+                reason: "rounded apex cone torus invalid",
+            }
+        })?;
+    let torus_face = builder
+        .add_face(
+            Surface::Torus(torus),
+            true,
+            vec![Loop {
+                uses: vec![
+                    EdgeUse {
+                        edge: e0,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: e_tseam,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: e1,
+                        sense: Sense::Reversed,
+                    },
+                    EdgeUse {
+                        edge: e_tseam,
+                        sense: Sense::Reversed,
+                    },
+                ],
+            }],
+            &build_tol,
+        )
+        .map_err(|_| OffsetError::InvalidResult {
+            reason: "rounded apex cone torus face construction failed",
+        })?;
+    let offset_cone =
+        ocad_geom::Cone::try_new(apex_offset, axis, x, y, info.semi_angle).map_err(|_| {
+            OffsetError::InvalidResult {
+                reason: "rounded apex cone lateral cone invalid",
+            }
+        })?;
+    let cone_face = builder
+        .add_face(
+            Surface::Cone(offset_cone),
+            true,
+            vec![Loop {
+                uses: vec![
+                    EdgeUse {
+                        edge: e2,
+                        sense: Sense::Reversed,
+                    },
+                    EdgeUse {
+                        edge: e_cseam,
+                        sense: Sense::Reversed,
+                    },
+                    EdgeUse {
+                        edge: e1,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: e_cseam,
+                        sense: Sense::Forward,
+                    },
+                ],
+            }],
+            &build_tol,
+        )
+        .map_err(|_| OffsetError::InvalidResult {
+            reason: "rounded apex cone lateral face construction failed",
+        })?;
+    let sphere = ocad_geom::Sphere::try_new(info.apex, x, y, z_dir, distance).map_err(|_| {
+        OffsetError::InvalidResult {
+            reason: "rounded apex cone sphere cap invalid",
+        }
+    })?;
+    let sphere_face = builder
+        .add_face(
+            Surface::Sphere(sphere),
+            true,
+            vec![Loop {
+                uses: vec![EdgeUse {
+                    edge: e2,
+                    sense: Sense::Forward,
+                }],
+            }],
+            &build_tol,
+        )
+        .map_err(|_| OffsetError::InvalidResult {
+            reason: "rounded apex cone sphere cap construction failed",
+        })?;
+    // Project edge curves onto the analytic faces so the result is usable
+    // by later domain-based queries and booleans.
+    let requests = [
+        (base_face, Surface::Plane(base_plane), vec![e0]),
+        (
+            torus_face,
+            builder
+                .peek()
+                .face(torus_face)
+                .map_err(|_| OffsetError::InvalidResult {
+                    reason: "rounded apex cone torus face missing",
+                })?
+                .surface
+                .clone(),
+            vec![e0, e1, e_tseam],
+        ),
+        (
+            cone_face,
+            builder
+                .peek()
+                .face(cone_face)
+                .map_err(|_| OffsetError::InvalidResult {
+                    reason: "rounded apex cone lateral face missing",
+                })?
+                .surface
+                .clone(),
+            vec![e1, e2, e_cseam],
+        ),
+        (
+            sphere_face,
+            builder
+                .peek()
+                .face(sphere_face)
+                .map_err(|_| OffsetError::InvalidResult {
+                    reason: "rounded apex cone sphere face missing",
+                })?
+                .surface
+                .clone(),
+            vec![e2],
+        ),
+    ];
+    for (face_id, surface, edges) in requests {
+        for edge in edges {
+            let geometry = builder
+                .peek()
+                .edge(edge)
+                .map_err(|_| OffsetError::InvalidResult {
+                    reason: "rounded apex cone edge missing",
+                })?
+                .clone();
+            if let Some(image) =
+                ocad_topoalgo::project_curve(&surface, &geometry.curve, geometry.range, face_tol)
+            {
+                builder
+                    .add_face_pcurve(face_id, edge, image.curve, geometry.range)
+                    .map_err(|_| OffsetError::InvalidResult {
+                        reason: "rounded apex cone pcurve attachment failed",
+                    })?;
+            }
+        }
+    }
+    let shell = builder
+        .add_shell(
+            vec![
+                FaceUse {
+                    face: base_face,
+                    sense: Sense::Forward,
+                },
+                FaceUse {
+                    face: torus_face,
+                    sense: Sense::Forward,
+                },
+                FaceUse {
+                    face: cone_face,
+                    sense: Sense::Forward,
+                },
+                FaceUse {
+                    face: sphere_face,
+                    sense: Sense::Forward,
+                },
+            ],
+            &build_tol,
+        )
+        .map_err(|_| OffsetError::InvalidResult {
+            reason: "rounded apex cone shell construction failed",
+        })?;
+    builder
+        .add_solid(shell)
+        .map_err(|_| OffsetError::InvalidResult {
+            reason: "rounded apex cone solid construction failed",
+        })?;
+    let result = builder.build();
+    super::validate_closed_result(&result, tolerances)?;
+    Ok(result)
+}
+
 /// Outward rounded solid offset: the sharp offset followed by a constant
 /// fillet of the same radius along every convex edge of that offset.
 pub(super) fn offset_solid_round_with_records(
@@ -3919,6 +4343,72 @@ pub(super) fn offset_solid_round_with_records(
             entity: EntityRef::Solid(SolidId(0)),
             kind: "round join on a voided solid",
         });
+    }
+    if let Some(info) = detect_apex_cone(body, tolerances) {
+        let result = build_rounded_apex_cone(&info, distance, tolerances)?;
+        let mut records = Vec::new();
+        for index in 0..result.topo().len_faces() as u32 {
+            let output_face = FaceId(index);
+            let geometry = result
+                .face(output_face)
+                .map_err(|_| OffsetError::MissingGeometry {
+                    entity: EntityRef::Face(output_face),
+                })?;
+            let (source_face, role) = match &geometry.surface {
+                Surface::Plane(_) => (
+                    info.plane_face,
+                    SheetRole::OffsetFace {
+                        source: info.plane_face,
+                        displacement: distance,
+                        class: SheetClass::Regular,
+                    },
+                ),
+                Surface::Torus(_) => (
+                    info.cone_face,
+                    SheetRole::RoundEdge {
+                        edge: info.base_edge,
+                    },
+                ),
+                Surface::Cone(_) => (
+                    info.cone_face,
+                    SheetRole::OffsetFace {
+                        source: info.cone_face,
+                        displacement: distance,
+                        class: SheetClass::Regular,
+                    },
+                ),
+                Surface::Sphere(_) => (
+                    info.cone_face,
+                    match info.apex_vertex {
+                        Some(vertex) => SheetRole::ApexCap { vertex },
+                        None => SheetRole::RoundVertex {
+                            vertex: VertexId(0),
+                        },
+                    },
+                ),
+                _ => (
+                    info.cone_face,
+                    SheetRole::OffsetFace {
+                        source: info.cone_face,
+                        displacement: distance,
+                        class: SheetClass::Regular,
+                    },
+                ),
+            };
+            records.push(OffsetSheetRecord {
+                output_face,
+                source_face,
+                role,
+                accuracy: ocad_geomalgo::OffsetAccuracy::Exact,
+                bound: 0.0,
+                tolerance: tolerances.linear.max(
+                    body.face(source_face)
+                        .map(|face| face.tolerance)
+                        .unwrap_or(tolerances.linear),
+                ),
+            });
+        }
+        return Ok((result, records));
     }
     let sharp_options = OffsetOptions {
         join: OffsetJoin::Sharp,
