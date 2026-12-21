@@ -788,3 +788,30 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1; corrected profile
   下 `stock_divergence=2` 不变)。新增通过 `V3`、`V5`、`X8`；与前一片报告 diff
   3 个 fail→ok，无回归。
+
+## 40. 2026-12-21 第三十六轮: 混合凹凸三棱角滚动球条带与四边角片
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **混合凸凹三棱角**: 新增 `try_blend_patch_corner`（在既有凸三棱角之前调度）：
+  解析三条选中棱共顶点三棱角的相邻面、法向与凸凹性；对每条棱用有符号
+  滚动球截面（32 站）生成延伸参数域的有理样条条带，在共享面上以
+  Gauss-Newton 求两轨线交点（允许交点在边端点外延但仍在条带域内），
+  按交点参数拟合三次 Bezier 横跨截线。
+- **非平面第三面端修**: 自由端优先用第三平面追踪轨线交点；第三面非平面
+  时用轨线与侧边曲线最近点迭代求交，并以条带面到第三面最近点极小化
+  追踪端弧，支持锥/回转/柱等第三面。
+- **非退化角片**: 将三条角端截线中点二分，用三边中点与中心点把角片
+  剖成三个四边 Coons 面，避免退化三角参数面在体积边界积分中的奇异
+  投影；原面环与条带面沿新轨线/半截线/端弧闭合。
+- **修复**: `F1` (124044)、`H5` (424980)、`H7` (554732)、`O1` (65104.9)、
+  `L6`、`L8`、`M8`、`N7`、`O4`。
+- **测试**: `ocad-draw --lib blend` 40→41 passed（新增 F1 与 H7 混合凸凹
+  三棱角面积回归，1% 容差）；`ocad-draw --lib` 209 passed，
+  `ocad-modeling --lib` 81 passed，clippy 与 `cargo xtask layers` 通过。
+- **结果**: 上一片 149 ok / 63 failed / 12 skipped -> 本轮 **158 ok / 54 failed /
+  12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1; corrected profile
+  下 `stock_divergence=2` 不变)。新增通过 `F1`、`H5`、`H7`、`L6`、`L8`、`M8`、
+  `N7`、`O1`、`O4`；与前一片报告 diff 9 个 fail→ok，无回归。剩余
+  `H3` 类轴极点自由端、多顶点/四棱以上选择 (`O2`/`N8`/`P3`)、共享自由
+  端点双棱角 (`G2`/`G4`/`G6`/`H1`/`F9`) 及自由曲面/布尔角组合留待后续。

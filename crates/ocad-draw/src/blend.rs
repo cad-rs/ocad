@@ -2584,4 +2584,104 @@ mod tests {
             );
         }
     }
+
+    /// Trihedral corners whose three selected edges do not all convexly
+    /// meet: one concave edge with two convex ones, and a revolved wire
+    /// whose third face is not planar.
+    #[test]
+    fn mixed_convexity_trihedral_corners_match_reference_areas() {
+        let mut s = Session::new();
+        crate::shapes::ptorus(
+            &mut s,
+            &[
+                "s".into(),
+                "20".into(),
+                "5".into(),
+                "0".into(),
+                "160".into(),
+                "90".into(),
+            ],
+        )
+        .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &[
+                "result".into(),
+                "s".into(),
+                "10".into(),
+                "s_4".into(),
+                "10".into(),
+                "s_1".into(),
+                "10".into(),
+                "s_5".into(),
+            ],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 124044.0).abs() < 124044.0 * 1.0e-2,
+            "partial torus mixed corner: area={area} expected 124044"
+        );
+
+        let mut s = Session::new();
+        let mut args: Vec<String> = vec!["w".into()];
+        for value in [
+            "0", "0", "25", "20", "0", "5", "5", "0", "5", "5", "0", "-5", "20", "0", "-5", "0",
+            "0", "-25", "0", "0", "25",
+        ] {
+            args.push(value.into());
+        }
+        crate::topology::polyline(&mut s, &args).unwrap();
+        crate::topology::mkplane(&mut s, &["w".into(), "w".into()]).unwrap();
+        crate::revol::revol(
+            &mut s,
+            &[
+                "s".into(),
+                "w".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "1".into(),
+                "270".into(),
+            ],
+        )
+        .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &[
+                "result".into(),
+                "s".into(),
+                "10".into(),
+                "s_8".into(),
+                "10".into(),
+                "s_10".into(),
+                "10".into(),
+                "s_13".into(),
+            ],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 554732.0).abs() < 554732.0 * 1.0e-2,
+            "revolved wire mixed corner: area={area} expected 554732"
+        );
+    }
 }
