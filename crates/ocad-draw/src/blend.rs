@@ -3983,4 +3983,72 @@ mod tests {
         let check = crate::checks::checkshape(&mut s, &["result".into()]).unwrap();
         assert!(check.contains("valid"), "checkshape={check}");
     }
+
+    /// Multi-edge blends on a circular pipe with an analytic profile: the
+    /// selected cap edges and seam share vertices of mixed convexity.
+    #[test]
+    fn analytic_pipe_multi_edge_blends_match_reference_areas() {
+        for (edges, expected) in [
+            (["s_4", "s_2", "s_1"], 90904.5),
+            (["s_6", "s_9", "s_4"], 90939.5),
+        ] {
+            let mut s = Session::new();
+            crate::curves::circle(
+                &mut s,
+                &[
+                    "w".into(),
+                    "-20".into(),
+                    "0".into(),
+                    "0".into(),
+                    "20".into(),
+                ],
+            )
+            .unwrap();
+            crate::shapes::mkedge(&mut s, &["w".into(), "w".into(), "0".into(), "pi/2".into()])
+                .unwrap();
+            crate::boptest::wire(&mut s, &["w".into(), "w".into()]).unwrap();
+            crate::topology::polyline(
+                &mut s,
+                &[
+                    "profile".into(),
+                    "0".into(),
+                    "0".into(),
+                    "0".into(),
+                    "10".into(),
+                    "0".into(),
+                    "0".into(),
+                    "5".into(),
+                    "0".into(),
+                    "5".into(),
+                    "0".into(),
+                    "0".into(),
+                    "0".into(),
+                ],
+            )
+            .unwrap();
+            crate::topology::mkplane(&mut s, &["profile".into(), "profile".into()]).unwrap();
+            crate::pipe::pipe(&mut s, &["s".into(), "w".into(), "profile".into()]).unwrap();
+            crate::transform::tscale(
+                &mut s,
+                &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+            )
+            .unwrap();
+            explode(&mut s, &["s".into(), "E".into()]).unwrap();
+            let mut args = vec!["result".to_string(), "s".to_string()];
+            for edge in edges {
+                args.push("10".to_string());
+                args.push(edge.to_string());
+            }
+            blend(&mut s, &args).unwrap();
+            let body = s.shape("result").unwrap();
+            let area = ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t())
+                .unwrap();
+            assert!(
+                (area - expected).abs() < expected * 1.0e-2,
+                "pipe blend {edges:?}: area={area} expected {expected}"
+            );
+            let check = crate::checks::checkshape(&mut s, &["result".into()]).unwrap();
+            assert!(check.contains("valid"), "checkshape={check}");
+        }
+    }
 }

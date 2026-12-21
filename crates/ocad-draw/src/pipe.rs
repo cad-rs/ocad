@@ -13,7 +13,7 @@ use nalgebra::{Matrix3, Point3, Vector3, Vector4};
 
 use ocad_brep::{Body, Curve3, Surface};
 use ocad_build::BodyBuilder;
-use ocad_geom::BSplineSurface;
+use ocad_geom::{BSplineSurface, Circle3, Cone, Cylinder, Plane};
 use ocad_math::Rigid3;
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, VertexId};
 
@@ -52,6 +52,7 @@ struct Frame {
 struct SpineFrames {
     stations: Vec<Frame>,
     params: Vec<f64>,
+    binormal: Vector3<f64>,
 }
 
 struct SpineEdge {
@@ -170,6 +171,7 @@ fn build_frames(spine: &SpineEdge) -> Result<SpineFrames, String> {
     Ok(SpineFrames {
         stations: frames,
         params,
+        binormal,
     })
 }
 
@@ -263,6 +265,188 @@ fn sample_profile_edge(
         grid_row.push(Vector4::new(swept.x, swept.y, swept.z, 1.0));
     }
     Ok(())
+}
+
+struct AnalyticPipe {
+    surfaces: Vec<Surface>,
+    seams: std::collections::BTreeMap<VertexId, (Curve3, (f64, f64))>,
+}
+
+fn analytic_circular_pipe(
+    spine: &SpineEdge,
+    profile: &ProfileData,
+    frames: &SpineFrames,
+) -> Option<AnalyticPipe> {
+    let Curve3::Circle(circle) = &spine.curve else {
+        return None;
+    };
+    if !matches!(profile.surface, Surface::Plane(_)) {
+        return None;
+    }
+    if profile
+        .edges
+        .iter()
+        .any(|edge| !matches!(edge.curve, Curve3::Line(_)))
+    {
+        return None;
+    }
+    let axis = frames.binormal;
+    let center = circle.center();
+    let radius = circle.radius();
+    let start_point = spine.curve.point(spine.t_start).ok()?;
+    let offset = start_point.coords - center.coords;
+    let scale = 1.0
+        + radius
+        + profile
+            .vertex_points
+            .values()
+            .map(|point| point.coords.norm())
+            .fold(0.0_f64, f64::max);
+    let tol = 1.0e-8 * scale;
+    if offset.dot(&axis).abs() > tol {
+        return None;
+    }
+    let mut u_dir = Vector3::zeros();
+    for point in profile.vertex_points.values() {
+        let q = point.coords + offset;
+        let radial = q - axis * q.dot(&axis);
+        if radial.norm() <= tol {
+            continue;
+        }
+        u_dir = radial.try_normalize(1.0e-12)?;
+        break;
+    }
+    if u_dir.norm() <= 0.5 {
+        return None;
+    }
+    let v_dir = axis.cross(&u_dir).try_normalize(1.0e-12)?;
+    for point in profile.vertex_points.values() {
+        let q = point.coords + offset;
+        let vertical = q.dot(&axis);
+        let radial = q - axis * vertical;
+        let off_axis = radial - u_dir * radial.dot(&u_dir);
+        if off_axis.norm() > tol {
+            return None;
+        }
+    }
+    let mut surfaces = Vec::with_capacity(profile.edges.len());
+    for edge in &profile.edges {
+        let Curve3::Line(line) = &edge.curve else {
+            return None;
+        };
+        let p0 = line.point(edge.range.0);
+        let p1 = line.point(edge.range.1);
+        let q0 = p0.coords + offset;
+        let q1 = p1.coords + offset;
+        let z0 = q0.dot(&axis);
+        let z1 = q1.dot(&axis);
+        let r0 = q0 - axis * z0;
+        let r1 = q1 - axis * z1;
+        if (r0 - u_dir * r0.dot(&u_dir)).norm() > tol || (r1 - u_dir * r1.dot(&u_dir)).norm() > tol
+        {
+            return None;
+        }
+        let rho0 = r0.dot(&u_dir);
+        let rho1 = r1.dot(&u_dir);
+        surfaces.push(classify_sweep_surface(
+            center, axis, u_dir, v_dir, rho0, z0, rho1, z1, tol,
+        )?);
+    }
+    let reference = profile.vertex_points.values().find_map(|point| {
+        let q = point.coords + offset;
+        let radial = q - axis * q.dot(&axis);
+        (radial.norm() > tol).then_some(*point)
+    })?;
+    let q_ref = reference.coords + offset;
+    let z_ref = q_ref.dot(&axis);
+    let center_ref = center + axis * z_ref;
+    let relative0 = frames.stations.first()?.rigid.apply_point(reference) - center_ref;
+    let mut previous_angle =
+        ocad_math::deterministic::atan2(relative0.dot(&v_dir), relative0.dot(&u_dir));
+    let mut total_angle = 0.0;
+    for frame in frames.stations.iter().skip(1) {
+        let station_point = frame.rigid.apply_point(reference);
+        let relative = station_point - center_ref;
+        let angle = ocad_math::deterministic::atan2(relative.dot(&v_dir), relative.dot(&u_dir));
+        let mut delta = angle - previous_angle;
+        let tau = std::f64::consts::TAU;
+        while delta > std::f64::consts::PI {
+            delta -= tau;
+        }
+        while delta < -std::f64::consts::PI {
+            delta += tau;
+        }
+        total_angle += delta;
+        previous_angle = angle;
+    }
+    if total_angle.abs() <= 1.0e-9 {
+        return None;
+    }
+    let seam_v = if total_angle >= 0.0 { v_dir } else { -v_dir };
+    let span = total_angle.abs();
+    let mut seams = std::collections::BTreeMap::new();
+    for (&vertex, point) in &profile.vertex_points {
+        let q = point.coords + offset;
+        let vertical = q.dot(&axis);
+        let radial = q - axis * vertical;
+        let rho = radial.dot(&u_dir);
+        let radius_i = rho.abs();
+        if radius_i <= tol {
+            return None;
+        }
+        let seam_center = center + axis * vertical;
+        let relative = frames.stations.first()?.rigid.apply_point(*point) - seam_center;
+        let start_angle =
+            ocad_math::deterministic::atan2(relative.dot(&seam_v), relative.dot(&u_dir));
+        let circle = Circle3::try_new(seam_center, u_dir, seam_v, radius_i).ok()?;
+        let curve = Curve3::Circle(circle);
+        let end_point = frames.stations.last()?.rigid.apply_point(*point);
+        let expected = curve.point(start_angle + span).ok()?;
+        if (expected - end_point).norm() > 100.0 * tol {
+            return None;
+        }
+        seams.insert(vertex, (curve, (start_angle, start_angle + span)));
+    }
+    Some(AnalyticPipe { surfaces, seams })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_sweep_surface(
+    center: Point3<f64>,
+    axis: Vector3<f64>,
+    u_dir: Vector3<f64>,
+    v_dir: Vector3<f64>,
+    rho0: f64,
+    z0: f64,
+    rho1: f64,
+    z1: f64,
+    tol: f64,
+) -> Option<Surface> {
+    let d_rho = rho1 - rho0;
+    let d_z = z1 - z0;
+    if d_rho.abs() <= tol && d_z.abs() <= tol {
+        return None;
+    }
+    if d_z.abs() <= tol {
+        let plane = Plane::try_new(center + axis * z0, u_dir, v_dir).ok()?;
+        return Some(Surface::Plane(plane));
+    }
+    if d_rho.abs() <= tol {
+        let radius = rho0.abs();
+        if radius <= tol {
+            return None;
+        }
+        let cylinder = Cylinder::try_new(center, axis, u_dir, v_dir, radius).ok()?;
+        return Some(Surface::Cylinder(cylinder));
+    }
+    let slope = d_rho / d_z;
+    let apex_z = z0 - rho0 / slope;
+    let apex = center + axis * apex_z;
+    let axis_dir = if slope > 0.0 { axis } else { -axis };
+    let cone_y = axis_dir.cross(&u_dir);
+    let semi_angle = ocad_math::deterministic::atan(slope.abs());
+    let cone = Cone::try_new(apex, axis_dir, u_dir, cone_y, semi_angle).ok()?;
+    Some(Surface::Cone(cone))
 }
 
 fn seam_curve(point: Point3<f64>, stations: &SpineFrames) -> Result<(Curve3, (f64, f64)), String> {
@@ -416,6 +600,44 @@ fn read_profile(profile: &Body) -> Result<ProfileData, String> {
     })
 }
 
+fn lateral_face_sense(
+    surface: &Surface,
+    edge: &ProfileEdge,
+    profile: &ProfileData,
+    spine: &SpineEdge,
+    frames: &SpineFrames,
+) -> Option<bool> {
+    let mid = frames.stations.len() / 2;
+    let parameter = 0.5 * (edge.loop_t_start + edge.loop_t_end);
+    let local_point = edge.curve.point(parameter).ok()?;
+    let world_point = frames.stations[mid].rigid.apply_point(local_point);
+    let uv = ocad_topoalgo::surface_to_uv(surface, world_point).ok()?;
+    let (_, du, dv) = surface.point_and_derivatives(uv.0, uv.1).ok()?;
+    let natural = du.cross(&dv).try_normalize(1.0e-12)?;
+    let raw_dir = edge.curve.derivative(parameter).ok()?;
+    let local_dir = if edge.loop_t_end >= edge.loop_t_start {
+        raw_dir
+    } else {
+        -raw_dir
+    };
+    let edge_dir = frames.stations[mid]
+        .rigid
+        .apply_vector(local_dir)
+        .try_normalize(1.0e-12)?;
+    let spine_param = spine.t_start + (spine.t_end - spine.t_start) * frames.params[mid];
+    let sweep = spine
+        .curve
+        .derivative(spine_param)
+        .ok()?
+        .try_normalize(1.0e-12)?;
+    let normal = frames.stations[mid]
+        .rigid
+        .apply_vector(profile.outward_normal);
+    let sign = if sweep.dot(&normal) >= 0.0 { 1.0 } else { -1.0 };
+    let outward = edge_dir.cross(&sweep) * sign;
+    Some(natural.dot(&outward) >= 0.0)
+}
+
 pub fn pipe(session: &mut Session, args: &[String]) -> Result<String, String> {
     if args.len() < 3 {
         return Err("Syntax error".to_string());
@@ -435,6 +657,7 @@ fn build_pipe(spine_body: &Body, profile_body: &Body) -> Result<Body, String> {
     let spine = find_spine(spine_body)?;
     let frames = build_frames(&spine)?;
     let profile = read_profile(profile_body)?;
+    let analytic = analytic_circular_pipe(&spine, &profile, &frames);
     let spine_dir0 = spine
         .curve
         .derivative(spine.t_start)
@@ -492,7 +715,15 @@ fn build_pipe(spine_body: &Body, profile_body: &Body) -> Result<Body, String> {
             .vertex_points
             .get(&vertex)
             .ok_or_else(|| "pipe: missing profile vertex".to_string())?;
-        let (curve, range) = seam_curve(point, &frames)?;
+        let (curve, range) = if let Some(analytic) = &analytic {
+            analytic
+                .seams
+                .get(&vertex)
+                .cloned()
+                .ok_or_else(|| "pipe: missing analytic seam".to_string())?
+        } else {
+            seam_curve(point, &frames)?
+        };
         let edge = builder
             .add_edge(
                 curve,
@@ -556,21 +787,29 @@ fn build_pipe(spine_body: &Body, profile_body: &Body) -> Result<Body, String> {
     }
     for k in 0..n {
         let edge = &profile.edges[k];
-        let u_samples = match edge.curve {
-            Curve3::Line(_) => 2usize,
-            Curve3::Circle(_) | Curve3::Ellipse(_) => 33usize,
-            _ => 25usize,
+        let surface = if let Some(analytic) = &analytic {
+            analytic
+                .surfaces
+                .get(k)
+                .cloned()
+                .ok_or_else(|| "pipe: missing analytic lateral surface".to_string())?
+        } else {
+            let u_samples = match edge.curve {
+                Curve3::Line(_) => 2usize,
+                Curve3::Circle(_) | Curve3::Ellipse(_) => 33usize,
+                _ => 25usize,
+            };
+            let params_u: Vec<f64> = (0..u_samples)
+                .map(|index| index as f64 / (u_samples - 1) as f64)
+                .collect();
+            let mut grid = Vec::with_capacity(u_samples);
+            for &u in &params_u {
+                let mut row = Vec::with_capacity(frames.stations.len());
+                sample_profile_edge(edge, u, &frames, &mut row)?;
+                grid.push(row);
+            }
+            interpolate_grid_surface(&grid, &frames.params, &params_u)?
         };
-        let params_u: Vec<f64> = (0..u_samples)
-            .map(|index| index as f64 / (u_samples - 1) as f64)
-            .collect();
-        let mut grid = Vec::with_capacity(u_samples);
-        for &u in &params_u {
-            let mut row = Vec::with_capacity(frames.stations.len());
-            sample_profile_edge(edge, u, &frames, &mut row)?;
-            grid.push(row);
-        }
-        let surface = interpolate_grid_surface(&grid, &frames.params, &params_u)?;
         let start_edge = start_edges[k].ok_or_else(|| "pipe: missing start edge".to_string())?;
         let end_edge = end_edges[k].ok_or_else(|| "pipe: missing end edge".to_string())?;
         let seam_start = seam_edges[&edge.loop_start];
@@ -620,8 +859,13 @@ fn build_pipe(spine_body: &Body, profile_body: &Body) -> Result<Body, String> {
                 },
             ]
         };
+        let face_sense = if analytic.is_some() {
+            lateral_face_sense(&surface, edge, &profile, &spine, &frames).unwrap_or(true)
+        } else {
+            true
+        };
         let face = builder
-            .add_face(surface, true, vec![Loop { uses }], &tolerances)
+            .add_face(surface, face_sense, vec![Loop { uses }], &tolerances)
             .map_err(|error| error.to_string())?;
         lateral_faces.push((k, face));
     }

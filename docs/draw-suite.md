@@ -1216,3 +1216,35 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   fail→ok、无回归。剩余 16 失败: 开放壳多第三面端点（V2、V4）；多曲棱/多选
   网络（P3、P7、I4）；非局部/复杂交互（U2、Q6、X4、Y4）；奇异锥顶（H8、H9）；
   TODO 期望面积 0 不完整参考测试（Q3、Q8、U7、W7、Y7）。
+
+## 58. 2026-12-21 第五十五轮: 圆管解析扫掠面与侧向面朝向
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **解析圆管子午扫掠** (`crates/ocad-draw/src/pipe.rs::analytic_circular_pipe`,
+  `classify_sweep_surface`):
+  当脊线为 `Curve3::Circle`、截面为平面、全部截面边为 `Curve3::Line` 且截面顶点
+  落在过脊线轴的同一径向半平面时，将每条截面边扫掠的侧面分类为精确解析载体：
+  轴向高度恒定生成 `Plane`，径向半径恒定生成 `Cylinder`，轴向与径向均变化生成
+  以母线斜率确定轴方向与半角的 `Cone`；接缝边用站点扫角跨 ±π 展开求总扫角，
+  按符号取接缝基向量并构造精确 `Circle3` 圆弧，校验首末站端点。
+  参考 `BRepFill_Pipe`/`BRepFill_Sweep` 的圆脊直边扫掠结果即解析平面/圆柱/圆锥
+  与圆接缝；旧路径对这些输入生成张量积三次样条，导致后续圆角凸凹/面类型判定
+  与参考偏差。
+- **解析侧面朝向** (`crates/ocad-draw/src/pipe.rs::lateral_face_sense`):
+  解析 `Plane`/`Cylinder`/`Cone` 的自然参数法向方向不一致，而侧面的面环固定；
+  取侧面中点投影到载体求自然法向，与截面环切向×脊线扫掠切向（按截面外法向与
+  扫掠方向点积定向）比较后设置 `add_face` sense。只有解析路径使用新判定，旧
+  样条扫掠保持 sense=true，避免 J9 等既有圆管结果回退。
+- **修复**: `I4` fail→ok（同一圆脊直截面三棱同时圆角，面积 90939.5 在 1% 容差
+  内且 checkshape 有效）；中间实验解析面未定向前 `I2` 曾回退为 93975.5，
+  加上朝向判定后 `I2` 保持通过（90904.5）。`I1`-`I9` 全部通过。
+- **测试**: `ocad-draw --lib blend` 新增
+  `analytic_pipe_multi_edge_blends_match_reference_areas`（I2/I4 面积与
+  checkshape），63→64 passed；`pipe::tests` 3 passed；clippy/fmt 通过。
+- **结果**: 上一片 205 ok / 16 failed / 1 skipped / stock_divergence=4 ->
+  本轮 **206 ok / 15 failed / 1 skipped** (command=0 data=1 viewer=0;
+  corrected profile 下 `stock_divergence=4`: C8、D1、J6、J8)，diff 1 个
+  fail→ok、无回归。剩余 15 失败: 开放壳多第三面/多曲棱网络（V2、V4、P3、P7）；
+  非局部/复杂交互（U2、Q6、X4、Y4）；奇异锥顶（H8、H9）；TODO 期望面积 0
+  不完整参考测试（Q3、Q8、U7、W7、Y7）。
