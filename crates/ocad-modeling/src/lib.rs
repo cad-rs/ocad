@@ -28,7 +28,9 @@ pub use builder::{
     Builder, STAGE_ORDER, StageSnapshot, boolean_with_builder, section_with_builder,
 };
 pub use offset::{
-    EntityRef, OffsetError, OffsetJoin, OffsetKind, OffsetOptions, OffsetSheetRecord, SafeOffset,
-    SheetClass, SheetRole, max_safe_offset, offset_face, offset_face_with_records, offset_sheet,
-    offset_sheet_with_records,
+    EntityRef, NothingHollowed, OffsetError, OffsetJoin, OffsetKind, OffsetOptions,
+    OffsetSheetRecord, OffsetSpec, SafeOffset, SheetClass, SheetRole, ShellOptions, ThickenSide,
+    max_safe_offset, offset_by_spec, offset_face, offset_face_with_records, offset_per_face,
+    offset_sheet, offset_sheet_with_records, offset_solid, offset_solid_with_records, shell,
+    thicken,
 };

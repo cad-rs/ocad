@@ -1,7 +1,7 @@
 # 偏移、加厚、抽壳与切片：ocad 实现路线与设计（O-501..O-504 等厚, O-601）
 
 - 日期: 2026-12-21
-- 状态: 设计定稿；OS-A1/OS-A2/OS-B/OS-C 已落地（2026-12-21），OS-D 起待实现
+- 状态: 设计定稿；OS-A1/OS-A2/OS-B/OS-C/OS-D 已落地（2026-12-21），OS-E 起待实现
 - 对应需求: O-501, O-502, O-503, O-504（等厚度 P0；多厚度 P1）, O-601；G-01..G-13, TL-01..TL-06, K-03, K-05, N-09/N-11；5.3 确定性、5.4 健壮性
 - 竞品调研依据: [`docs/offset-shell-survey.md`](offset-shell-survey.md)；决策记录: [`docs/adr/0006-offset-thicken-shell-slice.md`](adr/0006-offset-thicken-shell-slice.md)
 
@@ -489,7 +489,11 @@ pub enum SliceError {
   - S2 子集：平面片体 Sharp 用平面-平面精确 mitre 线，按偏移边界载体线求顶点并重建/延长/修剪边界（不一致顶点返回 `UnresolvedVertex`，不做最小二乘）；切向共面/同位移边共享同一偏移边；自由边保持开放；一般（非平面）片体仅支持边界映射与切向共享边，非平面锐接返回类型化 `UnsupportedGeometry`；`Round` 连接返回类型化 `UnsupportedGeometry`；`offset_sheet` 拒绝含 solid 的输入。结果返回前做开放流形壳/pcurve-edge 校验。
   - 新增 8 项 `ocad-modeling` 单测：五类解析面（含球极点退化边/圆环双缝线/圆锥顶边）偏移类型与 pcurve-edge 一致、折叠与圆柱塌陷报错且输入不变、圆环 spindle `SelfIntersects` 拒绝、样条面 `Uncertified` 记录与 `Surface::Offset` 定义、平面两面 Sharp mitre 共享边与位置、共面切向两面共享边、`max_safe_offset` 解析骨架。
   - 当前偏差/风险：仅 Sharp 且非平面锐接/圆角/step wall/Spine 跨接/apex cap 未实现（后续 OS-D/E/G）；解析面 `max_safe_offset` 按解析曲率半径骨架返回（样条暂为无穷，待 OS-B 折叠界接入）；来源记录通过 `*_with_records` 旁路提供，未修改 Body 数据模型（待 N-09 落地）；曲面片体边曲线拟合误差计入边容差并校验，未做全局自交检测（仅解析 spindle 拒绝）。
-- **验证**：`cargo test -p ocad-geom`（99 passed）、`cargo test -p ocad-brep`（11 passed）、`cargo test -p ocad-geomalgo`（104 passed，含 7 项 OS-B 新测）、`cargo test -p ocad-modeling` 中 `offset::tests`（8 passed）；相关 crate `cargo clippy --all-targets -- -D warnings -A missing_docs` 与 `rustfmt --check` 通过；`cargo xtask ci` 仍被并行会话 `crates/ocad-step/src/assembly_stream.rs` 等未格式化/`manual_contains` 阻塞，结果与细节见 `temp/offset-shell/handoff.md` 进度记录。
+- **OS-D 已完成（第一版 Sharp 主路径，O-502/O-503/O-504 与逐面位移）**：在 `crates/ocad-modeling/src/offset/` 新增 `solid.rs`，并在 `mod.rs` 加 step wall/逐面位移装配与路由。公共接口新增 `offset_solid`/`offset_solid_with_records`、`offset_per_face`、`thicken`、`ThickenSide::{Along, Against, Both}`、`shell`、`ShellOptions`、`NothingHollowed::{Refuse, ReturnUnchanged}`、`OffsetSpec` 与 `offset_by_spec`；`ocad-modeling/src/lib.rs` 导出同步。
+  - 实现：解析回转体（圆柱/圆锥/圆台/apex 圆锥）实体偏移直接按偏移墙面求交圆与缝边重建（圆柱/圆锥保持解析面类型，圆锥轴向平移通过 OS-A1 `SurfaceMap`；按几何质心/径向确定材料外法向，修正圆锥原语面 sense 与自然法向不一致）；平面实体 Sharp 复用 S2 mitre 装配；新增平面 step wall（相邻共面不同位移/逐面 `PerFace`，rails 与共享侧边/顶点簇聚类、开放片体与实体均校验）；`thicken` 实现平面（含圆孔/圆边解析圆柱侧壁）、圆柱（解析环形筒）、封闭球/圆环（外表面 + void 内壳）；`shell` 实现闭腔与开口盒/圆柱（内/外长壁、逐面厚度、`ReturnUnchanged` 策略、无腔拒绝），闭腔以 voider 组合保持精确外壳/内壳解析，开口盒走布尔裁剪、开口圆柱专用解析五面体构造，结果均做闭合/边使用/正体积校验；`offset_solid` 对圆柱/圆锥/球/圆环/盒及 apex 圆锥验证体积/类型保持。
+  - 参考依据（规则 6）：沿用 OS-C 调研的 SolidCore `offset/construction/mitres*.rs`（平面/直纹 step wall 与顶点求解）、Geop `geop-lib-shell`（直接拓扑重建/void 壳）、Cadrs `sharp.rs`/`thicken_sheet` 语义（加厚侧壁/对称侧）；解析面偏移求交复用 OS-A1/`ocad_geomalgo` 闭式偏移与仓库 `project_curve`/`BodyBuilder`/布尔裁剪。
+  - 当前偏差/风险：`Join::Round` 仍类型化 `UnsupportedGeometry`（OS-G）；非平面锐接曲边（如圆柱/圆锥侧面与平面底盖以外的任意解析实体）与 ≥4 面顶点图求解未纳入；Spine 面跨接/丢弃与 fillet 小于壁厚的跨接尚未实现（留 OS-E 排列/绕数）；`WallsTouch` 变体已定义但当前主路径对无效/相碰情形多归入 `NoCavity`/`InvalidResult`；开口外壳仅对盒与同轴圆柱直接支持，其他组合走布尔裁剪或报错；壁厚/开腔/薄壁与结果拓扑校验已覆盖盒/圆柱/球/圆环黄金体积。
+- **验证**：`cargo test -p ocad-geom`（99 passed）、`cargo test -p ocad-brep`（11 passed）、`cargo test -p ocad-geomalgo`（104 passed，含 7 项 OS-B 新测）、`cargo test -p ocad-modeling` 中 `offset::`（23 passed，含 OS-D solid/thicken/shell 新测）；相关 crate `cargo clippy --all-targets -- -D warnings -A missing_docs` 与 `rustfmt --check` 通过；`cargo xtask ci` 仍被并行会话 `crates/ocad-step/src/assembly_stream.rs` 等未格式化/`manual_contains` 阻塞，结果与细节见 `temp/offset-shell/handoff.md` 进度记录。
 
 ---
 
