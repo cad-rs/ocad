@@ -13601,6 +13601,7 @@ fn select_quadratic_root(
         })
 }
 
+#[allow(clippy::large_enum_variant)]
 enum CornerStrip {
     Cylinder {
         c0_line: Point3<f64>,
@@ -13620,6 +13621,454 @@ enum CornerStrip {
         rail_radius: [f64; 2],
         expected_span: f64,
     },
+    Generic {
+        surface: Surface,
+        rails: [Curve3; 2],
+        rail_ranges: [(f64, f64); 2],
+        corner_arc: (Curve3, (f64, f64)),
+        free_arc: (Curve3, (f64, f64)),
+        face_sense: bool,
+    },
+}
+
+#[derive(Clone)]
+struct GenericCornerSide {
+    curve: Curve3,
+    range: (f64, f64),
+}
+
+struct GenericCornerStripData {
+    strip: CornerStrip,
+    free_contacts: [Point3<f64>; 2],
+}
+
+fn solve_generic_corner_ball(
+    body: &Body,
+    faces: &[FaceId; 3],
+    face_samples: &BTreeMap<FaceId, (Point3<f64>, Vector3<f64>)>,
+    corner_point: Point3<f64>,
+    radius: f64,
+    tol: f64,
+) -> Option<(Point3<f64>, [Point3<f64>; 3])> {
+    let mut surfaces = Vec::with_capacity(3);
+    let mut orient_sign = [1.0f64; 3];
+    let mut uv = [(0.0f64, 0.0f64); 3];
+    let mut initial_center = Vector3::zeros();
+    for index in 0..3 {
+        let geometry = body.face(faces[index]).ok()?;
+        let surface = geometry.surface.clone();
+        let &(sample, outward) = face_samples.get(&faces[index])?;
+        let sample_uv = ocad_topoalgo::surface_to_uv(&surface, sample).ok()?;
+        let (_, du, dv) = surface_partials_extended(&surface, sample_uv.0, sample_uv.1).ok()?;
+        let raw = du.cross(&dv).try_normalize(1.0e-9)?;
+        let sign = if outward.dot(&raw) >= 0.0 { 1.0 } else { -1.0 };
+        orient_sign[index] = sign;
+        let corner_uv =
+            ocad_topoalgo::surface_to_uv_seeded(&surface, corner_point, Some(sample_uv))
+                .or_else(|_| ocad_topoalgo::surface_to_uv(&surface, corner_point))
+                .ok()?;
+        let offset = circle_offset_eval(&surface, sign, -radius, corner_uv).ok()?;
+        initial_center += offset.0.coords;
+        uv[index] = corner_uv;
+        surfaces.push(surface);
+    }
+    let mut center = Point3::from(initial_center / 3.0);
+    let scale = 1.0 + corner_point.coords.norm() + radius;
+    let mut converged = false;
+    for iteration in 0..80 {
+        let mut residual = nalgebra::SVector::<f64, 9>::zeros();
+        let mut derivatives = [(Vector3::zeros(), Vector3::zeros()); 3];
+        for index in 0..3 {
+            let sample =
+                circle_offset_eval(&surfaces[index], orient_sign[index], -radius, uv[index])
+                    .ok()?;
+            let delta = center - sample.0;
+            residual[3 * index] = delta.x;
+            residual[3 * index + 1] = delta.y;
+            residual[3 * index + 2] = delta.z;
+            derivatives[index] = (sample.2, sample.3);
+        }
+        if residual.norm() <= 1.0e-10 * scale {
+            converged = true;
+            break;
+        }
+        let mut matrix = nalgebra::SMatrix::<f64, 9, 9>::zeros();
+        for index in 0..3 {
+            let row = 3 * index;
+            matrix[(row, 0)] = 1.0;
+            matrix[(row + 1, 1)] = 1.0;
+            matrix[(row + 2, 2)] = 1.0;
+            let (du, dv) = derivatives[index];
+            for axis in 0..3 {
+                matrix[(row + axis, 3 + 2 * index)] = -du[axis];
+                matrix[(row + axis, 3 + 2 * index + 1)] = -dv[axis];
+            }
+        }
+        let step = matrix.lu().solve(&(-residual))?;
+        if !step.iter().all(|value| value.is_finite()) {
+            return None;
+        }
+        let center_step = Vector3::new(step[0], step[1], step[2]);
+        let mut max_move = center_step.norm();
+        for index in 0..3 {
+            let (du, dv) = derivatives[index];
+            let movement = du * step[3 + 2 * index] + dv * step[3 + 2 * index + 1];
+            max_move = max_move.max(movement.norm());
+        }
+        let limit = 2.0 * radius.max(tol);
+        let factor = if max_move > limit {
+            limit / max_move
+        } else {
+            1.0
+        };
+        center = Point3::from(center.coords + center_step * factor);
+        for index in 0..3 {
+            uv[index].0 += step[3 + 2 * index] * factor;
+            uv[index].1 += step[3 + 2 * index + 1] * factor;
+        }
+        if iteration == 79 {
+            return None;
+        }
+    }
+    if !converged {
+        return None;
+    }
+    let mut contacts = [Point3::origin(); 3];
+    let mut sum = Vector3::zeros();
+    let radius_tolerance = 100.0 * tol.max(1.0e-9 * scale);
+    for index in 0..3 {
+        let sample =
+            circle_offset_eval(&surfaces[index], orient_sign[index], -radius, uv[index]).ok()?;
+        contacts[index] = sample.1;
+        if (sample.0 - center).norm() > radius_tolerance {
+            return None;
+        }
+        sum += sample.0.coords;
+    }
+    let final_center = Point3::from(sum / 3.0);
+    if (final_center - center).norm() > radius_tolerance {
+        return None;
+    }
+    for contact in contacts {
+        if ((contact - final_center).norm() - radius).abs() > radius_tolerance {
+            return None;
+        }
+    }
+    Some((final_center, contacts))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_generic_corner_strip(
+    curve: &Curve3,
+    range: (f64, f64),
+    start_v: VertexId,
+    corner_vertex: VertexId,
+    p_start: Point3<f64>,
+    p_end: Point3<f64>,
+    surfaces: &[Surface; 2],
+    orient_sign: [f64; 2],
+    corner_center: Point3<f64>,
+    corner_contacts: [Point3<f64>; 2],
+    free_point: Point3<f64>,
+    third_plane: (Vector3<f64>, Point3<f64>),
+    sides: &[GenericCornerSide; 2],
+    radius: f64,
+    tol: f64,
+) -> Result<Option<GenericCornerStripData>, BlendError> {
+    let curve_start = curve.point(range.0).map_err(|_| BlendError::Missing)?;
+    let curve_end = curve.point(range.1).map_err(|_| BlendError::Missing)?;
+    let (t_start_v, t_end_v) = if (p_start - curve_start).norm() <= 10.0 * tol
+        && (p_end - curve_end).norm() <= 10.0 * tol
+    {
+        (range.0, range.1)
+    } else if (p_start - curve_end).norm() <= 10.0 * tol
+        && (p_end - curve_start).norm() <= 10.0 * tol
+    {
+        (range.1, range.0)
+    } else {
+        return Ok(None);
+    };
+    let curve_forward = t_end_v >= t_start_v;
+    let eval_u = |u: f64| -> Result<(Point3<f64>, Vector3<f64>), BlendError> {
+        let curve_t = t_start_v + (t_end_v - t_start_v) * u;
+        let (point, derivative) = curve_eval_extended(curve, (t_start_v, t_end_v), curve_t)?;
+        let d_point_du = if curve_forward {
+            derivative
+        } else {
+            -derivative
+        };
+        Ok((point, d_point_du))
+    };
+    let corner_end = if start_v == corner_vertex {
+        0usize
+    } else {
+        1usize
+    };
+    let corner_u = if corner_end == 0 { 0.0 } else { 1.0 };
+    let free_u = 1.0 - corner_u;
+    let corner_point = if corner_end == 0 { p_start } else { p_end };
+    let g_at = |u: f64| -> Result<f64, BlendError> {
+        let (point, tangent) = eval_u(u)?;
+        let tangent = tangent
+            .try_normalize(1.0e-9)
+            .ok_or_else(|| BlendError::Degenerate("degenerate corner edge tangent".to_string()))?;
+        Ok((corner_center - point).dot(&tangent))
+    };
+    const CUT_SAMPLES: usize = 64;
+    let mut previous_u = corner_u;
+    let mut previous_g = g_at(corner_u)?;
+    let mut bracket = None;
+    for index in 1..=CUT_SAMPLES {
+        let fraction = index as f64 / CUT_SAMPLES as f64;
+        let u = corner_u + (free_u - corner_u) * fraction;
+        let g = g_at(u)?;
+        if previous_g.abs() <= 1.0e-13 || previous_g * g <= 0.0 {
+            bracket = Some((previous_u, u));
+            break;
+        }
+        previous_u = u;
+        previous_g = g;
+    }
+    let Some((mut low, mut high)) = bracket else {
+        return Ok(None);
+    };
+    if low != high {
+        let swap = low > high;
+        if swap {
+            std::mem::swap(&mut low, &mut high);
+        }
+        let mut low_g = g_at(low)?;
+        for _ in 0..80 {
+            let mid = 0.5 * (low + high);
+            let mid_g = g_at(mid)?;
+            if mid_g.abs() <= 1.0e-13 {
+                low = mid;
+                high = mid;
+                break;
+            }
+            if low_g.signum() == mid_g.signum() {
+                low = mid;
+                low_g = mid_g;
+            } else {
+                high = mid;
+            }
+        }
+    }
+    let u_cut = 0.5 * (low + high);
+    let corner_uvs = [
+        ocad_topoalgo::surface_to_uv(&surfaces[0], corner_contacts[0])
+            .map_err(|_| BlendError::Missing)?,
+        ocad_topoalgo::surface_to_uv(&surfaces[1], corner_contacts[1])
+            .map_err(|_| BlendError::Missing)?,
+    ];
+    let edge_length = {
+        let mut length = 0.0;
+        let (mut previous, _) = eval_u(0.0)?;
+        for index in 1..=16 {
+            let (point, _) = eval_u(index as f64 / 16.0)?;
+            length += (point - previous).norm();
+            previous = point;
+        }
+        length.max(tol)
+    };
+    let max_extension = (4.0 * radius / edge_length).clamp(0.0, 2.0);
+    const STATIONS: usize = 32;
+    let min_u = u_cut.min(free_u);
+    let max_u = u_cut.max(free_u);
+    let core_params: Vec<f64> = (0..=STATIONS)
+        .map(|index| min_u + (max_u - min_u) * index as f64 / STATIONS as f64)
+        .collect();
+    let corner_index = if corner_u < free_u { 0usize } else { STATIONS };
+    let free_direction = if free_u > corner_u { 1.0 } else { -1.0 };
+    let plane_normal = third_plane.0;
+    let attempt = |margin: f64| -> Result<Option<GenericCornerStripData>, BlendError> {
+        let mut params = Vec::new();
+        if margin > 0.0 {
+            let steps = ((margin * STATIONS as f64).ceil() as usize).clamp(2, 48);
+            if free_direction > 0.0 {
+                params.extend(core_params.iter().copied());
+                for index in 1..=steps {
+                    let fraction = index as f64 / steps as f64;
+                    params.push(free_u + margin * fraction);
+                }
+            } else {
+                for index in 0..steps {
+                    let fraction = index as f64 / steps as f64;
+                    params.push(free_u - margin + margin * fraction);
+                }
+                params.extend(core_params.iter().copied());
+            }
+        } else {
+            params.extend(core_params.iter().copied());
+        }
+        let mut slots: Vec<Option<CurvedSectionBall>> = vec![None; params.len()];
+        slots[corner_index] = Some(CurvedSectionBall {
+            center: corner_center,
+            uvs: corner_uvs,
+            contacts: corner_contacts,
+        });
+        let solve_station =
+            |u: f64, guess: Option<[(f64, f64); 2]>| -> Result<CurvedSectionBall, BlendError> {
+                let (point, tangent) = eval_u(u)?;
+                let tangent = tangent.try_normalize(1.0e-9).ok_or_else(|| {
+                    BlendError::Degenerate("degenerate corner edge tangent".to_string())
+                })?;
+                let seed = match guess {
+                    Some(seed) => seed,
+                    None => [
+                        ocad_topoalgo::surface_to_uv(&surfaces[0], point)
+                            .map_err(|_| BlendError::Missing)?,
+                        ocad_topoalgo::surface_to_uv(&surfaces[1], point)
+                            .map_err(|_| BlendError::Missing)?,
+                    ],
+                };
+                solve_section_ball(
+                    surfaces,
+                    orient_sign,
+                    -radius,
+                    seed,
+                    point,
+                    tangent,
+                    radius,
+                    tol,
+                )
+            };
+        let mut continuation = corner_uvs;
+        if corner_index == 0 {
+            for index in 1..params.len() {
+                let solution = match solve_station(params[index], Some(continuation)) {
+                    Ok(solution) => solution,
+                    Err(_) => solve_station(params[index], None)?,
+                };
+                continuation = solution.uvs;
+                slots[index] = Some(solution);
+            }
+        } else {
+            for index in (0..corner_index).rev() {
+                let solution = match solve_station(params[index], Some(continuation)) {
+                    Ok(solution) => solution,
+                    Err(_) => solve_station(params[index], None)?,
+                };
+                continuation = solution.uvs;
+                slots[index] = Some(solution);
+            }
+        }
+        let sections: Vec<CurvedSectionBall> = slots
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or(BlendError::Missing)?;
+        let (surface, rails) = curved_strip_surface(&sections, &params, radius, tol)?;
+        let domain = (params[0], params[params.len() - 1]);
+        let mut roots = [0.0f64; 2];
+        let mut free_contacts = [Point3::origin(); 2];
+        for side in 0..2 {
+            let Some((root_s, _, contact)) = solve_curved_end_root(
+                &rails[side],
+                domain,
+                &sides[side].curve,
+                sides[side].range,
+                plane_normal,
+                free_point,
+                free_u,
+                4.0 * radius,
+                tol,
+            ) else {
+                return Ok(None);
+            };
+            if (root_s - u_cut) * (free_u - corner_u) <= 0.0 {
+                return Ok(None);
+            }
+            roots[side] = root_s;
+            free_contacts[side] = contact;
+        }
+        let free_arc = (
+            curved_plane_end_arc(
+                &surface,
+                plane_normal,
+                free_point,
+                roots[0],
+                roots[1],
+                free_contacts[0],
+                free_contacts[1],
+                tol,
+            )?,
+            (0.0, 1.0),
+        );
+        let arc_x = (corner_contacts[0] - corner_center)
+            .try_normalize(1.0e-9)
+            .ok_or_else(|| BlendError::Degenerate("degenerate corner arc".to_string()))?;
+        let arc_y = (corner_contacts[1] - corner_center)
+            .try_normalize(1.0e-9)
+            .ok_or_else(|| BlendError::Degenerate("degenerate corner arc".to_string()))?;
+        let arc_normal = arc_x
+            .cross(&arc_y)
+            .try_normalize(1.0e-9)
+            .ok_or_else(|| BlendError::Degenerate("degenerate corner arc".to_string()))?;
+        let corner_arc = circle_arc_between(
+            corner_center,
+            radius,
+            arc_normal,
+            corner_contacts[0],
+            corner_contacts[1],
+            corner_point,
+            tol,
+        )?;
+        let (u0, u1, _, _) = surface.uv_bounds();
+        let (_, du, dv) = surface
+            .point_and_derivatives(0.5 * (u0 + u1), 0.5)
+            .map_err(|_| BlendError::Missing)?;
+        let positive = du
+            .cross(&dv)
+            .try_normalize(1.0e-9)
+            .ok_or_else(|| BlendError::Degenerate("degenerate curved strip normal".to_string()))?;
+        let midpoint = 0.5 * (u_cut + free_u);
+        let mid_index = params
+            .iter()
+            .enumerate()
+            .min_by(|a, b| (a.1 - midpoint).abs().total_cmp(&(b.1 - midpoint).abs()))
+            .map(|(index, _)| index)
+            .unwrap_or(sections.len() / 2);
+        let mid_section = &sections[mid_index];
+        let radial = ((mid_section.contacts[0] - mid_section.center)
+            + (mid_section.contacts[1] - mid_section.center))
+            .try_normalize(1.0e-9)
+            .ok_or_else(|| BlendError::Degenerate("opposite corner strip contacts".to_string()))?;
+        let face_sense = positive.dot(&radial) >= 0.0;
+        let rail_ranges = if corner_end == 0 {
+            [(u_cut, roots[0]), (u_cut, roots[1])]
+        } else {
+            [(roots[0], u_cut), (roots[1], u_cut)]
+        };
+        Ok(Some(GenericCornerStripData {
+            strip: CornerStrip::Generic {
+                surface,
+                rails,
+                rail_ranges,
+                corner_arc,
+                free_arc,
+                face_sense,
+            },
+            free_contacts,
+        }))
+    };
+    let mut margins = vec![0.0];
+    if max_extension > 1.0e-9 {
+        let mut margin = max_extension.clamp(1.0e-4, 0.01);
+        while margin < max_extension * 0.999 {
+            margins.push(margin);
+            margin = (margin * 2.0).min(max_extension);
+        }
+        margins.push(max_extension);
+    }
+    for (index, margin) in margins.into_iter().enumerate() {
+        match attempt(margin) {
+            Ok(Some(data)) => return Ok(Some(data)),
+            Ok(None) => continue,
+            Err(error) if index == 0 => return Err(error),
+            Err(_) => continue,
+        }
+    }
+    Ok(None)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -13711,6 +14160,12 @@ fn try_blend_trihedral_corner(
             tangents: [Vector3<f64>; 2],
             expected_span: f64,
         },
+        Generic {
+            surfaces: Box<[Surface; 2]>,
+            orient_sign: [f64; 2],
+            edge_t: Vector3<f64>,
+            convex: bool,
+        },
     }
 
     struct Preliminary {
@@ -13744,6 +14199,195 @@ fn try_blend_trihedral_corner(
             return Ok(None);
         }
         let adjacency = [adjacent[0], adjacent[1]];
+        let face_surfaces = [
+            body.face(adjacency[0])
+                .map_err(|_| BlendError::Missing)?
+                .surface
+                .clone(),
+            body.face(adjacency[1])
+                .map_err(|_| BlendError::Missing)?
+                .surface
+                .clone(),
+        ];
+        let line_analytic = if matches!(&geometry.curve, Curve3::Line(_)) {
+            let delta = p_end - p_start;
+            let length = delta.norm();
+            if !length.is_finite() || length <= tol {
+                return Ok(None);
+            }
+            let edge_t = delta / length;
+            let mid = Point3::from(0.5 * (p_start.coords + p_end.coords));
+            let info0 = developable_face_info(body, adjacency[0], edge, edge_t, mid, tol)?;
+            let info1 = developable_face_info(body, adjacency[1], edge, edge_t, mid, tol)?;
+            match (info0, info1) {
+                (Some(info0), Some(info1))
+                    if matches!(
+                        info0.kind,
+                        DevelopableLineFace::Plane { .. }
+                            | DevelopableLineFace::Cylinder { .. }
+                            | DevelopableLineFace::Extrusion { .. }
+                    ) && matches!(
+                        info1.kind,
+                        DevelopableLineFace::Plane { .. }
+                            | DevelopableLineFace::Cylinder { .. }
+                            | DevelopableLineFace::Extrusion { .. }
+                    ) =>
+                {
+                    Some((edge_t, info0, info1))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let circle_analytic = match &geometry.curve {
+            Curve3::Circle(circle) => {
+                circle_surface_coaxial(&face_surfaces[0], circle, tol)
+                    && circle_surface_coaxial(&face_surfaces[1], circle, tol)
+            }
+            _ => false,
+        };
+        if line_analytic.is_none() && !circle_analytic {
+            let range = geometry.range;
+            let sample_t = 0.5 * (range.0 + range.1);
+            let sample = geometry
+                .curve
+                .point(sample_t)
+                .map_err(|_| BlendError::Missing)?;
+            let raw_tangent = geometry
+                .curve
+                .derivative(sample_t)
+                .map_err(|_| BlendError::Missing)?
+                .try_normalize(1.0e-9)
+                .ok_or_else(|| {
+                    BlendError::Degenerate("degenerate curved corner edge tangent".to_string())
+                })?;
+            let curve_start_pt = geometry
+                .curve
+                .point(range.0)
+                .map_err(|_| BlendError::Missing)?;
+            let curve_end_pt = geometry
+                .curve
+                .point(range.1)
+                .map_err(|_| BlendError::Missing)?;
+            let directed_tangent = if (p_start - curve_start_pt).norm() <= 10.0 * tol
+                && (p_end - curve_end_pt).norm() <= 10.0 * tol
+            {
+                raw_tangent
+            } else if (p_start - curve_end_pt).norm() <= 10.0 * tol
+                && (p_end - curve_start_pt).norm() <= 10.0 * tol
+            {
+                -raw_tangent
+            } else {
+                return Ok(None);
+            };
+            let mut orient_sign = [1.0; 2];
+            let mut outward = [Vector3::zeros(); 2];
+            let mut interior = [Vector3::zeros(); 2];
+            for side in 0..2 {
+                let face = adjacency[side];
+                let surface = &face_surfaces[side];
+                let uv = ocad_topoalgo::surface_to_uv(surface, sample)
+                    .map_err(|_| BlendError::Missing)?;
+                let (_, du, dv) = surface
+                    .point_and_derivatives(uv.0, uv.1)
+                    .map_err(|_| BlendError::Missing)?;
+                let raw = du.cross(&dv).try_normalize(1.0e-9).ok_or_else(|| {
+                    BlendError::Degenerate("degenerate curved corner face normal".to_string())
+                })?;
+                let out = body
+                    .face_outward_normal(face, raw)
+                    .try_normalize(1.0e-9)
+                    .ok_or_else(|| {
+                        BlendError::Degenerate("degenerate curved corner face normal".to_string())
+                    })?;
+                orient_sign[side] = if out.dot(&raw) >= 0.0 { 1.0 } else { -1.0 };
+                outward[side] = out;
+                let loops = face_loops.get(&face).ok_or(BlendError::Missing)?;
+                let mut selected_sense = None;
+                for loop_ in loops {
+                    for edge_use in &loop_.uses {
+                        if edge_use.edge == edge {
+                            if selected_sense.is_some() {
+                                return Ok(None);
+                            }
+                            selected_sense = Some(edge_use.sense);
+                        }
+                    }
+                }
+                let Some(selected_sense) = selected_sense else {
+                    return Ok(None);
+                };
+                let along = if selected_sense.is_forward() {
+                    directed_tangent
+                } else {
+                    -directed_tangent
+                };
+                interior[side] = out.cross(&along).try_normalize(1.0e-9).ok_or_else(|| {
+                    BlendError::Degenerate("degenerate curved corner interior".to_string())
+                })?;
+            }
+            let classify = |ints: &[Vector3<f64>; 2]| -> Option<bool> {
+                let c1 = outward[1].dot(&ints[0]);
+                let c2 = outward[0].dot(&ints[1]);
+                if c1 < -1.0e-6 && c2 < -1.0e-6 {
+                    Some(true)
+                } else if c1 > 1.0e-6 && c2 > 1.0e-6 {
+                    Some(false)
+                } else {
+                    None
+                }
+            };
+            let convex = match classify(&interior) {
+                Some(true) => true,
+                Some(false) => return Ok(None),
+                None => {
+                    let mut fallback = [Vector3::zeros(); 2];
+                    let mut fallback_ok = true;
+                    for side in 0..2 {
+                        let Some(points) = face_outer_loop_points(body, adjacency[side], tol)
+                        else {
+                            fallback_ok = false;
+                            break;
+                        };
+                        let mut centroid = Vector3::zeros();
+                        for point in &points {
+                            centroid += point.coords;
+                        }
+                        centroid /= points.len() as f64;
+                        let mut into = centroid - sample.coords;
+                        into -= outward[side] * into.dot(&outward[side]);
+                        into -= directed_tangent * into.dot(&directed_tangent);
+                        let Some(direction) = into.try_normalize(1.0e-9) else {
+                            fallback_ok = false;
+                            break;
+                        };
+                        fallback[side] = direction;
+                    }
+                    if !fallback_ok || classify(&fallback) != Some(true) {
+                        return Ok(None);
+                    }
+                    true
+                }
+            };
+            endpoint_counts.entry(start_v).or_default().push((edge, 0));
+            endpoint_counts.entry(end_v).or_default().push((edge, 1));
+            prelim.push(Preliminary {
+                edge,
+                start_v,
+                end_v,
+                adjacency,
+                outward,
+                sample,
+                kind: PrelimKind::Generic {
+                    surfaces: Box::new(face_surfaces.clone()),
+                    orient_sign,
+                    edge_t: directed_tangent,
+                    convex,
+                },
+            });
+            continue;
+        }
         match &geometry.curve {
             Curve3::Line(_) => {
                 let delta = p_end - p_start;
@@ -13760,10 +14404,14 @@ fn try_blend_trihedral_corner(
                 };
                 if !matches!(
                     info0.kind,
-                    DevelopableLineFace::Plane { .. } | DevelopableLineFace::Cylinder { .. }
+                    DevelopableLineFace::Plane { .. }
+                        | DevelopableLineFace::Cylinder { .. }
+                        | DevelopableLineFace::Extrusion { .. }
                 ) || !matches!(
                     info1.kind,
-                    DevelopableLineFace::Plane { .. } | DevelopableLineFace::Cylinder { .. }
+                    DevelopableLineFace::Plane { .. }
+                        | DevelopableLineFace::Cylinder { .. }
+                        | DevelopableLineFace::Extrusion { .. }
                 ) {
                     return Ok(None);
                 }
@@ -13993,26 +14641,26 @@ fn try_blend_trihedral_corner(
                 .or_insert((p.sample, p.outward[side]));
         }
     }
-    let mut corner_surfaces = Vec::with_capacity(3);
-    for &face in &corner_faces {
-        let geometry = body.face(face).map_err(|_| BlendError::Missing)?;
-        let Some(&(sample, outward)) = face_samples.get(&face) else {
-            return Ok(None);
-        };
-        let Some(surface) =
-            CornerFaceSurface::from_surface(&geometry.surface, sample, outward, tol)
-        else {
-            return Ok(None);
-        };
-        corner_surfaces.push(surface);
-    }
-    let plane_indices: Vec<usize> = corner_surfaces
+    let corner_surfaces: Option<Vec<CornerFaceSurface>> = corner_faces
         .iter()
-        .enumerate()
-        .filter_map(|(index, surface)| {
-            matches!(surface, CornerFaceSurface::Plane { .. }).then_some(index)
+        .map(|&face| {
+            let geometry = body.face(face).ok()?;
+            let &(sample, outward) = face_samples.get(&face)?;
+            CornerFaceSurface::from_surface(&geometry.surface, sample, outward, tol)
         })
         .collect();
+    let plane_indices: Vec<usize> = corner_surfaces
+        .as_ref()
+        .map(|surfaces| {
+            surfaces
+                .iter()
+                .enumerate()
+                .filter_map(|(index, surface)| {
+                    matches!(surface, CornerFaceSurface::Plane { .. }).then_some(index)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let corner_point = body.point(corner_vertex).map_err(|_| BlendError::Missing)?;
 
     struct MixedToricCorner {
@@ -14050,6 +14698,9 @@ fn try_blend_trihedral_corner(
         if !has_concave {
             None
         } else {
+            let Some(corner_surfaces) = corner_surfaces.as_ref() else {
+                return Ok(None);
+            };
             if !all_lines {
                 return Ok(None);
             }
@@ -14203,126 +14854,153 @@ fn try_blend_trihedral_corner(
         }
     };
 
+    let corner_faces_array = [corner_faces[0], corner_faces[1], corner_faces[2]];
+    let mut generic_corner_contacts: Option<[Point3<f64>; 3]> = None;
     let center = if let Some(mixed) = &mixed_toric {
         mixed.torus.center()
-    } else if plane_indices.len() == 3 {
-        let mut system = nalgebra::Matrix3::zeros();
-        let mut rhs = nalgebra::Vector3::zeros();
-        for (row, &index) in plane_indices.iter().enumerate() {
-            let CornerFaceSurface::Plane { normal } = corner_surfaces[index] else {
+    } else if let Some(corner_surfaces) = corner_surfaces.as_ref() {
+        if plane_indices.len() == 3 {
+            let mut system = nalgebra::Matrix3::zeros();
+            let mut rhs = nalgebra::Vector3::zeros();
+            for (row, &index) in plane_indices.iter().enumerate() {
+                let CornerFaceSurface::Plane { normal } = corner_surfaces[index] else {
+                    return Ok(None);
+                };
+                system[(row, 0)] = normal.x;
+                system[(row, 1)] = normal.y;
+                system[(row, 2)] = normal.z;
+                rhs[row] = -radius;
+            }
+            let offset = system
+                .try_inverse()
+                .ok_or_else(|| BlendError::Degenerate("degenerate corner frame".to_string()))?
+                * rhs;
+            Point3::from(corner_point.coords + offset)
+        } else if plane_indices.len() == 2 {
+            let curved_index = (0..3)
+                .find(|index| !plane_indices.contains(index))
+                .ok_or(BlendError::Missing)?;
+            let CornerFaceSurface::Plane { normal: normal0 } = corner_surfaces[plane_indices[0]]
+            else {
                 return Ok(None);
             };
-            system[(row, 0)] = normal.x;
-            system[(row, 1)] = normal.y;
-            system[(row, 2)] = normal.z;
-            rhs[row] = -radius;
+            let CornerFaceSurface::Plane { normal: normal1 } = corner_surfaces[plane_indices[1]]
+            else {
+                return Ok(None);
+            };
+            let denominator = 1.0 + normal0.dot(&normal1);
+            if denominator.abs() <= 1.0e-9 {
+                return Ok(None);
+            }
+            let offset = (normal0 + normal1) * (-radius / denominator);
+            let base = Point3::from(corner_point.coords + offset);
+            let Some(direction) = normal0.cross(&normal1).try_normalize(1.0e-9) else {
+                return Ok(None);
+            };
+            let candidate = match corner_surfaces[curved_index] {
+                CornerFaceSurface::Plane { .. } => return Ok(None),
+                CornerFaceSurface::Sphere {
+                    center: sphere_center,
+                    radius: sphere_radius,
+                    sigma,
+                } => {
+                    let target = sphere_radius - sigma * radius;
+                    if target <= tol {
+                        return Ok(None);
+                    }
+                    let rel = base - sphere_center;
+                    let a = direction.norm_squared();
+                    let b = 2.0 * rel.dot(&direction);
+                    let c = rel.norm_squared() - target * target;
+                    select_quadratic_root(a, b, c, base, direction, corner_point)
+                }
+                CornerFaceSurface::Cylinder {
+                    origin,
+                    axis,
+                    radius: cylinder_radius,
+                    sigma,
+                } => {
+                    let target = cylinder_radius - sigma * radius;
+                    if target <= tol {
+                        return Ok(None);
+                    }
+                    let rel = base - origin;
+                    let rel_axial = rel.dot(&axis);
+                    let planar = rel - axis * rel_axial;
+                    let direction_axial = direction.dot(&axis);
+                    let direction_planar = direction - axis * direction_axial;
+                    let a = direction_planar.norm_squared();
+                    let b = 2.0 * planar.dot(&direction_planar);
+                    let c = planar.norm_squared() - target * target;
+                    select_quadratic_root(a, b, c, base, direction, corner_point)
+                }
+                CornerFaceSurface::Cone {
+                    apex,
+                    axis,
+                    semi_angle,
+                    sigma,
+                } => {
+                    let sin_alpha = ocad_math::deterministic::sin(semi_angle);
+                    if sin_alpha.abs() <= 1.0e-9 {
+                        return Ok(None);
+                    }
+                    let tan_alpha = ocad_math::deterministic::tan(semi_angle);
+                    let offset_apex =
+                        Point3::from(apex.coords + axis * (radius * sigma / sin_alpha));
+                    let rel = base - offset_apex;
+                    let rel_axial = rel.dot(&axis);
+                    let planar = rel - axis * rel_axial;
+                    let direction_axial = direction.dot(&axis);
+                    let direction_planar = direction - axis * direction_axial;
+                    let tan_sq = tan_alpha * tan_alpha;
+                    let a = direction_planar.norm_squared()
+                        - direction_axial * direction_axial * tan_sq;
+                    let b = 2.0
+                        * (planar.dot(&direction_planar) - rel_axial * direction_axial * tan_sq);
+                    let c = planar.norm_squared() - rel_axial * rel_axial * tan_sq;
+                    select_quadratic_root(a, b, c, base, direction, corner_point)
+                        .filter(|point| (point - offset_apex).dot(&axis) > tol)
+                }
+            };
+            let Some(center) = candidate else {
+                return Ok(None);
+            };
+            center
+        } else {
+            return Ok(None);
         }
-        let offset = system
-            .try_inverse()
-            .ok_or_else(|| BlendError::Degenerate("degenerate corner frame".to_string()))?
-            * rhs;
-        Point3::from(corner_point.coords + offset)
-    } else if plane_indices.len() == 2 {
-        let curved_index = (0..3)
-            .find(|index| !plane_indices.contains(index))
-            .ok_or(BlendError::Missing)?;
-        let CornerFaceSurface::Plane { normal: normal0 } = corner_surfaces[plane_indices[0]] else {
-            return Ok(None);
-        };
-        let CornerFaceSurface::Plane { normal: normal1 } = corner_surfaces[plane_indices[1]] else {
-            return Ok(None);
-        };
-        let denominator = 1.0 + normal0.dot(&normal1);
-        if denominator.abs() <= 1.0e-9 {
-            return Ok(None);
-        }
-        let offset = (normal0 + normal1) * (-radius / denominator);
-        let base = Point3::from(corner_point.coords + offset);
-        let Some(direction) = normal0.cross(&normal1).try_normalize(1.0e-9) else {
-            return Ok(None);
-        };
-        let candidate = match corner_surfaces[curved_index] {
-            CornerFaceSurface::Plane { .. } => return Ok(None),
-            CornerFaceSurface::Sphere {
-                center: sphere_center,
-                radius: sphere_radius,
-                sigma,
-            } => {
-                let target = sphere_radius - sigma * radius;
-                if target <= tol {
-                    return Ok(None);
-                }
-                let rel = base - sphere_center;
-                let a = direction.norm_squared();
-                let b = 2.0 * rel.dot(&direction);
-                let c = rel.norm_squared() - target * target;
-                select_quadratic_root(a, b, c, base, direction, corner_point)
-            }
-            CornerFaceSurface::Cylinder {
-                origin,
-                axis,
-                radius: cylinder_radius,
-                sigma,
-            } => {
-                let target = cylinder_radius - sigma * radius;
-                if target <= tol {
-                    return Ok(None);
-                }
-                let rel = base - origin;
-                let rel_axial = rel.dot(&axis);
-                let planar = rel - axis * rel_axial;
-                let direction_axial = direction.dot(&axis);
-                let direction_planar = direction - axis * direction_axial;
-                let a = direction_planar.norm_squared();
-                let b = 2.0 * planar.dot(&direction_planar);
-                let c = planar.norm_squared() - target * target;
-                select_quadratic_root(a, b, c, base, direction, corner_point)
-            }
-            CornerFaceSurface::Cone {
-                apex,
-                axis,
-                semi_angle,
-                sigma,
-            } => {
-                let sin_alpha = ocad_math::deterministic::sin(semi_angle);
-                if sin_alpha.abs() <= 1.0e-9 {
-                    return Ok(None);
-                }
-                let tan_alpha = ocad_math::deterministic::tan(semi_angle);
-                let offset_apex = Point3::from(apex.coords + axis * (radius * sigma / sin_alpha));
-                let rel = base - offset_apex;
-                let rel_axial = rel.dot(&axis);
-                let planar = rel - axis * rel_axial;
-                let direction_axial = direction.dot(&axis);
-                let direction_planar = direction - axis * direction_axial;
-                let tan_sq = tan_alpha * tan_alpha;
-                let a =
-                    direction_planar.norm_squared() - direction_axial * direction_axial * tan_sq;
-                let b =
-                    2.0 * (planar.dot(&direction_planar) - rel_axial * direction_axial * tan_sq);
-                let c = planar.norm_squared() - rel_axial * rel_axial * tan_sq;
-                select_quadratic_root(a, b, c, base, direction, corner_point)
-                    .filter(|point| (point - offset_apex).dot(&axis) > tol)
-            }
-        };
-        let Some(center) = candidate else {
-            return Ok(None);
-        };
-        center
     } else {
-        return Ok(None);
+        let Some((center, contacts)) = solve_generic_corner_ball(
+            body,
+            &corner_faces_array,
+            &face_samples,
+            corner_point,
+            radius,
+            tol,
+        ) else {
+            return Ok(None);
+        };
+        generic_corner_contacts = Some(contacts);
+        center
     };
     let mut corner_contacts: BTreeMap<FaceId, Point3<f64>> = BTreeMap::new();
     if mixed_toric.is_none() {
-        for (index, &face) in corner_faces.iter().enumerate() {
-            let Some(normal) = corner_surfaces[index].outward_at(center) else {
-                return Ok(None);
-            };
-            let contact = Point3::from(center.coords + normal * radius);
-            if !corner_surfaces[index].contains(contact, corner_point, tol) {
-                return Ok(None);
+        if let Some(corner_surfaces) = corner_surfaces.as_ref() {
+            for (index, &face) in corner_faces.iter().enumerate() {
+                let Some(normal) = corner_surfaces[index].outward_at(center) else {
+                    return Ok(None);
+                };
+                let contact = Point3::from(center.coords + normal * radius);
+                if !corner_surfaces[index].contains(contact, corner_point, tol) {
+                    return Ok(None);
+                }
+                corner_contacts.insert(face, contact);
             }
-            corner_contacts.insert(face, contact);
+        } else {
+            let contacts = generic_corner_contacts.ok_or(BlendError::Missing)?;
+            for (index, &face) in corner_faces.iter().enumerate() {
+                corner_contacts.insert(face, contacts[index]);
+            }
         }
     }
 
@@ -14373,7 +15051,8 @@ fn try_blend_trihedral_corner(
             }
         }
         let mut line_rails: Option<(Point3<f64>, [Vector3<f64>; 2])> = None;
-        let (edge_t, strip) = match kind {
+        let mut generic_meta: Option<(Box<[Surface; 2]>, [f64; 2], bool)> = None;
+        let (edge_t, mut strip_opt) = match kind {
             PrelimKind::Line {
                 p0,
                 edge_t,
@@ -14411,7 +15090,7 @@ fn try_blend_trihedral_corner(
                 line_rails = Some((p0, rails));
                 (
                     edge_t,
-                    CornerStrip::Cylinder {
+                    Some(CornerStrip::Cylinder {
                         c0_line,
                         d1,
                         y_cyl,
@@ -14419,7 +15098,7 @@ fn try_blend_trihedral_corner(
                         angle,
                         arc_in_surface,
                         face_sense: convex,
-                    },
+                    }),
                 )
             }
             PrelimKind::Circle {
@@ -14483,7 +15162,7 @@ fn try_blend_trihedral_corner(
                 }
                 (
                     tangents[corner_end],
-                    CornerStrip::Torus {
+                    Some(CornerStrip::Torus {
                         torus,
                         face_sense: torus_face_sense,
                         circle,
@@ -14491,8 +15170,20 @@ fn try_blend_trihedral_corner(
                         rail_center,
                         rail_radius,
                         expected_span,
-                    },
+                    }),
                 )
+            }
+            PrelimKind::Generic {
+                surfaces,
+                orient_sign,
+                edge_t,
+                convex,
+            } => {
+                if !convex {
+                    return Ok(None);
+                }
+                generic_meta = Some((surfaces, orient_sign, convex));
+                (edge_t, None)
             }
         };
         let free_point = body.point(free_vertex).map_err(|_| BlendError::Missing)?;
@@ -14543,7 +15234,7 @@ fn try_blend_trihedral_corner(
                 .try_normalize(1.0e-9)
                 .ok_or_else(|| BlendError::Degenerate("degenerate cap normal".to_string()))?;
             let denom = normal.dot(&edge_t);
-            if matches!(strip, CornerStrip::Cylinder { .. }) && denom.abs() <= 1.0e-9 {
+            if matches!(strip_opt, Some(CornerStrip::Cylinder { .. })) && denom.abs() <= 1.0e-9 {
                 return Ok(None);
             }
             (Some(normal), denom, Some((normal, free_point)))
@@ -14551,8 +15242,9 @@ fn try_blend_trihedral_corner(
             (None, 0.0, None)
         };
         let mut side_edges = [None; 2];
-        let mut free_trims = Vec::new();
-        let mut free_kinds = [TrihedralCornerContactKind::Trimmed; 2];
+        type CornerSideLocal = (EdgeId, f64, f64, Point3<f64>);
+        let mut side_local: [Option<CornerSideLocal>; 2] = [None, None];
+        let mut side_generic: [Option<GenericCornerSide>; 2] = [None, None];
         for &incident in &incident_edges {
             if incident == edge {
                 continue;
@@ -14599,48 +15291,102 @@ fn try_blend_trihedral_corner(
             } else {
                 return Ok(None);
             };
-            let contact_point = match &strip {
-                CornerStrip::Cylinder { .. } => {
-                    let (p0, rails) = line_rails.ok_or(BlendError::Missing)?;
-                    if let Some(normal) = third_normal {
-                        let lambda = -rails[face_index].dot(&normal) / third_denom;
-                        Point3::from(free_point.coords + rails[face_index] + edge_t * lambda)
-                    } else {
-                        let rail_origin = Point3::from(p0.coords + rails[face_index]);
-                        let Some((_, point)) = rail_edge_contact(
-                            &edge_geometry.curve,
+            side_local[face_index] = Some((incident, old_t, other_t, curve_end_pt));
+            side_generic[face_index] = Some(GenericCornerSide {
+                curve: edge_geometry.curve.clone(),
+                range: edge_geometry.range,
+            });
+        }
+        if let Some((surfaces, orient_sign, _)) = &generic_meta {
+            let Some((normal, origin)) = third_plane else {
+                return Ok(None);
+            };
+            let side0 = side_generic[0].clone().ok_or(BlendError::Missing)?;
+            let side1 = side_generic[1].clone().ok_or(BlendError::Missing)?;
+            let edge_geometry = body.edge(edge).map_err(|_| BlendError::Missing)?;
+            let p_start = body.point(start_v).map_err(|_| BlendError::Missing)?;
+            let p_end = body.point(end_v).map_err(|_| BlendError::Missing)?;
+            let Some(data) = build_generic_corner_strip(
+                &edge_geometry.curve,
+                edge_geometry.range,
+                start_v,
+                corner_vertex,
+                p_start,
+                p_end,
+                surfaces.as_ref(),
+                *orient_sign,
+                center,
+                contacts[corner_end],
+                free_point,
+                (normal, origin),
+                &[side0, side1],
+                radius,
+                tol,
+            )?
+            else {
+                return Ok(None);
+            };
+            contacts[free_end] = data.free_contacts;
+            strip_opt = Some(data.strip);
+        }
+        let strip = strip_opt.ok_or(BlendError::Missing)?;
+        if generic_meta.is_none() {
+            for face_index in 0..2 {
+                let (_, old_t, other_t, _) = side_local[face_index].ok_or(BlendError::Missing)?;
+                let curve = &side_generic[face_index]
+                    .as_ref()
+                    .ok_or(BlendError::Missing)?
+                    .curve;
+                let contact_point = match &strip {
+                    CornerStrip::Cylinder { .. } => {
+                        let (p0, rails) = line_rails.ok_or(BlendError::Missing)?;
+                        if let Some(normal) = third_normal {
+                            let lambda = -rails[face_index].dot(&normal) / third_denom;
+                            Point3::from(free_point.coords + rails[face_index] + edge_t * lambda)
+                        } else {
+                            let rail_origin = Point3::from(p0.coords + rails[face_index]);
+                            let Some((_, point)) =
+                                rail_edge_contact(curve, old_t, other_t, rail_origin, edge_t, tol)
+                            else {
+                                return Ok(None);
+                            };
+                            point
+                        }
+                    }
+                    CornerStrip::Torus {
+                        axis,
+                        rail_center,
+                        rail_radius,
+                        ..
+                    } => {
+                        let Some((_, point)) = rail_circle_contact(
+                            curve,
                             old_t,
                             other_t,
-                            rail_origin,
-                            edge_t,
+                            rail_center[face_index],
+                            *axis,
+                            rail_radius[face_index],
                             tol,
                         ) else {
                             return Ok(None);
                         };
                         point
                     }
-                }
-                CornerStrip::Torus {
-                    axis,
-                    rail_center,
-                    rail_radius,
-                    ..
-                } => {
-                    let Some((_, point)) = rail_circle_contact(
-                        &edge_geometry.curve,
-                        old_t,
-                        other_t,
-                        rail_center[face_index],
-                        *axis,
-                        rail_radius[face_index],
-                        tol,
-                    ) else {
-                        return Ok(None);
-                    };
-                    point
-                }
-            };
-            contacts[free_end][face_index] = contact_point;
+                    CornerStrip::Generic { .. } => return Ok(None),
+                };
+                contacts[free_end][face_index] = contact_point;
+            }
+        }
+        let mut free_trims = Vec::new();
+        let mut free_kinds = [TrihedralCornerContactKind::Trimmed; 2];
+        for face_index in 0..2 {
+            let (incident, old_t, other_t, curve_end_pt) =
+                side_local[face_index].ok_or(BlendError::Missing)?;
+            let curve = &side_generic[face_index]
+                .as_ref()
+                .ok_or(BlendError::Missing)?
+                .curve;
+            let contact_point = contacts[free_end][face_index];
             let far_endpoint = if body.topo().edge_start(incident) == Some(free_vertex) {
                 body.topo().edge_end(incident)
             } else if body.topo().edge_end(incident) == Some(free_vertex) {
@@ -14649,7 +15395,7 @@ fn try_blend_trihedral_corner(
                 None
             };
             let collapsed = far_endpoint.is_some_and(|far| {
-                let far_param_point = edge_geometry.curve.point(other_t).unwrap_or(curve_end_pt);
+                let far_param_point = curve.point(other_t).unwrap_or(curve_end_pt);
                 let far_point = body.point(far).unwrap_or(far_param_point);
                 (contact_point - far_param_point).norm() <= 10.0 * tol
                     && (contact_point - far_point).norm() <= 10.0 * tol
@@ -14658,17 +15404,9 @@ fn try_blend_trihedral_corner(
                 collapsed_edges.insert(incident);
                 continue;
             }
-            if let Some(new_t) =
-                trimmed_edge_parameter(&edge_geometry.curve, old_t, other_t, contact_point, tol)
-            {
+            if let Some(new_t) = trimmed_edge_parameter(curve, old_t, other_t, contact_point, tol) {
                 free_trims.push((incident, new_t, face_index));
-            } else if edge_contact_extends_curve(
-                &edge_geometry.curve,
-                old_t,
-                other_t,
-                contact_point,
-                tol,
-            ) {
+            } else if edge_contact_extends_curve(curve, old_t, other_t, contact_point, tol) {
                 free_kinds[face_index] = TrihedralCornerContactKind::Extended;
             } else {
                 return Ok(None);
@@ -15008,12 +15746,54 @@ fn try_blend_trihedral_corner(
                         .map_err(map_build_error)?;
                 }
             }
+            CornerStrip::Generic {
+                rails, rail_ranges, ..
+            } => {
+                for side in 0..2 {
+                    let (start_t, end_t) = rail_ranges[side];
+                    if end_t <= start_t {
+                        return Ok(None);
+                    }
+                    rail_edges[edge_index][side] = builder
+                        .add_edge(
+                            rails[side].clone(),
+                            (start_t, end_t),
+                            contact_vertices[edge_index][0][side],
+                            contact_vertices[edge_index][1][side],
+                            t,
+                        )
+                        .map_err(map_build_error)?;
+                }
+            }
         }
     }
     let mut arc_edges = vec![[EdgeId(0); 2]; edge_data.len()];
     let mut corner_curves: Vec<Option<(Curve3, (f64, f64))>> = vec![None; edge_data.len()];
     for (edge_index, data) in edge_data.iter().enumerate() {
         for end_index in 0..2 {
+            if let CornerStrip::Generic {
+                corner_arc,
+                free_arc,
+                ..
+            } = &data.strip
+            {
+                let (curve, range) = if end_index == data.corner_end {
+                    corner_curves[edge_index] = Some(corner_arc.clone());
+                    corner_arc.clone()
+                } else {
+                    free_arc.clone()
+                };
+                arc_edges[edge_index][end_index] = builder
+                    .add_edge(
+                        curve,
+                        range,
+                        contact_vertices[edge_index][end_index][0],
+                        contact_vertices[edge_index][end_index][1],
+                        t,
+                    )
+                    .map_err(map_build_error)?;
+                continue;
+            }
             let p_start = data.contacts[end_index][0];
             let p_end = data.contacts[end_index][1];
             let (curve, range) = if end_index == data.corner_end {
@@ -15032,6 +15812,7 @@ fn try_blend_trihedral_corner(
                         };
                         normal
                     }
+                    CornerStrip::Generic { .. } => return Ok(None),
                 };
                 let (curve, range) = circle_arc_between(
                     arc_center,
@@ -15100,6 +15881,7 @@ fn try_blend_trihedral_corner(
                             torus_surface_end_arc(torus, &data.third_surface, p_start, p_end, tol)?
                         }
                     }
+                    CornerStrip::Generic { .. } => return Ok(None),
                 }
             };
             arc_edges[edge_index][end_index] = builder
@@ -15764,6 +16546,81 @@ fn try_blend_trihedral_corner(
                         vec![Loop { uses }],
                         t,
                     )
+                    .map_err(map_build_error)?;
+                blend_faces.push(blend_face);
+            }
+            CornerStrip::Generic {
+                surface,
+                face_sense,
+                ..
+            } => {
+                let free_sense = free_arc_sense[edge_index].ok_or(BlendError::Missing)?;
+                let corner_sense = corner_arc_sense[edge_index].ok_or(BlendError::Missing)?;
+                let edges_info: [(EdgeId, VertexId, VertexId, Sense); 4] = [
+                    (
+                        rail_edges[edge_index][0],
+                        contact_vertices[edge_index][0][0],
+                        contact_vertices[edge_index][1][0],
+                        data.selected_sense[0].flipped(),
+                    ),
+                    (
+                        rail_edges[edge_index][1],
+                        contact_vertices[edge_index][0][1],
+                        contact_vertices[edge_index][1][1],
+                        data.selected_sense[1].flipped(),
+                    ),
+                    (
+                        arc_edges[edge_index][data.corner_end],
+                        contact_vertices[edge_index][data.corner_end][0],
+                        contact_vertices[edge_index][data.corner_end][1],
+                        corner_sense.flipped(),
+                    ),
+                    (
+                        arc_edges[edge_index][data.free_end],
+                        contact_vertices[edge_index][data.free_end][0],
+                        contact_vertices[edge_index][data.free_end][1],
+                        free_sense.flipped(),
+                    ),
+                ];
+                let directed = |edge: EdgeId,
+                                a: VertexId,
+                                b: VertexId,
+                                sense: Sense|
+                 -> (EdgeId, VertexId, VertexId, Sense) {
+                    if sense.is_forward() {
+                        (edge, a, b, sense)
+                    } else {
+                        (edge, b, a, sense)
+                    }
+                };
+                let mut remaining_edges: Vec<(EdgeId, VertexId, VertexId, Sense)> = edges_info
+                    .iter()
+                    .map(|&(edge, a, b, sense)| directed(edge, a, b, sense))
+                    .collect();
+                let first = remaining_edges.remove(0);
+                let mut cycle = vec![first];
+                let first_start = first.1;
+                let mut current_end = first.2;
+                while !remaining_edges.is_empty() {
+                    let Some(position) = remaining_edges
+                        .iter()
+                        .position(|item| item.1 == current_end)
+                    else {
+                        return Ok(None);
+                    };
+                    let item = remaining_edges.remove(position);
+                    current_end = item.2;
+                    cycle.push(item);
+                }
+                if current_end != first_start {
+                    return Ok(None);
+                }
+                let uses = cycle
+                    .into_iter()
+                    .map(|(edge, _, _, sense)| EdgeUse { edge, sense })
+                    .collect();
+                let blend_face = builder
+                    .add_face(surface.clone(), *face_sense, vec![Loop { uses }], t)
                     .map_err(map_build_error)?;
                 blend_faces.push(blend_face);
             }

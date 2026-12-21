@@ -2446,4 +2446,106 @@ mod tests {
         let check = crate::checks::checkshape(&mut s, &["result".into()]).unwrap();
         assert!(check.contains("valid"), "checkshape={check}");
     }
+
+    /// Three curved-edge fillet strips meeting at a convex torus-wedge
+    /// corner: the corner ball is solved numerically against the torus and
+    /// the two planes, and a spherical corner patch closes the strips.
+    #[test]
+    fn partial_torus_trihedral_corner_fillets_match_reference_area() {
+        let mut s = Session::new();
+        crate::shapes::ptorus(
+            &mut s,
+            &[
+                "s".into(),
+                "10".into(),
+                "10".into(),
+                "0".into(),
+                "45".into(),
+                "90".into(),
+            ],
+        )
+        .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &[
+                "result".into(),
+                "s".into(),
+                "10".into(),
+                "s_4".into(),
+                "10".into(),
+                "s_8".into(),
+                "10".into(),
+                "s_3".into(),
+            ],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 101890.0).abs() < 101890.0 * 1.0e-2,
+            "area={area} expected 101890"
+        );
+    }
+
+    /// A three-edge corner on a partial cone wedge mixes a circular cone
+    /// rim with two straight edges on the cone and planar faces; the cone
+    /// edge takes the generic rolling-ball strip path.
+    #[test]
+    fn partial_cone_trihedral_corner_fillets_match_reference_area() {
+        let mut s = Session::new();
+        crate::primitives::pcone(
+            &mut s,
+            &[
+                "s".into(),
+                "90".into(),
+                "40".into(),
+                "150".into(),
+                "90".into(),
+            ],
+        )
+        .unwrap();
+        crate::transform::trotate(
+            &mut s,
+            &[
+                "s".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "1".into(),
+                "270".into(),
+            ],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &[
+                "result".into(),
+                "s".into(),
+                "10".into(),
+                "s_3".into(),
+                "10".into(),
+                "s_2".into(),
+                "10".into(),
+                "s_7".into(),
+            ],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 40663.6).abs() < 40663.6 * 1.0e-2,
+            "area={area} expected 40663.6"
+        );
+    }
 }

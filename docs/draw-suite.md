@@ -745,3 +745,23 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1; corrected profile
   下 `stock_divergence=2` 不变)。新增通过 `V6`；与前一片报告 diff 1 个 fail→ok，
   无回归。
+
+## 38. 2026-12-21 第三十四轮: 通用曲面三棱角条带与数值三面角球
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **通用三棱角条带**: `try_blend_trihedral_corner` 新增 `PrelimKind::Generic`
+  与 `CornerStrip::Generic`，对圆锥直母线、样条边等非解析路径用通用滚动球
+  截面采样构造有理样条条带，并在角端按球心在法截面上的投影求截断站点。
+- **数值三面角球**: `solve_generic_corner_ball` 对任意三个光滑角面以三个偏置
+  接触块的 9×9 Newton 求解角球中心与接触点；球面角片与原有三棱角面环裁剪
+  逻辑复用。直线预备允许挤出面分类。
+- **修复**: `C2` 40663.6、`C6` 89366.1、`E6` 101890、`E8` 103468、`F3`
+  121712、`F5` 130891。
+- **测试**: `ocad-draw --lib blend` 37→39 passed（新增 E6 与 C2 回归）；
+  `ocad-draw --lib` 207 passed，`ocad-modeling --lib` 81 passed，
+  `cargo xtask layers` 通过。
+- **结果**: 上一片 140 ok / 72 failed / 12 skipped -> 本轮 **146 ok / 66 failed /
+  12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1; corrected profile
+  下 `stock_divergence=2` 不变)。新增通过 `C2`、`C6`、`E6`、`E8`、`F3`、`F5`；
+  与前一片报告 diff 6 个 fail→ok，无回归。
