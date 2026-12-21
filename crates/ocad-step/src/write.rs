@@ -211,6 +211,51 @@ impl StepPart {
     }
 }
 
+/// STEP entity ids allocated for one written part body, in kernel topology
+/// id order. This is the reverse of [`crate::source::BodySource`]: it lets
+/// callers rewrite references (PMI anchors, groups, external links) to the
+/// geometry a write just emitted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WrittenTopology {
+    /// Representation items written for the body (solid or shell model).
+    pub items: Vec<u64>,
+    /// `VERTEX_POINT` id per `VertexId`.
+    pub vertices: Vec<u64>,
+    /// `EDGE_CURVE` id per `EdgeId` (`None` for a degenerated edge).
+    pub edges: Vec<Option<u64>>,
+    /// `ADVANCED_FACE` id per `FaceId`.
+    pub faces: Vec<u64>,
+    /// Shell entity id per `ShellId` (or its oriented wrapper).
+    pub shells: Vec<u64>,
+    /// Solid item id per `SolidId`.
+    pub solids: Vec<u64>,
+}
+
+impl WrittenTopology {
+    /// Written STEP entity id of a kernel topology entity.
+    pub fn step_id(&self, entity: crate::source::SourceTopology) -> Option<u64> {
+        use crate::source::SourceTopology;
+        let slot = |values: &[u64], index: u32| values.get(index as usize).copied();
+        match entity {
+            SourceTopology::Vertex(id) => slot(&self.vertices, id.0),
+            SourceTopology::Edge(id) => self.edges.get(id.0 as usize).copied().flatten(),
+            SourceTopology::Face(id) => slot(&self.faces, id.0),
+            SourceTopology::Shell(id) => slot(&self.shells, id.0),
+            SourceTopology::Solid(id) => slot(&self.solids, id.0),
+        }
+    }
+}
+
+/// A written STEP document together with the topology id maps of its body
+/// parts.
+#[derive(Debug, Clone)]
+pub struct WrittenStep {
+    /// Complete Part 21 file text.
+    pub text: String,
+    /// Written topology maps in part write order.
+    pub bodies: Vec<WrittenTopology>,
+}
+
 /// One assembly node: a named product, its own geometry, and the children
 /// placed inside it.
 #[derive(Debug, Clone)]
@@ -285,11 +330,19 @@ pub enum WriteError {
 /// product. Use [`write_parts`] to attach per-body names and colours and
 /// [`write_assembly`] to emit a product tree with occurrence transforms.
 pub fn write_step(bodies: &[&Body], options: &StepWriteOptions) -> Result<String, WriteError> {
+    write_step_with_topology(bodies, options).map(|written| written.text)
+}
+
+/// Writes bodies and returns the written entity ids for each body topology.
+pub fn write_step_with_topology(
+    bodies: &[&Body],
+    options: &StepWriteOptions,
+) -> Result<WrittenStep, WriteError> {
     if bodies.is_empty() {
         return Err(WriteError::NoBodies);
     }
     let parts: Vec<StepPart> = bodies.iter().map(|body| StepPart::from(*body)).collect();
-    write_parts(&parts, options)
+    write_parts_with_topology(&parts, options)
 }
 
 /// Writes named and coloured bodies as one deterministic STEP file.
@@ -297,11 +350,20 @@ pub fn write_step(bodies: &[&Body], options: &StepWriteOptions) -> Result<String
 /// The bodies share one product and one shape representation, matching the
 /// single-part shape every reference writer emits for a non-assembly file.
 pub fn write_parts(parts: &[StepPart], options: &StepWriteOptions) -> Result<String, WriteError> {
+    write_parts_with_topology(parts, options).map(|written| written.text)
+}
+
+/// Writes named/coloured parts and returns the written topology id maps of
+/// every part body.
+pub fn write_parts_with_topology(
+    parts: &[StepPart],
+    options: &StepWriteOptions,
+) -> Result<WrittenStep, WriteError> {
     if parts.is_empty() {
         return Err(WriteError::NoBodies);
     }
     let root = StepProduct::from_parts(options.product_name.clone(), parts.to_vec());
-    write_assembly(&root, options)
+    write_assembly_with_topology(&root, options)
 }
 
 /// Writes a product tree as a deterministic STEP file.
@@ -320,6 +382,15 @@ pub fn write_assembly(
     root: &StepProduct,
     options: &StepWriteOptions,
 ) -> Result<String, WriteError> {
+    write_assembly_with_topology(root, options).map(|written| written.text)
+}
+
+/// Writes a product tree and returns the written topology id maps of its
+/// part bodies, in write order.
+pub fn write_assembly_with_topology(
+    root: &StepProduct,
+    options: &StepWriteOptions,
+) -> Result<WrittenStep, WriteError> {
     if options.tessellated {
         if options.schema == StepSchema::Ap203 {
             return Err(WriteError::Invalid(
@@ -340,7 +411,9 @@ pub fn write_assembly(
     if !ctx.any_geometry {
         return Err(WriteError::NoBodies);
     }
-    ctx.finish()
+    let bodies = std::mem::take(&mut ctx.topologies);
+    let text = ctx.finish()?;
+    Ok(WrittenStep { text, bodies })
 }
 
 /// The largest tolerance across a product subtree's bodies; written as the
@@ -416,6 +489,8 @@ struct Context {
     /// Unique sequential occurrence id strings (the reference writer's
     /// uniqueness rule for usage records).
     occurrence_count: usize,
+    /// Written topology maps of each part body.
+    topologies: Vec<WrittenTopology>,
 }
 
 impl Context {
@@ -456,6 +531,7 @@ impl Context {
             any_geometry: false,
             written: BTreeMap::new(),
             occurrence_count: 0,
+            topologies: Vec::new(),
         })
     }
 
@@ -490,15 +566,19 @@ impl Context {
                     return Err(WriteError::Invalid("transparency without colour"));
                 }
             }
-            let body_items = if self.options.tessellated {
-                self.write_tessellated_body(&part.body, &part.name)?
+            let (body_items, topology) = if self.options.tessellated {
+                (self.write_tessellated_body(&part.body, &part.name)?, None)
             } else {
                 let mut writer =
                     BodyWriter::new(&mut self.builder, self.context_2d, self.options.schema);
                 let items = writer.write_body(&part.body, &part.name, &part.labels)?;
                 writer.write_groups(&part.groups)?;
-                items
+                let topology = writer.written_topology(&items)?;
+                (items, Some(topology))
             };
+            if let Some(topology) = topology {
+                self.topologies.push(topology);
+            }
             let mut part_items = Vec::with_capacity(body_items.len());
             for (item, is_solid) in body_items {
                 if is_solid {
@@ -1353,6 +1433,27 @@ impl<'a> BodyWriter<'a> {
     /// bounded faces become `CURVE_BOUNDED_SURFACE` items, free edges
     /// trimmed curves and isolated vertices points inside one
     /// `GEOMETRIC_SET` / `GEOMETRIC_CURVE_SET`.
+    fn written_topology(&self, items: &[(u64, bool)]) -> Result<WrittenTopology, WriteError> {
+        let shells = self
+            .shell_refs
+            .iter()
+            .map(|entry| {
+                entry
+                    .as_ref()
+                    .map(|shell| shell.reference)
+                    .ok_or(WriteError::Missing("shell"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(WrittenTopology {
+            items: items.iter().map(|(id, _)| *id).collect(),
+            vertices: self.vertex_ids.clone(),
+            edges: self.edge_ids.clone(),
+            faces: self.face_ids.clone(),
+            shells,
+            solids: self.solid_ids.clone(),
+        })
+    }
+
     fn write_loose_body(&mut self, body: &Body) -> Result<Vec<(u64, bool)>, WriteError> {
         let topo = body.topo();
         let mut items = Vec::new();
@@ -3284,6 +3385,72 @@ mod tests {
             assert!(first.contains("SI_UNIT(.MILLI.,.METRE.)"));
             assert!(first.contains("PRODUCT_DEFINITION("));
         }
+    }
+
+    #[test]
+    fn written_topology_maps_kernel_ids_to_emitted_step_entities() {
+        use crate::source::SourceTopology;
+        use crate::test_support::parse_text;
+        let body = box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
+        let written = write_step_with_topology(&[&body], &StepWriteOptions::default()).unwrap();
+        assert_eq!(written.bodies.len(), 1);
+        let topology = &written.bodies[0];
+        let topo = body.topo();
+        assert_eq!(topology.items.len(), 1);
+        assert_eq!(topology.vertices.len(), topo.len_vertices());
+        assert_eq!(topology.edges.len(), topo.len_edges());
+        assert_eq!(topology.faces.len(), topo.len_faces());
+        assert_eq!(topology.shells.len(), topo.len_shells());
+        assert_eq!(topology.solids.len(), topo.len_solids());
+        let parsed = parse_text(&written.text);
+        for id in &topology.vertices {
+            assert_eq!(
+                parsed
+                    .entities
+                    .get(id)
+                    .map(|entity| entity.keyword.as_str()),
+                Some("vertex_point")
+            );
+        }
+        for id in topology.edges.iter().flatten() {
+            assert_eq!(
+                parsed
+                    .entities
+                    .get(id)
+                    .map(|entity| entity.keyword.as_str()),
+                Some("edge_curve")
+            );
+        }
+        for id in &topology.faces {
+            assert_eq!(
+                parsed
+                    .entities
+                    .get(id)
+                    .map(|entity| entity.keyword.as_str()),
+                Some("advanced_face")
+            );
+        }
+        for id in &topology.solids {
+            assert_eq!(
+                parsed
+                    .entities
+                    .get(id)
+                    .map(|entity| entity.keyword.as_str()),
+                Some("manifold_solid_brep")
+            );
+        }
+        assert_eq!(
+            topology.step_id(SourceTopology::Face(FaceId(0))),
+            topology.faces.first().copied()
+        );
+        assert_eq!(
+            topology.step_id(SourceTopology::Vertex(VertexId(0))),
+            topology.vertices.first().copied()
+        );
+        assert_eq!(
+            topology.step_id(SourceTopology::Solid(SolidId(0))),
+            topology.solids.first().copied()
+        );
     }
 
     #[test]

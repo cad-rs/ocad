@@ -173,6 +173,7 @@ pub use tessellated_write::{write_tessellated_step, write_tessellated_step_with_
 pub use units::FileUnits;
 pub use wireframe2d::Wireframe2DGeometry;
 pub use write::{
-    StepOccurrence, StepPart, StepProduct, StepSchema, StepWriteOptions, WriteError,
-    write_assembly, write_parts, write_step,
+    StepOccurrence, StepPart, StepProduct, StepSchema, StepWriteOptions, WriteError, WrittenStep,
+    WrittenTopology, write_assembly, write_assembly_with_topology, write_parts,
+    write_parts_with_topology, write_step, write_step_with_topology,
 };

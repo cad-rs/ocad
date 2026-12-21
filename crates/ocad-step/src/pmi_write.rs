@@ -728,10 +728,12 @@ impl PmiWriter<'_> {
                 }
             } else {
                 shapes.insert(identified, shape);
-                match shape {
-                    AnchorShape::Edge(a, b) => self.emit_edge_anchor(identified, a, b)?,
-                    AnchorShape::Face(center) => self.emit_face_anchor(identified, center)?,
-                    AnchorShape::None => {}
+                if !self.external.contains_key(&identified) {
+                    match shape {
+                        AnchorShape::Edge(a, b) => self.emit_edge_anchor(identified, a, b)?,
+                        AnchorShape::Face(center) => self.emit_face_anchor(identified, center)?,
+                        AnchorShape::None => {}
+                    }
                 }
             }
             if gisu_pairs.insert((attachment.shape_aspect, identified)) {
@@ -1197,6 +1199,14 @@ impl PmiWriter<'_> {
             max_id = max_id.max(id);
         }
         self.next_extra = max_id + 1;
+        let external_rows: Vec<(u64, String)> = self
+            .external
+            .iter()
+            .map(|(id, text)| (*id, text.trim().trim_end_matches(';').to_string()))
+            .collect();
+        for (id, text) in external_rows {
+            self.rows.entry(id).or_insert(text);
+        }
         let roles: Vec<u64> = self.roles.iter().copied().collect();
         for id in roles {
             if self.rows.contains_key(&id) {
@@ -1464,6 +1474,28 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let text =
             write_pmi_step_with_external(&model, &StepWriteOptions::default(), &external).unwrap();
         assert!(text.contains("#77=SHAPE_REPRESENTATION('custom',(),$);"));
+        let back = parse_text(&text);
+        assert_models_close(&model, back.pmi());
+    }
+
+    #[test]
+    fn pmi_writer_preserves_external_anchor_geometry_and_unreferenced_rows() {
+        let file = parse_text(DIMENSION_FIXTURE);
+        let model = file.pmi.clone();
+        let raw = crate::document::raw_entity_bodies(&file).unwrap();
+        let mut external: BTreeMap<u64, String> = raw
+            .into_iter()
+            .filter(|(id, _)| (4..=11).contains(id))
+            .collect();
+        external.insert(11, "EDGE_CURVE('original',#9,#10,#8,.T.)".to_string());
+        external.insert(99, "FUTURE_RECORD('kept')".to_string());
+        let text =
+            write_pmi_step_with_external(&model, &StepWriteOptions::default(), &external).unwrap();
+        assert!(
+            text.contains("#11=EDGE_CURVE('original',#9,#10,#8,.T.);"),
+            "{text}"
+        );
+        assert!(text.contains("#99=FUTURE_RECORD('kept');"), "{text}");
         let back = parse_text(&text);
         assert_models_close(&model, back.pmi());
     }
