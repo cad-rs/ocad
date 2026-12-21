@@ -3932,4 +3932,55 @@ mod tests {
         let check = crate::checks::checkshape(&mut s, &["result".into()]).unwrap();
         assert!(check.contains("valid"), "checkshape={check}");
     }
+
+    /// An open planar shell whose three selected edges meet at a mixed
+    /// convexity corner: the planar spline carriers canonicalize, the
+    /// boundary ends are free, and the mixed corner closes with a patch.
+    #[test]
+    fn restored_open_planar_mixed_corner_matches_reference_area() {
+        let Some(root) = crate::corpus::data_root() else {
+            return;
+        };
+        let path = root.join("brep").join("4_L1(hlacg03).draw");
+        if !path.exists() {
+            return;
+        }
+        let mut s = Session::new();
+        crate::restore::restore(&mut s, &[path.to_string_lossy().into_owned(), "s".into()])
+            .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &[
+                "s".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "1000".into(),
+            ],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &[
+                "result".into(),
+                "s".into(),
+                "11".into(),
+                "s_6".into(),
+                "11".into(),
+                "s_5".into(),
+                "11".into(),
+                "s_9".into(),
+            ],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area = shell_surface_area(&body);
+        assert!(
+            (area - 15418.1).abs() < 15418.1 * 1.0e-2,
+            "open planar mixed corner: area={area} expected 15418.1"
+        );
+        let check = crate::checks::checkshape(&mut s, &["result".into()]).unwrap();
+        assert!(check.contains("valid"), "checkshape={check}");
+    }
 }

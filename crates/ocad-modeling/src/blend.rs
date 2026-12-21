@@ -775,6 +775,219 @@ fn first_face_on_edges(body: &Body, edges: &[EdgeId]) -> Option<FaceId> {
     None
 }
 
+fn curve_is_planar_candidate(curve: &Curve3) -> bool {
+    match curve {
+        Curve3::Line(_) | Curve3::Spline(_) => true,
+        Curve3::Trimmed(trimmed) => curve_is_planar_candidate(&trimmed.basis),
+        _ => false,
+    }
+}
+
+fn linearized_curve(
+    curve: &Curve3,
+    range: (f64, f64),
+    start: Point3<f64>,
+    end: Point3<f64>,
+    tol: f64,
+) -> Option<(Curve3, (f64, f64))> {
+    if matches!(curve, Curve3::Line(_)) {
+        return Some((curve.clone(), range));
+    }
+    if let Curve3::Trimmed(trimmed) = curve {
+        return linearized_curve(&trimmed.basis, range, start, end, tol);
+    }
+    let mut samples = Vec::with_capacity(5);
+    for index in 0..5 {
+        let t = range.0 + (range.1 - range.0) * index as f64 / 4.0;
+        samples.push(curve.point(t).ok()?);
+    }
+    let base = samples[0];
+    let far = samples[4];
+    let delta = far - base;
+    let length = delta.norm();
+    if !length.is_finite() || length <= tol {
+        return None;
+    }
+    let direction = delta / length;
+    for point in &samples[1..4] {
+        let rel = *point - base;
+        if (rel - direction * rel.dot(&direction)).norm() > tol {
+            return None;
+        }
+    }
+    let endpoint_tol = tol.max(1.0e-9) * 100.0;
+    let (origin, direction) = if (start - base).norm() <= (start - far).norm() {
+        if (start - base).norm() > endpoint_tol || (end - far).norm() > endpoint_tol {
+            return None;
+        }
+        (base, direction)
+    } else {
+        if (start - far).norm() > endpoint_tol || (end - base).norm() > endpoint_tol {
+            return None;
+        }
+        (far, -direction)
+    };
+    let line = Line3::try_new(origin, direction).ok()?;
+    Some((Curve3::Line(line), (0.0, length)))
+}
+
+fn planarized_surface(surface: &Surface, tol: f64) -> Option<Surface> {
+    if matches!(surface, Surface::Plane(_)) {
+        return Some(surface.clone());
+    }
+    if !matches!(surface, Surface::Spline(_) | Surface::Extrusion(_)) {
+        return None;
+    }
+    let (u0, u1, v0, v1) = surface.uv_bounds();
+    if !(u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite()) {
+        return None;
+    }
+    if (u1 - u0).abs() <= tol || (v1 - v0).abs() <= tol {
+        return None;
+    }
+    let fractions = [0.1, 0.3, 0.5, 0.7, 0.9];
+    let mut points = Vec::with_capacity(25);
+    for &fu in &fractions {
+        for &fv in &fractions {
+            let u = u0 + (u1 - u0) * fu;
+            let v = v0 + (v1 - v0) * fv;
+            points.push(surface.point(u, v).ok()?);
+        }
+    }
+    let p0 = points[12];
+    let mut normal_raw = Vector3::zeros();
+    'search: for i in 0..points.len() {
+        for j in (i + 1)..points.len() {
+            let cross = (points[i] - p0).cross(&(points[j] - p0));
+            if let Some(n) = cross.try_normalize(1.0e-9) {
+                normal_raw = n;
+                break 'search;
+            }
+        }
+    }
+    for point in &points {
+        if (*point - p0).dot(&normal_raw).abs() > tol {
+            return None;
+        }
+    }
+    let (u_mid, v_mid) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
+    let (origin, du, dv) = surface.point_and_derivatives(u_mid, v_mid).unwrap_or((
+        p0,
+        points[18] - p0,
+        points[22] - p0,
+    ));
+    let midpoint_normal = du.cross(&dv).try_normalize(1.0e-9);
+    let u_dir = du.try_normalize(1.0e-9).or_else(|| {
+        points
+            .iter()
+            .find_map(|p| (*p - origin).try_normalize(1.0e-9))
+    })?;
+    let mut v_dir = dv - u_dir * dv.dot(&u_dir);
+    if v_dir.try_normalize(1.0e-9).is_none() {
+        v_dir = normal_raw.cross(&u_dir);
+    }
+    let mut v_dir = v_dir.try_normalize(1.0e-9)?;
+    let target_normal = midpoint_normal.unwrap_or(normal_raw);
+    if u_dir.cross(&v_dir).dot(&target_normal) < 0.0 {
+        v_dir = -v_dir;
+    }
+    let plane = Plane::try_new(origin, u_dir, v_dir).ok()?;
+    Some(Surface::Plane(plane))
+}
+
+fn normalized_planar_body(body: &Body, tol: f64) -> Option<Body> {
+    let topo = body.topo();
+    let mut convertible = false;
+    for i in 0..topo.len_edges() {
+        let geometry = body.edge(EdgeId(i as u32)).ok()?;
+        if !curve_is_planar_candidate(&geometry.curve) {
+            return None;
+        }
+        if !matches!(geometry.curve, Curve3::Line(_)) {
+            convertible = true;
+        }
+    }
+    for i in 0..topo.len_faces() {
+        let geometry = body.face(FaceId(i as u32)).ok()?;
+        if !matches!(
+            geometry.surface,
+            Surface::Plane(_) | Surface::Spline(_) | Surface::Extrusion(_)
+        ) {
+            return None;
+        }
+        if !matches!(geometry.surface, Surface::Plane(_)) {
+            convertible = true;
+        }
+    }
+    if !convertible {
+        return None;
+    }
+    let base = Tolerances::spike();
+    let mut builder = BodyBuilder::new();
+    for i in 0..topo.len_vertices() {
+        let vertex = VertexId(i as u32);
+        let point = body.point(vertex).ok()?;
+        let tolerance = body.vertex_tolerance(vertex).unwrap_or(base.linear);
+        builder.add_vertex_with_tolerance(point, tolerance);
+    }
+    for i in 0..topo.len_edges() {
+        let edge = EdgeId(i as u32);
+        let geometry = body.edge(edge).ok()?;
+        let start = topo.edge_start(edge)?;
+        let end = topo.edge_end(edge)?;
+        if geometry.degenerated {
+            builder.add_degenerated_edge(start, &base).ok()?;
+            continue;
+        }
+        let start_point = body.point(start).ok()?;
+        let end_point = body.point(end).ok()?;
+        let (curve, range) =
+            linearized_curve(&geometry.curve, geometry.range, start_point, end_point, tol)?;
+        builder
+            .add_edge_unchecked(curve, range, start, end, geometry.tolerance)
+            .ok()?;
+    }
+    for i in 0..topo.len_faces() {
+        let face = FaceId(i as u32);
+        let geometry = body.face(face).ok()?;
+        let loops = topo.face_loops(face)?.to_vec();
+        let surface = planarized_surface(&geometry.surface, tol)?;
+        let tolerances = Tolerances {
+            linear: geometry.tolerance,
+            angular: base.angular,
+        };
+        let new_face = builder.add_face_unchecked(surface, geometry.sense, loops, &tolerances);
+        if !geometry.outer.is_empty() {
+            builder
+                .set_face_outer(new_face, geometry.outer.clone())
+                .ok()?;
+        }
+    }
+    let mut shell_map = Vec::new();
+    for i in 0..topo.len_shells() {
+        let shell = ShellId(i as u32);
+        let faces = topo.shell_faces(shell)?.to_vec();
+        let tolerance = body.shell_tolerance(shell).unwrap_or(base.linear);
+        let tolerances = Tolerances {
+            linear: tolerance,
+            angular: base.angular,
+        };
+        shell_map.push(builder.add_shell(faces, &tolerances).ok()?);
+    }
+    for i in 0..topo.len_solids() {
+        let solid = SolidId(i as u32);
+        let shell = topo.solid_shell(solid)?;
+        let main = *shell_map.get(shell.0 as usize)?;
+        let voids = topo
+            .solid_voids(solid)?
+            .iter()
+            .map(|void| shell_map.get(void.0 as usize).copied())
+            .collect::<Option<Vec<_>>>()?;
+        builder.add_solid_with_voids(main, voids).ok()?;
+    }
+    Some(builder.build())
+}
+
 /// Builds a constant-radius fillet along `edges` (O-401, first slice).
 pub fn fillet(
     body: &Body,
@@ -788,7 +1001,10 @@ pub fn fillet(
         ));
     }
     let normalized = normalized_trimmed_body(body);
-    let target = normalized.as_ref().unwrap_or(body);
+    let base_target = normalized.as_ref().unwrap_or(body);
+    let planar_tol = 1.0e-6 * scale_of(base_target).max(1.0);
+    let planarized = normalized_planar_body(base_target, planar_tol);
+    let target = planarized.as_ref().unwrap_or(base_target);
     let start = first_face_on_edges(target, edges);
     let selected_start = edges.first().and_then(|edge| {
         let geometry = target.edge(*edge).ok()?;
@@ -829,7 +1045,10 @@ pub fn chamfer(
         ));
     }
     let normalized = normalized_trimmed_body(body);
-    let target = normalized.as_ref().unwrap_or(body);
+    let base_target = normalized.as_ref().unwrap_or(body);
+    let planar_tol = 1.0e-6 * scale_of(base_target).max(1.0);
+    let planarized = normalized_planar_body(base_target, planar_tol);
+    let target = planarized.as_ref().unwrap_or(base_target);
     let start = first_face_on_edges(target, edges);
     let selected_start = edges.first().and_then(|edge| {
         let geometry = target.edge(*edge).ok()?;
@@ -28488,20 +28707,33 @@ fn blend_planar(
             "no edges selected for the blend".to_string(),
         ));
     }
-    if body.topo().len_solids() != 1 {
+    let has_solid = body.topo().len_solids() == 1;
+    if !has_solid && body.topo().len_solids() != 0 {
         return Err(BlendError::Unsupported(
-            "the first slice blends one solid".to_string(),
+            "the first slice blends one solid or one open shell".to_string(),
         ));
     }
-    let solid = body.solid(SolidId(0)).map_err(|_| BlendError::Missing)?;
-    if !solid.voids.is_empty() {
-        return Err(BlendError::Unsupported(
-            "solids with voids are not blended yet".to_string(),
-        ));
-    }
-    let shell_faces = body
-        .solid_faces(SolidId(0))
-        .map_err(|_| BlendError::Missing)?;
+    let shell_faces: Vec<FaceUse> = if has_solid {
+        let solid = body.solid(SolidId(0)).map_err(|_| BlendError::Missing)?;
+        if !solid.voids.is_empty() {
+            return Err(BlendError::Unsupported(
+                "solids with voids are not blended yet".to_string(),
+            ));
+        }
+        body.solid_faces(SolidId(0))
+            .map_err(|_| BlendError::Missing)?
+            .to_vec()
+    } else {
+        if body.topo().len_shells() != 1 {
+            return Err(BlendError::Unsupported(
+                "the first slice needs one shell".to_string(),
+            ));
+        }
+        body.topo()
+            .shell_faces(ShellId(0))
+            .ok_or(BlendError::Missing)?
+            .to_vec()
+    };
     let scale = scale_of(body);
     let tol = match_tol(t, scale);
 
@@ -28510,7 +28742,7 @@ fn blend_planar(
     let mut face_order = Vec::new();
     let mut edge_faces: BTreeMap<EdgeId, Vec<FaceId>> = BTreeMap::new();
     let mut face_vertex_edges: BTreeMap<(FaceId, VertexId), (EdgeId, EdgeId)> = BTreeMap::new();
-    for use_ in shell_faces {
+    for use_ in &shell_faces {
         let geometry = body.face(use_.face).map_err(|_| BlendError::Missing)?;
         let surface = geometry.surface.clone();
         let Surface::Plane(_plane) = &surface else {
@@ -28616,18 +28848,19 @@ fn blend_planar(
         face_order.push(use_.face);
     }
     face_order.sort();
-    if faces.len() < 4 {
+    if has_solid && faces.len() < 4 {
         return Err(BlendError::Unsupported(
             "the first slice needs a closed planar solid".to_string(),
         ));
     }
     for (edge, list) in &edge_faces {
-        if list.len() != 2 || list[0] == list[1] {
+        let two_faces = list.len() == 2 && list[0] != list[1];
+        let open_boundary = !has_solid && list.len() == 1 && !selected.contains(edge);
+        if !two_faces && !open_boundary {
             return Err(BlendError::Unsupported(
-                "every edge must join exactly two faces".to_string(),
+                "every edge must join two faces (or one on an open boundary)".to_string(),
             ));
         }
-        let _ = edge;
     }
     // Check every edge of the body is used and straight (closed shell).
     for i in 0..body.topo().len_edges() {
@@ -28676,8 +28909,11 @@ fn blend_planar(
     }
 
     for &edge in &selected {
-        if !edge_recs.contains_key(&edge) {
-            return Err(BlendError::Missing);
+        let rec = edge_recs.get(&edge).ok_or(BlendError::Missing)?;
+        if rec.faces.len() != 2 {
+            return Err(BlendError::Unsupported(
+                "a selected edge must join two faces".to_string(),
+            ));
         }
     }
 
@@ -28840,20 +29076,24 @@ fn blend_planar(
             .filter(|e| selected.contains(e))
             .collect();
         if !sel.is_empty() {
-            if incident.len() < 3 || (incident.len() != 3 && sel.len() != 1) {
-                return Err(BlendError::Unsupported(
-                    "blends at vertices of more than three edges are not built yet".to_string(),
-                ));
-            }
             let incident_faces: BTreeSet<FaceId> = incident
                 .iter()
                 .filter_map(|e| edge_recs.get(e))
                 .flat_map(|r| r.faces.iter().copied())
                 .collect();
-            if incident_faces.len() < 3 || (incident_faces.len() != 3 && sel.len() != 1) {
-                return Err(BlendError::Unsupported(
-                    "a blended vertex must join three faces".to_string(),
-                ));
+            let open_free_end =
+                !has_solid && sel.len() == 1 && incident.len() >= 2 && incident_faces.len() == 2;
+            if !open_free_end {
+                if incident.len() < 3 || (incident.len() != 3 && sel.len() != 1) {
+                    return Err(BlendError::Unsupported(
+                        "blends at vertices of more than three edges are not built yet".to_string(),
+                    ));
+                }
+                if incident_faces.len() < 3 || (incident_faces.len() != 3 && sel.len() != 1) {
+                    return Err(BlendError::Unsupported(
+                        "a blended vertex must join three faces".to_string(),
+                    ));
+                }
             }
             touched_vertices.insert(*vertex, sel);
         }
@@ -29337,7 +29577,61 @@ fn blend_planar(
                 let high_valence = vertex_faces
                     .get(&vertex)
                     .is_some_and(|faces| faces.len() > 3);
-                if high_valence {
+                if vertex_faces
+                    .get(&vertex)
+                    .is_some_and(|faces| faces.len() == 2)
+                {
+                    let k0 =
+                        rail_key(blend, blend.faces[0], vertex, &selected, &face_vertex_edges)?;
+                    let k1 =
+                        rail_key(blend, blend.faces[1], vertex, &selected, &face_vertex_edges)?;
+                    let p0 = key_point(k0, &positions, body)?;
+                    let p1 = key_point(k1, &positions, body)?;
+                    let boundary_tangent = |face: FaceId| -> Result<Vector3<f64>, BlendError> {
+                        let &(ea, eb) = face_vertex_edges
+                            .get(&(face, vertex))
+                            .ok_or(BlendError::Missing)?;
+                        let other = if ea == edge && eb != edge {
+                            eb
+                        } else if eb == edge && ea != edge {
+                            ea
+                        } else {
+                            return Err(BlendError::Missing);
+                        };
+                        Ok(edge_recs.get(&other).ok_or(BlendError::Missing)?.dir)
+                    };
+                    let (curve, range) = match &blend.geom {
+                        BlendGeom::Cylinder { .. } => {
+                            let surface = blend.surface()?;
+                            let t0 = boundary_tangent(blend.faces[0])?;
+                            let t1 = boundary_tangent(blend.faces[1])?;
+                            cylinder_free_end_curve(&surface, p0, p1, t0, t1, tol)?
+                        }
+                        BlendGeom::Plane { .. } => {
+                            let (curve, len) = line_curve(p0, p1, tol)?;
+                            (curve, (0.0, len))
+                        }
+                    };
+                    let built = add_built_edge(
+                        &mut builder,
+                        &mut vertex_ids,
+                        k0,
+                        k1,
+                        curve.clone(),
+                        range,
+                        t,
+                    )?;
+                    let id = built.id;
+                    built_edges.insert(id, built);
+                    end_paths.insert(
+                        (edge, vertex),
+                        vec![DirectedSeg {
+                            edge: id,
+                            from: k0,
+                            to: k1,
+                        }],
+                    );
+                } else if high_valence {
                     let BlendGeom::Cylinder {
                         axis_point,
                         axis,
@@ -29554,136 +29848,196 @@ fn blend_planar(
                 );
             }
             3 => {
-                let b0 = blends.get(&sel[0]).ok_or(BlendError::Missing)?;
-                let b1 = blends.get(&sel[1]).ok_or(BlendError::Missing)?;
-                let b2 = blends.get(&sel[2]).ok_or(BlendError::Missing)?;
-                let convex = b0.convex;
-                if b1.convex != convex || b2.convex != convex {
+                let bs = [
+                    blends.get(&sel[0]).ok_or(BlendError::Missing)?,
+                    blends.get(&sel[1]).ok_or(BlendError::Missing)?,
+                    blends.get(&sel[2]).ok_or(BlendError::Missing)?,
+                ];
+                let convex = bs[0].convex;
+                let all_convex = bs.iter().all(|blend| blend.convex);
+                let all_cylinders = bs
+                    .iter()
+                    .all(|blend| matches!(blend.geom, BlendGeom::Cylinder { .. }));
+                if bs.iter().any(|blend| blend.convex != convex) && !(all_cylinders && !all_convex)
+                {
                     return Err(BlendError::Unsupported(
                         "a mixed-convexity three-edge corner is not built yet".to_string(),
                     ));
                 }
-                match &b0.geom {
-                    BlendGeom::Cylinder { radius: r0, .. } => {
-                        if !convex {
-                            return Err(BlendError::Unsupported(
-                                "a concave three-edge corner is not built yet".to_string(),
-                            ));
-                        }
-                        let fset = vertex_faces.get(&vertex).ok_or(BlendError::Missing)?;
-                        if fset.len() != 3 {
-                            return Err(BlendError::Missing);
-                        }
-                        let mut center: Option<Point3<f64>> = None;
-                        for &face in fset {
-                            let corner = positions
-                                .get(&VertexKey::FaceCorner(face, vertex))
-                                .copied()
-                                .ok_or(BlendError::Missing)?;
-                            let frec = faces.get(&face).ok_or(BlendError::Missing)?;
-                            let candidate = corner - frec.normal * *r0;
-                            if let Some(prev) = center {
-                                if (candidate - prev).norm() > tol {
-                                    return Err(BlendError::Unsupported(
-                                        "the corner ball does not touch all three faces"
-                                            .to_string(),
-                                    ));
+                if !all_convex && all_cylinders {
+                    for &e in sel {
+                        let be = blends.get(&e).ok_or(BlendError::Missing)?;
+                        let k0 = rail_key(be, be.faces[0], vertex, &selected, &face_vertex_edges)?;
+                        let k1 = rail_key(be, be.faces[1], vertex, &selected, &face_vertex_edges)?;
+                        let p0 = key_point(k0, &positions, body)?;
+                        let p1 = key_point(k1, &positions, body)?;
+                        let surface = be.surface()?;
+                        let (curve, range) = cylinder_corner_end_curve(&surface, p0, p1, tol)?;
+                        let built =
+                            add_built_edge(&mut builder, &mut vertex_ids, k0, k1, curve, range, t)?;
+                        let id = built.id;
+                        built_edges.insert(id, built);
+                        end_paths.insert(
+                            (e, vertex),
+                            vec![DirectedSeg {
+                                edge: id,
+                                from: k0,
+                                to: k1,
+                            }],
+                        );
+                    }
+                } else {
+                    let b0 = bs[0];
+                    match &b0.geom {
+                        BlendGeom::Cylinder { radius: r0, .. } => {
+                            if !convex {
+                                return Err(BlendError::Unsupported(
+                                    "a concave three-edge corner is not built yet".to_string(),
+                                ));
+                            }
+                            let fset = vertex_faces.get(&vertex).ok_or(BlendError::Missing)?;
+                            if fset.len() != 3 {
+                                return Err(BlendError::Missing);
+                            }
+                            let mut center: Option<Point3<f64>> = None;
+                            for &face in fset {
+                                let corner = positions
+                                    .get(&VertexKey::FaceCorner(face, vertex))
+                                    .copied()
+                                    .ok_or(BlendError::Missing)?;
+                                let frec = faces.get(&face).ok_or(BlendError::Missing)?;
+                                let candidate = corner - frec.normal * *r0;
+                                if let Some(prev) = center {
+                                    if (candidate - prev).norm() > tol {
+                                        return Err(BlendError::Unsupported(
+                                            "the corner ball does not touch all three faces"
+                                                .to_string(),
+                                        ));
+                                    }
+                                } else {
+                                    center = Some(candidate);
                                 }
-                            } else {
-                                center = Some(candidate);
+                            }
+                            let center = center.ok_or(BlendError::Missing)?;
+                            for &e in sel {
+                                let be = blends.get(&e).ok_or(BlendError::Missing)?;
+                                let k0 = rail_key(
+                                    be,
+                                    be.faces[0],
+                                    vertex,
+                                    &selected,
+                                    &face_vertex_edges,
+                                )?;
+                                let k1 = rail_key(
+                                    be,
+                                    be.faces[1],
+                                    vertex,
+                                    &selected,
+                                    &face_vertex_edges,
+                                )?;
+                                let p0 = key_point(k0, &positions, body)?;
+                                let p1 = key_point(k1, &positions, body)?;
+                                let (curve, range) = circle_arc_between(
+                                    center,
+                                    *r0,
+                                    be.dir,
+                                    p0,
+                                    p1,
+                                    vertex_point,
+                                    tol,
+                                )?;
+                                let built = add_built_edge(
+                                    &mut builder,
+                                    &mut vertex_ids,
+                                    k0,
+                                    k1,
+                                    curve,
+                                    range,
+                                    t,
+                                )?;
+                                let id = built.id;
+                                built_edges.insert(id, built);
+                                end_paths.insert(
+                                    (e, vertex),
+                                    vec![DirectedSeg {
+                                        edge: id,
+                                        from: k0,
+                                        to: k1,
+                                    }],
+                                );
                             }
                         }
-                        let center = center.ok_or(BlendError::Missing)?;
-                        for &e in sel {
-                            let be = blends.get(&e).ok_or(BlendError::Missing)?;
-                            let k0 =
-                                rail_key(be, be.faces[0], vertex, &selected, &face_vertex_edges)?;
-                            let k1 =
-                                rail_key(be, be.faces[1], vertex, &selected, &face_vertex_edges)?;
-                            let p0 = key_point(k0, &positions, body)?;
-                            let p1 = key_point(k1, &positions, body)?;
-                            let (curve, range) =
-                                circle_arc_between(center, *r0, be.dir, p0, p1, vertex_point, tol)?;
-                            let built = add_built_edge(
-                                &mut builder,
-                                &mut vertex_ids,
-                                k0,
-                                k1,
-                                curve,
-                                range,
-                                t,
-                            )?;
-                            let id = built.id;
-                            built_edges.insert(id, built);
-                            end_paths.insert(
-                                (e, vertex),
-                                vec![DirectedSeg {
-                                    edge: id,
-                                    from: k0,
-                                    to: k1,
-                                }],
-                            );
-                        }
-                    }
-                    BlendGeom::Plane { .. } => {
-                        if !convex {
-                            return Err(BlendError::Unsupported(
-                                "a concave three-edge chamfer corner is not built yet".to_string(),
-                            ));
-                        }
-                        let fset = vertex_faces.get(&vertex).ok_or(BlendError::Missing)?;
-                        if fset.len() != 3 {
-                            return Err(BlendError::Missing);
-                        }
-                        let corner_key = VertexKey::ChamferCorner(vertex);
-                        let corner = *positions.get(&corner_key).ok_or(BlendError::Missing)?;
-                        let mut spokes: BTreeMap<FaceId, EdgeId> = BTreeMap::new();
-                        for &face in fset {
-                            let qk = VertexKey::FaceCorner(face, vertex);
-                            let q = key_point(qk, &positions, body)?;
-                            let (curve, len) = line_curve(q, corner, tol)?;
-                            let built = add_built_edge(
-                                &mut builder,
-                                &mut vertex_ids,
-                                qk,
-                                corner_key,
-                                curve,
-                                (0.0, len),
-                                t,
-                            )?;
-                            let id = built.id;
-                            built_edges.insert(id, built);
-                            spokes.insert(face, id);
-                        }
-                        for &e in sel {
-                            let be = blends.get(&e).ok_or(BlendError::Missing)?;
-                            let k0 =
-                                rail_key(be, be.faces[0], vertex, &selected, &face_vertex_edges)?;
-                            let k1 =
-                                rail_key(be, be.faces[1], vertex, &selected, &face_vertex_edges)?;
-                            let s0 = spokes
-                                .get(&be.faces[0])
-                                .copied()
-                                .ok_or(BlendError::Missing)?;
-                            let s1 = spokes
-                                .get(&be.faces[1])
-                                .copied()
-                                .ok_or(BlendError::Missing)?;
-                            end_paths.insert(
-                                (e, vertex),
-                                vec![
-                                    DirectedSeg {
-                                        edge: s0,
-                                        from: k0,
-                                        to: corner_key,
-                                    },
-                                    DirectedSeg {
-                                        edge: s1,
-                                        from: corner_key,
-                                        to: k1,
-                                    },
-                                ],
-                            );
+                        BlendGeom::Plane { .. } => {
+                            if !convex {
+                                return Err(BlendError::Unsupported(
+                                    "a concave three-edge chamfer corner is not built yet"
+                                        .to_string(),
+                                ));
+                            }
+                            let fset = vertex_faces.get(&vertex).ok_or(BlendError::Missing)?;
+                            if fset.len() != 3 {
+                                return Err(BlendError::Missing);
+                            }
+                            let corner_key = VertexKey::ChamferCorner(vertex);
+                            let corner = *positions.get(&corner_key).ok_or(BlendError::Missing)?;
+                            let mut spokes: BTreeMap<FaceId, EdgeId> = BTreeMap::new();
+                            for &face in fset {
+                                let qk = VertexKey::FaceCorner(face, vertex);
+                                let q = key_point(qk, &positions, body)?;
+                                let (curve, len) = line_curve(q, corner, tol)?;
+                                let built = add_built_edge(
+                                    &mut builder,
+                                    &mut vertex_ids,
+                                    qk,
+                                    corner_key,
+                                    curve,
+                                    (0.0, len),
+                                    t,
+                                )?;
+                                let id = built.id;
+                                built_edges.insert(id, built);
+                                spokes.insert(face, id);
+                            }
+                            for &e in sel {
+                                let be = blends.get(&e).ok_or(BlendError::Missing)?;
+                                let k0 = rail_key(
+                                    be,
+                                    be.faces[0],
+                                    vertex,
+                                    &selected,
+                                    &face_vertex_edges,
+                                )?;
+                                let k1 = rail_key(
+                                    be,
+                                    be.faces[1],
+                                    vertex,
+                                    &selected,
+                                    &face_vertex_edges,
+                                )?;
+                                let s0 = spokes
+                                    .get(&be.faces[0])
+                                    .copied()
+                                    .ok_or(BlendError::Missing)?;
+                                let s1 = spokes
+                                    .get(&be.faces[1])
+                                    .copied()
+                                    .ok_or(BlendError::Missing)?;
+                                end_paths.insert(
+                                    (e, vertex),
+                                    vec![
+                                        DirectedSeg {
+                                            edge: s0,
+                                            from: k0,
+                                            to: corner_key,
+                                        },
+                                        DirectedSeg {
+                                            edge: s1,
+                                            from: corner_key,
+                                            to: k1,
+                                        },
+                                    ],
+                                );
+                            }
                         }
                     }
                 }
@@ -29860,12 +30214,17 @@ fn blend_planar(
             continue;
         }
         let b0 = blends.get(&sel[0]).ok_or(BlendError::Missing)?;
-        if !b0.convex {
+        let all_convex = sel
+            .iter()
+            .all(|e| blends.get(e).is_some_and(|blend| blend.convex));
+        let all_cylinders = sel.iter().all(|e| {
+            blends
+                .get(e)
+                .is_some_and(|blend| matches!(blend.geom, BlendGeom::Cylinder { .. }))
+        });
+        if !all_cylinders || (!all_convex && !all_cylinders) {
             continue;
         }
-        let BlendGeom::Cylinder { radius, .. } = &b0.geom else {
-            continue;
-        };
         let fset = vertex_faces.get(&vertex).ok_or(BlendError::Missing)?;
         if fset.len() != 3 {
             return Err(BlendError::Missing);
@@ -29876,6 +30235,7 @@ fn blend_planar(
         }
         // Build the three corner arcs joining the face corners.
         let mut segs = Vec::new();
+        let mut corner_edges = [None; 3];
         for i in 0..3 {
             let a = corner_keys[i];
             let b = corner_keys[(i + 1) % 3];
@@ -29897,12 +30257,65 @@ fn blend_planar(
                         "the corner's arcs do not form a closed loop".to_string(),
                     )
                 })?;
+            corner_edges[i] = Some(edge);
             segs.push(DirectedSeg {
                 edge,
                 from: a,
                 to: b,
             });
         }
+        if !all_convex {
+            let edge_01 = corner_edges[0].ok_or(BlendError::Missing)?;
+            let edge_12 = corner_edges[1].ok_or(BlendError::Missing)?;
+            let edge_20 = corner_edges[2].ok_or(BlendError::Missing)?;
+            let point_on =
+                |edge_id: EdgeId, from: VertexKey, fraction: f64| -> Option<Point3<f64>> {
+                    let built = built_edges.get(&edge_id)?;
+                    let t = if built.start_k == from {
+                        built.range.0 + (built.range.1 - built.range.0) * fraction
+                    } else if built.end_k == from {
+                        built.range.1 - (built.range.1 - built.range.0) * fraction
+                    } else {
+                        return None;
+                    };
+                    built.curve.point(t).ok()
+                };
+            let k0 = corner_keys[0];
+            let k1 = corner_keys[1];
+            let k2 = corner_keys[2];
+            let q2 = positions.get(&k2).copied().ok_or(BlendError::Missing)?;
+            let bottom = |t: f64| point_on(edge_01, k0, t);
+            let top = |_t: f64| Some(q2);
+            let left = |t: f64| point_on(edge_20, k0, t);
+            let right = |t: f64| point_on(edge_12, k1, t);
+            let surface = sampled_coons_patch(&bottom, &top, &left, &right).ok_or_else(|| {
+                BlendError::Unsupported("the mixed corner patch could not be built".to_string())
+            })?;
+            let (_, du, dv) = surface
+                .point_and_derivatives(0.5, 0.5)
+                .map_err(|_| BlendError::Missing)?;
+            let desired = du
+                .cross(&dv)
+                .try_normalize(1.0e-9)
+                .ok_or_else(|| BlendError::Degenerate("degenerate mixed corner patch".into()))?;
+            if loop_signed_area(&segs, &built_edges, desired) < 0.0 {
+                reverse_segs(&mut segs);
+            }
+            let loop_ = make_loop(&segs, &built_edges)?;
+            let face = builder
+                .add_face(surface, true, vec![loop_], t)
+                .map_err(|_| {
+                    BlendError::InvalidResult("a mixed corner face loop did not close".to_string())
+                })?;
+            face_uses.push(FaceUse {
+                face,
+                sense: Sense::Forward,
+            });
+            continue;
+        }
+        let BlendGeom::Cylinder { radius, .. } = &b0.geom else {
+            continue;
+        };
         let mut center: Option<Point3<f64>> = None;
         for &face in fset {
             let corner = positions
@@ -29963,12 +30376,16 @@ fn blend_planar(
     let shell = builder
         .add_shell(face_uses, t)
         .map_err(|_| BlendError::InvalidResult("could not create the result shell".to_string()))?;
-    builder
-        .add_solid(shell)
-        .map_err(|_| BlendError::InvalidResult("could not create the result solid".to_string()))?;
-    let result = builder.build();
-    validate_result_like(&result, body, t)?;
-    Ok(result)
+    if has_solid {
+        builder.add_solid(shell).map_err(|_| {
+            BlendError::InvalidResult("could not create the result solid".to_string())
+        })?;
+        let result = builder.build();
+        validate_result_like(&result, body, t)?;
+        Ok(result)
+    } else {
+        Ok(builder.build())
+    }
 }
 
 fn face_interior_dir(
@@ -30129,6 +30546,136 @@ fn distance_angle_second(
         ));
     }
     Ok(t)
+}
+
+fn cylinder_corner_end_curve(
+    surface: &Surface,
+    p_start: Point3<f64>,
+    p_end: Point3<f64>,
+    tol: f64,
+) -> Result<(Curve3, (f64, f64)), BlendError> {
+    let uv0 = ocad_topoalgo::surface_to_uv(surface, p_start).map_err(|_| BlendError::Missing)?;
+    let mut uv1 = ocad_topoalgo::surface_to_uv(surface, p_end).map_err(|_| BlendError::Missing)?;
+    if matches!(surface, Surface::Cylinder(_)) {
+        let tau = std::f64::consts::TAU;
+        let delta = uv1.0 - uv0.0;
+        if delta > std::f64::consts::PI {
+            uv1.0 -= tau;
+        } else if delta < -std::f64::consts::PI {
+            uv1.0 += tau;
+        }
+    }
+    const SAMPLES: usize = 17;
+    let mut points = Vec::with_capacity(SAMPLES);
+    for index in 0..SAMPLES {
+        let t = index as f64 / (SAMPLES - 1) as f64;
+        let u = uv0.0 + (uv1.0 - uv0.0) * t;
+        let v = uv0.1 + (uv1.1 - uv0.1) * t;
+        let point = if index == 0 {
+            p_start
+        } else if index + 1 == SAMPLES {
+            p_end
+        } else {
+            surface.point(u, v).map_err(|_| BlendError::Missing)?
+        };
+        points.push(point);
+    }
+    let curve = uniform_interpolating_curve(&points)
+        .ok_or_else(|| BlendError::Degenerate("invalid corner end curve".to_string()))?;
+    let start_error = (curve.point(0.0).map_err(|_| BlendError::Missing)? - p_start).norm();
+    let end_error = (curve.point(1.0).map_err(|_| BlendError::Missing)? - p_end).norm();
+    if start_error > 100.0 * tol || end_error > 100.0 * tol {
+        return Err(BlendError::Degenerate(
+            "corner end curve misses its contacts".to_string(),
+        ));
+    }
+    Ok((curve, (0.0, 1.0)))
+}
+
+fn cylinder_free_end_curve(
+    surface: &Surface,
+    p_start: Point3<f64>,
+    p_end: Point3<f64>,
+    tangent_start: Vector3<f64>,
+    tangent_end: Vector3<f64>,
+    tol: f64,
+) -> Result<(Curve3, (f64, f64)), BlendError> {
+    use nalgebra::Vector2;
+    let project = |u: f64, v: f64, tangent: Vector3<f64>| -> Result<(f64, f64), BlendError> {
+        let (_, du, dv) = surface
+            .point_and_derivatives(u, v)
+            .map_err(|_| BlendError::Missing)?;
+        let aa = du.dot(&du);
+        let bb = du.dot(&dv);
+        let cc = dv.dot(&dv);
+        let delta = aa * cc - bb * bb;
+        if delta.abs() <= 1.0e-18 {
+            return Err(BlendError::Degenerate(
+                "degenerate fillet surface frame".to_string(),
+            ));
+        }
+        let dd = du.dot(&tangent);
+        let ee = dv.dot(&tangent);
+        Ok(((dd * cc - ee * bb) / delta, (aa * ee - bb * dd) / delta))
+    };
+    let uv0 = ocad_topoalgo::surface_to_uv(surface, p_start).map_err(|_| BlendError::Missing)?;
+    let uv1 = ocad_topoalgo::surface_to_uv(surface, p_end).map_err(|_| BlendError::Missing)?;
+    let v0 = project(uv0.0, uv0.1, tangent_start)?;
+    let v1 = project(uv1.0, uv1.1, tangent_end)?;
+    let c0 = Vector2::new(uv0.0, uv0.1);
+    let c3 = Vector2::new(uv1.0, uv1.1);
+    let reference = c3 - c0;
+    let mref = reference.norm();
+    if mref <= 1.0e-12 {
+        return Err(BlendError::Degenerate(
+            "a fillet free end joins coincident contacts".to_string(),
+        ));
+    }
+    let dref = reference / mref;
+    let mut d1 = Vector2::new(v0.0, v0.1)
+        .try_normalize(1.0e-12)
+        .ok_or_else(|| BlendError::Degenerate("degenerate fillet end tangent".into()))?;
+    let mut d2 = Vector2::new(v1.0, v1.1)
+        .try_normalize(1.0e-12)
+        .ok_or_else(|| BlendError::Degenerate("degenerate fillet end tangent".into()))?;
+    if d1.dot(&dref) < 0.0 {
+        d1 = -d1;
+    }
+    if d2.dot(&dref) > 0.0 {
+        d2 = -d2;
+    }
+    let lambda1 = (0.5 * mref * d2.dot(&d1).abs().max(dref.dot(&d1).abs())).max(1.0e-5);
+    let lambda2 = (0.5 * mref * d1.dot(&d2).abs().max(dref.dot(&d2).abs())).max(1.0e-5);
+    let c1 = c0 + d1 * lambda1;
+    let c2 = c3 + d2 * lambda2;
+    let evaluate = |t: f64| -> Vector2<f64> {
+        let s = 1.0 - t;
+        c0 * (s * s * s) + c1 * (3.0 * s * s * t) + c2 * (3.0 * s * t * t) + c3 * (t * t * t)
+    };
+    const SAMPLES: usize = 17;
+    let mut points = Vec::with_capacity(SAMPLES);
+    for index in 0..SAMPLES {
+        let t = index as f64 / (SAMPLES - 1) as f64;
+        let uv = evaluate(t);
+        let point = if index == 0 {
+            p_start
+        } else if index + 1 == SAMPLES {
+            p_end
+        } else {
+            surface.point(uv.x, uv.y).map_err(|_| BlendError::Missing)?
+        };
+        points.push(point);
+    }
+    let curve = uniform_interpolating_curve(&points)
+        .ok_or_else(|| BlendError::Degenerate("invalid fillet end curve".to_string()))?;
+    let start_error = (curve.point(0.0).map_err(|_| BlendError::Missing)? - p_start).norm();
+    let end_error = (curve.point(1.0).map_err(|_| BlendError::Missing)? - p_end).norm();
+    if start_error > 100.0 * tol || end_error > 100.0 * tol {
+        return Err(BlendError::Degenerate(
+            "fillet free end curve misses its contacts".to_string(),
+        ));
+    }
+    Ok((curve, (0.0, 1.0)))
 }
 
 #[allow(clippy::too_many_arguments)]

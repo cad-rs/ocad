@@ -1185,3 +1185,34 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   fail→ok、无回归。剩余 17 失败: 开放壳多第三面端点/多曲棱网络（V2、V4、R1、
   P3、P7、I4、U2、Q6、X4、Y4、H8、H9）以及 TODO 期望面积为 0 的不完整参考
   测试（Q3、Q8、U7、W7、Y7）。
+## 57. 2026-12-21 第五十四轮: 平面样条载体规范、开壳平面圆角与混合凸凹三边角
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **平面样条载体规范化** (`crates/ocad-modeling/src/blend.rs`):
+  blend/chamfer 预处理新增 `normalized_planar_body`：在 `normalized_trimmed_body` 后，
+  对全部棱为 Line/Spline(含 Trimmed)、全部面为 Plane/Spline/Extrusion 的平面
+  多面体，用 5 点线性和 5×5 共面采样（容差 `1e-6*scale`）将 Bezier 平面/直线
+  载体规范为解析 `Plane`/`Line3`，保留 sense、环、外环标志、shell/solid 与容差，
+  丢弃旧参数化 pcurve/window。恢复的 R1 平面开壳因此进入平面圆角引擎。
+- **开放壳平面圆角** (`blend_planar`):
+  允许 `len_solids()==0 && len_shells()==1`，非选中边界棱允许单面归属，结果只
+  构建 shell；单选中棱的自由边界端（两面交汇）按参考
+  `ChFi3d_MakeExtremities` 的 free-boundary 分支：在支撑面边界棱上取切向，
+  经 Gram 投影到圆柱面 UV，按参考 `ChFi3d_Coefficient`/`ChFi3d_BuildPCurve`
+  构造端点切向三次 Bezier pcurve 并采样成样条端边。
+- **混合凸凹三边角** (`blend_planar`):
+  允许两凹一凸等混合凸凹三条选中棱在顶点交汇：各条带在自身圆角圆柱面上生成
+  端点间 UV 曲线端边，角片用 `sampled_coons_patch` 退化四边形 Coons（第四边退化
+  为角点）封闭，环方向由曲面法向有向面积对齐。
+- **修复**: `R1` fail→ok（`4_L1(hlacg03).draw` 平面开壳三选中棱圆角，面积
+  15418.1 在 1% 容差内，checkshape 有效）。
+- **测试**: `ocad-draw --lib blend` 新增
+  `restored_open_planar_mixed_corner_matches_reference_area`（62→63 passed）；
+  `ocad-modeling --lib` 82 passed；clippy/fmt 通过。
+- **结果**: 上一片 204 ok / 17 failed / 1 skipped / stock_divergence=4 ->
+  本轮 **205 ok / 16 failed / 1 skipped** (command=0 data=1 viewer=0;
+  corrected profile 下 `stock_divergence=4`: C8、D1、J6、J8)，diff 1 个
+  fail→ok、无回归。剩余 16 失败: 开放壳多第三面端点（V2、V4）；多曲棱/多选
+  网络（P3、P7、I4）；非局部/复杂交互（U2、Q6、X4、Y4）；奇异锥顶（H8、H9）；
+  TODO 期望面积 0 不完整参考测试（Q3、Q8、U7、W7、Y7）。
