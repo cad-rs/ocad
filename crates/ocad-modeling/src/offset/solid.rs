@@ -3830,6 +3830,15 @@ pub(super) fn offset_solid_round_with_records(
             kind: "round join needs a positive outward distance",
         });
     }
+    if body
+        .solid(SolidId(0))
+        .is_ok_and(|solid| !solid.voids.is_empty())
+    {
+        return Err(OffsetError::UnsupportedGeometry {
+            entity: EntityRef::Solid(SolidId(0)),
+            kind: "round join on a voided solid",
+        });
+    }
     let sharp_options = OffsetOptions {
         join: OffsetJoin::Sharp,
         certify: options.certify,

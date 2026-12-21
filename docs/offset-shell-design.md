@@ -1,7 +1,7 @@
 # 偏移、加厚、抽壳与切片：ocad 实现路线与设计（O-501..O-504 等厚, O-601）
 
 - 日期: 2026-12-21
-- 状态: 设计定稿；OS-A1/OS-A2/OS-B/OS-C/OS-D、OS-F 平面/封闭工具/非平面开放片体扫掠、OS-G1 解析凸体 Round 第一版与 OS-E 局部圆角网络 Spine 跨接已落地（2026-12-22），OS-E 通用 S3/S4 排列与 OS-G1 其余部分待实现
+- 状态: 设计定稿；OS-A1/OS-A2/OS-B/OS-C/OS-D、OS-F 平面/封闭工具/非平面开放片体扫掠、OS-G1 解析凸体 Round 第一版、OS-E 局部圆角网络 Spine 跨接与 void 实体偏移已落地（2026-12-22），OS-E 通用 S3/S4 排列与 OS-G1 其余部分待实现
 - 对应需求: O-501, O-502, O-503, O-504（等厚度 P0；多厚度 P1）, O-601；G-01..G-13, TL-01..TL-06, K-03, K-05, N-09/N-11；5.3 确定性、5.4 健壮性
 - 竞品调研依据: [`docs/offset-shell-survey.md`](offset-shell-survey.md)；决策记录: [`docs/adr/0006-offset-thicken-shell-slice.md`](adr/0006-offset-thicken-shell-slice.md)
 
@@ -509,7 +509,12 @@ pub enum SliceError {
   - 实现：`inward_rounding_collapses` 在向内位移时通过 `plan_face` 检测非平面圆角面是否出现 `Inverted`/`Collapsed`/`Folded`；`rounding_edges_are_smooth` 校验非平面面之间及与平面面的共享边均二面角光顺（圆角网络）；命中时 `planar_envelope_inner_tool` 仅保留输入平面面，按各面向内位移后的有向半空间交（`clip_halfspace_behind` 用局部覆盖盒布尔 `Cut` 逐面裁剪）构造锐内腔；开口平面按扩展距离向外移动后仍保留 Behind 侧；生成的内腔工具走既有闭合/正体积校验并作为 `shell` 的 void/开口裁剪工具，从而丢弃塌陷圆角面、由相邻平面自然跨接成锐内角。
   - 新增 1 项 `ocad-modeling` 单测：10×10×10 盒体全边圆角半径 2、向内抽壳厚度 3 → 结果体积等于原圆角体体积减去 4³，且唯一内腔壳的面全部为平面（锐内角），闭合流形/体积守恒校验通过。
   - 当前偏差/风险：仅覆盖凸体“平面面 + 光顺圆角网络”解析局部特征，通用非凸 Spine 面、自由曲面塌陷与完整 S3/S4 排列/绕数尚未实现；`offset_solid` 的向内圆角跨接尚未接入同一回退（后续随统一管线处理）。
-- **验证**：`cargo test -p ocad-geom`（99 passed）、`cargo test -p ocad-brep`（11 passed）、`cargo test -p ocad-geomalgo`（104 passed，含 7 项 OS-B 新测）、`cargo test -p ocad-modeling` 中 `offset::`（26 passed，含 OS-D/OS-G1/OS-E 跨接新测）与 `slice::`（8 passed，含非平面片体扫掠）；相关 crate `cargo clippy --all-targets -- -D warnings -A missing_docs` 与 `rustfmt --check` 通过；`cargo xtask ci` 仍被并行会话 `crates/ocad-step/src/assembly_stream.rs` 等未格式化/`manual_contains` 阻塞，结果与细节见 `temp/offset-shell/handoff.md` 进度记录。
+- **OS-E void 实体偏移已完成（第一版）**：扩展 `offset_solid`/`offset_solid_with_records` 与实体包裹逻辑支持带 void 壳的闭合实体。
+  - 参考依据（规则 6）：SolidCore S1/S3 对闭壳的外壳与 void 壳全部面按材料外法向逐面偏移并保留壳角色；Geop `lib/geop-lib-shell/src/shell.rs` 逐壳/void 重建的思路。
+  - 实现：`offset_solid_with_records` 通过 `solid_all_faces` 收集外壳与全部 void 壳面并统一规划；有 void 时跳过直接回转体特化，走现有通用/平面 Sharp builder。`wrap_sheet_as_solid` 支持多壳：由源实体外壳首个面对应的输出面定位外壳，其余壳作为 void 壳写入 `add_solid_with_voids`；无提示时退回按壳有符号体积选择唯一正外壳（多正壳报 `DisconnectedResult`）。void 面按材料外法向偏移：正距离使外壳扩张、void 收缩，负距离使外壳收缩、void 扩张；`Round` 遇带 void 实体返回类型化 `UnsupportedGeometry`。
+  - 新增 1 项 `ocad-modeling` 单测：10³ 盒体抽壳成 2 厚壳体（void 6³）后 `offset_solid ±0.5`：正偏体积 `11³−5³=1206`，负偏体积 `9³−7³=386`，结果均保持 1 solid + 1 void 且闭合/正体积校验通过。
+  - 当前偏差/风险：`shell`/`thicken` 对带 void 输入仍返回类型化 `UnsupportedGeometry`；复杂多 void、非平面 void 壳与整体 S3/S4 绕数裁剪仍待 OS-E 主切片。
+- **验证**：`cargo test -p ocad-geom`（99 passed）、`cargo test -p ocad-brep`（11 passed）、`cargo test -p ocad-geomalgo`（104 passed，含 7 项 OS-B 新测）、`cargo test -p ocad-modeling` 中 `offset::`（27 passed，含 OS-D/OS-G1/OS-E 跨接与 void 偏移新测）与 `slice::`（8 passed，含非平面片体扫掠）；相关 crate `cargo clippy --all-targets -- -D warnings -A missing_docs` 与 `rustfmt --check` 通过；`cargo xtask ci` 仍被并行会话 `crates/ocad-step/src/assembly_stream.rs` 等未格式化/`manual_contains` 阻塞，结果与细节见 `temp/offset-shell/handoff.md` 进度记录。
 
 ---
 

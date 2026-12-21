@@ -345,14 +345,14 @@ pub fn offset_solid_with_records(
         .map_err(|_| OffsetError::InvalidInput {
             reason: "offset_solid expects a closed solid body",
         })?;
-    if body.topo().len_solids() != 1 || !data.voids.is_empty() {
+    if body.topo().len_solids() != 1 {
         return Err(OffsetError::UnsupportedGeometry {
             entity: EntityRef::Solid(SolidId(0)),
-            kind: "multiple shells or voids in solid offset",
+            kind: "multiple solids in solid offset",
         });
     }
     let faces = body
-        .solid_faces(SolidId(0))
+        .solid_all_faces(SolidId(0))
         .map_err(|_| OffsetError::InvalidInput {
             reason: "solid has no faces",
         })?
@@ -360,7 +360,9 @@ pub fn offset_solid_with_records(
         .map(|use_| use_.face)
         .collect::<Vec<_>>();
     let entries: Vec<(FaceId, f64)> = faces.into_iter().map(|face| (face, distance)).collect();
-    if let Some(result) = solid::offset_solid_direct(body, &entries, options, tolerances)? {
+    if data.voids.is_empty()
+        && let Some(result) = solid::offset_solid_direct(body, &entries, options, tolerances)?
+    {
         return Ok(result);
     }
     offset_faces_impl(body, &entries, options, tolerances, true)
@@ -512,22 +514,37 @@ pub(super) fn offset_faces_impl(
         }
     };
     if make_solid {
-        let solid = wrap_sheet_as_solid(sheet, tolerances)?;
+        let outer_output = body
+            .solid(SolidId(0))
+            .ok()
+            .and_then(|data| body.topo().shell_faces(data.shell))
+            .and_then(|uses| uses.first())
+            .and_then(|use_| {
+                records
+                    .iter()
+                    .find(|record| record.source_face == use_.face)
+                    .map(|record| record.output_face)
+            });
+        let solid = wrap_sheet_as_solid(sheet, tolerances, outer_output)?;
         Ok((solid, records))
     } else {
         Ok((sheet, records))
     }
 }
 
-fn wrap_sheet_as_solid(sheet: Body, tolerances: &Tolerances) -> Result<Body, OffsetError> {
+fn wrap_sheet_as_solid(
+    sheet: Body,
+    tolerances: &Tolerances,
+    outer_face_hint: Option<FaceId>,
+) -> Result<Body, OffsetError> {
     if sheet.topo().len_solids() != 0 {
         return Err(OffsetError::InvalidResult {
             reason: "expected a sheet before solid wrapping",
         });
     }
-    if sheet.topo().len_shells() != 1 {
-        return Err(OffsetError::DisconnectedResult {
-            components: sheet.topo().len_shells(),
+    if sheet.topo().len_shells() == 0 {
+        return Err(OffsetError::InvalidResult {
+            reason: "offset sheet has no shells",
         });
     }
     let mut builder = BodyBuilder::new();
@@ -659,33 +676,106 @@ fn wrap_sheet_as_solid(sheet: Body, tolerances: &Tolerances) -> Result<Body, Off
         }
         faces.push(mapped);
     }
-    let shell = ShellId(0);
-    let uses = sheet
-        .topo()
-        .shell_faces(shell)
-        .ok_or(OffsetError::InvalidResult {
-            reason: "sheet shell missing",
-        })?
-        .iter()
-        .map(|use_| FaceUse {
-            face: faces[use_.face.0 as usize],
-            sense: use_.sense,
+    let all_shells: Vec<ShellId> = (0..sheet.topo().len_shells() as u32).map(ShellId).collect();
+    let hinted_outer = outer_face_hint.and_then(|face| {
+        all_shells.iter().copied().find(|shell| {
+            sheet
+                .topo()
+                .shell_faces(*shell)
+                .is_some_and(|uses| uses.iter().any(|use_| use_.face == face))
         })
-        .collect();
-    let shell_tolerance = sheet.shell_tolerance(shell).unwrap_or(tolerances.linear);
-    let shell_id = builder
-        .add_shell(
-            uses,
-            &Tolerances {
-                linear: shell_tolerance,
-                angular: tolerances.angular,
-            },
-        )
-        .map_err(|_| OffsetError::InvalidResult {
-            reason: "solid shell copy failed",
+    });
+    let outer_source = if let Some(shell) = hinted_outer {
+        shell
+    } else {
+        let mut shell_volumes: Vec<(ShellId, f64)> = Vec::new();
+        for &shell in &all_shells {
+            let uses = sheet
+                .topo()
+                .shell_faces(shell)
+                .ok_or(OffsetError::InvalidResult {
+                    reason: "sheet shell missing",
+                })?;
+            let mut volume = 0.0;
+            for use_ in uses {
+                let contribution = ocad_topoalgo::face_volume(
+                    &sheet,
+                    &FaceUse {
+                        face: use_.face,
+                        sense: use_.sense,
+                    },
+                    tolerances,
+                )
+                .map_err(|_| OffsetError::InvalidResult {
+                    reason: "offset shell volume could not be measured",
+                })?;
+                volume += contribution;
+            }
+            shell_volumes.push((shell, volume));
+        }
+        let (outer, outer_volume) = shell_volumes
+            .iter()
+            .copied()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .ok_or(OffsetError::InvalidResult {
+                reason: "offset sheet has no shells",
+            })?;
+        if !outer_volume.is_finite() || outer_volume <= tolerances.linear {
+            return Err(OffsetError::DisconnectedResult {
+                components: shell_volumes.len(),
+            });
+        }
+        let positive_shells = shell_volumes
+            .iter()
+            .filter(|(_, volume)| *volume > tolerances.linear)
+            .count();
+        if positive_shells > 1 {
+            return Err(OffsetError::DisconnectedResult {
+                components: positive_shells,
+            });
+        }
+        outer
+    };
+    let mut mapped_shells: BTreeMap<ShellId, ShellId> = BTreeMap::new();
+    for &shell in &all_shells {
+        let uses = sheet
+            .topo()
+            .shell_faces(shell)
+            .ok_or(OffsetError::InvalidResult {
+                reason: "sheet shell missing",
+            })?
+            .iter()
+            .map(|use_| FaceUse {
+                face: faces[use_.face.0 as usize],
+                sense: use_.sense,
+            })
+            .collect();
+        let shell_tolerance = sheet.shell_tolerance(shell).unwrap_or(tolerances.linear);
+        let mapped = builder
+            .add_shell(
+                uses,
+                &Tolerances {
+                    linear: shell_tolerance,
+                    angular: tolerances.angular,
+                },
+            )
+            .map_err(|_| OffsetError::InvalidResult {
+                reason: "solid shell copy failed",
+            })?;
+        mapped_shells.insert(shell, mapped);
+    }
+    let outer_mapped = *mapped_shells
+        .get(&outer_source)
+        .ok_or(OffsetError::InvalidResult {
+            reason: "outer offset shell missing",
         })?;
+    let voids: Vec<ShellId> = all_shells
+        .iter()
+        .filter(|shell| **shell != outer_source)
+        .filter_map(|shell| mapped_shells.get(shell).copied())
+        .collect();
     builder
-        .add_solid(shell_id)
+        .add_solid_with_voids(outer_mapped, voids)
         .map_err(|_| OffsetError::InvalidResult {
             reason: "solid construction failed",
         })?;
@@ -4075,6 +4165,31 @@ mod solid_tests {
                 .iter()
                 .all(|use_| matches!(result.face(use_.face).unwrap().surface, Surface::Plane(_))),
             "the collapsed fillet network must leave a sharp planar inner cavity"
+        );
+    }
+
+    #[test]
+    fn offset_solid_with_cavity_grows_outer_and_shrinks_void() {
+        let box_body = box_solid([0.0, 0.0, 0.0], 10.0, 10.0, 10.0).unwrap();
+        let hollow = shell(&box_body, &[], 2.0, &shell_options(), &tols()).unwrap();
+        assert_eq!(hollow.solid(SolidId(0)).unwrap().voids.len(), 1);
+        let grown = offset_solid(&hollow, 0.5, &opts(), &tols()).unwrap();
+        assert_eq!(grown.topo().len_solids(), 1);
+        assert_eq!(grown.solid(SolidId(0)).unwrap().voids.len(), 1);
+        let measured = volume(&grown);
+        let expected = 11.0_f64.powi(3) - 5.0_f64.powi(3);
+        assert!(
+            (measured - expected).abs() < 1.0e-4,
+            "grown voided volume={measured} expected={expected}"
+        );
+        let shrunk = offset_solid(&hollow, -0.5, &opts(), &tols()).unwrap();
+        assert_eq!(shrunk.topo().len_solids(), 1);
+        assert_eq!(shrunk.solid(SolidId(0)).unwrap().voids.len(), 1);
+        let measured = volume(&shrunk);
+        let expected = 9.0_f64.powi(3) - 7.0_f64.powi(3);
+        assert!(
+            (measured - expected).abs() < 1.0e-4,
+            "shrunk voided volume={measured} expected={expected}"
         );
     }
 
