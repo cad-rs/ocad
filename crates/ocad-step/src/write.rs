@@ -373,6 +373,9 @@ pub enum WriteError {
     /// Reading bodies from a source model failed during export.
     #[error("body construction failed in STEP export: {0}")]
     Import(String),
+    /// An output sink failed while streaming a document.
+    #[error("STEP output sink failed: {0}")]
+    Io(String),
 }
 
 /// Writes bodies as a deterministic STEP exchange file.

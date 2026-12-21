@@ -9,6 +9,7 @@
 //! - `ssi-corpus`: fetch and inspect the external SSI corpus (read-only data).
 //! - `bool-corpus`: fetch, catalog and diff the external boolean corpus snapshots.
 //! - `step-corpus`: fetch, catalog and diff the STEP import/tessellation corpus snapshots; mesh scores tessellated parts.
+//! - `step-bench`: generate a synthetic large STEP file and measure parse/write throughput and peak RSS.
 //! - `conformance`: fetch, catalog and diff the kernel-neutral conformance suite snapshots.
 //! - `bench-corpus`: fetch, catalog and diff the shared B-rep benchmark case snapshots.
 //! - `bool-bench`: fetch, catalog and diff the boolean benchmark datasets and baseline.
@@ -49,6 +50,7 @@ mod probe_nurbs;
 mod ref_topology;
 mod ssi_corpus;
 mod ssi_score;
+mod step_bench;
 mod step_check;
 mod step_corpus;
 mod step_coverage;
@@ -319,6 +321,10 @@ fn main() -> ExitCode {
         Some("step-corpus") => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             step_corpus::run(&rest)
+        }
+        Some("step-bench") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            step_bench::run(&rest)
         }
         Some("step-heal") => {
             let rest: Vec<String> = std::env::args().skip(2).collect();

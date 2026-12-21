@@ -714,6 +714,7 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "libc",
  "nalgebra",
  "ocad-brep",
  "ocad-build",
