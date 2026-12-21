@@ -1869,4 +1869,47 @@ mod tests {
             "area={area} expected 61058.6"
         );
     }
+
+    /// The same restored two-cylinder body with two adjacent corner edges:
+    /// the second circular rim fillet ends on the first fillet cylinder,
+    /// where the torus and third surface are tangent at one rail contact,
+    /// so the intersection arc traces back from the transverse end.
+    #[test]
+    fn restored_cylinder_corner_sequential_fillets_meet_on_tangent_cylinder() {
+        let Some(root) = crate::corpus::data_root() else {
+            return;
+        };
+        let path = root.join("brep").join("CFI_i1234fis.rle");
+        if !path.exists() {
+            return;
+        }
+        let mut s = Session::new();
+        crate::restore::restore(&mut s, &[path.to_string_lossy().into_owned(), "s".into()])
+            .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "e".into()]).unwrap();
+        blend(
+            &mut s,
+            &[
+                "result".into(),
+                "s".into(),
+                "5".into(),
+                "s_3".into(),
+                "5".into(),
+                "s_1".into(),
+            ],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 60665.6).abs() < 60665.6 * 1.0e-3,
+            "area={area} expected 60665.6"
+        );
+    }
 }

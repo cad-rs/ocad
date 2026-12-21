@@ -608,3 +608,20 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1; corrected profile
   下 `stock_divergence=2` 不变)。新增通过 `P4`；与前一轮报告 diff 1 个 fail→ok，
   无回归。
+
+## 31. 2026-12-21 第二十七轮: 环面端弧的通用第三曲面跟踪与反向回溯
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **通用环面端弧跟踪** (`torus_surface_end_arc`/`trace_torus_surface_arc`):
+  当第三面不是平面时，在第三曲面 uv 参数上以环面隐式函数水平集做预测-校正
+  跟踪，按三维步长换算 uv 步长；正向跟踪失败时从终点反向回溯并反转采样点。
+  开放圆边与三棱角 Torus 端弧在非平面第三面时均改用该路径。
+- **修复**: `P5` 顺序圆角时第二圆棱环面在第一圆角圆柱上的端弧起点切触导致
+  梯度退化，反向回溯成功生成端弧，面积 60665.6 与参考一致；同时解锁 `M5`。
+- **测试**: `ocad-draw --lib blend` 25→26 passed（新增 P5 数据集回归，无数据集
+  时跳过）；`ocad-topoalgo --lib` 90 passed、`ocad-step --lib` 344 passed。
+- **结果**: 上一轮 120 ok / 92 failed / 12 skipped -> 本轮 **122 ok / 90 failed /
+  12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1; corrected profile
+  下 `stock_divergence=2` 不变)。新增通过 `M5`、`P5`；与前一轮报告 diff 2 个
+  fail→ok，无回归。

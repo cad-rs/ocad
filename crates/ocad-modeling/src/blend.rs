@@ -12646,6 +12646,174 @@ fn torus_plane_end_arc(
     Ok((Curve3::Spline(spline), (0.0, 1.0)))
 }
 
+fn trace_torus_surface_arc(
+    torus: &Torus,
+    surface: &Surface,
+    start: Point3<f64>,
+    end: Point3<f64>,
+    tol: f64,
+) -> Result<Vec<Point3<f64>>, BlendError> {
+    let scale = (1.0 + torus.major_radius() + torus.minor_radius()).max(1.0);
+    let implicit = |point: Point3<f64>| -> (f64, Vector3<f64>) {
+        let rel = point - torus.center();
+        let axial = rel.dot(&torus.z_dir());
+        let radial = rel - torus.z_dir() * axial;
+        let rho = radial.norm();
+        let drho = rho - torus.major_radius();
+        let value = drho * drho + axial * axial - torus.minor_radius() * torus.minor_radius();
+        let gradient = if rho > 1.0e-12 {
+            radial * (2.0 * drho / rho) + torus.z_dir() * (2.0 * axial)
+        } else {
+            torus.z_dir() * (2.0 * axial)
+        };
+        (value, gradient)
+    };
+    let eval = |uv: (f64, f64)| {
+        let (point, du, dv) = surface
+            .point_and_derivatives(uv.0, uv.1)
+            .map_err(|_| BlendError::Missing)?;
+        let (value, gradient) = implicit(point);
+        Ok::<_, BlendError>((value, gradient.dot(&du), gradient.dot(&dv), point, du, dv))
+    };
+    let chord = (end - start).norm();
+    if !chord.is_finite() || chord <= tol {
+        return Err(BlendError::Degenerate(
+            "degenerate blend end arc".to_string(),
+        ));
+    }
+    let step_3d = chord / 64.0;
+    let mut current =
+        ocad_topoalgo::surface_to_uv(surface, start).map_err(|_| BlendError::Missing)?;
+    let (_, gx, gy, mut point, mut du, mut dv) = eval(current)?;
+    let glen = gx.hypot(gy);
+    if glen <= 1.0e-14 {
+        return Err(BlendError::Degenerate(
+            "degenerate blend end arc".to_string(),
+        ));
+    }
+    let mut tangent = (-gy / glen, gx / glen);
+    let tangent3 = du * tangent.0 + dv * tangent.1;
+    if tangent3.dot(&(end - start)) < 0.0 {
+        tangent = (-tangent.0, -tangent.1);
+    }
+    let mut points = vec![start];
+    let mut reached = false;
+    for _ in 0..512 {
+        let remaining = (point - end).norm();
+        if remaining <= step_3d * 0.5 {
+            reached = true;
+            break;
+        }
+        let speed = (du * tangent.0 + dv * tangent.1).norm();
+        if speed <= 1.0e-14 {
+            return Err(BlendError::Degenerate(
+                "degenerate blend end arc".to_string(),
+            ));
+        }
+        let step_uv = step_3d / speed;
+        let mut next = (
+            current.0 + tangent.0 * step_uv,
+            current.1 + tangent.1 * step_uv,
+        );
+        for _ in 0..16 {
+            let (residual, rx, ry, _, _, _) = eval(next)?;
+            let len2 = rx * rx + ry * ry;
+            if len2 <= 1.0e-24 {
+                return Err(BlendError::Degenerate(
+                    "degenerate blend end arc".to_string(),
+                ));
+            }
+            if residual.abs() <= 1.0e-11 * scale {
+                break;
+            }
+            next.0 -= residual * rx / len2;
+            next.1 -= residual * ry / len2;
+        }
+        let (residual, rx, ry, next_point, ndu, ndv) = eval(next)?;
+        if residual.abs() > 1.0e-6 * scale {
+            return Err(BlendError::Degenerate(
+                "the blend end arc left the third face".to_string(),
+            ));
+        }
+        let next_len = rx.hypot(ry);
+        if next_len <= 1.0e-14 {
+            return Err(BlendError::Degenerate(
+                "degenerate blend end arc".to_string(),
+            ));
+        }
+        let next_tangent = (-ry / next_len, rx / next_len);
+        let dot = next_tangent.0 * tangent.0 + next_tangent.1 * tangent.1;
+        tangent = if dot < 0.0 {
+            (-next_tangent.0, -next_tangent.1)
+        } else {
+            next_tangent
+        };
+        current = next;
+        point = next_point;
+        du = ndu;
+        dv = ndv;
+        points.push(point);
+        if (point - end).norm() <= step_3d * 0.5 {
+            reached = true;
+            break;
+        }
+        if (point - start).norm() > chord * 4.0 {
+            break;
+        }
+    }
+    if !reached {
+        let remaining = (point - end).norm();
+        if remaining > step_3d * 2.0 {
+            return Err(BlendError::Degenerate(
+                "the blend end arc missed its contact".to_string(),
+            ));
+        }
+    }
+    points.push(end);
+    Ok(points)
+}
+
+fn torus_surface_end_arc(
+    torus: &Torus,
+    surface: &Surface,
+    start: Point3<f64>,
+    end: Point3<f64>,
+    tol: f64,
+) -> Result<(Curve3, (f64, f64)), BlendError> {
+    let points = match trace_torus_surface_arc(torus, surface, start, end, tol) {
+        Ok(points) => points,
+        Err(first_error) => match trace_torus_surface_arc(torus, surface, end, start, tol) {
+            Ok(mut points) => {
+                points.reverse();
+                points
+            }
+            Err(_) => return Err(first_error),
+        },
+    };
+    let homogeneous: Vec<nalgebra::Vector4<f64>> = points
+        .iter()
+        .map(|point| nalgebra::Vector4::new(point.x, point.y, point.z, 1.0))
+        .collect();
+    let spline = ocad_geom::interpolate::interpolate_curve_chord(&homogeneous, (0.0, 1.0))
+        .map_err(|_| BlendError::Degenerate("degenerate blend end spline".to_string()))?;
+    let start_error = (Curve3::Spline(spline.clone())
+        .point(0.0)
+        .map_err(|_| BlendError::Missing)?
+        - start)
+        .norm();
+    let end_error = (Curve3::Spline(spline.clone())
+        .point(1.0)
+        .map_err(|_| BlendError::Missing)?
+        - end)
+        .norm();
+    if start_error > 10.0 * tol || end_error > 10.0 * tol {
+        return Err(BlendError::Degenerate(
+            "the blend end spline misses its contacts".to_string(),
+        ));
+    }
+    Ok((Curve3::Spline(spline), (0.0, 1.0)))
+}
+
 struct CircleTorusCandidate {
     torus: Torus,
     torus_face_sense: bool,
@@ -12830,7 +12998,6 @@ fn find_circle_torus_endpoints(
             .copied()
             .find(|&f| f != adjacent[0] && f != adjacent[1])?;
         let third_geometry = body.face(third).ok()?;
-        let plane = surface_plane(&third_geometry.surface)?;
         third_faces[end_index] = Some(third);
         let vertex_point = body.point(vertex).ok()?;
         for &e in &incident_edges {
@@ -12909,7 +13076,12 @@ fn find_circle_torus_endpoints(
         }
         let q0 = contact_points[end_index][0]?;
         let q1 = contact_points[end_index][1]?;
-        let (curve, range) = torus_plane_end_arc(torus, &plane, q0, q1, tol).ok()?;
+        let end_result = if let Some(plane) = surface_plane(&third_geometry.surface) {
+            torus_plane_end_arc(torus, &plane, q0, q1, tol)
+        } else {
+            torus_surface_end_arc(torus, &third_geometry.surface, q0, q1, tol)
+        };
+        let (curve, range) = end_result.ok()?;
         end_curves[end_index] = Some((curve, range));
     }
     Some(CircleTorusEndpoints {
@@ -13881,9 +14053,6 @@ fn try_blend_trihedral_corner(
         let third_geometry = body.face(third).map_err(|_| BlendError::Missing)?;
         let third_surface = third_geometry.surface.clone();
         let third_plane_geom = surface_plane(&third_surface);
-        if matches!(strip, CornerStrip::Torus { .. }) && third_plane_geom.is_none() {
-            return Ok(None);
-        }
         let (third_normal, third_denom, third_plane) = if let Some(plane) = &third_plane_geom {
             let normal = plane
                 .normal()
@@ -14407,10 +14576,11 @@ fn try_blend_trihedral_corner(
                         }
                     }
                     CornerStrip::Torus { torus, .. } => {
-                        let Some(plane) = surface_plane(&data.third_surface) else {
-                            return Ok(None);
-                        };
-                        torus_plane_end_arc(torus, &plane, p_start, p_end, tol)?
+                        if let Some(plane) = surface_plane(&data.third_surface) {
+                            torus_plane_end_arc(torus, &plane, p_start, p_end, tol)?
+                        } else {
+                            torus_surface_end_arc(torus, &data.third_surface, p_start, p_end, tol)?
+                        }
                     }
                 }
             };
