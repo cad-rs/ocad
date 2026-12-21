@@ -10708,6 +10708,11 @@ ENDSEC;\nEND-ISO-10303-21;\n",
 #99=FUTURE_RECORD('kept',#34);\n\
 #78=STYLED_ITEM('line',(#76),#18);\n\
 #79=STYLED_ITEM('point',(#76),#1);\n\
+#90=GROUP('rootg','tag-root');\n\
+#91=APPLIED_GROUP_ASSIGNMENT(#90,(#34,#18,#99));\n\
+#92=GROUP('subg','tag-sub');\n\
+#93=APPLIED_GROUP_ASSIGNMENT(#92,(#1));\n\
+#94=GROUP_RELATIONSHIP('contains','desc',#90,#92);\n\
 ",
         );
         let file = parse_text(&text);
@@ -10739,7 +10744,10 @@ ENDSEC;\nEND-ISO-10303-21;\n",
             back.body_labels(&bodies[0].source).face(FaceId(0)),
             Some("face34")
         );
-        assert_eq!(back.body_groups(&bodies[0].source).len(), 0);
+        let body_groups = back.body_groups(&bodies[0].source);
+        assert_eq!(body_groups.len(), 2);
+        assert!(body_groups.iter().any(|group| group.name == "rootg"));
+        assert!(body_groups.iter().any(|group| group.name == "subg"));
         let targets = back.pmi.attachment_targets(&bodies);
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].topology, SourceTopology::Face(FaceId(0)));
@@ -10778,6 +10786,31 @@ ENDSEC;\nEND-ISO-10303-21;\n",
             unknown.params.get(1),
             Some(&crate::parser::Param::Reference(styled_target))
         );
+        let groups = back.document_groups();
+        assert_eq!(groups.len(), 2);
+        let root = groups
+            .iter()
+            .find(|group| group.id == 90)
+            .expect("root group");
+        assert_eq!(root.members.len(), 3);
+        assert!(root.members.contains(&99));
+        assert!(root.members.iter().any(|member| {
+            back.entities
+                .get(member)
+                .is_some_and(|entity| entity.keyword == "advanced_face")
+        }));
+        assert!(root.members.iter().any(|member| {
+            back.entities
+                .get(member)
+                .is_some_and(|entity| entity.keyword == "line")
+        }));
+        assert_eq!(root.children, vec![92]);
+        let child = groups
+            .iter()
+            .find(|group| group.id == 92)
+            .expect("child group");
+        assert_eq!(child.parents, vec![90]);
+        assert_eq!(back.group_descendants(90), vec![92]);
     }
 
     #[test]

@@ -1,0 +1,209 @@
+//! Writer for named STEP groups, group assignments and group relationships.
+//!
+//! Source entity ids are kept so group membership and hierarchy remain stable
+//! across a round trip. Referenced groups and member entities resolve through
+//! the supplied `external` map; standalone writes synthesize minimal
+//! placeholders for missing references.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+use crate::metadata::MetadataModel;
+use crate::write::{
+    StepWriteOptions, WriteError, escape_text, validate_write_options, write_file_footer,
+    write_file_header,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefRole {
+    Group,
+    Item,
+}
+
+struct GroupWriter<'a> {
+    external: &'a BTreeMap<u64, String>,
+    rows: BTreeMap<u64, String>,
+    defined: BTreeSet<u64>,
+    roles: BTreeMap<u64, RefRole>,
+}
+
+fn model_is_empty(model: &MetadataModel) -> bool {
+    model.groups.is_empty()
+        && model.group_assignments.is_empty()
+        && model.group_relationships.is_empty()
+}
+
+/// Writes a group model as a deterministic standalone STEP file.
+pub fn write_groups_step(
+    model: &MetadataModel,
+    options: &StepWriteOptions,
+) -> Result<String, WriteError> {
+    write_groups_step_with_external(model, options, &BTreeMap::new())
+}
+
+/// Writes a group model as a deterministic standalone STEP file with caller
+/// supplied external entities keyed by id.
+pub fn write_groups_step_with_external(
+    model: &MetadataModel,
+    options: &StepWriteOptions,
+    external: &BTreeMap<u64, String>,
+) -> Result<String, WriteError> {
+    let (_, rows) = group_rows_with_external(model, options, external)?;
+    let mut out = String::new();
+    write_file_header(&mut out, options, "ocad group export");
+    for (id, body) in &rows {
+        let _ = writeln!(out, "#{id}={body};");
+    }
+    write_file_footer(&mut out);
+    Ok(out)
+}
+
+/// Returns group-domain rows for preserved-document merging.
+pub(crate) fn group_entities_with_external(
+    model: &MetadataModel,
+    options: &StepWriteOptions,
+    external: &BTreeMap<u64, String>,
+) -> Result<BTreeMap<u64, String>, WriteError> {
+    let (defined, rows) = group_rows_with_external(model, options, external)?;
+    let mut out = BTreeMap::new();
+    for (id, body) in rows {
+        if defined.contains(&id) || !external.contains_key(&id) {
+            out.insert(id, body);
+        }
+    }
+    Ok(out)
+}
+
+fn group_rows_with_external(
+    model: &MetadataModel,
+    options: &StepWriteOptions,
+    external: &BTreeMap<u64, String>,
+) -> Result<(BTreeSet<u64>, BTreeMap<u64, String>), WriteError> {
+    if model_is_empty(model) {
+        return Err(WriteError::Invalid("empty group model"));
+    }
+    validate_write_options(options)?;
+    for (id, text) in external {
+        if *id == 0 {
+            return Err(WriteError::Invalid("external entity id must be nonzero"));
+        }
+        if text.contains(['\0', '\n', '\r']) {
+            return Err(WriteError::Invalid(
+                "external entity text contains NUL or line break",
+            ));
+        }
+    }
+    let mut writer = GroupWriter {
+        external,
+        rows: BTreeMap::new(),
+        defined: BTreeSet::new(),
+        roles: BTreeMap::new(),
+    };
+    writer.emit_records(model)?;
+    let defined = writer.rows.keys().copied().collect();
+    let rows = writer.finish_rows();
+    Ok((defined, rows))
+}
+
+impl GroupWriter<'_> {
+    fn emit_records(&mut self, model: &MetadataModel) -> Result<(), WriteError> {
+        for record in &model.groups {
+            let name = self.text(&record.name)?;
+            let description = match &record.description {
+                Some(value) if !value.is_empty() => self.text(value)?,
+                _ => "$".to_string(),
+            };
+            self.add_record(record.id, format!("GROUP({name},{description})"))?;
+        }
+        for assignment in &model.group_assignments {
+            let group = match assignment.group {
+                Some(group) => self.reference(group, RefRole::Group),
+                None => "$".to_string(),
+            };
+            let items = assignment
+                .items
+                .iter()
+                .map(|&item| self.reference(item, RefRole::Item))
+                .collect::<Vec<_>>()
+                .join(",");
+            self.add_record(
+                assignment.id,
+                format!("APPLIED_GROUP_ASSIGNMENT({group},({items}))"),
+            )?;
+        }
+        for relationship in &model.group_relationships {
+            let name = self.text(relationship.name.as_deref().unwrap_or(""))?;
+            let description = match &relationship.description {
+                Some(value) if !value.is_empty() => self.text(value)?,
+                _ => "$".to_string(),
+            };
+            let relating = match relationship.relating_group {
+                Some(group) => self.reference(group, RefRole::Group),
+                None => "$".to_string(),
+            };
+            let related = match relationship.related_group {
+                Some(group) => self.reference(group, RefRole::Group),
+                None => "$".to_string(),
+            };
+            self.add_record(
+                relationship.id,
+                format!("GROUP_RELATIONSHIP({name},{description},{relating},{related})"),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn text(&self, value: &str) -> Result<String, WriteError> {
+        if value.contains('\0') {
+            return Err(WriteError::Invalid("string contains NUL"));
+        }
+        Ok(format!("'{}'", escape_text(value)))
+    }
+
+    fn reference(&mut self, id: u64, role: RefRole) -> String {
+        if !self.defined.contains(&id) && !self.rows.contains_key(&id) {
+            self.roles.entry(id).or_insert(role);
+        }
+        format!("#{id}")
+    }
+
+    fn add_record(&mut self, id: u64, body: String) -> Result<(), WriteError> {
+        if id == 0 {
+            return Err(WriteError::Invalid("group entity id must be nonzero"));
+        }
+        if let Some(existing) = self.rows.get(&id) {
+            if existing == &body {
+                return Ok(());
+            }
+            return Err(WriteError::Invalid("duplicate group entity id"));
+        }
+        self.rows.insert(id, body);
+        self.defined.insert(id);
+        Ok(())
+    }
+
+    fn finish_rows(mut self) -> BTreeMap<u64, String> {
+        let roles: Vec<(u64, RefRole)> = self
+            .roles
+            .iter()
+            .filter(|(id, _)| !self.rows.contains_key(id))
+            .map(|(id, role)| (*id, *role))
+            .collect();
+        for (id, role) in roles {
+            if self.rows.contains_key(&id) {
+                continue;
+            }
+            if let Some(text) = self.external.get(&id) {
+                self.rows
+                    .insert(id, text.trim().trim_end_matches(';').to_string());
+                continue;
+            }
+            let body = match role {
+                RefRole::Group => "GROUP('',$)".into(),
+                RefRole::Item => "REPRESENTATION_ITEM('')".into(),
+            };
+            self.rows.insert(id, body);
+        }
+        self.rows
+    }
+}

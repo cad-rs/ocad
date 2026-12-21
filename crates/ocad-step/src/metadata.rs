@@ -27,7 +27,7 @@
 use std::collections::BTreeMap;
 
 use crate::access::{
-    enum_at, list_references, number_param, reference_at, reference_param, text_or_empty,
+    enum_at, list_references, number_param, reference_at, reference_param, string_at, text_or_empty,
 };
 use crate::geom::MappedFile;
 use crate::parser::{Entity, Param};
@@ -322,6 +322,39 @@ pub struct AppliedGroupAssignmentRecord {
     pub items: Vec<u64>,
 }
 
+/// One `GROUP_RELATIONSHIP` record joining a relating and related group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupRelationshipRecord {
+    /// Relationship entity id.
+    pub id: u64,
+    /// Relationship name.
+    pub name: Option<String>,
+    /// Optional relationship description.
+    pub description: Option<String>,
+    /// Relating group entity id.
+    pub relating_group: Option<u64>,
+    /// Related group entity id.
+    pub related_group: Option<u64>,
+}
+
+/// One document group with resolved direct membership, assignments and
+/// parent/child group relationships.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentGroup {
+    /// `GROUP` entity id.
+    pub id: u64,
+    /// Group name.
+    pub name: String,
+    /// Optional group description/tag payload.
+    pub description: Option<String>,
+    /// Assigned member entity ids in assignment order.
+    pub members: Vec<u64>,
+    /// Parent group ids (relationships whose related group is this group).
+    pub parents: Vec<u64>,
+    /// Child group ids (relationships whose relating group is this group).
+    pub children: Vec<u64>,
+}
+
 /// All presentation metadata extracted from one file.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MetadataModel {
@@ -371,6 +404,8 @@ pub struct MetadataModel {
     pub groups: Vec<GroupRecord>,
     /// `APPLIED_GROUP_ASSIGNMENT` membership records in entity-id order.
     pub group_assignments: Vec<AppliedGroupAssignmentRecord>,
+    /// `GROUP_RELATIONSHIP` records in entity-id order.
+    pub group_relationships: Vec<GroupRelationshipRecord>,
 }
 
 impl MappedFile {
@@ -417,6 +452,89 @@ impl MappedFile {
             });
         }
         out
+    }
+
+    /// Direct assigned member entity ids of `group`, across assignments and
+    /// without topology filtering.
+    pub fn group_members(&self, group: u64) -> Vec<u64> {
+        let mut out = Vec::new();
+        for assignment in &self.metadata.group_assignments {
+            if assignment.group != Some(group) {
+                continue;
+            }
+            for &item in &assignment.items {
+                if !out.contains(&item) {
+                    out.push(item);
+                }
+            }
+        }
+        out
+    }
+
+    /// Direct child group ids of `group` (related groups of relationships
+    /// whose relating group is `group`).
+    pub fn group_children(&self, group: u64) -> Vec<u64> {
+        let mut out = Vec::new();
+        for relationship in &self.metadata.group_relationships {
+            if relationship.relating_group == Some(group)
+                && let Some(child) = relationship.related_group
+                && !out.contains(&child)
+            {
+                out.push(child);
+            }
+        }
+        out
+    }
+
+    /// Direct parent group ids of `group` (relating groups of relationships
+    /// whose related group is `group`).
+    pub fn group_parents(&self, group: u64) -> Vec<u64> {
+        let mut out = Vec::new();
+        for relationship in &self.metadata.group_relationships {
+            if relationship.related_group == Some(group)
+                && let Some(parent) = relationship.relating_group
+                && !out.contains(&parent)
+            {
+                out.push(parent);
+            }
+        }
+        out
+    }
+
+    /// Transitive child group ids of `group` in breadth-first relationship
+    /// order, excluding `group` itself. Cycles are broken by visited set.
+    pub fn group_descendants(&self, group: u64) -> Vec<u64> {
+        let mut visited = std::collections::BTreeSet::new();
+        visited.insert(group);
+        let mut queue = std::collections::VecDeque::from([group]);
+        let mut out = Vec::new();
+        while let Some(current) = queue.pop_front() {
+            for child in self.group_children(current) {
+                if visited.insert(child) {
+                    out.push(child);
+                    queue.push_back(child);
+                }
+            }
+        }
+        out
+    }
+
+    /// All document groups with resolved membership and parent/child links,
+    /// including groups whose members are not body topology or cross-body
+    /// entities.
+    pub fn document_groups(&self) -> Vec<DocumentGroup> {
+        self.metadata
+            .groups
+            .iter()
+            .map(|record| DocumentGroup {
+                id: record.id,
+                name: record.name.clone(),
+                description: record.description.clone(),
+                members: self.group_members(record.id),
+                parents: self.group_parents(record.id),
+                children: self.group_children(record.id),
+            })
+            .collect()
     }
 
     /// Resolved RGB colour of a styled item target.
@@ -839,6 +957,15 @@ pub(crate) fn extract_metadata(
                         group: reference_at(params, 0),
                         items: list_references(params.get(1)),
                     });
+            }
+            "group_relationship" => {
+                metadata.group_relationships.push(GroupRelationshipRecord {
+                    id,
+                    name: string_at(params, 0),
+                    description: string_at(params, 1),
+                    relating_group: reference_at(params, 2),
+                    related_group: reference_at(params, 3),
+                });
             }
             "colour_rgb" => {
                 let name = text_or_empty(params.first());
@@ -1285,6 +1412,7 @@ pub(crate) fn extract_metadata(
 mod tests {
     use super::*;
     use crate::test_support::parse_text;
+    use crate::write::StepWriteOptions;
 
     #[test]
     fn colours_layers_and_names_follow_the_presentation_chain() {
@@ -1443,6 +1571,58 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(metadata.presentation_relationships[0].description, "desc");
         assert_eq!(metadata.presentation_relationships[0].rep_1, Some(34));
         assert_eq!(metadata.presentation_relationships[0].rep_2, Some(27));
+    }
+
+    #[test]
+    fn group_relationships_and_cross_body_members_round_trip() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#34=ADVANCED_FACE('',(),#33,.T.);\n\
+#60=GROUP('rootg','tag-root');\n\
+#61=APPLIED_GROUP_ASSIGNMENT(#60,(#34,#99));\n\
+#62=GROUP('subg','tag-sub');\n\
+#63=APPLIED_GROUP_ASSIGNMENT(#62,(#1));\n\
+#64=GROUP_RELATIONSHIP('contains','desc',#60,#62);\n\
+#99=FUTURE_RECORD('non-topology member');\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        assert_eq!(file.metadata().group_relationships.len(), 1);
+        let relationship = &file.metadata().group_relationships[0];
+        assert_eq!(relationship.id, 64);
+        assert_eq!(relationship.name.as_deref(), Some("contains"));
+        assert_eq!(relationship.description.as_deref(), Some("desc"));
+        assert_eq!(relationship.relating_group, Some(60));
+        assert_eq!(relationship.related_group, Some(62));
+        assert_eq!(file.group_members(60), vec![34, 99]);
+        assert_eq!(file.group_members(62), vec![1]);
+        assert_eq!(file.group_children(60), vec![62]);
+        assert_eq!(file.group_parents(62), vec![60]);
+        assert_eq!(file.group_descendants(60), vec![62]);
+        let groups = file.document_groups();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].id, 60);
+        assert_eq!(groups[0].description.as_deref(), Some("tag-root"));
+        assert_eq!(groups[0].members, vec![34, 99]);
+        assert_eq!(groups[0].children, vec![62]);
+        assert_eq!(groups[1].parents, vec![60]);
+        let written = crate::document::write_document_with_domain(
+            &file,
+            crate::document::DocumentDomain::Groups,
+            &StepWriteOptions::default(),
+        )
+        .unwrap();
+        let back = parse_text(&written);
+        assert_eq!(back.metadata.groups, file.metadata.groups);
+        assert_eq!(
+            back.metadata.group_assignments,
+            file.metadata.group_assignments
+        );
+        assert_eq!(
+            back.metadata.group_relationships,
+            file.metadata.group_relationships
+        );
+        assert_eq!(back.document_groups(), groups);
+        assert!(back.entities.contains_key(&99));
     }
 
     #[test]

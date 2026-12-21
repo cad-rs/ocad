@@ -27,6 +27,7 @@ pub mod feature;
 pub mod feature_history;
 pub mod feature_write;
 pub mod geom;
+pub mod groups_write;
 pub mod kinematics;
 pub mod kinematics_scene;
 pub mod kinematics_write;
@@ -135,6 +136,7 @@ pub use geom::{
     VertexPointRecord, VertexShellRecord, WireShellRecord, WireframeRepresentationKind,
     WireframeRepresentationRecord,
 };
+pub use groups_write::{write_groups_step, write_groups_step_with_external};
 pub use kinematics::{
     ContextDependentKinematicLinkRecord, KinematicActuation, KinematicAnalysis, KinematicComponent,
     KinematicJointRecord, KinematicLinkAssociationRecord, KinematicLinkRecord,

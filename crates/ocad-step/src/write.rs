@@ -456,7 +456,7 @@ pub fn write_mapped_pmi_step(
     t: &ocad_math::Tolerances,
     options: &StepWriteOptions,
 ) -> Result<String, WriteError> {
-    let build = build_mapped_pmi(file, t, options, false, false)?;
+    let build = build_mapped_pmi(file, t, options, false, false, true)?;
     crate::pmi_write::write_pmi_step_with_external(
         &build.model,
         &build.options,
@@ -475,7 +475,7 @@ pub fn write_mapped_document_step(
     t: &ocad_math::Tolerances,
     options: &StepWriteOptions,
 ) -> Result<String, WriteError> {
-    let build = build_mapped_pmi(file, t, options, true, true)?;
+    let build = build_mapped_pmi(file, t, options, true, true, false)?;
     let effective = build.options;
     let (pmi_defined, mut rows) = if crate::pmi_write::model_is_empty(&build.model) {
         (
@@ -567,6 +567,7 @@ pub fn write_mapped_document_step(
         crate::document::DocumentDomain::Mapping,
         crate::document::DocumentDomain::Validation,
         crate::document::DocumentDomain::Style,
+        crate::document::DocumentDomain::Groups,
     ];
     let mut domain_rows = std::collections::BTreeMap::new();
     for domain in domains {
@@ -723,6 +724,7 @@ fn is_empty_domain_error(domain: crate::document::DocumentDomain, message: &'sta
         DocumentDomain::Mapping => message == "empty mapping model",
         DocumentDomain::Validation => message == "empty validation property model",
         DocumentDomain::Style => message == "empty presentation style model",
+        DocumentDomain::Groups => message == "empty group model",
     }
 }
 
@@ -738,8 +740,9 @@ fn build_mapped_pmi(
     options: &StepWriteOptions,
     align_units_always: bool,
     reserve_raw_ids: bool,
+    include_part_groups: bool,
 ) -> Result<MappedPmiBuild, WriteError> {
-    let root = if !file.assembly().occurrences.is_empty() {
+    let mut root = if !file.assembly().occurrences.is_empty() {
         crate::assembly_tree::assembly_product_tree(file, t)
             .map_err(|error| WriteError::Import(error.to_string()))?
             .ok_or(WriteError::Invalid("assembly root"))?
@@ -807,6 +810,9 @@ fn build_mapped_pmi(
             },
         }
     };
+    if !include_part_groups {
+        clear_product_groups(&mut root);
+    }
     let mut attached_items = std::collections::BTreeSet::new();
     for dimension in &file.pmi.dimensions {
         attached_items.extend(
@@ -871,6 +877,15 @@ fn build_mapped_pmi(
         model,
         options: effective_options,
     })
+}
+
+fn clear_product_groups(product: &mut StepProduct) {
+    for part in &mut product.parts {
+        part.groups.clear();
+    }
+    for child in &mut product.children {
+        clear_product_groups(&mut child.child);
+    }
 }
 
 fn product_has_source(product: &StepProduct, entity_id: u64) -> bool {

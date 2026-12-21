@@ -36,6 +36,8 @@ pub enum DocumentDomain {
     Validation,
     /// Presentation style and colour records.
     Style,
+    /// Named groups, assignments and group relationships.
+    Groups,
 }
 
 /// Writes a preserved STEP document: the header records from the file when
@@ -549,6 +551,9 @@ pub(crate) fn domain_entities(
         ),
         DocumentDomain::Style => {
             crate::style_write::style_entities_with_external(&file.metadata, options, external)
+        }
+        DocumentDomain::Groups => {
+            crate::groups_write::group_entities_with_external(&file.metadata, options, external)
         }
     }
 }
