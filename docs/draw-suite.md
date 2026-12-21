@@ -848,3 +848,20 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1; corrected profile
   下 `stock_divergence=2` 不变)。新增通过 `X5`；与前一片报告 diff 1 个
   fail→ok，无回归。
+
+## 43. 2026-12-21 第三十九轮: 开放曲棱端弧的外延条带候选顺序
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **外延条带优先**: `try_blend_open_curved_edge` 的 margin 尝试改为从最大外延
+  到零外延；全失败时才返回首个错误，不再因零 margin 在端弧阶段报错而跳过
+  后续外延候选。开放曲棱端弧交点略超出零 margin 样条面基础参数域时，
+  最大外延条带可覆盖该参数段。
+- **修复**: `O6` (67334.8)。
+- **测试**: `ocad-draw --lib blend` 43→44 passed（新增 O6 数据集回归，1%
+  面积容差）；`ocad-modeling --lib` 81 passed，clippy 与
+  `cargo xtask layers` 通过。
+- **结果**: 上一片 160 ok / 52 failed / 12 skipped -> 本轮 **161 ok / 51 failed /
+  12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1; corrected profile
+  下 `stock_divergence=2` 不变)。新增通过 `O6`；与前一片报告 diff 1 个
+  fail→ok，无回归。

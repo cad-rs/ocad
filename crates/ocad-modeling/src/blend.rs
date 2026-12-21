@@ -20248,16 +20248,26 @@ fn try_blend_open_curved_edge(
         margins.push(max_extension);
     }
     let mut chosen = None;
-    for (index, margin) in margins.into_iter().enumerate() {
+    let mut first_error = None;
+    for (index, margin) in margins.into_iter().rev().enumerate() {
         match attempt(margin) {
             Ok(Some(attempt_result)) => {
                 chosen = Some(attempt_result);
                 break;
             }
             Ok(None) => continue,
-            Err(error) if index == 0 => return Err(error),
-            Err(_) => continue,
+            Err(error) => {
+                if index == 0 {
+                    first_error = Some(error);
+                }
+                continue;
+            }
         }
+    }
+    if chosen.is_none()
+        && let Some(error) = first_error
+    {
+        return Err(error);
     }
     let Some(OpenCurvedAttempt {
         sections,

@@ -2786,4 +2786,39 @@ mod tests {
             "restored high valence corner: area={area} expected 177551"
         );
     }
+
+    /// An open curved edge whose end arc crosses the strip surface just beyond
+    /// its base parameter span needs the extended strip attempt, not the
+    /// zero-margin one.
+    #[test]
+    fn restored_curved_edge_end_arc_uses_extended_strip_matches_reference_area() {
+        let Some(root) = crate::corpus::data_root() else {
+            return;
+        };
+        let path = root.join("brep").join("G5678.draw");
+        if !path.exists() {
+            return;
+        }
+        let mut s = Session::new();
+        crate::restore::restore(&mut s, &[path.to_string_lossy().into_owned(), "s".into()])
+            .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &["result".into(), "s".into(), "5".into(), "s_6".into()],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 67334.8).abs() < 67334.8 * 1.0e-2,
+            "restored curved end arc: area={area} expected 67334.8"
+        );
+    }
 }
