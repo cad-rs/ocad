@@ -928,3 +928,23 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   35 failed / 12 skipped** (command=11: pipe 10 + encoderegularity 1;
   data=1; corrected profile 下 `stock_divergence=2` 不变)。新增通过
   12 例；与前一片报告 diff 12 个 fail→ok，无回归。
+
+## 47. 2026-12-21 第四十三轮: 混合三边角与精确 Coons 角片
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **混合三边角**: 度 2 角先求解 mitre，成功即沿用既有拓扑；无解且所选
+  双棱同凸性、第三棱凸性相反时走三边角: 两外轨与第三棱求交得截面根，
+  生成截面、公共面桥、第三棱分段四条边界与精确 Coons 角片，裁剪第三棱
+  并插入桥/第三棱段。
+- **精确角片与投影**: 四条边界统一重采样为同节点三次样条，用 Greville
+  线性精度直接组装精确双三次 Coons 控制网；样条曲面投影增加病态近切
+  角点的交替黄金分割坐标下降回退，修复边界积分投影漂移。
+- **修复**: `O2` (65009.8)。
+- **测试**: `ocad-draw --lib blend` 49→50 passed（新增 O2 圆柱四边环三边
+  角回归，1% 面积容差）；`ocad-topoalgo --lib` 92 passed，`ocad-modeling
+  --lib` 81 passed，clippy 与 `cargo xtask layers` 通过。
+- **结果**: 上一片 177 ok / 35 failed / 12 skipped -> 本轮 **178 ok / 34 failed /
+  12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1; corrected profile
+  下 `stock_divergence=2` 不变)。新增通过 `O2`；与前一片报告 diff 1 个
+  fail→ok，无回归。

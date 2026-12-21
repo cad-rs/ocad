@@ -15575,6 +15575,139 @@ fn oriented_face_loop(
     Some(uses)
 }
 
+fn uniform_interpolating_curve(points: &[Point3<f64>]) -> Option<Curve3> {
+    if points.len() < 2 {
+        return None;
+    }
+    let count = points.len();
+    let params: Vec<f64> = (0..count)
+        .map(|index| index as f64 / (count - 1) as f64)
+        .collect();
+    let weighted: Vec<nalgebra::Vector4<f64>> = points
+        .iter()
+        .map(|point| nalgebra::Vector4::new(point.x, point.y, point.z, 1.0))
+        .collect();
+    let curve = ocad_geom::interpolate::interpolate_curve_with_params(&weighted, &params).ok()?;
+    let controls: Vec<nalgebra::Vector4<f64>> = curve
+        .controls()
+        .iter()
+        .map(|control| nalgebra::Vector4::new(control.x, control.y, control.z, 1.0))
+        .collect();
+    let spline =
+        ocad_geom::BSplineCurve::try_new(curve.degree(), curve.knots().to_vec(), controls).ok()?;
+    Some(Curve3::Spline(spline))
+}
+
+fn resample_uniform_curve(curve: &Curve3, range: (f64, f64), count: usize) -> Option<Curve3> {
+    if count < 2 {
+        return None;
+    }
+    let mut points = Vec::with_capacity(count);
+    for index in 0..count {
+        let fraction = index as f64 / (count - 1) as f64;
+        let parameter = range.0 + (range.1 - range.0) * fraction;
+        points.push(curve.point(parameter).ok()?);
+    }
+    uniform_interpolating_curve(&points)
+}
+
+fn reverse_uniform_spline(curve: &Curve3) -> Option<Curve3> {
+    let Curve3::Spline(spline) = curve else {
+        return None;
+    };
+    let mut controls = spline.controls().to_vec();
+    controls.reverse();
+    let reversed =
+        ocad_geom::BSplineCurve::try_new(spline.degree(), spline.knots().to_vec(), controls)
+            .ok()?;
+    Some(Curve3::Spline(reversed))
+}
+
+fn exact_coons_patch(
+    bottom: &Curve3,
+    top: &Curve3,
+    left: &Curve3,
+    right: &Curve3,
+) -> Option<Surface> {
+    let (Curve3::Spline(bottom_spline), Curve3::Spline(top_spline)) = (bottom, top) else {
+        return None;
+    };
+    let (Curve3::Spline(left_spline), Curve3::Spline(right_spline)) = (left, right) else {
+        return None;
+    };
+    if bottom_spline.degree() != top_spline.degree()
+        || bottom_spline.knots() != top_spline.knots()
+        || left_spline.degree() != right_spline.degree()
+        || left_spline.knots() != right_spline.knots()
+    {
+        return None;
+    }
+    let degree_u = bottom_spline.degree();
+    let degree_v = left_spline.degree();
+    let n_u = bottom_spline.controls().len();
+    let n_v = left_spline.controls().len();
+    if top_spline.controls().len() != n_u
+        || right_spline.controls().len() != n_v
+        || degree_u == 0
+        || degree_v == 0
+    {
+        return None;
+    }
+    let greville = |knots: &[f64], degree: usize, count: usize| -> Vec<f64> {
+        (0..count)
+            .map(|index| {
+                let mut sum = 0.0;
+                for step in 1..=degree {
+                    sum += knots[index + step];
+                }
+                sum / degree as f64
+            })
+            .collect()
+    };
+    let u_values = greville(bottom_spline.knots(), degree_u, n_u);
+    let v_values = greville(left_spline.knots(), degree_v, n_v);
+    let positions = |spline: &ocad_geom::BSplineCurve| -> Vec<Point3<f64>> {
+        spline
+            .controls()
+            .iter()
+            .map(|control| Point3::new(control.x, control.y, control.z))
+            .collect()
+    };
+    let bottom_points = positions(bottom_spline);
+    let top_points = positions(top_spline);
+    let left_points = positions(left_spline);
+    let right_points = positions(right_spline);
+    let p00 = bottom_points[0];
+    let p10 = bottom_points[n_u - 1];
+    let p01 = top_points[0];
+    let p11 = top_points[n_u - 1];
+    let mut controls = Vec::with_capacity(n_u * n_v);
+    for (j, &v) in v_values.iter().enumerate() {
+        for (i, &u) in u_values.iter().enumerate() {
+            let position = bottom_points[i].coords * (1.0 - v)
+                + top_points[i].coords * v
+                + left_points[j].coords * (1.0 - u)
+                + right_points[j].coords * u
+                - (p00.coords * ((1.0 - u) * (1.0 - v))
+                    + p10.coords * (u * (1.0 - v))
+                    + p01.coords * ((1.0 - u) * v)
+                    + p11.coords * (u * v));
+            controls.push(nalgebra::Vector4::new(
+                position.x, position.y, position.z, 1.0,
+            ));
+        }
+    }
+    let surface = ocad_geom::BSplineSurface::try_new(
+        degree_u,
+        degree_v,
+        bottom_spline.knots().to_vec(),
+        left_spline.knots().to_vec(),
+        controls,
+    )
+    .ok()?;
+    Some(Surface::Spline(surface))
+}
+
 fn edge_convexity(body: &Body, edge: EdgeId, tol: f64) -> Option<bool> {
     let geometry = body.edge(edge).ok()?;
     if geometry.degenerated {
@@ -15735,6 +15868,29 @@ struct NetworkFaceSpec {
     surface: Surface,
     face_sense: bool,
     uses: Vec<EdgeUse>,
+}
+
+struct NetworkMitrePlan {
+    seam_curve: (Curve3, (f64, f64)),
+    cut_curve: Curve3,
+    cut_range: (f64, f64),
+    point_c: Point3<f64>,
+    point_q: Point3<f64>,
+    point_p: Point3<f64>,
+    hit_index: usize,
+    hit_end: usize,
+    other_index: usize,
+    other_end: usize,
+    hit_common_side: usize,
+    other_common_side: usize,
+    hit_outer_side: usize,
+    other_outer_side: usize,
+    hit_param_common: f64,
+    other_param_common: f64,
+    hit_outer_param: f64,
+    other_outer_param: f64,
+    third_param: f64,
+    hit_outer_face: FaceId,
 }
 
 #[allow(clippy::needless_range_loop)]
@@ -16820,29 +16976,15 @@ fn try_blend_patch_network(
                 }
             }
         }
-        let Some((side_common_a, side_common_b, _common_face)) = common else {
+        let Some((side_common_a, side_common_b, common_face)) = common else {
             return Ok(None);
         };
-        if edge_data[edge_a].convex != edge_data[edge_b].convex {
-            return Ok(None);
-        }
         let side_outer_a = 1 - side_common_a;
         let side_outer_b = 1 - side_common_b;
         let corner_a = if end_a == 0 { 0.0 } else { 1.0 };
         let corner_b = if end_b == 0 { 0.0 } else { 1.0 };
         let rails_a = edge_data[edge_a].rails.clone();
         let rails_b = edge_data[edge_b].rails.clone();
-        let Some((param_a, param_b, point_c)) = patch_rail_intersection(
-            &rails_a[side_common_a],
-            rails_a[side_common_a].domain(),
-            corner_a,
-            &rails_b[side_common_b],
-            rails_b[side_common_b].domain(),
-            corner_b,
-            tol,
-        ) else {
-            return Ok(None);
-        };
         let third_geom = body.edge(third_edge).map_err(|_| BlendError::Missing)?;
         let corner_point = body.point(vertex).map_err(|_| BlendError::Missing)?;
         let c0 = third_geom
@@ -16860,171 +17002,505 @@ fn try_blend_patch_network(
         } else {
             return Ok(None);
         };
-        let v_common_a = if side_common_a == 0 { 0.0 } else { 1.0 };
-        let v_common_b = if side_common_b == 0 { 0.0 } else { 1.0 };
-        let surface_a = edge_data[edge_a].surface.clone();
-        let surface_b = edge_data[edge_b].surface.clone();
-        let Some(trace) = trace_two_edge_seam(
-            &surface_a, &surface_b, param_a, v_common_a, corner_a, param_b, v_common_b, tol,
-        ) else {
-            return Ok(None);
+        let same_selected_convexity = edge_data[edge_a].convex == edge_data[edge_b].convex;
+        let tri_corner = same_selected_convexity
+            && edge_convexity(body, third_edge, tol) == Some(!edge_data[edge_a].convex);
+        let mitre_plan = if same_selected_convexity {
+            let v_common_a = if side_common_a == 0 { 0.0 } else { 1.0 };
+            let v_common_b = if side_common_b == 0 { 0.0 } else { 1.0 };
+            let surface_a = edge_data[edge_a].surface.clone();
+            let surface_b = edge_data[edge_b].surface.clone();
+            let hit_face_for_other = |hit_index: usize, hit_outer_side: usize| {
+                body.face(edge_data[hit_index].adjacency[hit_outer_side])
+                    .ok()
+                    .map(|face| face.surface.clone())
+            };
+            (|| -> Option<NetworkMitrePlan> {
+                let (param_a, param_b, point_c) = patch_rail_intersection(
+                    &rails_a[side_common_a],
+                    rails_a[side_common_a].domain(),
+                    corner_a,
+                    &rails_b[side_common_b],
+                    rails_b[side_common_b].domain(),
+                    corner_b,
+                    tol,
+                )?;
+                let trace = trace_two_edge_seam(
+                    &surface_a, &surface_b, param_a, v_common_a, corner_a, param_b, v_common_b, tol,
+                )?;
+                let point_q = *trace.points.last()?;
+                let seam_curve = fit_trace_curve(&trace.points, tol)?;
+                let (
+                    hit_index,
+                    hit_end,
+                    other_index,
+                    other_end,
+                    hit_common_side,
+                    other_common_side,
+                    hit_outer_side,
+                    other_outer_side,
+                    hit_param_common,
+                    other_param_common,
+                    other_corner,
+                ) = match trace.hit {
+                    TwoEdgeHit::Strip1 => (
+                        edge_a,
+                        end_a,
+                        edge_b,
+                        end_b,
+                        side_common_a,
+                        side_common_b,
+                        side_outer_a,
+                        side_outer_b,
+                        param_a,
+                        param_b,
+                        corner_b,
+                    ),
+                    TwoEdgeHit::Strip2 => (
+                        edge_b,
+                        end_b,
+                        edge_a,
+                        end_a,
+                        side_common_b,
+                        side_common_a,
+                        side_outer_b,
+                        side_outer_a,
+                        param_b,
+                        param_a,
+                        corner_a,
+                    ),
+                };
+                let hit_outer_param = match trace.hit {
+                    TwoEdgeHit::Strip1 => trace.end_u1,
+                    TwoEdgeHit::Strip2 => trace.end_u2,
+                };
+                let other_rail = edge_data[other_index].rails[other_outer_side].clone();
+                let (other_outer_param, third_param, point_p) = patch_rail_side_contact(
+                    &other_rail,
+                    other_rail.domain(),
+                    &third_geom.curve,
+                    third_geom.range,
+                    third_old_t,
+                    third_other_t,
+                    other_corner,
+                    4.0 * radius,
+                    tol,
+                )?;
+                let hit_outer_face = edge_data[hit_index].adjacency[hit_outer_side];
+                let hit_face_surface = hit_face_for_other(hit_index, hit_outer_side)?;
+                let (other_q_u, other_q_v) = match trace.hit {
+                    TwoEdgeHit::Strip1 => (trace.end_u2, trace.end_v2),
+                    TwoEdgeHit::Strip2 => (trace.end_u1, trace.end_v1),
+                };
+                let other_v_outer = if other_common_side == 0 { 1.0 } else { 0.0 };
+                let other_surface = edge_data[other_index].surface.clone();
+                let (cut_curve, cut_range) = trace_surface_face_arc(
+                    &other_surface,
+                    &hit_face_surface,
+                    other_q_u,
+                    other_q_v,
+                    point_q,
+                    other_outer_param,
+                    other_v_outer,
+                    point_p,
+                    tol,
+                )?;
+                Some(NetworkMitrePlan {
+                    seam_curve,
+                    cut_curve,
+                    cut_range,
+                    point_c,
+                    point_q,
+                    point_p,
+                    hit_index,
+                    hit_end,
+                    other_index,
+                    other_end,
+                    hit_common_side,
+                    other_common_side,
+                    hit_outer_side,
+                    other_outer_side,
+                    hit_param_common,
+                    other_param_common,
+                    hit_outer_param,
+                    other_outer_param,
+                    third_param,
+                    hit_outer_face,
+                })
+            })()
+        } else {
+            None
         };
-        let Some(&point_q) = trace.points.last() else {
-            return Ok(None);
-        };
-        let Some(seam_curve) = fit_trace_curve(&trace.points, tol) else {
-            return Ok(None);
-        };
-        let (
-            hit_index,
-            hit_end,
-            other_index,
-            other_end,
-            hit_common_side,
-            other_common_side,
-            hit_outer_side,
-            other_outer_side,
-            hit_param_common,
-            other_param_common,
-            other_corner,
-        ) = match trace.hit {
-            TwoEdgeHit::Strip1 => (
-                edge_a,
-                end_a,
-                edge_b,
-                end_b,
-                side_common_a,
-                side_common_b,
-                side_outer_a,
-                side_outer_b,
-                param_a,
-                param_b,
-                corner_b,
-            ),
-            TwoEdgeHit::Strip2 => (
-                edge_b,
-                end_b,
-                edge_a,
-                end_a,
-                side_common_b,
-                side_common_a,
-                side_outer_b,
-                side_outer_a,
-                param_b,
-                param_a,
+        if let Some(plan) = mitre_plan {
+            let common_vertex = builder.add_vertex_with_tolerance(plan.point_c, t.linear);
+            let hit_vertex = builder.add_vertex_with_tolerance(plan.point_q, t.linear);
+            let other_vertex = builder.add_vertex_with_tolerance(plan.point_p, t.linear);
+            let seam_edge = builder
+                .add_edge_unchecked(
+                    plan.seam_curve.0.clone(),
+                    plan.seam_curve.1,
+                    common_vertex,
+                    hit_vertex,
+                    t.linear,
+                )
+                .map_err(map_build_error)?;
+            let cut_edge = builder
+                .add_edge_unchecked(
+                    plan.cut_curve.clone(),
+                    plan.cut_range,
+                    hit_vertex,
+                    other_vertex,
+                    t.linear,
+                )
+                .map_err(map_build_error)?;
+            let seam_geom = LoopEdgeGeom {
+                edge: seam_edge,
+                start: common_vertex,
+                end: hit_vertex,
+                curve: plan.seam_curve.0.clone(),
+                range: plan.seam_curve.1,
+            };
+            let cut_geom = LoopEdgeGeom {
+                edge: cut_edge,
+                start: hit_vertex,
+                end: other_vertex,
+                curve: plan.cut_curve.clone(),
+                range: plan.cut_range,
+            };
+            {
+                let data = &mut edge_data[plan.hit_index];
+                data.contacts[plan.hit_end][plan.hit_common_side] = plan.point_c;
+                data.params[plan.hit_end][plan.hit_common_side] = plan.hit_param_common;
+                data.contact_vertices[plan.hit_end][plan.hit_common_side] = Some(common_vertex);
+                data.contacts[plan.hit_end][plan.hit_outer_side] = plan.point_q;
+                data.params[plan.hit_end][plan.hit_outer_side] = plan.hit_outer_param;
+                data.contact_vertices[plan.hit_end][plan.hit_outer_side] = Some(hit_vertex);
+                data.boundary[plan.hit_end] = vec![seam_geom.clone()];
+            }
+            {
+                let data = &mut edge_data[plan.other_index];
+                data.contacts[plan.other_end][plan.other_common_side] = plan.point_c;
+                data.params[plan.other_end][plan.other_common_side] = plan.other_param_common;
+                data.contact_vertices[plan.other_end][plan.other_common_side] = Some(common_vertex);
+                data.contacts[plan.other_end][plan.other_outer_side] = plan.point_p;
+                data.params[plan.other_end][plan.other_outer_side] = plan.other_outer_param;
+                data.contact_vertices[plan.other_end][plan.other_outer_side] = Some(other_vertex);
+                data.boundary[plan.other_end] = vec![seam_geom, cut_geom];
+            }
+            insertions.push(NetworkInsertion {
+                face: plan.hit_outer_face,
+                anchor_edge: edge_data[plan.hit_index].edge,
+                anchor_vertex: vertex,
+                forward: vec![cut_edge],
+            });
+            if trim_entries
+                .insert((third_edge, vertex), (plan.third_param, other_vertex))
+                .is_some()
+            {
+                return Ok(None);
+            }
+            continue;
+        }
+        if tri_corner {
+            let v_common_a = if side_common_a == 0 { 0.0 } else { 1.0 };
+            let v_common_b = if side_common_b == 0 { 0.0 } else { 1.0 };
+            let v_outer_a = 1.0 - v_common_a;
+            let v_outer_b = 1.0 - v_common_b;
+            let Some((root_a, third_param_a, side_point_a)) = patch_rail_side_contact(
+                &rails_a[side_outer_a],
+                rails_a[side_outer_a].domain(),
+                &third_geom.curve,
+                third_geom.range,
+                third_old_t,
+                third_other_t,
                 corner_a,
-            ),
-        };
-        let hit_outer_param = match trace.hit {
-            TwoEdgeHit::Strip1 => trace.end_u1,
-            TwoEdgeHit::Strip2 => trace.end_u2,
-        };
-        let other_rail = edge_data[other_index].rails[other_outer_side].clone();
-        let Some((other_outer_param, third_param, point_p)) = patch_rail_side_contact(
-            &other_rail,
-            other_rail.domain(),
-            &third_geom.curve,
-            third_geom.range,
-            third_old_t,
-            third_other_t,
-            other_corner,
-            4.0 * radius,
-            tol,
-        ) else {
-            return Ok(None);
-        };
-        let hit_outer_face = edge_data[hit_index].adjacency[hit_outer_side];
-        let hit_face_surface = body
-            .face(hit_outer_face)
-            .map_err(|_| BlendError::Missing)?
-            .surface
-            .clone();
-        let (other_q_u, other_q_v) = match trace.hit {
-            TwoEdgeHit::Strip1 => (trace.end_u2, trace.end_v2),
-            TwoEdgeHit::Strip2 => (trace.end_u1, trace.end_v1),
-        };
-        let other_v_outer = if other_common_side == 0 { 1.0 } else { 0.0 };
-        let other_surface = edge_data[other_index].surface.clone();
-        let Some((cut_curve, cut_range)) = trace_surface_face_arc(
-            &other_surface,
-            &hit_face_surface,
-            other_q_u,
-            other_q_v,
-            point_q,
-            other_outer_param,
-            other_v_outer,
-            point_p,
-            tol,
-        ) else {
-            return Ok(None);
-        };
-        let common_vertex = builder.add_vertex_with_tolerance(point_c, t.linear);
-        let hit_vertex = builder.add_vertex_with_tolerance(point_q, t.linear);
-        let other_vertex = builder.add_vertex_with_tolerance(point_p, t.linear);
-        let seam_edge = builder
-            .add_edge_unchecked(
-                seam_curve.0.clone(),
-                seam_curve.1,
-                common_vertex,
-                hit_vertex,
-                t.linear,
-            )
-            .map_err(map_build_error)?;
-        let cut_edge = builder
-            .add_edge_unchecked(
-                cut_curve.clone(),
-                cut_range,
-                hit_vertex,
-                other_vertex,
-                t.linear,
-            )
-            .map_err(map_build_error)?;
-        let seam_geom = LoopEdgeGeom {
-            edge: seam_edge,
-            start: common_vertex,
-            end: hit_vertex,
-            curve: seam_curve.0.clone(),
-            range: seam_curve.1,
-        };
-        let cut_geom = LoopEdgeGeom {
-            edge: cut_edge,
-            start: hit_vertex,
-            end: other_vertex,
-            curve: cut_curve.clone(),
-            range: cut_range,
-        };
-        {
-            let data = &mut edge_data[hit_index];
-            data.contacts[hit_end][hit_common_side] = point_c;
-            data.params[hit_end][hit_common_side] = hit_param_common;
-            data.contact_vertices[hit_end][hit_common_side] = Some(common_vertex);
-            data.contacts[hit_end][hit_outer_side] = point_q;
-            data.params[hit_end][hit_outer_side] = hit_outer_param;
-            data.contact_vertices[hit_end][hit_outer_side] = Some(hit_vertex);
-            data.boundary[hit_end] = vec![seam_geom.clone()];
+                4.0 * radius,
+                tol,
+            ) else {
+                return Ok(None);
+            };
+            let Some((root_b, third_param_b, side_point_b)) = patch_rail_side_contact(
+                &rails_b[side_outer_b],
+                rails_b[side_outer_b].domain(),
+                &third_geom.curve,
+                third_geom.range,
+                third_old_t,
+                third_other_t,
+                corner_b,
+                4.0 * radius,
+                tol,
+            ) else {
+                return Ok(None);
+            };
+            let Some(inner_point_a) = edge_data[edge_a].surface.point(root_a, v_common_a).ok()
+            else {
+                return Ok(None);
+            };
+            let Some(inner_point_b) = edge_data[edge_b].surface.point(root_b, v_common_b).ok()
+            else {
+                return Ok(None);
+            };
+            let sample_section = |surface: &Surface,
+                                  u: f64,
+                                  v0: f64,
+                                  v1: f64,
+                                  p0: Point3<f64>,
+                                  p1: Point3<f64>|
+             -> Option<(Curve3, (f64, f64))> {
+                const SAMPLES: usize = 16;
+                let mut points = Vec::with_capacity(SAMPLES + 1);
+                points.push(p0);
+                for index in 1..SAMPLES {
+                    let fraction = index as f64 / SAMPLES as f64;
+                    let v = v0 + (v1 - v0) * fraction;
+                    points.push(surface.point(u, v).ok()?);
+                }
+                points.push(p1);
+                let curve = uniform_interpolating_curve(&points)?;
+                Some((curve, (0.0, 1.0)))
+            };
+            let Some(section_curve_a) = sample_section(
+                &edge_data[edge_a].surface,
+                root_a,
+                v_common_a,
+                v_outer_a,
+                inner_point_a,
+                side_point_a,
+            ) else {
+                return Ok(None);
+            };
+            let Some(section_curve_b) = sample_section(
+                &edge_data[edge_b].surface,
+                root_b,
+                v_common_b,
+                v_outer_b,
+                inner_point_b,
+                side_point_b,
+            ) else {
+                return Ok(None);
+            };
+            if (side_point_a - side_point_b).norm() <= 10.0 * tol {
+                return Ok(None);
+            }
+            let common_surface = body
+                .face(common_face)
+                .map_err(|_| BlendError::Missing)?
+                .surface
+                .clone();
+            let Some(bridge_projected) =
+                face_projected_curve(&common_surface, inner_point_a, inner_point_b, tol)
+            else {
+                return Ok(None);
+            };
+            let Some(bridge_uniform) =
+                resample_uniform_curve(&bridge_projected.0, bridge_projected.1, 17)
+            else {
+                return Ok(None);
+            };
+            let bridge_curve = (bridge_uniform, (0.0, 1.0));
+            let between = |parameter: f64| {
+                let lo = third_old_t.min(third_other_t);
+                let hi = third_old_t.max(third_other_t);
+                parameter >= lo - tol && parameter <= hi + tol
+            };
+            if !between(third_param_a) || !between(third_param_b) {
+                return Ok(None);
+            }
+            let near_is_a =
+                (third_param_a - third_old_t).abs() <= (third_param_b - third_old_t).abs();
+            let (near_param, far_param) = if near_is_a {
+                (third_param_a, third_param_b)
+            } else {
+                (third_param_b, third_param_a)
+            };
+            let inner_a_vertex = builder.add_vertex_with_tolerance(inner_point_a, t.linear);
+            let inner_b_vertex = builder.add_vertex_with_tolerance(inner_point_b, t.linear);
+            let side_a_vertex = builder.add_vertex_with_tolerance(side_point_a, t.linear);
+            let side_b_vertex = builder.add_vertex_with_tolerance(side_point_b, t.linear);
+            let near_vertex = if near_is_a {
+                side_a_vertex
+            } else {
+                side_b_vertex
+            };
+            let far_vertex = if near_is_a {
+                side_b_vertex
+            } else {
+                side_a_vertex
+            };
+            let section_a_edge = builder
+                .add_edge_unchecked(
+                    section_curve_a.0.clone(),
+                    section_curve_a.1,
+                    inner_a_vertex,
+                    side_a_vertex,
+                    t.linear,
+                )
+                .map_err(map_build_error)?;
+            let section_b_edge = builder
+                .add_edge_unchecked(
+                    section_curve_b.0.clone(),
+                    section_curve_b.1,
+                    inner_b_vertex,
+                    side_b_vertex,
+                    t.linear,
+                )
+                .map_err(map_build_error)?;
+            let bridge_edge = builder
+                .add_edge_unchecked(
+                    bridge_curve.0.clone(),
+                    bridge_curve.1,
+                    inner_a_vertex,
+                    inner_b_vertex,
+                    t.linear,
+                )
+                .map_err(map_build_error)?;
+            let Some(k_uniform) =
+                resample_uniform_curve(&third_geom.curve, (near_param, far_param), 17)
+            else {
+                return Ok(None);
+            };
+            let k_edge = builder
+                .add_edge_unchecked(
+                    k_uniform.clone(),
+                    (0.0, 1.0),
+                    near_vertex,
+                    far_vertex,
+                    t.linear,
+                )
+                .map_err(map_build_error)?;
+            {
+                let data = &mut edge_data[edge_a];
+                data.contacts[end_a][side_common_a] = inner_point_a;
+                data.params[end_a][side_common_a] = root_a;
+                data.contact_vertices[end_a][side_common_a] = Some(inner_a_vertex);
+                data.contacts[end_a][side_outer_a] = side_point_a;
+                data.params[end_a][side_outer_a] = root_a;
+                data.contact_vertices[end_a][side_outer_a] = Some(side_a_vertex);
+                data.boundary[end_a] = vec![LoopEdgeGeom {
+                    edge: section_a_edge,
+                    start: inner_a_vertex,
+                    end: side_a_vertex,
+                    curve: section_curve_a.0.clone(),
+                    range: section_curve_a.1,
+                }];
+            }
+            {
+                let data = &mut edge_data[edge_b];
+                data.contacts[end_b][side_common_b] = inner_point_b;
+                data.params[end_b][side_common_b] = root_b;
+                data.contact_vertices[end_b][side_common_b] = Some(inner_b_vertex);
+                data.contacts[end_b][side_outer_b] = side_point_b;
+                data.params[end_b][side_outer_b] = root_b;
+                data.contact_vertices[end_b][side_outer_b] = Some(side_b_vertex);
+                data.boundary[end_b] = vec![LoopEdgeGeom {
+                    edge: section_b_edge,
+                    start: inner_b_vertex,
+                    end: side_b_vertex,
+                    curve: section_curve_b.0.clone(),
+                    range: section_curve_b.1,
+                }];
+            }
+            if trim_entries
+                .insert((third_edge, vertex), (far_param, far_vertex))
+                .is_some()
+            {
+                return Ok(None);
+            }
+            insertions.push(NetworkInsertion {
+                face: common_face,
+                anchor_edge: edge_data[edge_a].edge,
+                anchor_vertex: vertex,
+                forward: vec![bridge_edge],
+            });
+            let near_index = if near_is_a { edge_a } else { edge_b };
+            let near_outer_side = if near_is_a {
+                side_outer_a
+            } else {
+                side_outer_b
+            };
+            insertions.push(NetworkInsertion {
+                face: edge_data[near_index].adjacency[near_outer_side],
+                anchor_edge: edge_data[near_index].edge,
+                anchor_vertex: vertex,
+                forward: vec![k_edge],
+            });
+            let right_curve = if near_is_a {
+                k_uniform.clone()
+            } else {
+                let Some(reversed) = reverse_uniform_spline(&k_uniform) else {
+                    return Ok(None);
+                };
+                reversed
+            };
+            let Some(corner_surface) = exact_coons_patch(
+                &section_curve_a.0,
+                &section_curve_b.0,
+                &bridge_curve.0,
+                &right_curve,
+            ) else {
+                return Ok(None);
+            };
+            let strip_normal = |edge_index: usize, u: f64| -> Option<Vector3<f64>> {
+                let data = &edge_data[edge_index];
+                let (_, du, dv) = data.surface.point_and_derivatives(u, 0.5).ok()?;
+                let natural = du.cross(&dv).try_normalize(1.0e-9)?;
+                Some(if data.face_sense { natural } else { -natural })
+            };
+            let normal_a = strip_normal(edge_a, root_a).ok_or(BlendError::Missing)?;
+            let normal_b = strip_normal(edge_b, root_b).ok_or(BlendError::Missing)?;
+            let desired = (normal_a + normal_b)
+                .try_normalize(1.0e-9)
+                .ok_or(BlendError::Missing)?;
+            let (_, corner_du, corner_dv) = corner_surface
+                .point_and_derivatives(0.5, 0.5)
+                .ok()
+                .ok_or(BlendError::Missing)?;
+            let corner_natural = corner_du
+                .cross(&corner_dv)
+                .try_normalize(1.0e-9)
+                .ok_or(BlendError::Missing)?;
+            let corner_sense = corner_natural.dot(&desired) >= 0.0;
+            let corner_edges = vec![
+                LoopEdgeGeom {
+                    edge: section_a_edge,
+                    start: inner_a_vertex,
+                    end: side_a_vertex,
+                    curve: section_curve_a.0.clone(),
+                    range: section_curve_a.1,
+                },
+                LoopEdgeGeom {
+                    edge: section_b_edge,
+                    start: inner_b_vertex,
+                    end: side_b_vertex,
+                    curve: section_curve_b.0.clone(),
+                    range: section_curve_b.1,
+                },
+                LoopEdgeGeom {
+                    edge: bridge_edge,
+                    start: inner_a_vertex,
+                    end: inner_b_vertex,
+                    curve: bridge_curve.0.clone(),
+                    range: bridge_curve.1,
+                },
+                LoopEdgeGeom {
+                    edge: k_edge,
+                    start: near_vertex,
+                    end: far_vertex,
+                    curve: k_uniform.clone(),
+                    range: (0.0, 1.0),
+                },
+            ];
+            let corner_uses =
+                oriented_face_loop(&corner_edges, &corner_surface, corner_sense, (0.5, 0.5))
+                    .ok_or(BlendError::Missing)?;
+            pending_corner_faces.push(NetworkFaceSpec {
+                surface: corner_surface,
+                face_sense: corner_sense,
+                uses: corner_uses,
+            });
+            continue;
         }
-        {
-            let data = &mut edge_data[other_index];
-            data.contacts[other_end][other_common_side] = point_c;
-            data.params[other_end][other_common_side] = other_param_common;
-            data.contact_vertices[other_end][other_common_side] = Some(common_vertex);
-            data.contacts[other_end][other_outer_side] = point_p;
-            data.params[other_end][other_outer_side] = other_outer_param;
-            data.contact_vertices[other_end][other_outer_side] = Some(other_vertex);
-            data.boundary[other_end] = vec![seam_geom, cut_geom];
-        }
-        insertions.push(NetworkInsertion {
-            face: hit_outer_face,
-            anchor_edge: edge_data[hit_index].edge,
-            anchor_vertex: vertex,
-            forward: vec![cut_edge],
-        });
-        if trim_entries
-            .insert((third_edge, vertex), (third_param, other_vertex))
-            .is_some()
-        {
-            return Ok(None);
-        }
+        return Ok(None);
     }
     for data in &mut edge_data {
         for end in 0..2 {
@@ -17280,6 +17756,13 @@ fn try_blend_patch_network(
                 }
             }
             for insertion in insertions.iter().filter(|item| item.face == face) {
+                if !old_loop
+                    .uses
+                    .iter()
+                    .any(|edge_use| edge_use.edge == insertion.anchor_edge)
+                {
+                    continue;
+                }
                 let mut inserted = false;
                 for (index, edge_use) in old_loop.uses.iter().enumerate() {
                     if edge_use.edge != insertion.anchor_edge {

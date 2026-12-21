@@ -325,7 +325,7 @@ pub fn surface_to_uv_seeded(
                     }
                     let mut alpha = 1.0;
                     let mut accepted = false;
-                    for _ in 0..8 {
+                    for _ in 0..4 {
                         let cand = (u - alpha * step).clamp(lo, hi);
                         if residual(cand)? <= f {
                             let delta = (cand - u).abs();
@@ -525,7 +525,63 @@ pub fn surface_to_uv_seeded(
             if !best_dist.is_finite() {
                 return Err(DomainError::Unsupported);
             }
-            let (u, v, _) = refine(best.0, best.1);
+            let (mut u, mut v, dist) = refine(best.0, best.1);
+            let ill_conditioned = s
+                .point_and_derivatives(u, v)
+                .ok()
+                .is_some_and(|(_, du, dv)| {
+                    let cross = du.cross(&dv).norm();
+                    let scale = du.norm() * dv.norm();
+                    scale > 0.0 && cross <= 1.0e-3 * scale
+                });
+            let scale = 1.0 + p.coords.norm();
+            if u_period.is_none()
+                && v_period.is_none()
+                && dist > 1.0e-6 * scale
+                && (ill_conditioned || dist > 1.0e-3 * scale)
+            {
+                let golden = 0.5 * (5.0_f64.sqrt() - 1.0);
+                let minimize = |lo: f64, hi: f64, sample: &dyn Fn(f64) -> f64| -> f64 {
+                    let mut a = lo;
+                    let mut b = hi;
+                    let mut c = b - golden * (b - a);
+                    let mut d = a + golden * (b - a);
+                    let mut fc = sample(c);
+                    let mut fd = sample(d);
+                    for _ in 0..32 {
+                        if fc < fd {
+                            b = d;
+                            d = c;
+                            fd = fc;
+                            c = b - golden * (b - a);
+                            fc = sample(c);
+                        } else {
+                            a = c;
+                            c = d;
+                            fc = fd;
+                            d = a + golden * (b - a);
+                            fd = sample(d);
+                        }
+                    }
+                    0.5 * (a + b)
+                };
+                for _ in 0..8 {
+                    let fixed_v = v;
+                    u = minimize(u0, u1, &|candidate| {
+                        s.point(candidate, fixed_v)
+                            .map_or(f64::INFINITY, |q| (q - p).norm_squared())
+                    });
+                    let fixed_u = u;
+                    v = minimize(v0, v1, &|candidate| {
+                        s.point(fixed_u, candidate)
+                            .map_or(f64::INFINITY, |q| (q - p).norm_squared())
+                    });
+                    let next_dist = s.point(u, v).map_or(f64::INFINITY, |q| (q - p).norm());
+                    if next_dist <= 1.0e-12 * (1.0 + p.coords.norm()) {
+                        break;
+                    }
+                }
+            }
             Ok((u, v))
         }
     }

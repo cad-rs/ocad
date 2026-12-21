@@ -3179,6 +3179,53 @@ mod tests {
         );
     }
 
+    /// A closed loop of four concave edges around a cylindrical face where
+    /// the third edge at each vertex turns the other way: each corner is a
+    /// three-sided patch bounded by the two strip sections, a bridge on the
+    /// common face, and the trimmed third edge.
+    #[test]
+    fn restored_cylinder_ring_tri_corners_match_reference_area() {
+        let Some(root) = crate::corpus::data_root() else {
+            return;
+        };
+        let path = root.join("brep").join("CFI_f5678fin.rle");
+        if !path.exists() {
+            return;
+        }
+        let mut s = Session::new();
+        crate::restore::restore(&mut s, &[path.to_string_lossy().into_owned(), "s".into()])
+            .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &[
+                "result".into(),
+                "s".into(),
+                "5".into(),
+                "s_4".into(),
+                "5".into(),
+                "s_5".into(),
+                "5".into(),
+                "s_6".into(),
+                "5".into(),
+                "s_7".into(),
+            ],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 65009.8).abs() < 65009.8 * 1.0e-2,
+            "restored cylinder ring: area={area} expected 65009.8"
+        );
+    }
+
     /// A convex and a concave edge meeting at one vertex: the strip matching
     /// the third edge's convexity stops at its section, the other runs to the
     /// third edge, and three quad patches fill the corner.
