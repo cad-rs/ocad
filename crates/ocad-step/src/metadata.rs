@@ -918,6 +918,47 @@ enum GroupKind {
     Relationship,
 }
 
+fn extract_group_record(metadata: &mut MetadataModel, id: u64, keyword: &str, params: &[Param]) {
+    match group_kind(keyword) {
+        Some(GroupKind::Group) => {
+            let name = text_or_empty(params.first());
+            if !name.is_empty() {
+                let description = match params.get(1) {
+                    Some(Param::Str(value)) if !value.is_empty() => Some(value.clone()),
+                    _ => None,
+                };
+                metadata.groups.push(GroupRecord {
+                    id,
+                    keyword: keyword.to_string(),
+                    name,
+                    description,
+                });
+            }
+        }
+        Some(GroupKind::Assignment) => {
+            metadata
+                .group_assignments
+                .push(AppliedGroupAssignmentRecord {
+                    id,
+                    keyword: keyword.to_string(),
+                    group: reference_at(params, 0),
+                    items: list_references(params.get(1)),
+                });
+        }
+        Some(GroupKind::Relationship) => {
+            metadata.group_relationships.push(GroupRelationshipRecord {
+                id,
+                keyword: keyword.to_string(),
+                name: string_at(params, 0),
+                description: string_at(params, 1),
+                relating_group: reference_at(params, 2),
+                related_group: reference_at(params, 3),
+            });
+        }
+        None => {}
+    }
+}
+
 fn group_kind(keyword: &str) -> Option<GroupKind> {
     for schema in [crate::schema::ap214(), crate::schema::ap242()] {
         let Some(entity) = schema.entity(keyword) else {
@@ -977,46 +1018,17 @@ pub(crate) fn extract_metadata(
             }
         }
         if !simple {
-            continue;
-        }
-        if let Some(kind) = group_kind(keyword) {
-            match kind {
-                GroupKind::Group => {
-                    let name = text_or_empty(params.first());
-                    if !name.is_empty() {
-                        let description = match params.get(1) {
-                            Some(Param::Str(value)) if !value.is_empty() => Some(value.clone()),
-                            _ => None,
-                        };
-                        metadata.groups.push(GroupRecord {
-                            id,
-                            keyword: keyword.to_string(),
-                            name,
-                            description,
-                        });
+            if let Some(groups) = complex_groups.get(&id) {
+                for (keyword, params) in groups {
+                    if group_kind(keyword).is_some() {
+                        extract_group_record(&mut metadata, id, keyword, params);
                     }
                 }
-                GroupKind::Assignment => {
-                    metadata
-                        .group_assignments
-                        .push(AppliedGroupAssignmentRecord {
-                            id,
-                            keyword: keyword.to_string(),
-                            group: reference_at(params, 0),
-                            items: list_references(params.get(1)),
-                        });
-                }
-                GroupKind::Relationship => {
-                    metadata.group_relationships.push(GroupRelationshipRecord {
-                        id,
-                        keyword: keyword.to_string(),
-                        name: string_at(params, 0),
-                        description: string_at(params, 1),
-                        relating_group: reference_at(params, 2),
-                        related_group: reference_at(params, 3),
-                    });
-                }
             }
+            continue;
+        }
+        if group_kind(keyword).is_some() {
+            extract_group_record(&mut metadata, id, keyword, params);
             continue;
         }
         match keyword {
@@ -1676,6 +1688,33 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         );
         assert_eq!(back.document_groups(), groups);
         assert!(back.entities.contains_key(&99));
+    }
+
+    #[test]
+    fn complex_group_entities_are_extracted_per_group() {
+        let text = "ISO-10303-21;\nHEADER;\n\
+FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));ENDSEC;\nDATA;\n\
+#1=(CLASS('class-group','class-desc') GROUP('plain-group','plain-desc'));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        assert_eq!(file.metadata.groups.len(), 2);
+        assert_eq!(file.metadata.groups[0].keyword, "class");
+        assert_eq!(file.metadata.groups[0].name, "class-group");
+        assert_eq!(file.metadata.groups[1].keyword, "group");
+        assert_eq!(file.metadata.groups[1].name, "plain-group");
+        assert_eq!(file.document_groups().len(), 2);
+        let written = crate::document::write_document_with_domain(
+            &file,
+            crate::document::DocumentDomain::Groups,
+            &StepWriteOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            written
+                .contains("(CLASS('class-group','class-desc') GROUP('plain-group','plain-desc'))")
+        );
+        let back = parse_text(&written);
+        assert_eq!(back.metadata.groups, file.metadata.groups);
     }
 
     #[test]

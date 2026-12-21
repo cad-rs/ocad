@@ -23,6 +23,7 @@ enum RefRole {
 struct GroupWriter<'a> {
     external: &'a BTreeMap<u64, String>,
     rows: BTreeMap<u64, String>,
+    parts: BTreeMap<u64, Vec<String>>,
     defined: BTreeSet<u64>,
     roles: BTreeMap<u64, RefRole>,
 }
@@ -96,6 +97,7 @@ fn group_rows_with_external(
     let mut writer = GroupWriter {
         external,
         rows: BTreeMap::new(),
+        parts: BTreeMap::new(),
         defined: BTreeSet::new(),
         roles: BTreeMap::new(),
     };
@@ -183,18 +185,23 @@ impl GroupWriter<'_> {
         if id == 0 {
             return Err(WriteError::Invalid("group entity id must be nonzero"));
         }
-        if let Some(existing) = self.rows.get(&id) {
-            if existing == &body {
-                return Ok(());
-            }
-            return Err(WriteError::Invalid("duplicate group entity id"));
-        }
-        self.rows.insert(id, body);
         self.defined.insert(id);
+        let parts = self.parts.entry(id).or_default();
+        if !parts.contains(&body) {
+            parts.push(body);
+        }
         Ok(())
     }
 
     fn finish_rows(mut self) -> BTreeMap<u64, String> {
+        for (id, parts) in self.parts {
+            let body = if parts.len() == 1 {
+                parts.into_iter().next().unwrap_or_default()
+            } else {
+                format!("({})", parts.join(" "))
+            };
+            self.rows.insert(id, body);
+        }
         let roles: Vec<(u64, RefRole)> = self
             .roles
             .iter()
