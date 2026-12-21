@@ -106,14 +106,14 @@ pub fn face_volume(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, 
             let (v0, v1) = match cone_v_bounds(body, use_.face, s) {
                 Ok(bounds) => bounds,
                 Err(MeasureError::Unsupported) => {
-                    return cone_loop_volume(body, use_.face, s, geometry.sense);
+                    return cone_loop_volume(body, use_.face, s);
                 }
                 Err(error) => return Err(error),
             };
             let (u0, u1) = match cone_u_bounds(body, use_.face, s) {
                 Ok(bounds) => bounds,
                 Err(MeasureError::Unsupported) => {
-                    return cone_loop_volume(body, use_.face, s, geometry.sense);
+                    return cone_loop_volume(body, use_.face, s);
                 }
                 Err(error) => return Err(error),
             };
@@ -2051,13 +2051,13 @@ fn torus_loops_cancel(loops: &[ocad_topo::Loop]) -> bool {
 
 /// Divergence volume of a cone face with general boundary loops: the
 /// integrand `t v (A.rho(u) - t A.a)` has the v-antiderivative
-/// `P(u,v) = t v^2/2 (A.rho(u) - t A.a)`, so Green's theorem reduces the
-/// face integral to `sense * contour(P du) / 3` over the face loops.
+/// `P(u,v) = t v^2/2 (A.rho(u) - t A.a)`. The boundary integral is
+/// `-h * contour(P du) / 3`, where `h` is the frame handedness sign
+/// `(x_dir x y_dir) . axis`, because `Du x Dv` reverses with the frame.
 fn cone_loop_volume(
     body: &Body,
     face: ocad_topo::FaceId,
     cone: &ocad_geom::Cone,
-    sense: bool,
 ) -> Result<f64, MeasureError> {
     let surface = Surface::Cone(cone.clone());
     let loops = body.topo().face_loops(face).ok_or(MeasureError::Missing)?;
@@ -2065,6 +2065,7 @@ fn cone_loop_volume(
     let k = cone.semi_angle().tan();
     let apex = cone.apex().coords;
     let axis_anchor = apex.dot(&cone.axis());
+    let handedness = cone.x_dir().cross(&cone.y_dir()).dot(&cone.axis()).signum();
     let potential = |u: f64, v: f64| -> f64 {
         let rho = cone.x_dir() * ocad_math::deterministic::cos(u)
             + cone.y_dir() * ocad_math::deterministic::sin(u);
@@ -2106,8 +2107,7 @@ fn cone_loop_volume(
             }
         }
     }
-    let sign = if sense { 1.0 } else { -1.0 };
-    Ok(sign * total / 3.0)
+    Ok(-handedness * total / 3.0)
 }
 
 /// Green boundary integral of a torus carrier's density antiderivative
@@ -3339,5 +3339,126 @@ mod tests {
             (area - 13.8136).abs() < 13.8136 * 1e-5,
             "natural area {area} vs 13.8136"
         );
+    }
+
+    #[test]
+    fn cone_face_volume_agrees_between_boundary_and_closed_forms() {
+        let apex = point![0.0, 0.0, -2.0];
+        let build = |spline_seam: bool, sense: bool, left_handed: bool| -> f64 {
+            let y_dir = if left_handed { -Y } else { Y };
+            let cone =
+                ocad_geom::Cone::try_new(apex, Z, X, y_dir, std::f64::consts::FRAC_PI_4).unwrap();
+            let mut b = BodyBuilder::new();
+            let bottom_pt = point![2.0, 0.0, 0.0];
+            let top_pt = point![3.0, 0.0, 1.0];
+            let v_bottom = b.add_vertex(bottom_pt);
+            let v_top = b.add_vertex(top_pt);
+            let bottom_circle = Circle3::try_new(point![0.0, 0.0, 0.0], X, Y, 2.0).unwrap();
+            let top_circle = Circle3::try_new(point![0.0, 0.0, 1.0], X, Y, 3.0).unwrap();
+            let tau = std::f64::consts::TAU;
+            let e_bottom = b
+                .add_edge(
+                    Curve3::Circle(bottom_circle),
+                    (0.0, tau),
+                    v_bottom,
+                    v_bottom,
+                    &tols(),
+                )
+                .unwrap();
+            let e_top = b
+                .add_edge(
+                    Curve3::Circle(top_circle),
+                    (0.0, tau),
+                    v_top,
+                    v_top,
+                    &tols(),
+                )
+                .unwrap();
+            let direction = (top_pt - bottom_pt).normalize();
+            let e_seam = if spline_seam {
+                let curve = Curve3::Spline(
+                    ocad_geom::BSplineCurve::try_new(
+                        1,
+                        vec![0.0, 0.0, 1.0, 1.0],
+                        vec![
+                            nalgebra::Vector4::new(bottom_pt.x, bottom_pt.y, bottom_pt.z, 1.0),
+                            nalgebra::Vector4::new(top_pt.x, top_pt.y, top_pt.z, 1.0),
+                        ],
+                    )
+                    .unwrap(),
+                );
+                b.add_edge(curve, (0.0, 1.0), v_bottom, v_top, &tols())
+                    .unwrap()
+            } else {
+                b.add_edge(
+                    Curve3::Line(Line3::try_new(bottom_pt, direction).unwrap()),
+                    (0.0, (top_pt - bottom_pt).norm()),
+                    v_bottom,
+                    v_top,
+                    &tols(),
+                )
+                .unwrap()
+            };
+            let mut uses = vec![
+                EdgeUse {
+                    edge: e_bottom,
+                    sense: Sense::Forward,
+                },
+                EdgeUse {
+                    edge: e_seam,
+                    sense: Sense::Forward,
+                },
+                EdgeUse {
+                    edge: e_top,
+                    sense: Sense::Reversed,
+                },
+                EdgeUse {
+                    edge: e_seam,
+                    sense: Sense::Reversed,
+                },
+            ];
+            if !sense {
+                uses.reverse();
+                for use_ in &mut uses {
+                    use_.sense = use_.sense.flipped();
+                }
+            }
+            let face = b
+                .add_face(
+                    Surface::Cone(cone.clone()),
+                    sense,
+                    vec![Loop { uses }],
+                    &tols(),
+                )
+                .unwrap();
+            let body = b.build();
+            face_volume(
+                &body,
+                &FaceUse {
+                    face,
+                    sense: Sense::Forward,
+                },
+                &tols(),
+            )
+            .unwrap()
+        };
+        let magnitude = 10.0 * std::f64::consts::PI / 3.0;
+        for &(spline_seam, sense, left_handed) in &[
+            (false, true, false),
+            (true, true, false),
+            (false, false, false),
+            (true, false, false),
+            (false, true, true),
+            (true, true, true),
+            (false, false, true),
+            (true, false, true),
+        ] {
+            let expected = if sense { magnitude } else { -magnitude };
+            let volume = build(spline_seam, sense, left_handed);
+            assert!(
+                (volume - expected).abs() < 1e-9,
+                "spline seam {spline_seam} sense {sense} left {left_handed}: {volume} vs {expected}"
+            );
+        }
     }
 }
