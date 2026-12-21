@@ -815,3 +815,18 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   `N7`、`O1`、`O4`；与前一片报告 diff 9 个 fail→ok，无回归。剩余
   `H3` 类轴极点自由端、多顶点/四棱以上选择 (`O2`/`N8`/`P3`)、共享自由
   端点双棱角 (`G2`/`G4`/`G6`/`H1`/`F9`) 及自由曲面/布尔角组合留待后续。
+
+## 41. 2026-12-21 第三十七轮: 全凸曲三棱角通用拼接回落
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **通用角片回落**: `try_blend_patch_corner` 移除全凸提前返回；调度仍保持
+  `try_blend_trihedral_corner` 优先（保留既有解析/数值凸三棱角路径），在其
+  返回 `None` 时回落通用滚动球条带 + 轨线交叉 + 四边 Coons 角片。
+- **修复**: `L9` (61832.4)。
+- **测试**: `ocad-draw --lib blend` 41→42 passed（新增 L9 数据集回归，1%
+  面积容差）；`ocad-modeling --lib` 81 passed。
+- **结果**: 上一片 158 ok / 54 failed / 12 skipped -> 本轮 **159 ok / 53 failed /
+  12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1; corrected profile
+  下 `stock_divergence=2` 不变)。新增通过 `L9`；与前一片报告 diff 1 个
+  fail→ok，无回归。

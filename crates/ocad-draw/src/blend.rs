@@ -2684,4 +2684,48 @@ mod tests {
             "revolved wire mixed corner: area={area} expected 554732"
         );
     }
+
+    /// A restored box with a cylindrical cut whose convex trihedral corner
+    /// joins an elliptical intersection edge to planar edges: the analytic
+    /// corner path declines it and the generic rolling-strip patch closes it.
+    #[test]
+    fn restored_convex_curved_faces_corner_fillet_matches_reference_area() {
+        let Some(root) = crate::corpus::data_root() else {
+            return;
+        };
+        let path = root.join("brep").join("CFI_c1234fig.rle");
+        if !path.exists() {
+            return;
+        }
+        let mut s = Session::new();
+        crate::restore::restore(&mut s, &[path.to_string_lossy().into_owned(), "s".into()])
+            .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &[
+                "result".into(),
+                "s".into(),
+                "5".into(),
+                "s_4".into(),
+                "5".into(),
+                "s_2".into(),
+                "5".into(),
+                "s_12".into(),
+            ],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 61832.4).abs() < 61832.4 * 1.0e-2,
+            "restored convex curved corner: area={area} expected 61832.4"
+        );
+    }
 }

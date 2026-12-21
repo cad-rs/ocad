@@ -561,10 +561,10 @@ fn blend_dispatch(
     if let Some(result) = try_blend_sphere_sphere_rim(body, edges, spec, t)? {
         return Ok(result);
     }
-    if let Some(result) = try_blend_patch_corner(body, edges, spec, t)? {
+    if let Some(result) = try_blend_trihedral_corner(body, edges, spec, t)? {
         return Ok(result);
     }
-    if let Some(result) = try_blend_trihedral_corner(body, edges, spec, t)? {
+    if let Some(result) = try_blend_patch_corner(body, edges, spec, t)? {
         return Ok(result);
     }
     if let Some(result) = try_blend_open_circle_torus(body, edges, spec, t)? {
@@ -15122,9 +15122,6 @@ fn try_blend_patch_corner(
             p_start,
             p_end,
         });
-    }
-    if preliminary.iter().all(|edge| edge.convex) {
-        return Ok(None);
     }
     let mut endpoint_counts: BTreeMap<VertexId, Vec<(EdgeId, usize)>> = BTreeMap::new();
     for edge in &preliminary {
