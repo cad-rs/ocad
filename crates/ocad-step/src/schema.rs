@@ -9,6 +9,8 @@
 
 #[path = "schema_data.rs"]
 mod schema_data;
+#[path = "where_eval.rs"]
+mod where_eval;
 
 use std::collections::BTreeSet;
 
@@ -26,6 +28,15 @@ pub struct Schema {
     pub types: &'static [SchemaType],
 }
 
+/// One EXPRESS WHERE rule kept as source text.
+#[derive(Debug)]
+pub struct SchemaWhereRule {
+    /// Rule label (`wr1`, `ur1`, ...).
+    pub label: &'static str,
+    /// Rule expression as written in the EXPRESS schema.
+    pub expression: &'static str,
+}
+
 /// One EXPRESS entity definition.
 #[derive(Debug)]
 pub struct SchemaEntity {
@@ -33,8 +44,8 @@ pub struct SchemaEntity {
     pub name: &'static str,
     /// Whether the entity is declared `ABSTRACT SUPERTYPE`.
     pub is_abstract: bool,
-    /// Number of WHERE rules declared on the entity.
-    pub where_rules: u32,
+    /// WHERE rules declared on the entity.
+    pub where_rules: &'static [SchemaWhereRule],
     /// Attributes in Part 21 serialization order, including inherited
     /// explicit attributes and derived redeclarations.
     pub attributes: &'static [SchemaAttribute],
@@ -159,6 +170,8 @@ pub enum SchemaIssueKind {
     StringLength,
     /// A `UNIQUE` aggregate contains duplicates.
     UniqueViolation,
+    /// An evaluated WHERE rule is false for this instance.
+    WhereRuleFailed,
     /// A type name could not be resolved.
     UnknownType,
 }
@@ -190,8 +203,13 @@ pub struct SchemaValidationReport {
     /// Number of entity instances whose keyword is in the schema.
     pub known_entities: usize,
     /// Number of WHERE rules on the entity types present in the document.
-    /// These rules are not evaluated by this layer.
     pub where_rules: usize,
+    /// Number of WHERE rules evaluated by the scoped evaluator.
+    pub where_rules_evaluated: usize,
+    /// Number of evaluated WHERE rules that failed.
+    pub where_rules_failed: usize,
+    /// Number of WHERE rules the scoped evaluator could not decide.
+    pub where_rules_unevaluated: usize,
 }
 
 impl SchemaValidationReport {
@@ -323,17 +341,58 @@ pub fn validate_schema(file: &MappedFile, schema: &Schema) -> SchemaValidationRe
         }
     }
 
-    let where_rules = seen
-        .iter()
-        .filter_map(|name| schema.entity(name))
-        .map(|entity| entity.where_rules as usize)
-        .sum();
+    let mut where_rules = 0usize;
+    for entity in file.entities.values() {
+        if let Some(schema_entity) = schema.entity(&entity.keyword) {
+            where_rules += schema_entity.where_rules.len();
+        }
+    }
+    for groups in file.complex_groups.values() {
+        for (keyword, _) in groups {
+            if let Some(schema_entity) = schema.entity(keyword) {
+                where_rules += schema_entity.where_rules.len();
+            }
+        }
+    }
+    let mut where_rules_evaluated = 0usize;
+    let mut where_rules_failed = 0usize;
+    for (id, entity) in &file.entities {
+        if file.complex_groups.contains_key(id) {
+            continue;
+        }
+        let Some(schema_entity) = schema.entity(&entity.keyword) else {
+            continue;
+        };
+        for rule in schema_entity.where_rules {
+            match where_eval::evaluate(schema, file, schema_entity, &entity.params, rule.expression)
+            {
+                where_eval::Outcome::True => where_rules_evaluated += 1,
+                where_eval::Outcome::False => {
+                    where_rules_evaluated += 1;
+                    where_rules_failed += 1;
+                    issues.push(SchemaIssue {
+                        entity: Some(*id),
+                        entity_type: schema_entity.name.to_string(),
+                        attribute: None,
+                        severity: SchemaIssueSeverity::Warning,
+                        kind: SchemaIssueKind::WhereRuleFailed,
+                        detail: format!("{}: {}", rule.label, rule.expression),
+                    });
+                }
+                where_eval::Outcome::Unknown => {}
+            }
+        }
+    }
+    let where_rules_unevaluated = where_rules.saturating_sub(where_rules_evaluated);
     issues.sort();
     SchemaValidationReport {
         issues,
         entities: file.entities.len(),
         known_entities: known,
         where_rules,
+        where_rules_evaluated,
+        where_rules_failed,
+        where_rules_unevaluated,
     }
 }
 
@@ -930,6 +989,43 @@ mod tests {
             format!("{AP214_HEADER}#1=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT($,.METRE.));\n{FOOTER}");
         let report = validate(&text);
         assert!(!report.has_errors(), "{:?}", report.issues);
+    }
+
+    #[test]
+    fn where_rule_true_is_evaluated() {
+        let text = format!(
+            "{AP214_HEADER}#1=DIRECTION('',(0.,0.,1.));\n\
+             #2=VECTOR('',#1,1.);\n{FOOTER}"
+        );
+        let report = validate(&text);
+        assert!(!report.has_errors(), "{:?}", report.issues);
+        assert!(report.where_rules_evaluated > 0);
+        assert_eq!(report.where_rules_failed, 0);
+    }
+
+    #[test]
+    fn where_rule_failure_is_reported() {
+        let text = format!(
+            "{AP214_HEADER}#1=DIRECTION('',(0.,0.,1.));\n\
+             #2=VECTOR('',#1,-1.);\n{FOOTER}"
+        );
+        let report = validate(&text);
+        assert!(report.where_rules_failed > 0);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.kind == SchemaIssueKind::WhereRuleFailed)
+        );
+    }
+
+    #[test]
+    fn exists_where_rule_is_evaluated() {
+        let text = format!("{AP214_HEADER}#1=PERSON('x',$,'y',$,$,$);\n{FOOTER}");
+        let report = validate(&text);
+        assert!(!report.has_errors(), "{:?}", report.issues);
+        assert!(report.where_rules_evaluated > 0);
+        assert_eq!(report.where_rules_failed, 0);
     }
 
     #[test]

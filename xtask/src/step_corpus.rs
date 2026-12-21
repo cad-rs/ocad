@@ -1005,12 +1005,23 @@ fn cmd_schema_validation(args: &[String]) -> Result<(), String> {
             }
         }
         let row = match schema_validation_part(&part.path, &schema_mode) {
-            Ok((schema_name, entity_count, known, error_count, warning_count, detail)) => {
+            Ok((
+                schema_name,
+                entity_count,
+                known,
+                error_count,
+                warning_count,
+                where_total,
+                where_evaluated,
+                where_failed,
+                where_unevaluated,
+                detail,
+            )) => {
                 clean += usize::from(error_count == 0);
                 errors += error_count;
                 warnings += warning_count;
                 format!(
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     part.rel,
                     part.kind,
                     schema_name,
@@ -1018,13 +1029,17 @@ fn cmd_schema_validation(args: &[String]) -> Result<(), String> {
                     known,
                     error_count,
                     warning_count,
+                    where_total,
+                    where_evaluated,
+                    where_failed,
+                    where_unevaluated,
                     detail.replace(['\t', '\n'], " ")
                 )
             }
             Err(message) => {
                 errors += 1;
                 format!(
-                    "{}\t{}\t-\t0\t0\t1\t0\t{}",
+                    "{}\t{}\t-\t0\t0\t1\t0\t0\t0\t0\t0\t{}",
                     part.rel,
                     part.kind,
                     message.replace(['\t', '\n'], " ")
@@ -1052,10 +1067,25 @@ fn cmd_schema_validation(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[allow(clippy::type_complexity)]
 fn schema_validation_part(
     path: &Path,
     schema_mode: &str,
-) -> Result<(String, usize, usize, usize, usize, String), String> {
+) -> Result<
+    (
+        String,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        String,
+    ),
+    String,
+> {
     let bytes = fs::read(path).map_err(|e| format!("read: {e}"))?;
     let mut driver = ocad_step::Driver::new();
     let mut mapper = ocad_step::GeometryMapper::new();
@@ -1072,7 +1102,7 @@ fn schema_validation_part(
         _ => ocad_step::schema_for_file(&file),
     };
     let report = ocad_step::validate_schema(&file, schema);
-    let detail = report
+    let mut detail = report
         .issues
         .iter()
         .filter(|issue| issue.severity == ocad_step::SchemaIssueSeverity::Error)
@@ -1090,12 +1120,31 @@ fn schema_validation_part(
         })
         .collect::<Vec<_>>()
         .join("; ");
+    if detail.is_empty() {
+        detail = report
+            .issues
+            .iter()
+            .filter(|issue| issue.kind == ocad_step::SchemaIssueKind::WhereRuleFailed)
+            .take(3)
+            .map(|issue| {
+                format!(
+                    "#{:?} {}: {}",
+                    issue.entity, issue.entity_type, issue.detail
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+    }
     Ok((
         schema.name.to_string(),
         file.entities.len(),
         report.known_entities,
         report.error_count(),
         report.warning_count(),
+        report.where_rules,
+        report.where_rules_evaluated,
+        report.where_rules_failed,
+        report.where_rules_unevaluated,
         detail,
     ))
 }

@@ -1,0 +1,678 @@
+//! Scoped evaluation of EXPRESS WHERE rules.
+//!
+//! The evaluator covers the decidable subset used by the generated schema
+//! tables: attribute chains, `EXISTS`, `SIZEOF`, `TYPEOF`, `HIINDEX`,
+//! `LOINDEX`, comparisons, `IN`, `AND`/`OR`/`NOT` and list literals.
+//! `QUERY`, `USEDIN`, schema-local function calls and derived-attribute
+//! values are reported as unknown instead of being guessed.
+
+use crate::geom::MappedFile;
+use crate::parser::Param;
+use crate::schema::{Schema, SchemaEntity};
+
+/// Result of evaluating one WHERE rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    /// The rule holds.
+    True,
+    /// The rule is false for this instance.
+    False,
+    /// The rule uses constructs outside the scoped evaluator.
+    Unknown,
+}
+
+/// Evaluates one WHERE rule expression against one simple entity instance.
+pub(crate) fn evaluate(
+    schema: &Schema,
+    file: &MappedFile,
+    entity: &SchemaEntity,
+    params: &[Param],
+    expression: &str,
+) -> Outcome {
+    let tokens = tokenize(expression);
+    let mut parser = Parser { tokens, pos: 0 };
+    let Some(ast) = parser.parse_expr() else {
+        return Outcome::Unknown;
+    };
+    if parser.pos != parser.tokens.len() {
+        return Outcome::Unknown;
+    }
+    let ctx = Ctx {
+        schema,
+        file,
+        entity,
+        params,
+    };
+    match ctx.eval(&ast) {
+        Value::Bool(true) => Outcome::True,
+        Value::Bool(false) => Outcome::False,
+        _ => Outcome::Unknown,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Tok {
+    Ident(String),
+    Str(String),
+    Num(String),
+    Punct(char),
+}
+
+fn tokenize(text: &str) -> Vec<Tok> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == '\'' {
+            let mut s = String::new();
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\'' {
+                    if i + 1 < chars.len() && chars[i + 1] == '\'' {
+                        s.push('\'');
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    s.push(chars[i]);
+                    i += 1;
+                }
+            }
+            out.push(Tok::Str(s));
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == '_' {
+            let start = i;
+            i += 1;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            out.push(Tok::Ident(
+                chars[start..i]
+                    .iter()
+                    .collect::<String>()
+                    .to_ascii_lowercase(),
+            ));
+            continue;
+        }
+        if c.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.') {
+                i += 1;
+            }
+            if i < chars.len() && (chars[i] == 'e' || chars[i] == 'E') {
+                i += 1;
+                if i < chars.len() && (chars[i] == '+' || chars[i] == '-') {
+                    i += 1;
+                }
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            out.push(Tok::Num(chars[start..i].iter().collect()));
+            continue;
+        }
+        if c == '<' && i + 1 < chars.len() && chars[i + 1] == '=' {
+            out.push(Tok::Punct('<'));
+            out.push(Tok::Punct('='));
+            i += 2;
+            continue;
+        }
+        if c == '>' && i + 1 < chars.len() && chars[i + 1] == '=' {
+            out.push(Tok::Punct('>'));
+            out.push(Tok::Punct('='));
+            i += 2;
+            continue;
+        }
+        if c == '<' && i + 1 < chars.len() && chars[i + 1] == '>' {
+            out.push(Tok::Punct('<'));
+            out.push(Tok::Punct('>'));
+            i += 2;
+            continue;
+        }
+        out.push(Tok::Punct(c));
+        i += 1;
+    }
+    out
+}
+
+#[derive(Clone, Debug)]
+enum Expr {
+    Or(Box<Expr>, Box<Expr>),
+    And(Box<Expr>, Box<Expr>),
+    Not(Box<Expr>),
+    Compare(CmpOp, Box<Expr>, Box<Expr>),
+    In(Box<Expr>, Box<Expr>),
+    Exists(Box<Expr>),
+    Sizeof(Box<Expr>),
+    Typeof(Box<Expr>),
+    Hiindex(Box<Expr>),
+    Loindex(Box<Expr>),
+    Attr {
+        names: Vec<String>,
+        indices: Vec<Expr>,
+    },
+    Value(Value),
+    List(Vec<Expr>),
+    Call,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Value {
+    Bool(bool),
+    Int(i64),
+    Real(f64),
+    Str(String),
+    Enum(String),
+    Ref(u64),
+    List(Vec<Value>),
+    Unset,
+    Derived,
+    Unknown,
+}
+
+struct Parser {
+    tokens: Vec<Tok>,
+    pos: usize,
+}
+
+impl Parser {
+    fn peek(&self) -> Option<&Tok> {
+        self.tokens.get(self.pos)
+    }
+
+    fn next(&mut self) -> Option<Tok> {
+        let t = self.tokens.get(self.pos).cloned();
+        if t.is_some() {
+            self.pos += 1;
+        }
+        t
+    }
+
+    fn eat_ident(&mut self, name: &str) -> bool {
+        if matches!(self.peek(), Some(Tok::Ident(s)) if s == name) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn eat_punct(&mut self, c: char) -> bool {
+        if matches!(self.peek(), Some(Tok::Punct(x)) if *x == c) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_expr(&mut self) -> Option<Expr> {
+        self.parse_or()
+    }
+
+    fn parse_or(&mut self) -> Option<Expr> {
+        let mut left = self.parse_and()?;
+        while self.eat_ident("or") {
+            let right = self.parse_and()?;
+            left = Expr::Or(Box::new(left), Box::new(right));
+        }
+        Some(left)
+    }
+
+    fn parse_and(&mut self) -> Option<Expr> {
+        let mut left = self.parse_compare()?;
+        while self.eat_ident("and") {
+            let right = self.parse_compare()?;
+            left = Expr::And(Box::new(left), Box::new(right));
+        }
+        Some(left)
+    }
+
+    fn parse_compare(&mut self) -> Option<Expr> {
+        let left = self.parse_unary()?;
+        if let Some(op) = self.parse_cmp_op() {
+            let right = self.parse_unary()?;
+            return Some(Expr::Compare(op, Box::new(left), Box::new(right)));
+        }
+        if self.eat_ident("in") {
+            let right = self.parse_unary()?;
+            return Some(Expr::In(Box::new(left), Box::new(right)));
+        }
+        Some(left)
+    }
+
+    fn parse_cmp_op(&mut self) -> Option<CmpOp> {
+        match self.peek() {
+            Some(Tok::Punct('=')) => {
+                self.pos += 1;
+                Some(CmpOp::Eq)
+            }
+            Some(Tok::Punct('<')) => {
+                self.pos += 1;
+                if self.eat_punct('=') {
+                    Some(CmpOp::Le)
+                } else if self.eat_punct('>') {
+                    Some(CmpOp::Ne)
+                } else {
+                    Some(CmpOp::Lt)
+                }
+            }
+            Some(Tok::Punct('>')) => {
+                self.pos += 1;
+                if self.eat_punct('=') {
+                    Some(CmpOp::Ge)
+                } else {
+                    Some(CmpOp::Gt)
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn parse_unary(&mut self) -> Option<Expr> {
+        if self.eat_ident("not") {
+            return Some(Expr::Not(Box::new(self.parse_unary()?)));
+        }
+        self.parse_primary()
+    }
+
+    fn parse_primary(&mut self) -> Option<Expr> {
+        match self.next()? {
+            Tok::Str(s) => Some(Expr::Value(Value::Str(s))),
+            Tok::Num(n) => Some(Expr::Value(parse_number(&n))),
+            Tok::Punct('(') => {
+                let e = self.parse_expr()?;
+                self.eat_punct(')');
+                Some(e)
+            }
+            Tok::Punct('[') => {
+                let mut items = Vec::new();
+                while !self.eat_punct(']') {
+                    items.push(self.parse_expr()?);
+                    if self.eat_punct(',') {
+                        continue;
+                    }
+                    self.eat_punct(']');
+                    break;
+                }
+                Some(Expr::List(items))
+            }
+            Tok::Punct('-') => match self.next()? {
+                Tok::Num(n) => Some(Expr::Value(parse_negative(&n))),
+                _ => None,
+            },
+            Tok::Ident(name) => match name.as_str() {
+                "true" => Some(Expr::Value(Value::Bool(true))),
+                "false" => Some(Expr::Value(Value::Bool(false))),
+                "unknown" => Some(Expr::Value(Value::Unknown)),
+                "exists" => {
+                    self.eat_punct('(');
+                    let e = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::Exists(Box::new(e)))
+                }
+                "sizeof" => {
+                    self.eat_punct('(');
+                    let e = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::Sizeof(Box::new(e)))
+                }
+                "typeof" => {
+                    self.eat_punct('(');
+                    let e = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::Typeof(Box::new(e)))
+                }
+                "hiindex" => {
+                    self.eat_punct('(');
+                    let e = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::Hiindex(Box::new(e)))
+                }
+                "loindex" => {
+                    self.eat_punct('(');
+                    let e = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::Loindex(Box::new(e)))
+                }
+                _ => {
+                    if matches!(self.peek(), Some(Tok::Punct('('))) {
+                        self.pos += 1;
+                        let mut args = Vec::new();
+                        while !self.eat_punct(')') {
+                            args.push(self.parse_expr()?);
+                            if self.eat_punct(',') {
+                                continue;
+                            }
+                            self.eat_punct(')');
+                            break;
+                        }
+                        let _ = (name, args);
+                        Some(Expr::Call)
+                    } else {
+                        Some(self.parse_chain(name))
+                    }
+                }
+            },
+            _ => None,
+        }
+    }
+
+    fn parse_chain(&mut self, first: String) -> Expr {
+        let mut names = vec![first];
+        let mut indices = Vec::new();
+        loop {
+            if self.eat_punct('.') || self.eat_punct('\\') {
+                match self.next() {
+                    Some(Tok::Ident(name)) => names.push(name),
+                    _ => break,
+                }
+            } else if self.eat_punct('[') {
+                if let Some(index) = self.parse_expr() {
+                    indices.push(index);
+                }
+                self.eat_punct(']');
+            } else {
+                break;
+            }
+        }
+        Expr::Attr { names, indices }
+    }
+}
+
+fn parse_number(text: &str) -> Value {
+    if let Ok(i) = text.parse::<i64>() {
+        Value::Int(i)
+    } else if let Ok(f) = text.parse::<f64>() {
+        Value::Real(f)
+    } else {
+        Value::Unknown
+    }
+}
+
+fn parse_negative(text: &str) -> Value {
+    if let Ok(i) = text.parse::<i64>() {
+        Value::Int(-i)
+    } else if let Ok(f) = text.parse::<f64>() {
+        Value::Real(-f)
+    } else {
+        Value::Unknown
+    }
+}
+
+struct Ctx<'a> {
+    schema: &'a Schema,
+    file: &'a MappedFile,
+    entity: &'a SchemaEntity,
+    params: &'a [Param],
+}
+
+impl Ctx<'_> {
+    fn eval(&self, expr: &Expr) -> Value {
+        match expr {
+            Expr::Or(a, b) => tri_or(self.eval(a), self.eval(b)),
+            Expr::And(a, b) => tri_and(self.eval(a), self.eval(b)),
+            Expr::Not(a) => match self.eval(a) {
+                Value::Bool(v) => Value::Bool(!v),
+                _ => Value::Unknown,
+            },
+            Expr::Compare(op, a, b) => compare(*op, self.eval(a), self.eval(b)),
+            Expr::In(a, b) => {
+                let left = self.eval(a);
+                if matches!(left, Value::Unknown | Value::Derived | Value::Unset) {
+                    return Value::Unknown;
+                }
+                let right = self.eval(b);
+                match right {
+                    Value::List(items) => Value::Bool(items.iter().any(|x| values_equal(&left, x))),
+                    _ => Value::Unknown,
+                }
+            }
+            Expr::Exists(a) => match self.eval(a) {
+                Value::Unset => Value::Bool(false),
+                Value::Derived | Value::Unknown => Value::Unknown,
+                _ => Value::Bool(true),
+            },
+            Expr::Sizeof(a) => match self.eval(a) {
+                Value::List(items) => Value::Int(items.len() as i64),
+                Value::Str(s) => Value::Int(s.chars().count() as i64),
+                _ => Value::Unknown,
+            },
+            Expr::Typeof(a) => self.typeof_value(a),
+            Expr::Hiindex(a) => match self.eval(a) {
+                Value::List(items) => items.last().cloned().unwrap_or(Value::Unknown),
+                _ => Value::Unknown,
+            },
+            Expr::Loindex(a) => match self.eval(a) {
+                Value::List(items) => items.first().cloned().unwrap_or(Value::Unknown),
+                _ => Value::Unknown,
+            },
+            Expr::Attr { names, indices } => self.resolve_attr(names, indices),
+            Expr::Value(v) => v.clone(),
+            Expr::List(items) => Value::List(items.iter().map(|x| self.eval(x)).collect()),
+            Expr::Call => Value::Unknown,
+        }
+    }
+
+    fn typeof_value(&self, expr: &Expr) -> Value {
+        if let Expr::Attr { names, indices } = expr {
+            if names.len() == 1 && names[0] == "self" && indices.is_empty() {
+                return Value::List(self.type_names(self.entity.name));
+            }
+            let value = self.resolve_attr(names, indices);
+            if let Value::Ref(target) = value {
+                if let Some(entity) = self.file.entities.get(&target) {
+                    if let Some(schema_entity) = self.schema.entity(&entity.keyword) {
+                        return Value::List(self.type_names(schema_entity.name));
+                    }
+                }
+            }
+        }
+        Value::Unknown
+    }
+
+    fn type_names(&self, name: &str) -> Vec<Value> {
+        let mut out = Vec::new();
+        let mut names = vec![name.to_string()];
+        if let Some(entity) = self.schema.entity(name) {
+            names.extend(
+                entity
+                    .ancestors
+                    .iter()
+                    .map(|index| self.schema.entities[*index as usize].name.to_string()),
+            );
+        }
+        for name in names {
+            out.push(Value::Str(name.clone()));
+            out.push(Value::Str(name.to_uppercase()));
+            out.push(Value::Str(format!(
+                "{}.{}",
+                self.schema.name.to_uppercase(),
+                name.to_uppercase()
+            )));
+        }
+        out
+    }
+
+    fn resolve_attr(&self, names: &[String], indices: &[Expr]) -> Value {
+        let mut names = names.to_vec();
+        if names.first().map(String::as_str) == Some("self") {
+            names.remove(0);
+        }
+        if names.len() > 1 && self.schema.entity(&names[0]).is_some() {
+            names.remove(0);
+        }
+        let Some(first) = names.first() else {
+            return Value::Unknown;
+        };
+        let Some(attr) = self
+            .entity
+            .attributes
+            .iter()
+            .find(|attr| attr.name == first.as_str())
+        else {
+            return Value::Unknown;
+        };
+        if attr.derived {
+            return Value::Derived;
+        }
+        let index = self
+            .entity
+            .attributes
+            .iter()
+            .position(|a| a.name == first.as_str())
+            .unwrap_or(usize::MAX);
+        if index >= self.params.len() {
+            return Value::Unset;
+        }
+        let mut value = param_value(&self.params[index]);
+        for name in &names[1..] {
+            value = match value {
+                Value::Ref(target) => self.ref_attr(target, name),
+                _ => Value::Unknown,
+            };
+        }
+        for index in indices {
+            let index = match self.eval(index) {
+                Value::Int(i) if i >= 1 => i as usize,
+                _ => return Value::Unknown,
+            };
+            value = match value {
+                Value::List(items) => items.get(index - 1).cloned().unwrap_or(Value::Unknown),
+                _ => Value::Unknown,
+            };
+        }
+        value
+    }
+
+    fn ref_attr(&self, target: u64, name: &str) -> Value {
+        let Some(entity) = self.file.entities.get(&target) else {
+            return Value::Unknown;
+        };
+        if self.file.complex_groups.contains_key(&target) {
+            return Value::Unknown;
+        }
+        let Some(schema_entity) = self.schema.entity(&entity.keyword) else {
+            return Value::Unknown;
+        };
+        let Some(index) = schema_entity
+            .attributes
+            .iter()
+            .position(|attr| attr.name == name)
+        else {
+            return Value::Unknown;
+        };
+        if schema_entity.attributes[index].derived {
+            return Value::Derived;
+        }
+        entity
+            .params
+            .get(index)
+            .map(param_value)
+            .unwrap_or(Value::Unset)
+    }
+}
+
+fn param_value(param: &Param) -> Value {
+    match param {
+        Param::Reference(id) => Value::Ref(*id),
+        Param::Int(value) => Value::Int(*value),
+        Param::Real(value) => Value::Real(*value),
+        Param::Str(value) => Value::Str(value.clone()),
+        Param::Binary(value) => Value::Str(value.clone()),
+        Param::Enumeration(value) => match value.as_str() {
+            "t" | "true" => Value::Bool(true),
+            "f" | "false" => Value::Bool(false),
+            "u" | "unknown" => Value::Unknown,
+            _ => Value::Enum(value.clone()),
+        },
+        Param::List(items) => Value::List(items.iter().map(param_value).collect()),
+        Param::Typed(_, inner) => param_value(inner),
+        Param::Unset => Value::Unset,
+        Param::Derived => Value::Derived,
+    }
+}
+
+fn tri_and(a: Value, b: Value) -> Value {
+    match (a, b) {
+        (Value::Bool(false), _) | (_, Value::Bool(false)) => Value::Bool(false),
+        (Value::Bool(true), Value::Bool(true)) => Value::Bool(true),
+        _ => Value::Unknown,
+    }
+}
+
+fn tri_or(a: Value, b: Value) -> Value {
+    match (a, b) {
+        (Value::Bool(true), _) | (_, Value::Bool(true)) => Value::Bool(true),
+        (Value::Bool(false), Value::Bool(false)) => Value::Bool(false),
+        _ => Value::Unknown,
+    }
+}
+
+fn compare(op: CmpOp, a: Value, b: Value) -> Value {
+    if matches!(a, Value::Unknown | Value::Derived | Value::Unset)
+        || matches!(b, Value::Unknown | Value::Derived | Value::Unset)
+    {
+        return Value::Unknown;
+    }
+    match op {
+        CmpOp::Eq => Value::Bool(values_equal(&a, &b)),
+        CmpOp::Ne => Value::Bool(!values_equal(&a, &b)),
+        CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge => {
+            let ordering = match (&a, &b) {
+                (Value::Int(x), Value::Int(y)) => x.partial_cmp(y),
+                (Value::Real(x), Value::Real(y)) => x.partial_cmp(y),
+                (Value::Int(x), Value::Real(y)) => (*x as f64).partial_cmp(y),
+                (Value::Real(x), Value::Int(y)) => x.partial_cmp(&(*y as f64)),
+                (Value::Str(x), Value::Str(y)) => Some(x.cmp(y)),
+                _ => None,
+            };
+            match ordering {
+                Some(ordering) => Value::Bool(match op {
+                    CmpOp::Lt => ordering.is_lt(),
+                    CmpOp::Le => ordering.is_le(),
+                    CmpOp::Gt => ordering.is_gt(),
+                    CmpOp::Ge => ordering.is_ge(),
+                    _ => false,
+                }),
+                None => Value::Unknown,
+            }
+        }
+    }
+}
+
+fn values_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Int(x), Value::Int(y)) => x == y,
+        (Value::Real(x), Value::Real(y)) => x == y,
+        (Value::Int(x), Value::Real(y)) => (*x as f64) == *y,
+        (Value::Real(x), Value::Int(y)) => *x == (*y as f64),
+        (Value::Str(x), Value::Str(y)) => x == y,
+        (Value::Enum(x), Value::Enum(y)) => x == y,
+        (Value::Ref(x), Value::Ref(y)) => x == y,
+        (Value::List(x), Value::List(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(a, b)| values_equal(a, b))
+        }
+        _ => false,
+    }
+}
