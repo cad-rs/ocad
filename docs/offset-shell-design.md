@@ -1,7 +1,7 @@
 # 偏移、加厚、抽壳与切片：ocad 实现路线与设计（O-501..O-504 等厚, O-601）
 
 - 日期: 2026-12-21
-- 状态: 设计定稿；OS-A1/OS-A2/OS-B/OS-C/OS-D 与 OS-F 平面/封闭工具第一版已落地（2026-12-21），OS-E 与 OS-F 通用片体工具待实现
+- 状态: 设计定稿；OS-A1/OS-A2/OS-B/OS-C/OS-D、OS-F 平面/封闭工具与 OS-G1 解析凸体 Round 第一版已落地（2026-12-21），OS-E、OS-F 通用片体与 OS-G1 其余部分待实现
 - 对应需求: O-501, O-502, O-503, O-504（等厚度 P0；多厚度 P1）, O-601；G-01..G-13, TL-01..TL-06, K-03, K-05, N-09/N-11；5.3 确定性、5.4 健壮性
 - 竞品调研依据: [`docs/offset-shell-survey.md`](offset-shell-survey.md)；决策记录: [`docs/adr/0006-offset-thicken-shell-slice.md`](adr/0006-offset-thicken-shell-slice.md)
 
@@ -498,7 +498,12 @@ pub enum SliceError {
   - 实现：平面先对边界与解析面内域采样（球/环面/圆柱/圆锥采样参数网格以覆盖内部极值）建立局部坐标范围，严格两侧有料才继续；在正侧构造覆盖盒，`Common` 得到 Front、`Cut` 得到 Behind，切面由盒面布尔结果保留为工具平面；平面面按带符号面外法向映射到同一平面路径；平面片体额外校验自由边界点不落在实体内（Inside → `ToolDoesNotDivide`，OnBoundary 沿用参考允许）；封闭 Face/Sheet 通过选中面边使用闭合性判断，复用已有实体或复制选中面成工具实体，`Cut` 为 Front（封闭面法向外部）、`Common` 为 Behind（内部），支持腔体/void 结果。所有结果强制闭合流形边使用、正体积与两侧体积和等于输入体积校验，失败返回类型化 `SliceError` 且不修改输入。
   - 新增 7 项 `ocad-modeling` 单测：盒体平面双侧/`Keep::{Front,Behind,Both}`/切面朝向与未切中/相切/退化法向/开放输入拒绝；圆柱、球、圆锥水平切解析类型与闭式体积；盒/球/圆柱/圆锥斜切（闭合椭圆截面）解析保持与体积和；平面面/平面片体切片与片体边界落入实体的拒绝；封闭球面切去部分、体内封闭球留腔（每侧实体 void）及工具包围整个实体的拒绝。
   - 当前偏差/风险：一般非平面开放面/片体工具（扫掠封闭块路径）尚未实现并返回 `WallOpenOrNonManifold`；工具必须在输入实体内有非空两侧且结果闭流形；陡斜且与圆锥端盖相交产生开放圆锥曲线弧的切割依赖布尔当前能力，本版测试覆盖闭合椭圆斜切；`SliceResult` 未新增 N-09 溯源字段；多实体/复杂 void 组合由 `NotSolid` 或布尔类型化错误拒绝。
-- **验证**：`cargo test -p ocad-geom`（99 passed）、`cargo test -p ocad-brep`（11 passed）、`cargo test -p ocad-geomalgo`（104 passed，含 7 项 OS-B 新测）、`cargo test -p ocad-modeling` 中 `offset::`（23 passed，含 OS-D solid/thicken/shell 新测）与 `slice::`（7 passed）；相关 crate `cargo clippy --all-targets -- -D warnings -A missing_docs` 与 `rustfmt --check` 通过；`cargo xtask ci` 仍被并行会话 `crates/ocad-step/src/assembly_stream.rs` 等未格式化/`manual_contains` 阻塞，结果与细节见 `temp/offset-shell/handoff.md` 进度记录。
+- **OS-G1 第一版已完成（解析凸体 Round 实体偏移）**：扩展 `crates/ocad-modeling/src/offset/{mod.rs,solid.rs}`，`OffsetJoin::Round` 接入 `offset_solid`/`offset_solid_with_records` 与单面 `offset_face`。
+  - 参考依据（规则 6）：Cadrs `native/offset/round.rs` 的 `grown_filleted` 快路径（先取 Sharp 偏移体，对所有凸棱边以同一半径 `d` 倒圆，球/圆环仅光顺边直接返回 Sharp 偏移；凸/凹/光顺二面角判据与顶点球帽排除）；Springrep/Workpiece 的 Minkowski slab/tube/ball 语义与 Steiner 体积对照；复用仓库 `crate::blend::fillet`。
+  - 实现：正向外偏移先构造 Sharp 实体，再按边两侧面在边中点处的有效外法向与环遍历切向计算凸/凹/光顺二面角（平面/圆柱/圆锥用几何质心/径向确定外法向，避免原语圆锥面 sense 与自然法向相反的陷阱）；仅对凸边调用 `blend::fillet(..., radius = distance)`，凹边跳过（Sharp 偏移已相交）、光顺边跳过；无凸边（球/圆环）直接返回 Sharp 偏移精确结果；结果做闭合流形/正体积校验，并按偏移面表面匹配重映射来源记录；带 degenerate 边（apex 圆锥）且存在凸边的 Round 返回类型化 `UnsupportedGeometry`（待球帽实现）；负距离 Round 暂返回类型化 `UnsupportedGeometry`；单面 `offset_face` 接受 `Round` 选项（无共享棱边时与 Sharp 相同）。
+  - 新增 2 项 `ocad-modeling` 单测（并入 `solid_tests`）：盒体 Round 体积对 Steiner 闭式 `V + S d + π(a+b+c)d² + 4/3πd³`、圆柱 Round 体积对闭式 `V + S d + π(H+πR)d² + 4/3πd³`；球/圆环 Round 与 Sharp 解析类型/体积一致；圆锥台 Round 体积严格介于原体与 Sharp 偏移之间且保持 Cone 面；apex 圆锥 Round 与单面 Round 行为断言。
+  - 当前偏差/风险：`Round` 仍只支持解析凸体的正向外偏移；shell/thicken 的 Round 连接、apex 顶点球帽、非解析曲面/一般凹棱组合、负向内偏移 Round、新圆角面的溯源记录尚未实现；圆角几何依赖 `blend::fillet` 的解析边/顶点能力，超出其支持范围时返回类型化错误。
+- **验证**：`cargo test -p ocad-geom`（99 passed）、`cargo test -p ocad-brep`（11 passed）、`cargo test -p ocad-geomalgo`（104 passed，含 7 项 OS-B 新测）、`cargo test -p ocad-modeling` 中 `offset::`（25 passed，含 OS-D solid/thicken/shell 与 OS-G1 Round 新测）与 `slice::`（7 passed）；相关 crate `cargo clippy --all-targets -- -D warnings -A missing_docs` 与 `rustfmt --check` 通过；`cargo xtask ci` 仍被并行会话 `crates/ocad-step/src/assembly_stream.rs` 等未格式化/`manual_contains` 阻塞，结果与细节见 `temp/offset-shell/handoff.md` 进度记录。
 
 ---
 

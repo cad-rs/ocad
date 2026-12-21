@@ -323,6 +323,10 @@ pub fn offset_solid(
     options: &OffsetOptions,
     tolerances: &Tolerances,
 ) -> Result<Body, OffsetError> {
+    if options.join == OffsetJoin::Round {
+        return solid::offset_solid_round_with_records(body, distance, options, tolerances)
+            .map(|(body, _)| body);
+    }
     offset_solid_with_records(body, distance, options, tolerances).map(|(body, _)| body)
 }
 
@@ -333,6 +337,9 @@ pub fn offset_solid_with_records(
     options: &OffsetOptions,
     tolerances: &Tolerances,
 ) -> Result<(Body, Vec<OffsetSheetRecord>), OffsetError> {
+    if options.join == OffsetJoin::Round {
+        return solid::offset_solid_round_with_records(body, distance, options, tolerances);
+    }
     let data = body
         .solid(SolidId(0))
         .map_err(|_| OffsetError::InvalidInput {
@@ -458,7 +465,8 @@ pub(super) fn offset_faces_impl(
             reason: "distance and tolerance must be finite and tolerance positive",
         });
     }
-    if options.join != OffsetJoin::Sharp {
+    if options.join != OffsetJoin::Sharp && !(options.join == OffsetJoin::Round && faces.len() == 1)
+    {
         return Err(OffsetError::UnsupportedGeometry {
             entity: EntityRef::Face(faces[0]),
             kind: "round join",
@@ -3688,6 +3696,79 @@ mod solid_tests {
 
     fn volume(body: &Body) -> f64 {
         ocad_topoalgo::solid_volume(body, SolidId(0), &tols()).unwrap()
+    }
+
+    fn round() -> OffsetOptions {
+        OffsetOptions {
+            join: OffsetJoin::Round,
+            certify: false,
+        }
+    }
+
+    #[test]
+    fn round_offset_box_and_cylinder_match_steiner() {
+        let box_body = box_solid([0.0, 0.0, 0.0], 2.0, 3.0, 4.0).unwrap();
+        let result = offset_solid(&box_body, 0.5, &round(), &tols()).unwrap();
+        assert_eq!(result.topo().len_solids(), 1);
+        let measured = volume(&result);
+        let expected = 24.0 + 52.0 * 0.5 + PI * 9.0 * 0.25 + 4.0 / 3.0 * PI * 0.125;
+        assert!(
+            (measured - expected).abs() < 1.0e-4,
+            "round box volume={measured} expected={expected}"
+        );
+
+        let cylinder = cylinder_solid(2.0, 5.0).unwrap();
+        let result = offset_solid(&cylinder, 0.5, &round(), &tols()).unwrap();
+        let measured = volume(&result);
+        let d = 0.5;
+        let expected = PI * 4.0 * 5.0
+            + (2.0 * PI * 2.0 * 5.0 + 2.0 * PI * 4.0) * d
+            + PI * (5.0 + PI * 2.0) * d * d
+            + 4.0 / 3.0 * PI * d * d * d;
+        assert!(
+            (measured - expected).abs() < 1.0e-4,
+            "round cylinder volume={measured} expected={expected}"
+        );
+    }
+
+    #[test]
+    fn round_offset_sphere_torus_and_cone_are_consistent() {
+        let sphere = sphere_solid(2.0).unwrap();
+        let round_sphere = offset_solid(&sphere, 0.5, &round(), &tols()).unwrap();
+        let measured = volume(&round_sphere);
+        let expected = 4.0 / 3.0 * PI * 2.5_f64.powi(3);
+        assert!((measured - expected).abs() < 1.0e-5);
+        assert!(matches!(
+            round_sphere.face(FaceId(0)).unwrap().surface,
+            Surface::Sphere(_)
+        ));
+
+        let torus = torus_solid(3.0, 1.0).unwrap();
+        let round_torus = offset_solid(&torus, 0.25, &round(), &tols()).unwrap();
+        let measured = volume(&round_torus);
+        let expected = 2.0 * PI * PI * 3.0 * 1.25_f64.powi(2);
+        assert!((measured - expected).abs() < 1.0e-4);
+        assert!(matches!(
+            round_torus.face(FaceId(0)).unwrap().surface,
+            Surface::Torus(_)
+        ));
+
+        let cone = ocad_build::prim::cone_solid(2.0, 1.0, 3.0).unwrap();
+        let original = volume(&cone);
+        let sharp = offset_solid(&cone, 0.2, &opts(), &tols()).unwrap();
+        let sharp_volume = volume(&sharp);
+        let round_cone = offset_solid(&cone, 0.2, &round(), &tols()).unwrap();
+        let measured = volume(&round_cone);
+        assert!(
+            measured > original && measured < sharp_volume,
+            "round cone volume={measured} original={original} sharp={sharp_volume}"
+        );
+        assert!(
+            (0..round_cone.topo().len_faces() as u32).any(|index| matches!(
+                round_cone.face(FaceId(index)).unwrap().surface,
+                Surface::Cone(_)
+            ))
+        );
     }
 
     #[test]

@@ -3480,3 +3480,189 @@ fn thicken_between(
     }
     thicken_single_face(body, targets[0], d1, d2, options, tolerances)
 }
+
+/// Outward rounded solid offset: the sharp offset followed by a constant
+/// fillet of the same radius along every convex edge of that offset.
+pub(super) fn offset_solid_round_with_records(
+    body: &Body,
+    distance: f64,
+    options: &OffsetOptions,
+    tolerances: &Tolerances,
+) -> Result<(Body, Vec<OffsetSheetRecord>), OffsetError> {
+    if !distance.is_finite() || distance <= tolerances.linear {
+        return Err(OffsetError::UnsupportedGeometry {
+            entity: EntityRef::Solid(SolidId(0)),
+            kind: "round join needs a positive outward distance",
+        });
+    }
+    let sharp_options = OffsetOptions {
+        join: OffsetJoin::Sharp,
+        certify: options.certify,
+    };
+    let (sharp, sharp_records) =
+        super::offset_solid_with_records(body, distance, &sharp_options, tolerances)?;
+    let convex_edges = convex_edges(&sharp, tolerances)?;
+    if convex_edges.is_empty() {
+        return Ok((sharp, sharp_records));
+    }
+    if (0..sharp.topo().len_edges() as u32)
+        .any(|index| sharp.edge(EdgeId(index)).is_ok_and(|edge| edge.degenerated))
+    {
+        return Err(OffsetError::UnsupportedGeometry {
+            entity: EntityRef::Solid(SolidId(0)),
+            kind: "round join at apex or pole edges",
+        });
+    }
+    let rounded = crate::blend::fillet(&sharp, &convex_edges, distance, tolerances)
+        .map_err(map_blend_error)?;
+    super::validate_closed_result(&rounded, tolerances)?;
+    let records = map_round_records(&rounded, &sharp, &sharp_records)?;
+    Ok((rounded, records))
+}
+
+fn map_blend_error(error: crate::blend::BlendError) -> OffsetError {
+    use crate::blend::BlendError;
+    match error {
+        BlendError::InvalidInput(_) => OffsetError::UnsupportedGeometry {
+            entity: EntityRef::Solid(SolidId(0)),
+            kind: "round join input",
+        },
+        BlendError::Unsupported(_) => OffsetError::UnsupportedGeometry {
+            entity: EntityRef::Solid(SolidId(0)),
+            kind: "round join geometry",
+        },
+        BlendError::Degenerate(_) => OffsetError::Collapsed {
+            entity: Some(EntityRef::Solid(SolidId(0))),
+            distance: 0.0,
+            max_safe: 0.0,
+        },
+        BlendError::InvalidResult(_) => OffsetError::InvalidResult {
+            reason: "round join blend failed validation",
+        },
+        BlendError::Missing => OffsetError::MissingGeometry {
+            entity: EntityRef::Solid(SolidId(0)),
+        },
+    }
+}
+
+fn convex_edges(body: &Body, tolerances: &Tolerances) -> Result<Vec<EdgeId>, OffsetError> {
+    struct Side {
+        face: FaceId,
+        normal: Vector3<f64>,
+        interior: Vector3<f64>,
+    }
+    let mut uses: BTreeMap<EdgeId, Vec<(FaceId, Sense)>> = BTreeMap::new();
+    for face_index in 0..body.topo().len_faces() as u32 {
+        let face = FaceId(face_index);
+        let loops = body
+            .topo()
+            .face_loops(face)
+            .ok_or(OffsetError::MissingGeometry {
+                entity: EntityRef::Face(face),
+            })?;
+        for loop_ in loops {
+            for use_ in &loop_.uses {
+                uses.entry(use_.edge).or_default().push((face, use_.sense));
+            }
+        }
+    }
+    let mut convex = Vec::new();
+    for (edge, entries) in uses {
+        if entries.len() != 2 || entries[0].0 == entries[1].0 {
+            continue;
+        }
+        let geometry = body.edge(edge).map_err(|_| OffsetError::MissingGeometry {
+            entity: EntityRef::Edge(edge),
+        })?;
+        if geometry.degenerated {
+            continue;
+        }
+        let mid = 0.5 * (geometry.range.0 + geometry.range.1);
+        let point = geometry
+            .curve
+            .point(mid)
+            .map_err(|_| OffsetError::MissingGeometry {
+                entity: EntityRef::Edge(edge),
+            })?;
+        let tangent = geometry
+            .curve
+            .derivative(mid)
+            .map_err(|_| OffsetError::MissingGeometry {
+                entity: EntityRef::Edge(edge),
+            })?;
+        let tangent_len = tangent.norm();
+        if !(tangent_len.is_finite() && tangent_len > tolerances.linear) {
+            continue;
+        }
+        let tangent = tangent / tangent_len;
+        let mut sides: Vec<Side> = Vec::new();
+        for &(face, sense) in &entries {
+            let face_geometry = body.face(face).map_err(|_| OffsetError::MissingGeometry {
+                entity: EntityRef::Face(face),
+            })?;
+            let natural = super::base_surface_normal(&face_geometry.surface, point, tolerances)?;
+            let normal = match &face_geometry.surface {
+                Surface::Plane(_) | Surface::Cylinder(_) | Surface::Cone(_) => {
+                    let sign = outward_natural_sign(body, face, face_geometry, tolerances)?;
+                    natural * sign
+                }
+                _ => body.face_outward_normal(face, natural),
+            };
+            let direction = if sense.is_forward() {
+                tangent
+            } else {
+                -tangent
+            };
+            sides.push(Side {
+                face,
+                normal,
+                interior: normal.cross(&direction),
+            });
+        }
+        if sides.len() != 2 || sides[0].face == sides[1].face {
+            continue;
+        }
+        let n1 = sides[0].normal;
+        let n2 = sides[1].normal;
+        if n1.cross(&n2).norm() <= tolerances.angular {
+            continue;
+        }
+        if sides[1].interior.dot(&n1) < 0.0 {
+            convex.push(edge);
+        }
+    }
+    convex.sort();
+    Ok(convex)
+}
+
+fn map_round_records(
+    rounded: &Body,
+    sharp: &Body,
+    sharp_records: &[OffsetSheetRecord],
+) -> Result<Vec<OffsetSheetRecord>, OffsetError> {
+    let mut records = Vec::new();
+    for face_index in 0..rounded.topo().len_faces() as u32 {
+        let face = FaceId(face_index);
+        let geometry = rounded
+            .face(face)
+            .map_err(|_| OffsetError::MissingGeometry {
+                entity: EntityRef::Face(face),
+            })?;
+        for record in sharp_records {
+            let sharp_geometry =
+                sharp
+                    .face(record.output_face)
+                    .map_err(|_| OffsetError::MissingGeometry {
+                        entity: EntityRef::Face(record.output_face),
+                    })?;
+            if geometry.surface == sharp_geometry.surface && geometry.sense == sharp_geometry.sense
+            {
+                let mut mapped = record.clone();
+                mapped.output_face = face;
+                records.push(mapped);
+                break;
+            }
+        }
+    }
+    Ok(records)
+}
