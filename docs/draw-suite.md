@@ -1339,3 +1339,31 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   stock_divergence=5: C8、D1、J6、J8、X4)，diff 1 个 fail→ok、无回归。
   剩余 11 失败: 开放壳多第三面端点（V2、V4）；非局部/复杂交互（U2、Q6）；
   奇异锥顶（H8、H9）；TODO 期望面积 0 不完整参考测试（Q3、Q8、U7、W7、Y7）。
+
+## 62. 2026-12-22 第五十九轮: 开放壳自由端与高价扇面曲棱圆角
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **通用开放曲棱端点处理** (`crates/ocad-modeling/src/blend.rs::try_blend_open_curved_general`):
+  在既有 `try_blend_open_curved_edge` 后新增通用入口，端点分为 `Plane`（三边
+  三面且第三面为平面）、`Free`（开放壳两邻面 + 两条单面自由边界边）与 `Fan`
+  （高价顶点沿顶点扇面环从相邻面0绕到相邻面1）。`Free` 端点以轨线与自由边界
+  边直接求交裁剪；`Fan` 端点首/末扇边由两侧轨线求交裁剪，中间扇边与条带曲面
+  求交得到裁剪点，各中间扇面新建条带面-扇面交线边并插入原面环。条带仍为
+  `curved_strip_surface` 有理二次滚动球条带（160 站点），并用 2 参数 Newton
+  细化轨线-边交点、3×3 Newton 求曲线-曲面交点、带弦向截面约束的 4×4 Newton
+  追踪条带面与扇面的交线；条带面环由 `oriented_face_loop` 统一组装。
+- **修复/验证**: `V2` fail→ok（`CFI_5_c12fgh.rle` 选中圆整弧 s_2 半径20，结果
+  面积 87729.4 对比参考 87763.8，差值0.039%，checkshape 有效）；`V4` fail→ok
+  （`CFI_5_g12fgl.rle` 选中 s_4 半径80，结果面积 5.02505e6 对比参考
+  5.05104e6，差值0.515%，checkshape 有效）。参考 DRAW 探针确认 V2 新圆角面为
+  5 边环且顶点落在输入棱 s_1/s_3/s_5/s_8/s_11 上，边界与四相邻原面共边。
+- **测试**: `ocad-draw --lib blend` 新增
+  `restored_open_shell_curved_edges_match_reference_areas`（V2/V4 面积与
+  checkshape），67→68 passed；`ocad-modeling --lib` 116 passed；clippy、fmt、
+  layers、`cargo test --workspace` 通过。
+- **结果**: 上一片 209 ok / 11 failed / 1 skipped / stock_divergence=5 ->
+  本轮 **211 ok / 9 failed / 1 skipped** (command=0 data=1 viewer=0;
+  stock_divergence=5: C8、D1、J6、J8、X4)，diff 2 个 fail→ok、无回归。
+  剩余 9 失败: 非局部/复杂交互（U2、Q6）；奇异锥顶（H8、H9）；TODO 期望面积 0
+  不完整参考测试（Q3、Q8、U7、W7、Y7）。

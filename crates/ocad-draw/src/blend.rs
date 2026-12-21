@@ -4174,4 +4174,44 @@ mod tests {
         let check = crate::checks::checkshape(&mut s, &["result".into()]).unwrap();
         assert!(check.contains("valid"), "checkshape={check}");
     }
+
+    /// Open-shell curved edges whose endpoints lie on a free boundary (V2)
+    /// or on a higher-valence face fan (V2/V4).
+    #[test]
+    fn restored_open_shell_curved_edges_match_reference_areas() {
+        let Some(root) = crate::corpus::data_root() else {
+            return;
+        };
+        for (fixture, radius, edge, expected) in [
+            ("CFI_5_c12fgh.rle", "20", "s_2", 87763.8),
+            ("CFI_5_g12fgl.rle", "80", "s_4", 5.05104e6),
+        ] {
+            let path = root.join("brep").join(fixture);
+            if !path.exists() {
+                continue;
+            }
+            let mut s = Session::new();
+            crate::restore::restore(&mut s, &[path.to_string_lossy().into_owned(), "s".into()])
+                .unwrap();
+            crate::transform::tscale(
+                &mut s,
+                &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+            )
+            .unwrap();
+            explode(&mut s, &["s".into(), "E".into()]).unwrap();
+            blend(
+                &mut s,
+                &["result".into(), "s".into(), radius.into(), edge.into()],
+            )
+            .unwrap();
+            let body = s.shape("result").unwrap();
+            let area = shell_surface_area(&body);
+            assert!(
+                (area - expected).abs() < expected * 1.0e-2,
+                "open-shell curved edge {edge} in {fixture}: area={area} expected {expected}"
+            );
+            let check = crate::checks::checkshape(&mut s, &["result".into()]).unwrap();
+            assert!(check.contains("valid"), "checkshape={check}");
+        }
+    }
 }
