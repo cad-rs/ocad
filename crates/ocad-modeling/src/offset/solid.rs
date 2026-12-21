@@ -4962,7 +4962,7 @@ pub(super) fn offset_solid_round_with_records(
     let rounded = crate::blend::fillet(&sharp, &convex_edges, distance, tolerances)
         .map_err(map_blend_error)?;
     super::validate_closed_result(&rounded, tolerances)?;
-    let records = map_round_records(&rounded, &sharp, &sharp_records)?;
+    let records = map_round_records(body, &rounded, &sharp, &sharp_records, tolerances)?;
     Ok((rounded, records))
 }
 
@@ -5159,12 +5159,125 @@ fn convex_edges(body: &Body, tolerances: &Tolerances) -> Result<Vec<EdgeId>, Off
     Ok(convex)
 }
 
+fn same_support_surface(a: &Surface, b: &Surface, tolerances: &Tolerances) -> bool {
+    let linear = tolerances.linear * 16.0;
+    let angular = tolerances.angular.max(1.0e-12);
+    match (a, b) {
+        (Surface::Plane(pa), Surface::Plane(pb)) => {
+            pa.normal().cross(&pb.normal()).norm() <= angular
+                && (pa.origin() - pb.origin()).dot(&pb.normal()).abs() <= linear
+        }
+        (Surface::Cylinder(ca), Surface::Cylinder(cb)) => {
+            ca.axis().cross(&cb.axis()).norm() <= angular
+                && {
+                    let delta = cb.origin() - ca.origin();
+                    let perpendicular = delta - ca.axis() * delta.dot(&ca.axis());
+                    perpendicular.norm() <= linear
+                }
+                && (ca.radius() - cb.radius()).abs() <= linear
+        }
+        (Surface::Cone(a_cone), Surface::Cone(b_cone)) => {
+            (a_cone.apex() - b_cone.apex()).norm() <= linear
+                && a_cone.axis().cross(&b_cone.axis()).norm() <= angular
+                && (a_cone.semi_angle() - b_cone.semi_angle()).abs() <= angular
+        }
+        (Surface::Sphere(sa), Surface::Sphere(sb)) => {
+            (sa.center() - sb.center()).norm() <= linear
+                && (sa.radius() - sb.radius()).abs() <= linear
+        }
+        (Surface::Torus(ta), Surface::Torus(tb)) => {
+            (ta.center() - tb.center()).norm() <= linear
+                && ta.z_dir().cross(&tb.z_dir()).norm() <= angular
+                && (ta.major_radius() - tb.major_radius()).abs() <= linear
+                && (ta.minor_radius() - tb.minor_radius()).abs() <= linear
+        }
+        _ => a == b,
+    }
+}
+
+fn source_edges_between(
+    edge_faces: &BTreeMap<EdgeId, BTreeSet<FaceId>>,
+    first: FaceId,
+    second: FaceId,
+) -> Vec<EdgeId> {
+    let mut edges = Vec::new();
+    for (&edge, faces) in edge_faces {
+        if faces.contains(&first) && faces.contains(&second) {
+            edges.push(edge);
+        }
+    }
+    edges
+}
+
+fn edge_faces_map(body: &Body) -> BTreeMap<EdgeId, BTreeSet<FaceId>> {
+    let mut map: BTreeMap<EdgeId, BTreeSet<FaceId>> = BTreeMap::new();
+    for face_index in 0..body.topo().len_faces() as u32 {
+        let face = FaceId(face_index);
+        let Some(loops) = body.topo().face_loops(face) else {
+            continue;
+        };
+        for loop_ in loops {
+            for use_ in &loop_.uses {
+                map.entry(use_.edge).or_default().insert(face);
+            }
+        }
+    }
+    map
+}
+
+fn face_neighbors(body: &Body) -> BTreeMap<FaceId, BTreeSet<FaceId>> {
+    let edge_faces = edge_faces_map(body);
+    let mut neighbors: BTreeMap<FaceId, BTreeSet<FaceId>> = BTreeMap::new();
+    for faces in edge_faces.values() {
+        let list: Vec<FaceId> = faces.iter().copied().collect();
+        for &face in &list {
+            let entry = neighbors.entry(face).or_default();
+            for &other in &list {
+                if other != face {
+                    entry.insert(other);
+                }
+            }
+        }
+    }
+    neighbors
+}
+
+fn edge_endpoints(body: &Body, edge: EdgeId) -> BTreeSet<VertexId> {
+    let mut endpoints = BTreeSet::new();
+    if let Some(start) = body.topo().edge_start(edge) {
+        endpoints.insert(start);
+    }
+    if let Some(end) = body.topo().edge_end(edge) {
+        endpoints.insert(end);
+    }
+    endpoints
+}
+
+fn source_face_tolerance(source: &Body, face: FaceId, tolerances: &Tolerances) -> f64 {
+    source
+        .face(face)
+        .map(|geometry| geometry.tolerance)
+        .unwrap_or(tolerances.linear)
+        .max(tolerances.linear)
+}
+
 fn map_round_records(
+    source: &Body,
     rounded: &Body,
     sharp: &Body,
     sharp_records: &[OffsetSheetRecord],
+    tolerances: &Tolerances,
 ) -> Result<Vec<OffsetSheetRecord>, OffsetError> {
-    let mut records = Vec::new();
+    let mut sharp_face_source: BTreeMap<FaceId, FaceId> = BTreeMap::new();
+    for record in sharp_records {
+        sharp_face_source
+            .entry(record.output_face)
+            .or_insert(record.source_face);
+    }
+    let source_edge_faces = edge_faces_map(source);
+    let neighbors = face_neighbors(rounded);
+    let mut preserved: Vec<Option<OffsetSheetRecord>> = vec![None; rounded.topo().len_faces()];
+    let mut matched_sharp: Vec<Option<FaceId>> = vec![None; rounded.topo().len_faces()];
     for face_index in 0..rounded.topo().len_faces() as u32 {
         let face = FaceId(face_index);
         let geometry = rounded
@@ -5173,19 +5286,126 @@ fn map_round_records(
                 entity: EntityRef::Face(face),
             })?;
         for record in sharp_records {
-            let sharp_geometry =
-                sharp
-                    .face(record.output_face)
-                    .map_err(|_| OffsetError::MissingGeometry {
-                        entity: EntityRef::Face(record.output_face),
-                    })?;
-            if geometry.surface == sharp_geometry.surface && geometry.sense == sharp_geometry.sense
-            {
+            let Ok(sharp_geometry) = sharp.face(record.output_face) else {
+                continue;
+            };
+            if same_support_surface(&geometry.surface, &sharp_geometry.surface, tolerances) {
                 let mut mapped = record.clone();
                 mapped.output_face = face;
-                records.push(mapped);
+                preserved[face_index as usize] = Some(mapped);
+                matched_sharp[face_index as usize] = Some(record.output_face);
                 break;
             }
+        }
+    }
+
+    let mut edge_round_faces: BTreeMap<FaceId, (EdgeId, FaceId)> = BTreeMap::new();
+    for face_index in 0..rounded.topo().len_faces() as u32 {
+        if preserved[face_index as usize].is_some() {
+            continue;
+        }
+        let face = FaceId(face_index);
+        let Some(neighbors) = neighbors.get(&face) else {
+            continue;
+        };
+        let mut matched_sources = BTreeSet::new();
+        for &neighbor in neighbors {
+            if let Some(Some(sharp_face)) = matched_sharp.get(neighbor.0 as usize)
+                && let Some(&source_face) = sharp_face_source.get(sharp_face)
+            {
+                matched_sources.insert(source_face);
+            }
+        }
+        let source_list: Vec<FaceId> = matched_sources.iter().copied().collect();
+        let mut candidate_edges = BTreeSet::new();
+        for first in 0..source_list.len() {
+            for second in (first + 1)..source_list.len() {
+                for edge in source_edges_between(
+                    &source_edge_faces,
+                    source_list[first],
+                    source_list[second],
+                ) {
+                    candidate_edges.insert(edge);
+                }
+            }
+        }
+        if candidate_edges.len() == 1
+            && let Some(&edge) = candidate_edges.iter().next()
+            && let Some(&source_face) = matched_sources.iter().next()
+        {
+            edge_round_faces.insert(face, (edge, source_face));
+        }
+    }
+
+    let mut vertex_round_faces: BTreeMap<FaceId, (VertexId, FaceId)> = BTreeMap::new();
+    for face_index in 0..rounded.topo().len_faces() as u32 {
+        if preserved[face_index as usize].is_some()
+            || edge_round_faces.contains_key(&FaceId(face_index))
+        {
+            continue;
+        }
+        let face = FaceId(face_index);
+        let Some(neighbors) = neighbors.get(&face) else {
+            continue;
+        };
+        let mut incident_edges = BTreeSet::new();
+        let mut source_faces = BTreeSet::new();
+        for &neighbor in neighbors {
+            if let Some(&(edge, source_face)) = edge_round_faces.get(&neighbor) {
+                incident_edges.insert(edge);
+                source_faces.insert(source_face);
+            }
+        }
+        if incident_edges.is_empty() {
+            continue;
+        }
+        let mut common: Option<BTreeSet<VertexId>> = None;
+        for edge in incident_edges {
+            let endpoints = edge_endpoints(source, edge);
+            common = Some(match common {
+                None => endpoints,
+                Some(mut current) => {
+                    current.retain(|vertex| endpoints.contains(vertex));
+                    current
+                }
+            });
+        }
+        if let Some(common) = common
+            && common.len() == 1
+            && let Some(&vertex) = common.iter().next()
+            && let Some(&source_face) = source_faces.iter().next()
+        {
+            vertex_round_faces.insert(face, (vertex, source_face));
+        }
+    }
+
+    let mut records = Vec::with_capacity(rounded.topo().len_faces());
+    for face_index in 0..rounded.topo().len_faces() as u32 {
+        let face = FaceId(face_index);
+        if let Some(record) = preserved[face_index as usize].clone() {
+            records.push(record);
+            continue;
+        }
+        if let Some(&(edge, source_face)) = edge_round_faces.get(&face) {
+            records.push(OffsetSheetRecord {
+                output_face: face,
+                source_face,
+                role: SheetRole::RoundEdge { edge },
+                accuracy: ocad_geomalgo::OffsetAccuracy::Exact,
+                bound: 0.0,
+                tolerance: source_face_tolerance(source, source_face, tolerances),
+            });
+            continue;
+        }
+        if let Some(&(vertex, source_face)) = vertex_round_faces.get(&face) {
+            records.push(OffsetSheetRecord {
+                output_face: face,
+                source_face,
+                role: SheetRole::RoundVertex { vertex },
+                accuracy: ocad_geomalgo::OffsetAccuracy::Exact,
+                bound: 0.0,
+                tolerance: source_face_tolerance(source, source_face, tolerances),
+            });
         }
     }
     Ok(records)

@@ -3938,6 +3938,81 @@ mod solid_tests {
     }
 
     #[test]
+    fn round_records_cover_edge_and_vertex_faces() {
+        let box_body = box_solid([0.0, 0.0, 0.0], 2.0, 3.0, 4.0).unwrap();
+        let (rounded, records) =
+            offset_solid_with_records(&box_body, 0.5, &round(), &tols()).unwrap();
+        assert_eq!(records.len(), rounded.topo().len_faces());
+        assert_eq!(records.len(), 26);
+        let mut offset_faces = 0;
+        let mut round_edges = BTreeSet::new();
+        let mut round_vertices = BTreeSet::new();
+        for (index, record) in records.iter().enumerate() {
+            assert_eq!(record.output_face, FaceId(index as u32));
+            assert!(record.source_face.0 < box_body.topo().len_faces() as u32);
+            assert_eq!(record.accuracy, ocad_geomalgo::OffsetAccuracy::Exact);
+            assert_eq!(record.bound, 0.0);
+            assert!(record.tolerance >= tols().linear);
+            match &record.role {
+                SheetRole::OffsetFace { .. } => offset_faces += 1,
+                SheetRole::RoundEdge { edge } => {
+                    assert!(edge.0 < box_body.topo().len_edges() as u32);
+                    round_edges.insert(*edge);
+                }
+                SheetRole::RoundVertex { vertex } => {
+                    assert!(vertex.0 < box_body.topo().len_vertices() as u32);
+                    round_vertices.insert(*vertex);
+                }
+                other => panic!("unexpected box round role {other:?}"),
+            }
+        }
+        assert_eq!(offset_faces, 6);
+        assert_eq!(round_edges.len(), 12);
+        assert_eq!(round_vertices.len(), 8);
+
+        let cylinder = cylinder_solid(2.0, 5.0).unwrap();
+        let (rounded, records) =
+            offset_solid_with_records(&cylinder, 0.5, &round(), &tols()).unwrap();
+        assert_eq!(records.len(), rounded.topo().len_faces());
+        assert_eq!(records.len(), 5);
+        let edges: Vec<_> = records
+            .iter()
+            .filter_map(|record| match &record.role {
+                SheetRole::RoundEdge { edge } => Some(*edge),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(edges.len(), 2);
+        assert_eq!(edges.iter().copied().collect::<BTreeSet<_>>().len(), 2);
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| matches!(&record.role, SheetRole::OffsetFace { .. }))
+                .count(),
+            3
+        );
+
+        let cone = ocad_build::prim::cone_solid(2.0, 1.0, 3.0).unwrap();
+        let (rounded, records) = offset_solid_with_records(&cone, 0.2, &round(), &tols()).unwrap();
+        assert_eq!(records.len(), rounded.topo().len_faces());
+        assert_eq!(records.len(), 5);
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| matches!(&record.role, SheetRole::RoundEdge { .. }))
+                .count(),
+            2
+        );
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| matches!(&record.role, SheetRole::OffsetFace { .. }))
+                .count(),
+            3
+        );
+    }
+
+    #[test]
     fn round_offset_sphere_torus_and_cone_are_consistent() {
         let sphere = sphere_solid(2.0).unwrap();
         let round_sphere = offset_solid(&sphere, 0.5, &round(), &tols()).unwrap();
