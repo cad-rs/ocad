@@ -44,21 +44,42 @@ pub enum DocumentDomain {
 /// present (otherwise a canonical header from `options`) and every raw DATA
 /// entity in id order, keeping ids, group boundaries and unknown keywords.
 pub fn write_document(file: &MappedFile, options: &StepWriteOptions) -> Result<String, WriteError> {
+    let mut out = String::new();
+    stream_document(file, options, |chunk| {
+        out.push_str(chunk);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// Streams a preserved STEP document as a sequence of string chunks.
+///
+/// The callback receives the header, one complete `#id=KEYWORD(...);` line
+/// per entity, and the footer. No full raw-body map or full output string is
+/// retained by this function; callers can forward chunks to an external sink.
+pub fn stream_document(
+    file: &MappedFile,
+    options: &StepWriteOptions,
+    mut emit: impl FnMut(&str) -> Result<(), WriteError>,
+) -> Result<(), WriteError> {
     validate_write_options(options)?;
+    let mut header = String::new();
+    write_document_header(&mut header, file, options)?;
+    emit(&header)?;
     if options.deduplicate_entities {
         let mut bodies = raw_entity_bodies(file)?;
         deduplicate_bodies(&mut bodies);
-        return write_document_bodies(file, &bodies, options);
+        for (id, body) in bodies {
+            emit(&format!("#{id}={body};\n"))?;
+        }
+    } else {
+        for (id, entity) in &file.entities {
+            let mut body = String::new();
+            write_entity_body(file, entity, &mut body)?;
+            emit(&format!("#{id}={body};\n"))?;
+        }
     }
-    let mut out = String::new();
-    write_document_header(&mut out, file, options)?;
-    for (id, entity) in &file.entities {
-        let _ = write!(out, "#{id}=");
-        write_entity_body(file, entity, &mut out)?;
-        out.push_str(";\n");
-    }
-    write_file_footer(&mut out);
-    Ok(out)
+    emit("ENDSEC;\nEND-ISO-10303-21;\n")
 }
 
 /// Writes the preserved document with entity overrides keyed by STEP id.
@@ -1091,6 +1112,20 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             back.entities.get(&5).map(|entity| entity.params.len()),
             Some(3)
         );
+    }
+
+    #[test]
+    fn streamed_document_matches_buffered_document() {
+        let file = parse(COMBINED_FIXTURE);
+        let buffered = write_document(&file, &StepWriteOptions::default()).unwrap();
+        let mut chunks = Vec::new();
+        stream_document(&file, &StepWriteOptions::default(), |chunk| {
+            chunks.push(chunk.to_string());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(chunks.concat(), buffered);
+        assert!(chunks.len() > 5);
     }
 
     #[test]

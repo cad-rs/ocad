@@ -78,8 +78,8 @@ pub use brep::{
 };
 pub use csg_write::{write_csg_step, write_csg_step_with_external};
 pub use document::{
-    DocumentDomain, raw_entity_bodies, raw_entity_body, write_document, write_document_with_domain,
-    write_document_with_domains, write_document_with_entities,
+    DocumentDomain, raw_entity_bodies, raw_entity_body, stream_document, write_document,
+    write_document_with_domain, write_document_with_domains, write_document_with_entities,
 };
 pub use document_validation::{
     DocumentIssue, DocumentIssueKind, DocumentIssueSeverity, DocumentValidationReport,
