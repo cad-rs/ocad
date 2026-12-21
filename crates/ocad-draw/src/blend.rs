@@ -2947,6 +2947,48 @@ mod tests {
         );
     }
 
+    /// A convex and a concave edge meeting at one vertex: the strip matching
+    /// the third edge's convexity stops at its section, the other runs to the
+    /// third edge, and three quad patches fill the corner.
+    #[test]
+    fn restored_mixed_convexity_two_edge_knee_matches_reference_area() {
+        let Some(root) = crate::corpus::data_root() else {
+            return;
+        };
+        let path = root.join("brep").join("CFI_h5678fir.rle");
+        if !path.exists() {
+            return;
+        }
+        let mut s = Session::new();
+        crate::restore::restore(&mut s, &[path.to_string_lossy().into_owned(), "s".into()])
+            .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &[
+                "result".into(),
+                "s".into(),
+                "5".into(),
+                "s_3".into(),
+                "5".into(),
+                "s_1".into(),
+            ],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 98102.8).abs() < 98102.8 * 1.0e-2,
+            "restored mixed two-edge knee: area={area} expected 98102.8"
+        );
+    }
+
     #[test]
     fn restored_two_edge_curved_corner_fillet_matches_reference_area() {
         let Some(root) = crate::corpus::data_root() else {

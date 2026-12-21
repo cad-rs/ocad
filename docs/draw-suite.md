@@ -886,3 +886,23 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1; corrected profile
   下 `stock_divergence=2` 不变)。新增通过 `F9`、`G4`、`W4`；与前一片报告
   diff 3 个 fail→ok，无回归。
+
+## 45. 2026-12-21 第四十一轮: 混合凸凹双棱角的截面膝部拼接
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **混合膝部角**: 双棱公共面轨线相交后，与第三棱同凸性的条带停在
+  截面处 (截面边 C->Bs、外轨止于 Bs)；另一条带沿条带横幅推进至第三棱
+  Y，生成跨条带曲线 C->Y 与停止条带外侧面上的切割曲线 Bs->Y，裁剪
+  第三棱并把切割边插入该外侧面环 (`Knee` 拓扑)。
+- **非退化角片**: 新增一般采样 Coons 曲面构造，将三角角片按三边中点
+  与中心点拆为 3 个非退化四边 Coons 面，条带面与角片共享 6 条半边和
+  3 条中心辐条，避免退化参数面在本仓面积/体积边界积分中的投影奇点。
+- **修复**: `P2` (98102.8)。
+- **测试**: `ocad-draw --lib blend` 46→47 passed（新增混合凸凹双棱角
+  P2 数据集回归，1% 面积容差）；`ocad-modeling --lib` 81 passed，clippy
+  与 `cargo xtask layers` 通过。
+- **结果**: 上一片 164 ok / 48 failed / 12 skipped -> 本轮 **165 ok / 47 failed /
+  12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1; corrected profile
+  下 `stock_divergence=2` 不变)。新增通过 `P2`；与前一片报告 diff 1 个
+  fail→ok，无回归。
