@@ -45,6 +45,11 @@ pub enum DocumentDomain {
 /// entity in id order, keeping ids, group boundaries and unknown keywords.
 pub fn write_document(file: &MappedFile, options: &StepWriteOptions) -> Result<String, WriteError> {
     validate_write_options(options)?;
+    if options.deduplicate_entities {
+        let mut bodies = raw_entity_bodies(file)?;
+        deduplicate_bodies(&mut bodies);
+        return write_document_bodies(file, &bodies, options);
+    }
     let mut out = String::new();
     write_document_header(&mut out, file, options)?;
     for (id, entity) in &file.entities {
@@ -80,6 +85,9 @@ pub fn write_document_with_entities(
             return Err(WriteError::Invalid("override entity body is empty"));
         }
         bodies.insert(*id, normalized);
+    }
+    if options.deduplicate_entities {
+        deduplicate_bodies(&mut bodies);
     }
     write_document_bodies(file, &bodies, options)
 }
@@ -579,6 +587,29 @@ pub(crate) fn write_document_bodies(
     Ok(out)
 }
 
+fn deduplicate_bodies(bodies: &mut BTreeMap<u64, String>) {
+    loop {
+        let mut representatives: BTreeMap<String, u64> = BTreeMap::new();
+        let mut replacements: BTreeMap<u64, u64> = BTreeMap::new();
+        for (&id, body) in bodies.iter() {
+            if let Some(&representative) = representatives.get(body) {
+                replacements.insert(id, representative);
+            } else {
+                representatives.insert(body.clone(), id);
+            }
+        }
+        if replacements.is_empty() {
+            break;
+        }
+        for body in bodies.values_mut() {
+            *body = rewrite_references(body, &replacements);
+        }
+        for id in replacements.keys() {
+            bodies.remove(id);
+        }
+    }
+}
+
 fn write_document_header(
     out: &mut String,
     file: &MappedFile,
@@ -1029,6 +1060,37 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(back.mappings.mapped_items[0].name.as_deref(), Some("moved"));
         assert!(back.entities.len() >= file.entities.len());
         assert!(back.entities.contains_key(&99));
+    }
+
+    #[test]
+    fn document_writer_can_deduplicate_identical_entities() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(1.,0.,0.));\n\
+#2=CARTESIAN_POINT('',(2.,0.,0.));\n\
+#3=COLOUR_RGB('red',1.,0.,0.);\n\
+#4=COLOUR_RGB('red',1.,0.,0.);\n\
+#5=UNKNOWN_FUTURE('uses',#4,#1);\n\
+#6=UNKNOWN_FUTURE('alias',#4);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse(text);
+        let plain = write_document(&file, &StepWriteOptions::default()).unwrap();
+        assert!(plain.contains("#4=COLOUR_RGB"));
+        assert!(plain.contains("#5=UNKNOWN_FUTURE('uses',#4,#1);"));
+        let options = StepWriteOptions {
+            deduplicate_entities: true,
+            ..StepWriteOptions::default()
+        };
+        let deduplicated = write_document(&file, &options).unwrap();
+        assert!(!deduplicated.contains("#4=COLOUR_RGB('red',1.,0.,0.);"));
+        assert!(deduplicated.contains("#3=COLOUR_RGB"));
+        assert!(deduplicated.contains("#5=UNKNOWN_FUTURE('uses',#3,#1);"));
+        assert!(deduplicated.contains("#6=UNKNOWN_FUTURE('alias',#3);"));
+        let back = parse(&deduplicated);
+        assert!(!back.entities.contains_key(&4));
+        assert_eq!(
+            back.entities.get(&5).map(|entity| entity.params.len()),
+            Some(3)
+        );
     }
 
     #[test]

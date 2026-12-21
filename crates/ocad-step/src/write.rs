@@ -147,6 +147,10 @@ pub struct StepWriteOptions {
     /// or `TESSELLATED_SHELL` with `TRIANGULATED_FACE` and `COORDINATES_LIST`)
     /// instead of B-rep geometry.
     pub tessellated: bool,
+    /// Rewrite identical raw entity bodies to the lowest-id representative
+    /// before writing preserved documents. Off by default so lossless raw
+    /// round trips keep duplicate source entities unchanged.
+    pub deduplicate_entities: bool,
     /// Linear deflection in millimetres for tessellated export.
     pub tessellation_linear_mm: f64,
     /// Angular deflection in radians for tessellated export.
@@ -165,6 +169,7 @@ impl Default for StepWriteOptions {
             length_unit: StepLengthUnit::Millimetre,
             custom_length_scale_mm: None,
             tessellated: false,
+            deduplicate_entities: false,
             tessellation_linear_mm: 0.1,
             tessellation_angular_rad: 0.5,
         }
