@@ -1922,12 +1922,23 @@ pub struct GeometryMapper {
     units: FileUnits,
     /// Next synthetic entity id for replicated swept-surface bases.
     next_synthetic: u64,
+    /// Drop the raw entity table after extraction (geometry-only callers).
+    discard_entities: bool,
 }
 
 impl GeometryMapper {
     /// An empty mapper.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Drops the raw entity table after extraction instead of keeping it in
+    /// [`MappedFile::entities`]. Geometry, topology, assembly and structured
+    /// semantic models stay available; raw-document writing and semantic
+    /// raw-reference rewriting are unavailable for the resulting file.
+    pub fn discard_raw_entities(mut self) -> Self {
+        self.discard_entities = true;
+        self
     }
 
     /// Resolves every instance in id order and records topology structure.
@@ -1992,7 +2003,11 @@ impl GeometryMapper {
         crate::fea::extract_fea(&self.instances, &mut self.file);
         crate::kinematics::extract_kinematics(&self.instances, &mut self.file);
         crate::validation::extract_validation(&self.instances, &mut self.file);
-        self.file.entities = self.instances;
+        if self.discard_entities {
+            self.file.complex_groups.clear();
+        } else {
+            self.file.entities = self.instances;
+        }
         Ok(self.file)
     }
 

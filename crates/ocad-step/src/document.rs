@@ -45,8 +45,15 @@ pub enum DocumentDomain {
 /// entity in id order, keeping ids, group boundaries and unknown keywords.
 pub fn write_document(file: &MappedFile, options: &StepWriteOptions) -> Result<String, WriteError> {
     validate_write_options(options)?;
-    let bodies = raw_entity_bodies(file)?;
-    write_document_bodies(file, &bodies, options)
+    let mut out = String::new();
+    write_document_header(&mut out, file, options)?;
+    for (id, entity) in &file.entities {
+        let _ = write!(out, "#{id}=");
+        write_entity_body(file, entity, &mut out)?;
+        out.push_str(";\n");
+    }
+    write_file_footer(&mut out);
+    Ok(out)
 }
 
 /// Writes the preserved document with entity overrides keyed by STEP id.
@@ -564,22 +571,31 @@ pub(crate) fn write_document_bodies(
     options: &StepWriteOptions,
 ) -> Result<String, WriteError> {
     let mut out = String::new();
-    if file.header.is_empty() {
-        write_file_header(&mut out, options, "ocad step document");
-    } else {
-        out.push_str("ISO-10303-21;\nHEADER;\n");
-        for (keyword, params) in &file.header {
-            write_keyword(&mut out, keyword);
-            write_param_list(&mut out, params)?;
-            out.push_str(";\n");
-        }
-        out.push_str("ENDSEC;\nDATA;\n");
-    }
+    write_document_header(&mut out, file, options)?;
     for (id, body) in bodies {
         let _ = writeln!(out, "#{id}={body};");
     }
     write_file_footer(&mut out);
     Ok(out)
+}
+
+fn write_document_header(
+    out: &mut String,
+    file: &MappedFile,
+    options: &StepWriteOptions,
+) -> Result<(), WriteError> {
+    if file.header.is_empty() {
+        write_file_header(out, options, "ocad step document");
+    } else {
+        out.push_str("ISO-10303-21;\nHEADER;\n");
+        for (keyword, params) in &file.header {
+            write_keyword(out, keyword);
+            write_param_list(out, params)?;
+            out.push_str(";\n");
+        }
+        out.push_str("ENDSEC;\nDATA;\n");
+    }
+    Ok(())
 }
 
 /// Serializes one raw DATA entity body (`KEYWORD(...)`, without `#id=` and
@@ -787,6 +803,47 @@ END-ISO-10303-21;\n";
         assert_eq!(first.complex_groups, second.complex_groups);
         let rewritten = write_document(&second, &StepWriteOptions::default()).unwrap();
         assert_eq!(written, rewritten);
+        let merged =
+            write_document_with_entities(&second, &BTreeMap::new(), &StepWriteOptions::default())
+                .unwrap();
+        assert_eq!(rewritten, merged);
+    }
+
+    #[test]
+    fn geometry_mapper_can_discard_raw_entities_after_extraction() {
+        let full = parse(PMI_FIXTURE);
+        assert!(!full.entities.is_empty());
+        let mut driver = Driver::new();
+        let mut mapper = GeometryMapper::new().discard_raw_entities();
+        driver.feed(PMI_FIXTURE.as_bytes(), &mut mapper).unwrap();
+        driver.finish(&mut mapper).unwrap();
+        let compact = mapper.finalize().unwrap();
+        assert!(compact.entities.is_empty());
+        assert!(compact.complex_groups.is_empty());
+        assert_eq!(compact.header, full.header);
+        assert_eq!(compact.counts, full.counts);
+        assert_eq!(compact.pmi, full.pmi);
+    }
+
+    #[test]
+    fn parallel_parsers_and_document_writers_are_independent() {
+        let expected =
+            write_document(&parse(COMBINED_FIXTURE), &StepWriteOptions::default()).unwrap();
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let expected = expected.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..4 {
+                        let file = parse(COMBINED_FIXTURE);
+                        let written = write_document(&file, &StepWriteOptions::default()).unwrap();
+                        assert_eq!(written, expected);
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
     }
 
     const PMI_FIXTURE: &str = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));ENDSEC;\nDATA;\n\
