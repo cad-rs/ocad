@@ -7666,6 +7666,38 @@ ENDSEC;\nEND-ISO-10303-21;\n";
     }
 
     #[test]
+    fn loose_body_item_name_round_trips_through_labels() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=CARTESIAN_POINT('',(2.,0.,0.));\n\
+#3=POLYLINE('',(#1,#2));\n\
+#11=GEOMETRIC_CURVE_SET('wire_edges',(#3));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let body = loose_body_from_text(text, 11);
+        let source = crate::source::BodySource::item_only(11);
+        let labels = file.body_labels(&source);
+        assert_eq!(labels.body(), Some("wire_edges"));
+        let part = crate::write::StepPart::from(&body).with_labels(labels.clone());
+        let written =
+            crate::write::write_parts(&[part], &crate::write::StepWriteOptions::default()).unwrap();
+        assert!(
+            written.contains("GEOMETRIC_CURVE_SET('wire_edges',"),
+            "{written}"
+        );
+        let back = parse_text(&written);
+        let set_id = back
+            .entities
+            .values()
+            .find(|entity| entity.keyword == "geometric_curve_set")
+            .map(|entity| entity.id)
+            .expect("geometric curve set");
+        let back_labels = back.body_labels(&crate::source::BodySource::item_only(set_id));
+        assert_eq!(back_labels.body(), Some("wire_edges"));
+        assert_eq!(back_labels, labels);
+    }
+
+    #[test]
     fn offset_curve_loose_body_round_trips() {
         let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
 #1=CARTESIAN_POINT('',(0.,0.,0.));\n\

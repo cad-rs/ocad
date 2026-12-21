@@ -63,6 +63,7 @@ impl BodySource {
                 .collect()
         };
         BodyLabels {
+            body: names.get(&self.item).cloned(),
             vertices: pick(&self.vertices),
             edges: pick(&self.edges),
             faces: pick(&self.faces),
@@ -135,6 +136,8 @@ impl BodySource {
 /// present.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BodyLabels {
+    /// Name of the body's top-level source representation item, when named.
+    pub body: Option<String>,
     /// Names per vertex.
     pub vertices: Vec<Option<String>>,
     /// Names per edge.
@@ -148,6 +151,11 @@ pub struct BodyLabels {
 }
 
 impl BodyLabels {
+    /// Name of the body's top-level item.
+    pub fn body(&self) -> Option<&str> {
+        self.body.as_deref()
+    }
+
     /// Name of a vertex.
     pub fn vertex(&self, vertex: VertexId) -> Option<&str> {
         self.vertices

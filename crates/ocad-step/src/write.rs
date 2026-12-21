@@ -1860,7 +1860,12 @@ impl<'a> BodyWriter<'a> {
         let topo = body.topo();
         self.face_surfaces.clear();
         if topo.len_solids() == 0 && topo.len_shells() == 0 {
-            return self.write_loose_body(body);
+            let loose_name = if name.is_empty() {
+                labels.body.as_deref().unwrap_or("")
+            } else {
+                name
+            };
+            return self.write_loose_body(body, loose_name);
         }
         self.vertex_ids = Vec::with_capacity(topo.len_vertices());
         self.vertex_points.clear();
@@ -2111,7 +2116,11 @@ impl<'a> BodyWriter<'a> {
         })
     }
 
-    fn write_loose_body(&mut self, body: &Body) -> Result<Vec<(u64, bool)>, WriteError> {
+    fn write_loose_body(
+        &mut self,
+        body: &Body,
+        name: &str,
+    ) -> Result<Vec<(u64, bool)>, WriteError> {
         let topo = body.topo();
         let mut items = Vec::new();
         let mut face_edges: BTreeSet<EdgeId> = BTreeSet::new();
@@ -2260,9 +2269,10 @@ impl<'a> BodyWriter<'a> {
         } else {
             "GEOMETRIC_CURVE_SET"
         };
+        let loose_name = escape_text(name);
         let id = self
             .builder
-            .add(format!("{keyword}('',({}))", refs(&items)));
+            .add(format!("{keyword}('{loose_name}',({}))", refs(&items)));
         Ok(vec![(id, false)])
     }
 
