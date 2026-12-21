@@ -53,35 +53,71 @@ pub fn healthy_box_text() -> String {
 /// Flips every advanced face's same-sense flag: the shell's faces read
 /// inside out and the solid's signed volume goes negative.
 pub fn inject_inverted_faces(text: &str) -> String {
-    text.lines()
-        .map(|line| {
-            if !line.contains("ADVANCED_FACE")
-                && !line.contains("FACE_BOUND")
-                && !line.contains("FACE_OUTER_BOUND")
-            {
-                return line.to_string();
+    let mut chars: Vec<char> = text.chars().collect();
+    let mut statement_start = 0usize;
+    let mut in_string = false;
+    let mut in_comment = false;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_comment {
+            if ch == '*' && chars.get(i + 1) == Some(&'/') {
+                in_comment = false;
+                i += 2;
+                continue;
             }
-            let Some((at, flip_to)) = [(".T.", ".F."), (".F.", ".T.")]
-                .into_iter()
-                .filter_map(|(from, to)| {
-                    let at = line.rfind(from)?;
-                    let suffix = line[at + from.len()..]
-                        .chars()
-                        .filter(|ch| !ch.is_whitespace())
-                        .collect::<String>();
-                    let boolean_end = suffix == ");";
-                    boolean_end.then_some((at, to))
-                })
-                .max_by_key(|(at, _)| *at)
-            else {
-                return line.to_string();
-            };
-            let mut flipped = line.to_string();
-            flipped.replace_range(at..at + 3, flip_to);
-            flipped
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+        } else if in_string {
+            if ch == '\'' {
+                if chars.get(i + 1) == Some(&'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_string = false;
+            }
+        } else if ch == '/' && chars.get(i + 1) == Some(&'*') {
+            in_comment = true;
+            i += 2;
+            continue;
+        } else if ch == '\'' {
+            in_string = true;
+        } else if ch == ';' {
+            flip_statement_face_flags(&mut chars[statement_start..=i]);
+            statement_start = i + 1;
+        }
+        i += 1;
+    }
+    chars.into_iter().collect()
+}
+
+/// Flips the final boolean of one Part 21 statement when it belongs to a
+/// face or face-bound record. Statements may span physical lines; strings
+/// and comments are excluded before the caller splits on the semicolon.
+fn flip_statement_face_flags(statement: &mut [char]) {
+    let head: String = statement.iter().take(256).collect();
+    if !head.contains("ADVANCED_FACE")
+        && !head.contains("FACE_BOUND")
+        && !head.contains("FACE_OUTER_BOUND")
+    {
+        return;
+    }
+    if statement.len() < 3 {
+        return;
+    }
+    for index in (0..=statement.len() - 3).rev() {
+        let token = &statement[index..index + 3];
+        if token[0] != '.' || token[2] != '.' || (token[1] != 'T' && token[1] != 'F') {
+            continue;
+        }
+        let suffix: String = statement[index + 3..]
+            .iter()
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        if suffix != ");" {
+            continue;
+        }
+        statement[index + 1] = if token[1] == 'T' { 'F' } else { 'T' };
+        return;
+    }
 }
 
 /// Detaches the first vertex point from its curves: the vertex gets a
@@ -550,6 +586,17 @@ mod tests {
                 row.volume_out
             );
         }
+    }
+
+    #[test]
+    fn inverted_face_injection_handles_multiline_records_and_semicolon_strings() {
+        let text = "#1=DESCRIPTIVE_REPRESENTATION_ITEM('semi;colon','kept');\n\
+#2=ADVANCED_FACE('F',(#3,\n   #4),\n   #5,.T.);\n\
+#6=FACE_OUTER_BOUND('F',#7,.F.);\n";
+        let flipped = inject_inverted_faces(text);
+        assert!(flipped.contains("#1=DESCRIPTIVE_REPRESENTATION_ITEM('semi;colon','kept');\n"));
+        assert!(flipped.contains("#5,.F.);"));
+        assert!(flipped.contains("#6=FACE_OUTER_BOUND('F',#7,.T.);"));
     }
 
     #[test]
