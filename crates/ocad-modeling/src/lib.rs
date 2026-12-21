@@ -17,6 +17,7 @@ pub mod blend;
 pub mod boolean;
 pub mod builder;
 pub(crate) mod lower_dim;
+pub mod offset;
 pub mod pcurve;
 pub mod port;
 pub mod trace;
@@ -25,4 +26,9 @@ pub use blend::{BlendError, ChamferSpec, chamfer, fillet, vertex_chamfer};
 pub use boolean::{BoolError, BoolOp, boolean};
 pub use builder::{
     Builder, STAGE_ORDER, StageSnapshot, boolean_with_builder, section_with_builder,
+};
+pub use offset::{
+    EntityRef, OffsetError, OffsetJoin, OffsetKind, OffsetOptions, OffsetSheetRecord, SafeOffset,
+    SheetClass, SheetRole, max_safe_offset, offset_face, offset_face_with_records, offset_sheet,
+    offset_sheet_with_records,
 };

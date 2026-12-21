@@ -1,7 +1,7 @@
 # 偏移、加厚、抽壳与切片：ocad 实现路线与设计（O-501..O-504 等厚, O-601）
 
 - 日期: 2026-12-21
-- 状态: 设计定稿；OS-A1/OS-A2/OS-B 已落地（2026-12-21），OS-C 起待实现
+- 状态: 设计定稿；OS-A1/OS-A2/OS-B/OS-C 已落地（2026-12-21），OS-D 起待实现
 - 对应需求: O-501, O-502, O-503, O-504（等厚度 P0；多厚度 P1）, O-601；G-01..G-13, TL-01..TL-06, K-03, K-05, N-09/N-11；5.3 确定性、5.4 健壮性
 - 竞品调研依据: [`docs/offset-shell-survey.md`](offset-shell-survey.md)；决策记录: [`docs/adr/0006-offset-thicken-shell-slice.md`](adr/0006-offset-thicken-shell-slice.md)
 
@@ -483,7 +483,13 @@ pub enum SliceError {
   - 实现：解析 B 样条（平面/圆柱/圆锥/球/圆环）先经采样拟合识别（严格舍入阈值），再用同一有理 B 样条节点/权重的齐次分母 `D` 在 Greville 网格上插值 `H = D * O` 恢复控制点，得到同族精确偏移（含反面 Inverted 情形）；验证残差后标 `Exact`、`bound = 0`。一般曲面用双三次非有理 Greville 插值；节点由基底断点按法向连续性重数 + 自适应中点细分构成；M2（`certify=false`）以固定网格实测最大误差标 `Uncertified`，`certify=true` 走 Bernstein/Elber–Cohen 界标 `Certified`；超出轮数或跨度预算返回 `NotCertified`。折叠/塌陷在前做 17×17 采样曲率检测，`Folded`/`Collapsed` 携带估计 `max_safe`（采样最小曲率半径）。实现未改被并行修改的 `ocad-geom/src/spline.rs`，局部基函数二阶导数在 `offset.rs` 内实现。
   - 新增 7 项单测：五类解析 B 样条偏移到舍入（含反面）、抛物面/自由面误差随容差收紧单调下降且标 `Uncertified`、认证开关两态（`Uncertified` vs `Certified` 且实测误差落在证书界内）、折叠面 `Folded { max_safe }`、轮数/跨度预算耗尽 `NotCertified`、`Bernstein2` 与 `elber_cohen_bound` 纯函数。
   - 实现偏差/风险：证书当前为骨架——Bernstein 系数以 f64 计算并附加保守舍入 padding（非严格区间/running-error 证明），M4 需替换为严格区间证书；折叠/`max_safe` 为采样估计（非 Bernstein 区间正则性证明）；解析识别采样阈值 `2048 ε scale` 适配精确转换形式，非标准重参数化解析面若识别/验证失败会退回一般拟合（标 `Uncertified`/`Certified`）。
-- **验证**：`cargo test -p ocad-geom`（99 passed）、`cargo test -p ocad-brep`（11 passed）、`cargo test -p ocad-geomalgo`（104 passed，含 7 项 OS-B 新测）；三 crate `cargo clippy --all-targets -- -D warnings -A missing_docs` 与 `rustfmt --check` 通过；`cargo xtask ci` 仍被并行会话 `crates/ocad-step/src/assembly_stream.rs` 等未格式化/`manual_contains` 阻塞，结果与细节见 `temp/offset-shell/handoff.md` 进度记录。
+- **OS-C 已完成（第一版 O-501 Sharp 面/片体偏移）**：新增 `crates/ocad-modeling/src/offset/mod.rs`（`ocad-modeling/src/lib.rs` 仅新增模块与导出）。提供 `OffsetJoin`、`OffsetOptions`、`OffsetKind`、`EntityRef`、`SheetClass`、`SheetRole`、`OffsetSheetRecord`、`SafeOffset`、`OffsetError`、`offset_face`/`offset_face_with_records`、`offset_sheet`/`offset_sheet_with_records`、`max_safe_offset`。
+  - 参考依据（规则 6）：SolidCore `solidcore-offset/src/offset/construction/mitres.rs`、`mitres/edges.rs`、`mitres/sheets.rs`、`mitres/vertices.rs`（S1 sheet 角色/来源、边切向与锐接分类、平面-平面 mitre 线、由偏移载体线求边界顶点、开放片体边界）；Geop `lib/geop-lib-shell/src/shell.rs`（直接拓扑重建偏移片、边/顶点/自由边界语义）；Cadrs `native/offset/sharp.rs` 与 `surfacing.rs`（解析 Sharp 特例与解析面优先）；并复用仓库 `ocad-topoalgo::projection::project_curve`、`surface_to_uv` 与 `ocad-modeling::boolean::effective_face_sense`。
+  - S1：解析面（平面/圆柱/圆锥/球/圆环）经 OS-A1 `offset_analytic_with_tolerance` 保持同族类型（G-01），`SurfaceMap` 平移映射 pcurve（圆锥轴移、翻面圆环），Spine 返回 `Collapsed`，圆环 spindle 结果返回 `SelfIntersects`；自由曲面 B 样条经 OS-B `offset_bspline` 生成工作网/精度记录，输出面保留 `Surface::Offset` 定义，面容差继承输入并计入逼近上界，`OffsetSheetRecord` 记录精确性类别（含 `Uncertified` 标记）与误差界；边 3D 曲线优先识别线/圆，否则在偏移面上拟合三次 B 样条并记录误差；每条输出边投影/映射 pcurve 并强制校验 pcurve 与边一致。
+  - S2 子集：平面片体 Sharp 用平面-平面精确 mitre 线，按偏移边界载体线求顶点并重建/延长/修剪边界（不一致顶点返回 `UnresolvedVertex`，不做最小二乘）；切向共面/同位移边共享同一偏移边；自由边保持开放；一般（非平面）片体仅支持边界映射与切向共享边，非平面锐接返回类型化 `UnsupportedGeometry`；`Round` 连接返回类型化 `UnsupportedGeometry`；`offset_sheet` 拒绝含 solid 的输入。结果返回前做开放流形壳/pcurve-edge 校验。
+  - 新增 8 项 `ocad-modeling` 单测：五类解析面（含球极点退化边/圆环双缝线/圆锥顶边）偏移类型与 pcurve-edge 一致、折叠与圆柱塌陷报错且输入不变、圆环 spindle `SelfIntersects` 拒绝、样条面 `Uncertified` 记录与 `Surface::Offset` 定义、平面两面 Sharp mitre 共享边与位置、共面切向两面共享边、`max_safe_offset` 解析骨架。
+  - 当前偏差/风险：仅 Sharp 且非平面锐接/圆角/step wall/Spine 跨接/apex cap 未实现（后续 OS-D/E/G）；解析面 `max_safe_offset` 按解析曲率半径骨架返回（样条暂为无穷，待 OS-B 折叠界接入）；来源记录通过 `*_with_records` 旁路提供，未修改 Body 数据模型（待 N-09 落地）；曲面片体边曲线拟合误差计入边容差并校验，未做全局自交检测（仅解析 spindle 拒绝）。
+- **验证**：`cargo test -p ocad-geom`（99 passed）、`cargo test -p ocad-brep`（11 passed）、`cargo test -p ocad-geomalgo`（104 passed，含 7 项 OS-B 新测）、`cargo test -p ocad-modeling` 中 `offset::tests`（8 passed）；相关 crate `cargo clippy --all-targets -- -D warnings -A missing_docs` 与 `rustfmt --check` 通过；`cargo xtask ci` 仍被并行会话 `crates/ocad-step/src/assembly_stream.rs` 等未格式化/`manual_contains` 阻塞，结果与细节见 `temp/offset-shell/handoff.md` 进度记录。
 
 ---
 
