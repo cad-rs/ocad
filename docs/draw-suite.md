@@ -727,3 +727,21 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1; corrected profile
   下 `stock_divergence=2` 不变)。新增通过 `K2`、`K3`；与前一片报告 diff 2 个
   fail→ok，无回归。
+
+## 37. 2026-12-21 第三十三轮: 反向壳输入圆角校验与 checkshape 体积符号
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **结果校验匹配输入方向**: `validate_result_like` 比较结果与输入实体的
+  `solid_volume` 符号，输入反向壳（负体积）时接受负体积结果；所有混合处理
+  器改用该入口。
+- **checkshape 体积语义**: 实体/纯壳的有效性只要求体积有限且非零，匹配参考
+  检查器对反向闭合实体仍判 valid 的行为（DRAWEXE 对 `8_I1.draw` 原体
+  checkshape valid、vprops 为负）。
+- **修复**: `V6` 263402（反向扫掠管样条棱圆角，保持负体积且 checkshape valid）。
+- **测试**: `ocad-draw --lib blend` 36→37 passed（新增 V6 数据集回归，无数据集
+  时跳过）；`ocad-draw --lib` 205 passed。
+- **结果**: 上一片 139 ok / 73 failed / 12 skipped -> 本轮 **140 ok / 72 failed /
+  12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1; corrected profile
+  下 `stock_divergence=2` 不变)。新增通过 `V6`；与前一片报告 diff 1 个 fail→ok，
+  无回归。

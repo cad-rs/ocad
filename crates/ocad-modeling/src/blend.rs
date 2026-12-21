@@ -1161,7 +1161,7 @@ fn try_blend_revolved_rims(
         let bottom_center = support.axis_origin() + axis * parsed.low_axial;
         let transform = ocad_math::Rigid3::new(rotation, bottom_center.coords);
         let result = ocad_build::transformed_body(&canonical, &transform);
-        validate_result(&result, t)?;
+        validate_result_like(&result, body, t)?;
         return Ok(Some(result));
     }
     if let Some(error) = selection_error {
@@ -1402,7 +1402,7 @@ fn try_blend_apex_cone_rim(
     let rotation = nalgebra::Matrix3::from_columns(&[x_dir, y_dir, axis]);
     let transform = ocad_math::Rigid3::new(rotation, apex.coords);
     let result = ocad_build::transformed_body(&canonical, &transform);
-    validate_result(&result, t)?;
+    validate_result_like(&result, body, t)?;
     Ok(Some(result))
 }
 
@@ -2486,7 +2486,7 @@ fn try_blend_plane_revolved_rim(
         .map_err(map_build_error)?;
     builder.add_solid(new_shell).map_err(map_build_error)?;
     let result = builder.build();
-    validate_result(&result, t)?;
+    validate_result_like(&result, body, t)?;
     Ok(Some(result))
 }
 
@@ -3388,7 +3388,7 @@ fn try_blend_plane_sphere_rim(
         .map_err(map_build_error)?;
     builder.add_solid(new_shell).map_err(map_build_error)?;
     let result = builder.build();
-    validate_result(&result, t)?;
+    validate_result_like(&result, body, t)?;
     Ok(Some(result))
 }
 
@@ -4279,7 +4279,7 @@ fn try_blend_plane_torus_rim(
         .map_err(map_build_error)?;
     builder.add_solid(new_shell).map_err(map_build_error)?;
     let result = builder.build();
-    validate_result(&result, t)?;
+    validate_result_like(&result, body, t)?;
     Ok(Some(result))
 }
 
@@ -5001,7 +5001,7 @@ fn try_blend_revolved_pair_rim(
         .map_err(map_build_error)?;
     builder.add_solid(new_shell).map_err(map_build_error)?;
     let result = builder.build();
-    validate_result(&result, t)?;
+    validate_result_like(&result, body, t)?;
     Ok(Some(result))
 }
 
@@ -5941,7 +5941,7 @@ fn try_blend_sphere_revolved_rim(
         .map_err(map_build_error)?;
     builder.add_solid(new_shell).map_err(map_build_error)?;
     let result = builder.build();
-    validate_result(&result, t)?;
+    validate_result_like(&result, body, t)?;
     Ok(Some(result))
 }
 
@@ -6895,7 +6895,7 @@ fn try_blend_torus_revolved_rim(
         .map_err(map_build_error)?;
     builder.add_solid(new_shell).map_err(map_build_error)?;
     let result = builder.build();
-    validate_result(&result, t)?;
+    validate_result_like(&result, body, t)?;
     Ok(Some(result))
 }
 
@@ -7763,7 +7763,7 @@ fn try_blend_torus_sphere_rim(
         .map_err(map_build_error)?;
     builder.add_solid(new_shell).map_err(map_build_error)?;
     let result = builder.build();
-    validate_result(&result, t)?;
+    validate_result_like(&result, body, t)?;
     Ok(Some(result))
 }
 
@@ -8591,7 +8591,7 @@ fn try_blend_sphere_sphere_rim(
         .map_err(map_build_error)?;
     builder.add_solid(new_shell).map_err(map_build_error)?;
     let result = builder.build();
-    validate_result(&result, t)?;
+    validate_result_like(&result, body, t)?;
     Ok(Some(result))
 }
 
@@ -9385,7 +9385,7 @@ fn try_blend_revolved_sector_rims(
     let transform = ocad_math::Rigid3::new(rotation, low_center.coords);
     let canonical = build_revolved_sector_rim_blend(wall, bottom_span, bottom_blend, top_blend, t)?;
     let result = ocad_build::transformed_body(&canonical, &transform);
-    validate_result(&result, t)?;
+    validate_result_like(&result, body, t)?;
     Ok(Some(result))
 }
 
@@ -9606,7 +9606,7 @@ fn try_blend_revolved_sector_apex_rim(
     let transform = ocad_math::Rigid3::new(rotation, low_center.coords);
     let canonical = build_revolved_sector_apex_rim_blend(wall, span, blend, t)?;
     let result = ocad_build::transformed_body(&canonical, &transform);
-    validate_result(&result, t)?;
+    validate_result_like(&result, body, t)?;
     Ok(Some(result))
 }
 
@@ -10239,7 +10239,7 @@ fn try_blend_revolved_sector_profile_rims(
     let canonical =
         build_revolved_sector_profile_blend(profile, vmin, vmax, span, bottom_blend, top_blend, t)?;
     let result = ocad_build::transformed_body(&canonical, &transform);
-    validate_result(&result, t)?;
+    validate_result_like(&result, body, t)?;
     Ok(Some(result))
 }
 
@@ -15793,7 +15793,7 @@ fn try_blend_trihedral_corner(
         .map_err(map_build_error)?;
     builder.add_solid(new_shell).map_err(map_build_error)?;
     let result = builder.build();
-    validate_result(&result, t)?;
+    validate_result_like(&result, body, t)?;
     Ok(Some(result))
 }
 
@@ -16550,7 +16550,7 @@ fn try_blend_open_circle_torus(
         .map_err(map_build_error)?;
     builder.add_solid(new_shell).map_err(map_build_error)?;
     let result = builder.build();
-    validate_result(&result, t)?;
+    validate_result_like(&result, body, t)?;
     Ok(Some(result))
 }
 
@@ -17679,7 +17679,7 @@ fn try_blend_open_curved_edge(
     }
     let result = builder.build();
     if has_solid {
-        validate_result(&result, t)?;
+        validate_result_like(&result, body, t)?;
     }
     Ok(Some(result))
 }
@@ -18406,7 +18406,7 @@ fn try_blend_closed_curved_rim(
     }
     let result = builder.build();
     if has_solid {
-        validate_result(&result, t)?;
+        validate_result_like(&result, body, t)?;
     }
     Ok(Some(result))
 }
@@ -19282,7 +19282,7 @@ fn try_blend_developable_line(
         .map_err(map_build_error)?;
     builder.add_solid(new_shell).map_err(map_build_error)?;
     let result = builder.build();
-    validate_result(&result, t)?;
+    validate_result_like(&result, body, t)?;
     Ok(Some(result))
 }
 
@@ -20520,7 +20520,7 @@ fn blend_planar(
         .add_solid(shell)
         .map_err(|_| BlendError::InvalidResult("could not create the result solid".to_string()))?;
     let result = builder.build();
-    validate_result(&result, t)?;
+    validate_result_like(&result, body, t)?;
     Ok(result)
 }
 
@@ -21086,7 +21086,23 @@ fn make_loop(
     Ok(Loop { uses })
 }
 
+#[cfg(test)]
 fn validate_result(body: &Body, t: &Tolerances) -> Result<(), BlendError> {
+    validate_result_oriented(body, true, t)
+}
+
+fn validate_result_like(body: &Body, input: &Body, t: &Tolerances) -> Result<(), BlendError> {
+    let expected_positive = ocad_topoalgo::solid_volume(input, SolidId(0), t)
+        .map(|volume| volume >= 0.0)
+        .unwrap_or(true);
+    validate_result_oriented(body, expected_positive, t)
+}
+
+fn validate_result_oriented(
+    body: &Body,
+    expected_positive: bool,
+    t: &Tolerances,
+) -> Result<(), BlendError> {
     let mut usage: BTreeMap<EdgeId, Vec<(FaceId, bool)>> = BTreeMap::new();
     for i in 0..body.topo().len_faces() {
         let face = FaceId(i as u32);
@@ -21138,9 +21154,13 @@ fn validate_result(body: &Body, t: &Tolerances) -> Result<(), BlendError> {
     }
     let volume = ocad_topoalgo::solid_volume(body, SolidId(0), t)
         .map_err(|_| BlendError::InvalidResult("result volume could not be measured".into()))?;
-    if !volume.is_finite() || volume <= 0.0 {
+    if !volume.is_finite()
+        || volume == 0.0
+        || (expected_positive && volume < 0.0)
+        || (!expected_positive && volume > 0.0)
+    {
         return Err(BlendError::InvalidResult(
-            "result volume is not positive".to_string(),
+            "result volume has the wrong orientation".to_string(),
         ));
     }
     Ok(())
@@ -21623,7 +21643,7 @@ pub fn vertex_chamfer(
         .add_solid(shell)
         .map_err(|_| BlendError::InvalidResult("could not create the cut solid".to_string()))?;
     let result = builder.build();
-    validate_result(&result, t)?;
+    validate_result_like(&result, body, t)?;
     let after = ocad_topoalgo::solid_volume(&result, SolidId(0), t)
         .map_err(|_| BlendError::InvalidResult("cut volume could not be measured".into()))?;
     if after >= before {

@@ -50,7 +50,9 @@ pub fn checkshape(session: &mut Session, args: &[String]) -> Result<String, Stri
     if uses.values().any(|&count| count != 2) {
         valid = false;
     }
-    // Positive exact volume (orientation + closure together).
+    // Non-zero exact volume (closure together with a measurable enclosed
+    // region; an inverted shell is topologically valid just as the reference
+    // checker accepts it).
     let volume = if body.topo().len_solids() > 0 {
         ocad_topoalgo::solid_volume(&body, ocad_topo::SolidId(0), &t).ok()
     } else if let Some(faces) = shell_uses {
@@ -66,7 +68,7 @@ pub fn checkshape(session: &mut Session, args: &[String]) -> Result<String, Stri
     } else {
         None
     };
-    if !volume.is_some_and(|value| value > 0.0) {
+    if !volume.is_some_and(|value| value.is_finite() && value != 0.0) {
         valid = false;
     }
     Ok(if valid {

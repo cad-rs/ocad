@@ -2404,4 +2404,46 @@ mod tests {
             );
         }
     }
+
+    /// A restored swept solid stored with inverted shell orientation:
+    /// the fillet must preserve its input orientation sign, and the checker
+    /// accepts the closed non-zero-volume solid the way the reference does.
+    #[test]
+    fn restored_inverted_sweep_edge_fillet_matches_reference_area() {
+        let Some(root) = crate::corpus::data_root() else {
+            return;
+        };
+        let path = root.join("brep").join("8_I1.draw");
+        if !path.exists() {
+            return;
+        }
+        let mut s = Session::new();
+        crate::restore::restore(&mut s, &[path.to_string_lossy().into_owned(), "s".into()])
+            .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &["result".into(), "s".into(), "20".into(), "s_2".into()],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let t = crate::bodies::t();
+        let volume = ocad_topoalgo::solid_volume(&body, ocad_topo::SolidId(0), &t).unwrap();
+        assert!(
+            volume < 0.0,
+            "inverted input orientation not preserved: {volume}"
+        );
+        let area = ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &t).unwrap();
+        assert!(
+            (area - 263402.0).abs() < 263402.0 * 1.0e-2,
+            "area={area} expected 263402"
+        );
+        let check = crate::checks::checkshape(&mut s, &["result".into()]).unwrap();
+        assert!(check.contains("valid"), "checkshape={check}");
+    }
 }
