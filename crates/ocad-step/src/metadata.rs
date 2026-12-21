@@ -26,7 +26,9 @@
 
 use std::collections::BTreeMap;
 
-use crate::access::{enum_at, list_references, number_param, reference_param, text_or_empty};
+use crate::access::{
+    enum_at, list_references, number_param, reference_at, reference_param, text_or_empty,
+};
 use crate::geom::MappedFile;
 use crate::parser::{Entity, Param};
 
@@ -297,6 +299,29 @@ pub struct LayerRecord {
     pub visible: bool,
 }
 
+/// One `GROUP` record: a named tag container whose membership is recorded by
+/// `APPLIED_GROUP_ASSIGNMENT`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupRecord {
+    /// `GROUP` entity id.
+    pub id: u64,
+    /// Group name.
+    pub name: String,
+    /// Optional description/tag payload.
+    pub description: Option<String>,
+}
+
+/// One `APPLIED_GROUP_ASSIGNMENT` record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedGroupAssignmentRecord {
+    /// Assignment entity id.
+    pub id: u64,
+    /// Referenced `GROUP` entity id.
+    pub group: Option<u64>,
+    /// Assigned item entity ids in written order.
+    pub items: Vec<u64>,
+}
+
 /// All presentation metadata extracted from one file.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MetadataModel {
@@ -342,6 +367,10 @@ pub struct MetadataModel {
     pub presentation_representations: Vec<PresentationRepresentationRecord>,
     /// Mechanical design and draughting relationships in entity-id order.
     pub presentation_relationships: Vec<PresentationRelationshipRecord>,
+    /// Named `GROUP` records in entity-id order.
+    pub groups: Vec<GroupRecord>,
+    /// `APPLIED_GROUP_ASSIGNMENT` membership records in entity-id order.
+    pub group_assignments: Vec<AppliedGroupAssignmentRecord>,
 }
 
 impl MappedFile {
@@ -353,6 +382,41 @@ impl MappedFile {
     /// Name of an entity, when it carries a non-empty item name.
     pub fn item_name(&self, id: u64) -> Option<&str> {
         self.metadata.item_names.get(&id).map(String::as_str)
+    }
+
+    /// Named topology groups resolved from `GROUP` / `APPLIED_GROUP_ASSIGNMENT`
+    /// membership through `source`; members outside this body's topology are
+    /// omitted.
+    pub fn body_groups(&self, source: &crate::source::BodySource) -> Vec<crate::source::BodyGroup> {
+        let mut members: BTreeMap<u64, Vec<crate::source::SourceTopology>> = BTreeMap::new();
+        for assignment in &self.metadata.group_assignments {
+            let Some(group) = assignment.group else {
+                continue;
+            };
+            let entry = members.entry(group).or_default();
+            for &item in &assignment.items {
+                if let Some(topology) = source.find(item)
+                    && !entry.contains(&topology)
+                {
+                    entry.push(topology);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for record in &self.metadata.groups {
+            let Some(resolved) = members.get(&record.id) else {
+                continue;
+            };
+            if resolved.is_empty() {
+                continue;
+            }
+            out.push(crate::source::BodyGroup {
+                name: record.name.clone(),
+                description: record.description.clone(),
+                members: resolved.clone(),
+            });
+        }
+        out
     }
 
     /// Resolved RGB colour of a styled item target.
@@ -753,6 +817,29 @@ pub(crate) fn extract_metadata(
             continue;
         }
         match keyword {
+            "group" => {
+                let name = text_or_empty(params.first());
+                if !name.is_empty() {
+                    let description = match params.get(1) {
+                        Some(Param::Str(value)) if !value.is_empty() => Some(value.clone()),
+                        _ => None,
+                    };
+                    metadata.groups.push(GroupRecord {
+                        id,
+                        name,
+                        description,
+                    });
+                }
+            }
+            "applied_group_assignment" => {
+                metadata
+                    .group_assignments
+                    .push(AppliedGroupAssignmentRecord {
+                        id,
+                        group: reference_at(params, 0),
+                        items: list_references(params.get(1)),
+                    });
+            }
             "colour_rgb" => {
                 let name = text_or_empty(params.first());
                 let values = (

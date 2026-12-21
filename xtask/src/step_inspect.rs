@@ -146,6 +146,7 @@ fn print_volumes(file: &MappedFile) -> Result<(), String> {
             colour: None,
             transparency: None,
             labels: Default::default(),
+            groups: Default::default(),
         })
         .collect();
     let text = write_parts(&parts, &StepWriteOptions::default())

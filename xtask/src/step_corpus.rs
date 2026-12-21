@@ -2237,6 +2237,7 @@ fn write_roundtrip_part(
                     colour: None,
                     transparency: None,
                     labels: Default::default(),
+                    groups: Default::default(),
                 })
                 .collect();
             match ocad_step::write_parts(&parts, &ocad_step::StepWriteOptions::default()) {

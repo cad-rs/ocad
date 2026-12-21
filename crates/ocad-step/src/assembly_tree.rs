@@ -59,14 +59,15 @@ fn build_definition(
         .map(|p| p.name.clone())
         .unwrap_or_else(|| fallback_label.to_string());
     let parts: Vec<StepPart> = file
-        .definition_bodies(definition, t)?
+        .definition_bodies_with_sources(definition, t)?
         .into_iter()
-        .map(|body| StepPart {
-            body,
+        .map(|mapped| StepPart {
+            labels: file.body_labels(&mapped.source),
+            groups: file.body_groups(&mapped.source),
+            body: mapped.body,
             name: String::new(),
             colour: None,
             transparency: None,
-            labels: Default::default(),
         })
         .collect();
     let mut children = Vec::new();

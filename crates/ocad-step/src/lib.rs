@@ -149,9 +149,10 @@ pub use mapping::{
 };
 pub use mapping_write::{write_mapping_step, write_mapping_step_with_external};
 pub use metadata::{
-    AppliedPresentedItemRecord, ColourRgb, CurveStyleFontPatternRecord, CurveStyleFontRecord,
-    CurveStyleRecord, ExternallyDefinedTextFontRecord, LayerRecord, MetadataModel,
-    PointStyleRecord, PresentationRelationshipRecord, PresentationRepresentationRecord,
+    AppliedGroupAssignmentRecord, AppliedPresentedItemRecord, ColourRgb,
+    CurveStyleFontPatternRecord, CurveStyleFontRecord, CurveStyleRecord,
+    ExternallyDefinedTextFontRecord, GroupRecord, LayerRecord, MetadataModel, PointStyleRecord,
+    PresentationRelationshipRecord, PresentationRepresentationRecord,
     PresentationStyleAssignmentRecord, PresentationViewRecord, PresentedItemRepresentationRecord,
     StyleColour, StyledItemRecord, SurfaceSide, SurfaceStyleRecord,
     SurfaceTextureRepresentationRecord, TextStyleRecord, pre_defined_colour_rgb,
@@ -165,7 +166,7 @@ pub use pmi::{
     PmiValueFormat, PmiValueRange, ShapeAspectKind, ToleranceKind, ZoneDefinition, ZoneShape,
 };
 pub use pmi_write::{write_pmi_step, write_pmi_step_with_external};
-pub use source::{BodyLabels, BodySource, MappedBody, SourceTopology};
+pub use source::{BodyGroup, BodyLabels, BodySource, MappedBody, SourceTopology};
 pub use stats::CountingSink;
 pub use style_write::{write_style_step, write_style_step_with_external};
 pub use tessellated_write::{write_tessellated_step, write_tessellated_step_with_external};

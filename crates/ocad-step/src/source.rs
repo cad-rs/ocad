@@ -180,6 +180,18 @@ impl BodyLabels {
     }
 }
 
+/// A named group of body topology entities, with an optional tag payload
+/// carried by the STEP `GROUP` description.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BodyGroup {
+    /// Group name.
+    pub name: String,
+    /// Optional description/tag payload.
+    pub description: Option<String>,
+    /// Member topology entities in applied order.
+    pub members: Vec<SourceTopology>,
+}
+
 /// One built body together with the STEP source ids of its topology.
 #[derive(Debug, Clone)]
 pub struct MappedBody {

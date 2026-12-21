@@ -10381,6 +10381,12 @@ ENDSEC;\nEND-ISO-10303-21;\n",
             .replace(
                 "#35=OPEN_SHELL('',(#34));",
                 "#35=OPEN_SHELL('shell35',(#34));",
+            )
+            .replace(
+                "ENDSEC;\nEND-ISO-10303-21;\n",
+                "#60=GROUP('loadcase','material=steel,bc=fixed');\n\
+#61=APPLIED_GROUP_ASSIGNMENT(#60,(#34,#22,#5));\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
             );
         let file = parse_text(&text);
         let mapped = file
@@ -10391,13 +10397,32 @@ ENDSEC;\nEND-ISO-10303-21;\n",
         assert_eq!(labels.edge(EdgeId(0)), Some("e22"));
         assert_eq!(labels.face(FaceId(0)), Some("face34"));
         assert_eq!(labels.shell(ocad_topo::ShellId(0)), Some("shell35"));
-        let part = crate::write::StepPart::from(&mapped[0].body).with_labels(labels.clone());
+        let groups = file.body_groups(&mapped[0].source);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name, "loadcase");
+        assert_eq!(
+            groups[0].description.as_deref(),
+            Some("material=steel,bc=fixed")
+        );
+        assert_eq!(
+            groups[0].members,
+            vec![
+                SourceTopology::Face(FaceId(0)),
+                SourceTopology::Edge(EdgeId(0)),
+                SourceTopology::Vertex(VertexId(0)),
+            ]
+        );
+        let part = crate::write::StepPart::from(&mapped[0].body)
+            .with_labels(labels.clone())
+            .with_groups(groups.clone());
         let written =
             crate::write::write_parts(&[part], &crate::write::StepWriteOptions::default()).unwrap();
         assert!(written.contains("VERTEX_POINT('v0',#"));
         assert!(written.contains("EDGE_CURVE('e22',#"));
         assert!(written.contains("ADVANCED_FACE('face34',"));
         assert!(written.contains("OPEN_SHELL('shell35',"));
+        assert!(written.contains("GROUP('loadcase','material=steel,bc=fixed')"));
+        assert!(written.contains("APPLIED_GROUP_ASSIGNMENT("));
         let back = parse_text(&written);
         let product = &back.assembly().products[0];
         let mapped_back = back
@@ -10405,6 +10430,8 @@ ENDSEC;\nEND-ISO-10303-21;\n",
             .unwrap();
         let labels_back = back.body_labels(&mapped_back[0].source);
         assert_eq!(labels, labels_back);
+        let groups_back = back.body_groups(&mapped_back[0].source);
+        assert_eq!(groups, groups_back);
     }
 
     #[test]
@@ -11678,6 +11705,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             colour: None,
             transparency: None,
             labels: Default::default(),
+            groups: Default::default(),
         };
         let out =
             crate::write::write_parts(&[part], &crate::write::StepWriteOptions::default()).unwrap();
@@ -12044,6 +12072,7 @@ ENDSEC;\nEND-ISO-10303-21;\n",
                     colour: None,
                     transparency: None,
                     labels: Default::default(),
+                    groups: Default::default(),
                 }],
                 &crate::write::StepWriteOptions::default(),
             )

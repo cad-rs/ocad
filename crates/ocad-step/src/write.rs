@@ -180,6 +180,8 @@ pub struct StepPart {
     pub transparency: Option<f64>,
     /// Optional names for the body's topology entities.
     pub labels: crate::source::BodyLabels,
+    /// Optional named topology groups with description/tag payloads.
+    pub groups: Vec<crate::source::BodyGroup>,
 }
 
 impl<'a> From<&'a Body> for StepPart {
@@ -190,6 +192,7 @@ impl<'a> From<&'a Body> for StepPart {
             colour: None,
             transparency: None,
             labels: crate::source::BodyLabels::default(),
+            groups: Vec::new(),
         }
     }
 }
@@ -198,6 +201,12 @@ impl StepPart {
     /// Attaches topology names resolved from a source file.
     pub fn with_labels(mut self, labels: crate::source::BodyLabels) -> Self {
         self.labels = labels;
+        self
+    }
+
+    /// Attaches named topology groups to this part.
+    pub fn with_groups(mut self, groups: Vec<crate::source::BodyGroup>) -> Self {
+        self.groups = groups;
         self
     }
 }
@@ -486,7 +495,9 @@ impl Context {
             } else {
                 let mut writer =
                     BodyWriter::new(&mut self.builder, self.context_2d, self.options.schema);
-                writer.write_body(&part.body, &part.name, &part.labels)?
+                let items = writer.write_body(&part.body, &part.name, &part.labels)?;
+                writer.write_groups(&part.groups)?;
+                items
             };
             let mut part_items = Vec::with_capacity(body_items.len());
             for (item, is_solid) in body_items {
@@ -686,6 +697,7 @@ impl Context {
                     edge_ids: Vec::new(),
                     face_ids: Vec::new(),
                     shell_refs: Vec::new(),
+                    solid_ids: Vec::new(),
                 };
                 writer.write_face_surface_with_flip(geometry, false)?.0
             };
@@ -1091,6 +1103,7 @@ struct BodyWriter<'a> {
     edge_ids: Vec<Option<u64>>,
     face_ids: Vec<u64>,
     shell_refs: Vec<Option<ShellEntity>>,
+    solid_ids: Vec<u64>,
 }
 
 struct ShellEntity {
@@ -1115,6 +1128,7 @@ impl<'a> BodyWriter<'a> {
             edge_ids: Vec::new(),
             face_ids: Vec::new(),
             shell_refs: Vec::new(),
+            solid_ids: Vec::new(),
         }
     }
 
@@ -1129,6 +1143,7 @@ impl<'a> BodyWriter<'a> {
             return self.write_loose_body(body);
         }
         self.vertex_ids = Vec::with_capacity(topo.len_vertices());
+        self.solid_ids.clear();
         for index in 0..topo.len_vertices() {
             let point = body
                 .point(VertexId(index as u32))
@@ -1254,6 +1269,7 @@ impl<'a> BodyWriter<'a> {
                     refs(&void_refs)
                 ))
             };
+            self.solid_ids.push(item);
             items.push((item, true));
         }
         let free_shells: Vec<u64> = (0..topo.len_shells())
@@ -1274,6 +1290,56 @@ impl<'a> BodyWriter<'a> {
             return Err(WriteError::Invalid("body has no solid or shell"));
         }
         Ok(items)
+    }
+
+    fn write_groups(&mut self, groups: &[crate::source::BodyGroup]) -> Result<(), WriteError> {
+        for group in groups {
+            let mut ids = Vec::new();
+            for member in &group.members {
+                let id = match member {
+                    crate::source::SourceTopology::Vertex(vertex) => {
+                        self.vertex_ids.get(vertex.0 as usize).copied()
+                    }
+                    crate::source::SourceTopology::Edge(edge) => {
+                        self.edge_ids.get(edge.0 as usize).copied().flatten()
+                    }
+                    crate::source::SourceTopology::Face(face) => {
+                        self.face_ids.get(face.0 as usize).copied()
+                    }
+                    crate::source::SourceTopology::Shell(shell) => {
+                        self.shell_reference(*shell).ok()
+                    }
+                    crate::source::SourceTopology::Solid(solid) => {
+                        self.solid_ids.get(solid.0 as usize).copied()
+                    }
+                };
+                if let Some(id) = id
+                    && !ids.contains(&id)
+                {
+                    ids.push(id);
+                }
+            }
+            if ids.is_empty() {
+                continue;
+            }
+            validate_text(&group.name)?;
+            if let Some(description) = &group.description {
+                validate_text(description)?;
+            }
+            let description = match &group.description {
+                Some(value) if !value.is_empty() => format!("'{}'", escape_text(value)),
+                _ => "$".to_string(),
+            };
+            let group_id = self.builder.add(format!(
+                "GROUP('{}',{description})",
+                escape_text(&group.name)
+            ));
+            self.builder.add(format!(
+                "APPLIED_GROUP_ASSIGNMENT(#{group_id},({}))",
+                refs(&ids)
+            ));
+        }
+        Ok(())
     }
 
     fn vertex_ref(&self, vertex: VertexId) -> Result<u64, WriteError> {
@@ -3229,6 +3295,7 @@ mod tests {
             colour: Some([0.25, 0.5, 0.75]),
             transparency: None,
             labels: Default::default(),
+            groups: Default::default(),
         };
         let text = write_parts(&[part], &StepWriteOptions::default()).unwrap();
         let mut driver = Driver::new();
@@ -3276,6 +3343,7 @@ mod tests {
             colour: Some([1.5, 0.0, 0.0]),
             transparency: None,
             labels: Default::default(),
+            groups: Default::default(),
         };
         assert_eq!(
             write_parts(&[part], &StepWriteOptions::default()),
@@ -3288,6 +3356,7 @@ mod tests {
             colour: Some([0.25, 0.5, 0.75]),
             transparency: Some(1.5),
             labels: Default::default(),
+            groups: Default::default(),
         };
         assert_eq!(
             write_parts(&[part], &StepWriteOptions::default()),
@@ -3300,6 +3369,7 @@ mod tests {
             colour: None,
             transparency: Some(0.5),
             labels: Default::default(),
+            groups: Default::default(),
         };
         assert_eq!(
             write_parts(&[part], &StepWriteOptions::default()),
@@ -3316,6 +3386,7 @@ mod tests {
             colour: Some([0.25, 0.5, 0.75]),
             transparency: Some(0.4),
             labels: Default::default(),
+            groups: Default::default(),
         };
         let text = write_parts(&[part], &StepWriteOptions::default()).unwrap();
         assert!(text.contains("SURFACE_STYLE_TRANSPARENT("));
@@ -4154,6 +4225,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 colour: None,
                 transparency: None,
                 labels: Default::default(),
+                groups: Default::default(),
             }],
             children: vec![StepOccurrence {
                 child: StepProduct {
@@ -4165,6 +4237,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                         colour: None,
                         transparency: None,
                         labels: Default::default(),
+                        groups: Default::default(),
                     }],
                     children: Vec::new(),
                 },
