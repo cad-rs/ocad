@@ -183,7 +183,7 @@ pub use pmi::{
     ShapeAspectKind, ToleranceKind, ZoneDefinition, ZoneShape,
 };
 pub use pmi_write::{write_pmi_step, write_pmi_step_with_external, write_pmi_step_with_file};
-pub use read_ledger::{classify, classify_simple, Status, WRITE};
+pub use read_ledger::{Status, WRITE, classify, classify_simple};
 pub use schema::{
     Schema, SchemaAttribute, SchemaEntity, SchemaSelectAlternative, SchemaType, SimpleType, ap214,
     ap242, schema_for_file,

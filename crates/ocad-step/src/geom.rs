@@ -46,7 +46,7 @@ use ocad_geom::{
     Sphere, Torus, TrimmedCurve2,
 };
 
-use crate::access::collect_references;
+use crate::access::{collect_references, number_of};
 use crate::annotation::AnnotationModel;
 use crate::assembly::AssemblyModel;
 use crate::error::StepError;
@@ -1376,6 +1376,85 @@ pub struct TessellatedEdgeRecord {
     pub line_strip_face2: Vec<u32>,
 }
 
+/// A `TESSELLATED_WIRE` container of tessellated edges and vertices.
+#[derive(Debug, Clone)]
+pub struct TessellatedWireRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Member `TESSELLATED_EDGE`/`TESSELLATED_VERTEX` ids.
+    pub items: Vec<u64>,
+    /// Optional link to a path or composite curve.
+    pub geometric_model_link: Option<u64>,
+}
+
+/// A `TESSELLATED_POINT_SET` over a coordinates list.
+#[derive(Debug, Clone)]
+pub struct TessellatedPointSetRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Referenced `COORDINATES_LIST`.
+    pub coordinates: u64,
+    /// Point indices into the coordinate list (zero-based).
+    pub point_list: Vec<u32>,
+}
+
+/// A `TRIANGULATED_SURFACE_SET` over a coordinates list.
+#[derive(Debug, Clone)]
+pub struct TriangulatedSurfaceSetRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Referenced `COORDINATES_LIST`.
+    pub coordinates: u64,
+    /// Node count declared by the record.
+    pub pnmax: u64,
+    /// Optional per-node index remap.
+    pub pnindex: Vec<u32>,
+    /// Per-node normals, when present (one 3-vector per node or a single one).
+    pub normals: Vec<[f64; 3]>,
+    /// Triangles as three zero-based node indices each.
+    pub triangles: Vec<[u32; 3]>,
+}
+
+/// A `SUBEDGE` referencing the edge it lies within.
+#[derive(Debug, Clone)]
+pub struct SubedgeRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Referenced parent edge.
+    pub parent_edge: u64,
+}
+
+/// A `SUBFACE` referencing the face it lies within.
+#[derive(Debug, Clone)]
+pub struct SubfaceRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Referenced parent face.
+    pub parent_face: u64,
+}
+
+/// A `SEAM_EDGE`: an oriented edge on a seam curve with its pcurve.
+#[derive(Debug, Clone)]
+pub struct SeamEdgeRecord {
+    /// Entity id.
+    pub id: u64,
+    /// The underlying edge curve.
+    pub edge_element: u64,
+    /// The pcurve reference on the seam surface.
+    pub pcurve: u64,
+}
+
+/// An `ORIENTED_PATH` with its orientation flag.
+#[derive(Debug, Clone)]
+pub struct OrientedPathRecord {
+    /// Entity id.
+    pub id: u64,
+    /// The underlying path.
+    pub path_element: u64,
+    /// Orientation flag.
+    pub orientation: Option<bool>,
+}
+
 /// Structure record for `TESSELLATED_SOLID` / `TESSELLATED_SHELL`: a list
 /// of tessellated face items and whether they close a solid.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1759,6 +1838,13 @@ pub struct MappedFile {
     pub tessellated_faces: Vec<TessellatedFaceRecord>,
     /// Tessellated edge records, straight or piecewise cubic Bezier.
     pub tessellated_edges: Vec<TessellatedEdgeRecord>,
+    pub tessellated_wires: Vec<TessellatedWireRecord>,
+    pub tessellated_point_sets: Vec<TessellatedPointSetRecord>,
+    pub triangulated_surface_sets: Vec<TriangulatedSurfaceSetRecord>,
+    pub subedges: Vec<SubedgeRecord>,
+    pub subfaces: Vec<SubfaceRecord>,
+    pub seam_edges: Vec<SeamEdgeRecord>,
+    pub oriented_paths: Vec<OrientedPathRecord>,
     /// `TESSELLATED_SOLID` / `TESSELLATED_SHELL` records.
     pub tessellated_shapes: Vec<TessellatedShapeRecord>,
     /// `RIGHT_CIRCULAR_CYLINDER` / `RIGHT_CIRCULAR_CONE` records.
@@ -1936,6 +2022,15 @@ pub struct GeometryMapper {
     next_synthetic: u64,
     /// Drop the raw entity table after extraction (geometry-only callers).
     discard_entities: bool,
+}
+
+/// Which parent reference a sub-topology record carries.
+#[derive(Debug, Clone, Copy)]
+enum TopologyRef {
+    Subedge,
+    Subface,
+    SeamEdge,
+    OrientedPath,
 }
 
 impl GeometryMapper {
@@ -2260,6 +2355,22 @@ impl GeometryMapper {
             let connecting =
                 has("tessellated_connecting_edge") || has("cubic_tessellated_connecting_edge");
             self.record_tessellated_edge(id, &params, cubic, connecting)
+        } else if has("tessellated_wire") && simple {
+            self.record_tessellated_wire(id, &params)
+        } else if has("tessellated_point_set") && simple {
+            self.record_tessellated_point_set(id, &params)
+        } else if (has("triangulated_surface_set") || has("complex_triangulated_surface_set"))
+            && simple
+        {
+            self.record_triangulated_surface_set(id, &params)
+        } else if has("subedge") && simple {
+            self.record_subtopology(id, &params, TopologyRef::Subedge)
+        } else if has("subface") && simple {
+            self.record_subtopology(id, &params, TopologyRef::Subface)
+        } else if has("seam_edge") && simple {
+            self.record_subtopology(id, &params, TopologyRef::SeamEdge)
+        } else if has("oriented_path") && simple {
+            self.record_subtopology(id, &params, TopologyRef::OrientedPath)
         } else if has("right_circular_cylinder") && simple {
             self.record_csg_primitive(id, &params, CsgPrimitiveKind::RightCircularCylinder)
         } else if has("right_circular_cone") && simple {
@@ -3106,6 +3217,151 @@ impl GeometryMapper {
             line_strip_face1,
             line_strip_face2,
         });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_tessellated_wire(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        // (name, items, geometric_model_link?)
+        let mut items = Vec::new();
+        if let Some(Param::List(members)) = params.get(1) {
+            for member in members {
+                if let Param::Reference(id) = member {
+                    items.push(*id);
+                }
+            }
+        }
+        let geometric_model_link = opt_ref(params.get(2))?;
+        self.file.tessellated_wires.push(TessellatedWireRecord {
+            id,
+            items,
+            geometric_model_link,
+        });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_tessellated_point_set(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        eprintln!("DBG point_set id={id} params={}", params.len());
+        // (name, coordinates, point_list)
+        let coordinates = ref_id(params.get(1))?;
+        let point_list = tessellated_index_list(params.get(2))?;
+        self.file
+            .tessellated_point_sets
+            .push(TessellatedPointSetRecord {
+                id,
+                coordinates,
+                point_list,
+            });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_triangulated_surface_set(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        // (name, coordinates, pnmax, normals, pnindex, triangles) — the
+        // complex form appends the triangulated_surface_set group's own
+        // attributes (pnindex, triangles) after the abstract base's.
+        let coordinates = ref_id(params.get(1))?;
+        let pnmax = match params.get(2) {
+            Some(Param::Int(v)) => *v,
+            _ => return Err(Skip::Bad("pnmax is not an integer")),
+        };
+        let normals = match params.get(3) {
+            Some(Param::List(vectors)) => {
+                let mut out = Vec::with_capacity(vectors.len());
+                for vector in vectors {
+                    if let Param::List(axis) = vector {
+                        let mut xyz = [0.0f64; 3];
+                        for (slot, axis) in xyz.iter_mut().zip(axis) {
+                            *slot = number_of(axis).ok_or(Skip::Bad("normals component"))?;
+                        }
+                        out.push(xyz);
+                    }
+                }
+                out
+            }
+            _ => Vec::new(),
+        };
+        let pnindex = match params.get(4) {
+            Some(Param::List(indices)) => {
+                let mut out = Vec::with_capacity(indices.len());
+                for index in indices {
+                    let value = number_of(index).ok_or(Skip::Bad("pnindex entry"))?;
+                    out.push(u32::try_from(value as i64).map_err(|_| Skip::Bad("pnindex entry"))?);
+                }
+                out
+            }
+            _ => Vec::new(),
+        };
+        let triangles = match params.get(5) {
+            Some(Param::List(triangles)) => {
+                let mut out = Vec::with_capacity(triangles.len());
+                for triangle in triangles {
+                    if let Param::List(corners) = triangle {
+                        let mut tri = [0u32; 3];
+                        for (slot, corner) in tri.iter_mut().zip(corners) {
+                            // File indices are 1-based; store zero-based.
+                            let value =
+                                number_of(corner).ok_or(Skip::Bad("triangle index"))? as i64;
+                            *slot = u32::try_from(value - 1)
+                                .map_err(|_| Skip::Bad("triangle index"))?;
+                        }
+                        out.push(tri);
+                    }
+                }
+                out
+            }
+            _ => Vec::new(),
+        };
+        self.file
+            .triangulated_surface_sets
+            .push(TriangulatedSurfaceSetRecord {
+                id,
+                coordinates,
+                pnmax: pnmax as u64,
+                pnindex,
+                normals,
+                triangles,
+            });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_subtopology(
+        &mut self,
+        id: u64,
+        params: &[Param],
+        kind: TopologyRef,
+    ) -> Result<(), Skip> {
+        // (name, parent reference); seam_edge carries its pcurve and
+        // oriented_path its orientation flag.
+        let parent = ref_id(params.get(1))?;
+        match kind {
+            TopologyRef::Subedge => self.file.subedges.push(SubedgeRecord {
+                id,
+                parent_edge: parent,
+            }),
+            TopologyRef::Subface => self.file.subfaces.push(SubfaceRecord {
+                id,
+                parent_face: parent,
+            }),
+            TopologyRef::SeamEdge => {
+                let pcurve = ref_id(params.get(3))?;
+                self.file.seam_edges.push(SeamEdgeRecord {
+                    id,
+                    edge_element: parent,
+                    pcurve,
+                });
+            }
+            TopologyRef::OrientedPath => {
+                let orientation = opt_logical(params.get(2));
+                self.file.oriented_paths.push(OrientedPathRecord {
+                    id,
+                    path_element: parent,
+                    orientation,
+                });
+            }
+        }
         self.built.insert(id, Built::Other);
         Ok(())
     }
@@ -9993,6 +10249,65 @@ ENDSEC;\nEND-ISO-10303-21;\n";
     }
 
     #[test]
+    fn subtopology_records_extract() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n\
+             #1=EDGE_CURVE('base',#10,#11,#12,.T.);\n\
+             #2=SUBEDGE('',#1);\n\
+             #3=PLANE('',#20);\n\
+             #4=SUBFACE('',#3);\n\
+             #5=PCURVE('',#3,#30);\n\
+             #6=SEAM_EDGE('',#7,.T.,#5);\n\
+             #7=EDGE_CURVE('seam',#10,#11,#12,.T.);\n\
+             #8=PATH((#9));\n\
+             #9=ORIENTED_EDGE('','',#7,.T.);\n\
+             #11=ORIENTED_PATH('',#8,.F.);\n\
+             #20=CARTESIAN_POINT('',(0.,0.,0.));\n\
+             #30=DEFINITIONAL_REPRESENTATION('',(#31),$);\n\
+             #31=CARTESIAN_POINT('',(0.,0.));\n\
+             ENDSEC;\nEND-ISO-10303-21;\n",
+        )
+        .unwrap();
+        assert_eq!(file.subedges.len(), 1);
+        assert_eq!(file.subedges[0].parent_edge, 1);
+        assert_eq!(file.subfaces.len(), 1);
+        assert_eq!(file.subfaces[0].parent_face, 3);
+        assert_eq!(file.seam_edges.len(), 1);
+        assert_eq!(file.seam_edges[0].edge_element, 7);
+        assert_eq!(file.seam_edges[0].pcurve, 5);
+        assert_eq!(file.oriented_paths.len(), 1);
+        assert_eq!(file.oriented_paths[0].path_element, 8);
+        assert_eq!(file.oriented_paths[0].orientation, Some(false));
+    }
+
+    fn tessellated_wire_point_set_and_surface_set_records_extract() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));\n             ENDSEC;\nDATA;\n\
+             #1=COORDINATES_LIST(3,((0.,0.,0.),(1.,0.,0.),(0.,1.,0.),(0.,0.,1.),(1.,1.,1.)));\n\
+             #2=TESSELLATED_POINT_SET('pts',#1,(1,2,5));\n\
+             #3=TESSELLATED_WIRE('wire',(#4,#5),$);\n\
+             #4=TESSELLATED_EDGE('e1',#1,$,(0,1));\n\
+             #5=TESSELLATED_EDGE('e2',#1,$,(1,2));\n\
+             #6=TRIANGULATED_SURFACE_SET('tri',#1,4,((0.,0.,1.)),(0,1,2,3),((1,2,3)));\n\
+             ENDSEC;\nEND-ISO-10303-21;\n",
+        )
+        .unwrap();
+        assert_eq!(file.tessellated_point_sets.len(), 1);
+        let points = &file.tessellated_point_sets[0];
+        assert_eq!(points.coordinates, 1);
+        assert_eq!(points.point_list, vec![0, 1, 4]);
+        assert_eq!(file.tessellated_wires.len(), 1);
+        assert_eq!(file.tessellated_wires[0].items, vec![4, 5]);
+        assert_eq!(file.tessellated_wires[0].geometric_model_link, None);
+        assert_eq!(file.triangulated_surface_sets.len(), 1);
+        let tri = &file.triangulated_surface_sets[0];
+        assert_eq!(tri.coordinates, 1);
+        assert_eq!(tri.pnmax, 4);
+        assert_eq!(tri.normals, vec![[0.0, 0.0, 1.0]]);
+        assert_eq!(tri.pnindex, vec![0, 1, 2, 3]);
+        assert_eq!(tri.triangles, vec![[0, 1, 2]]);
+    }
+
     fn surface_curve_swept_solid_records_extract() {
         let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
 #1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
