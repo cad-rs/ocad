@@ -1476,3 +1476,54 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   6 passed；clippy、fmt、layers、`cargo test --workspace` 通过。
 - **限制**: 仅解析直线/圆弧，未接入非解析曲线的数值迭代与自交弧预切分；
   `chamfer2d` 仅支持两直线；未支持闭合整圆或非平面对象。
+
+## 67. 2026-12-22 第六十四轮: 倒角命令 `chamf` 与 `dval` 兼容
+
+改动与重跑 `chamfer`（279 例）结果:
+
+- **`dval` 语义修复** (`crates/ocad-draw/src/commands.rs`): 未定义/未解析变量
+  按参考 `Draw::Atof` 返回 0，不再以 `syntax error` 中止脚本；`chamfer/end`
+  的 `dval SCALE` 门控恢复正常（此前所有可运行倒角用例在该行失败）。
+- **`chamf` 命令** (`crates/ocad-draw/src/chamfer.rs`, `lib.rs`, `registry.rs`):
+  支持 `chamf result shape edge dist`（对称）、`edge face dist1 dist2`
+  （参考面 `face` 定第一距离）与 `edge face A dist angle`（参考面 + 角度），
+  多条边携带独立参数，支持 `explode` 后的边/面子体名称匹配和公共边去重，
+  按参考输出帮助/无合适边/计算失败文本。
+- **模型层扩展** (`crates/ocad-modeling/src/blend.rs`):
+  `ChamferRequest`/`chamfer_edges` 为平面混合传递逐边 `ChamferSpec` 与参考面；
+  新增三角棱柱刀具体 `Cut`/`Fuse` 回退，允许在混有非平面面的实体上对平面
+  直棱做凸/凹倒角；修正负半角圆锥顶点扇区（A8/A9、D5–E3 等）的半径与正向
+  校验。
+- **结果**: `cargo xtask draw-corpus run --filter chamfer --profile corrected`
+  由 0 ok / 241 failed / 38 skipped 到 **128 ok / 93 failed / 58 skipped**
+  （command=40 `countshapes` 序列网格命令缺口，data=18）。
+  `ocad-modeling` 新增 `chamfer_edges_tests` 4 passed；`ocad-draw` 新增
+  `chamf` 与 `dval` 单测各 1 passed。
+- **限制**: 剩余失败集中在开放壳/样条曲线边、复杂柱-面圆弧边和混面实体的
+  非平面棱边；序列网格因 `countshapes` 等辅助命令尚缺仍跳过。
+
+## 67. 2026-12-22 第六十五轮: chamfer 序列网格辅助命令补全
+
+改动与重跑 `chamfer`（279 例）结果:
+
+- **`countshapes`** (`crates/ocad-draw/src/commands.rs`): 按参考行格式输出
+  各类型计数加 `SHAPE` 总数；`chamf_sequence` 用它 regexp 出 result/Ed 的
+  EDGE/FACE 数量再 `explode`。
+- **`distmini`** (`crates/ocad-draw/src/extrema.rs`): 两形状最小距离写入
+  `<name>_val` 数值变量与解点体 `<name>`；`get_element` 用
+  `lindex [dump dd_val] 5` 取距离。空/非法操作数打印
+  `problem: no distance is found` 并成功返回——修复了目录遍历碰到数值
+  变量时 `get_element` 直接报错返回空串的根因。面内部投影用 UV 奇偶测试。
+- **`bounding`** (`crates/ocad-draw/src/bounds.rs`): AABB 与 `-save` 六数值
+  变量；`get_element` 的 bbox 包含判定依赖它。
+- **props Center of gravity** (`crates/ocad-draw/src/props.rs`):
+  `lprops`/`sprops` 补参考的重心块（单棱/单面/顶点三级加权均值），脚本以
+  regexp 提取 XYZ 定位元素。
+- **whatis 类型行**: 按存储层级输出 `shape SOLID/SHELL/FACE/WIRE/EDGE/VERTEX
+  <ORIENTATION>`，`get_element` 的 `string match *EDGE*/*FACE*` 依赖。
+- **结果**: `cargo xtask draw-corpus run --filter chamfer --profile corrected`
+  由 128 ok / 93 failed / 58 skipped 到 **151 ok / 110 failed / 18 skipped**
+  （command=0：40 个序列网格用例全部进入执行，9 个序列用例 fail→ok，无
+  ok→fail 回归）。`ocad-draw --lib` 254→255 passed（新增 6 项单测）。
+- **限制**: 序列网格剩余失败是顺序倒角在中间几何上的后续边（A6 段 2–5 等）
+  与曲面棱边倒角的建模缺口；非命令缺口。

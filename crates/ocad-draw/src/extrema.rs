@@ -15,12 +15,13 @@
 //! command's report shape).
 
 use nalgebra::Point3;
-use ocad_brep::{Curve3, Surface, TrimmedCurve3};
+use ocad_brep::{Body, Curve3, Surface, TrimmedCurve3};
 use ocad_geom::{Circle3, Line3, ParamCurve3, Plane, Sphere};
 use ocad_geomalgo::extrema::{
     CurveCarrier, PairExtrema, SideParams, SurfaceCarrier, point_circle_windowed,
 };
 use ocad_kernel::precision::LINEAR;
+use ocad_topo::{EdgeId, FaceId, VertexId};
 
 use crate::props::occt_double_17;
 use crate::session::{Carrier3, CarrierSurface, Session};
@@ -611,6 +612,194 @@ pub fn xdistcs(session: &mut Session, args: &[String]) -> Result<String, String>
         max_param
     ));
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// distmini — the reference extrema command: the minimum distance between two
+// stored shapes, stored as the numeric variable `<name>_val` plus the
+// solution vertex/segment body under `<name>` (the corpus `get_element`
+// locator reads the value back through `dump <name>_val`).
+// ---------------------------------------------------------------------------
+
+/// Dense sample points of one stored shape: vertices and edge curves (the
+/// face interiors enter through the projection arm of [`face_interior_foot`]).
+fn distmini_samples(body: &Body) -> Vec<Point3<f64>> {
+    let topo = body.topo();
+    let mut out = Vec::new();
+    for k in 0..topo.len_vertices() as u32 {
+        if let Ok(point) = body.point(VertexId(k)) {
+            out.push(point);
+        }
+    }
+    let samples = 128usize;
+    for k in 0..topo.len_edges() as u32 {
+        let edge = EdgeId(k);
+        let Ok(geometry) = body.edge(edge) else {
+            continue;
+        };
+        if geometry.degenerated {
+            continue;
+        }
+        for step in 0..=samples {
+            let parameter = geometry.range.0
+                + (geometry.range.1 - geometry.range.0) * step as f64 / samples as f64;
+            if let Ok(point) = geometry.curve.point(parameter) {
+                out.push(point);
+            }
+        }
+    }
+    out
+}
+
+/// The surface point of `face` closest to `query` when the query's own
+/// surface parameters land inside the face's loop region (even-odd over the
+/// dense loop image in `(u, v)`); `None` when the projection test cannot
+/// decide or the query projects outside.
+fn face_interior_foot(body: &Body, face: FaceId, query: Point3<f64>) -> Option<Point3<f64>> {
+    let geometry = body.face(face).ok()?;
+    let loops = body.topo().face_loops(face)?;
+    let (qu, qv) = ocad_topoalgo::surface_to_uv(&geometry.surface, query).ok()?;
+    let mut crossings = 0usize;
+    let mut resolved = false;
+    for loop_ in loops {
+        let mut previous: Option<(f64, f64)> = None;
+        for use_ in &loop_.uses {
+            let edge_geometry = body.edge(use_.edge).ok()?;
+            if edge_geometry.degenerated {
+                continue;
+            }
+            let steps = 48usize;
+            for step in 0..=steps {
+                let parameter = edge_geometry.range.0
+                    + (edge_geometry.range.1 - edge_geometry.range.0) * step as f64 / steps as f64;
+                let point = edge_geometry.curve.point(parameter).ok()?;
+                let (u, v) = ocad_topoalgo::surface_to_uv(&geometry.surface, point).ok()?;
+                if let Some((pu, pv)) = previous {
+                    if (pv > qv) != (v > qv) {
+                        let t = (qv - pv) / (v - pv);
+                        let crossing_u = pu + t * (u - pu);
+                        if crossing_u > qu {
+                            crossings += 1;
+                        }
+                    }
+                }
+                previous = Some((u, v));
+                resolved = true;
+            }
+        }
+    }
+    if !resolved || crossings.is_multiple_of(2) {
+        return None;
+    }
+    geometry.surface.point(qu, qv).ok()
+}
+
+/// The minimum distance between two stored shapes: boundary samples of each
+/// side against the other, plus the interior surface feet of each face.
+fn shape_distance(a: &Body, b: &Body) -> Option<f64> {
+    let samples_a = distmini_samples(a);
+    let samples_b = distmini_samples(b);
+    let mut best: Option<f64> = None;
+    let mut consider = |p: Point3<f64>, q: Point3<f64>| {
+        let distance = (p - q).norm();
+        if best.is_none_or(|current| distance < current) {
+            best = Some(distance);
+        }
+    };
+    for p in &samples_a {
+        for q in &samples_b {
+            consider(*p, *q);
+        }
+    }
+    for k in 0..a.topo().len_faces() as u32 {
+        let face = FaceId(k);
+        for q in &samples_b {
+            if let Some(point) = face_interior_foot(a, face, *q) {
+                consider(point, *q);
+            }
+        }
+    }
+    for k in 0..b.topo().len_faces() as u32 {
+        let face = FaceId(k);
+        for p in &samples_a {
+            if let Some(point) = face_interior_foot(b, face, *p) {
+                consider(*p, point);
+            }
+        }
+    }
+    best
+}
+
+/// The sample point of `within` closest to any sample of `other` (the
+/// distmini solution foot on `within`).
+fn nearest_sample(within: &Body, other: &Body) -> Point3<f64> {
+    let samples = distmini_samples(within);
+    let targets = distmini_samples(other);
+    let mut best = samples.first().copied().unwrap_or_else(Point3::origin);
+    let mut best_distance = f64::INFINITY;
+    for p in &samples {
+        for q in &targets {
+            let distance = (*p - *q).norm();
+            if distance < best_distance {
+                best_distance = distance;
+                best = *p;
+            }
+        }
+    }
+    best
+}
+
+/// `distmini name shape1 shape2 [deflection] [-parallel]`.
+///
+/// A null operand (a missing name or a non-shape variable) never raises:
+/// the reference's `BRepExtrema_DistShapeShape` run over a null shape just
+/// reports no distance and returns success, which the corpus `get_element`
+/// locator relies on while it walks every directory entry.
+pub fn distmini(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.len() < 3 || args.len() > 5 {
+        return Err(String::new());
+    }
+    let name = args[0].clone();
+    let first = session.shape(&args[1]);
+    let second = session.shape(&args[2]);
+    let (Some(first), Some(second)) = (first, second) else {
+        session.out.push_str(
+            "problem: no distance is found
+",
+        );
+        return Ok(String::new());
+    };
+    let Some(distance) = shape_distance(&first, &second) else {
+        session.out.push_str(
+            "problem: no distance is found
+",
+        );
+        return Ok(String::new());
+    };
+    session.set_num(&format!("{name}_val"), distance);
+    // The solution body: the two feet joined by an edge (a single vertex
+    // body when the shapes touch).
+    let foot_a = nearest_sample(&first, &second);
+    let foot_b = nearest_sample(&second, &first);
+    let mut body = Body::new();
+    let v0 = body.add_vertex(foot_a);
+    let gap = (foot_a - foot_b).norm();
+    if gap > 1.0e-9 {
+        let line = Line3::try_new(foot_a, (foot_b - foot_a) / gap).map_err(|_| String::new())?;
+        let v1 = body.add_vertex(foot_b);
+        let _ = body.add_edge(
+            v0,
+            v1,
+            Curve3::Line(line),
+            (0.0, gap),
+            crate::bodies::t().linear,
+        );
+    }
+    session.set_shape(&name, body);
+    session.mark_wire_shape(&name);
+    Ok(format!(
+        "\"distmini\" command returns:\n{name}_val \nOutput is complete.\n"
+    ))
 }
 
 #[cfg(test)]

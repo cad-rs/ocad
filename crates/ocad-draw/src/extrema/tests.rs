@@ -2,7 +2,7 @@
 //! the stored segment lengths, the extended parameter slots, and the
 //! projection report.
 
-use super::{extrema, proj, xdistcs};
+use super::{distmini, extrema, proj, xdistcs};
 use crate::curves::{circle, line, trim};
 use crate::session::CarrierSurface;
 use crate::session::Session;
@@ -214,4 +214,34 @@ fn xdistcs_reports_the_reference_contract() {
     }
     assert!(lines[3].starts_with("Max distance = 2"), "{out}");
     assert!(lines[4].starts_with("Param = 0"), "{out}");
+}
+
+#[test]
+fn distmini_stores_the_value_and_tolerates_null_operands() {
+    let mut s = Session::new();
+    crate::commands::box_cmd(
+        &mut s,
+        &[
+            "b".into(),
+            "0".into(),
+            "0".into(),
+            "0".into(),
+            "10".into(),
+            "10".into(),
+            "10".into(),
+        ],
+    )
+    .unwrap();
+    crate::topology::vertex(&mut s, &["ver".into(), "20".into(), "0".into(), "0".into()]).unwrap();
+    let out = distmini(&mut s, &["dd".into(), "ver".into(), "b".into()]).unwrap();
+    assert!(out.contains("Output is complete"), "{out}");
+    assert_eq!(s.num("dd_val"), Some(10.0));
+    // The solution body joins the two feet with an edge.
+    let solution = s.shape("dd").unwrap();
+    assert_eq!(solution.topo().len_edges(), 1);
+    // A null operand prints the no-distance note and succeeds.
+    let out = distmini(&mut s, &["dx".into(), "nosuch".into(), "b".into()]).unwrap();
+    assert!(out.is_empty(), "{out}");
+    assert!(s.out.contains("problem: no distance is found"));
+    assert!(s.shape("dx").is_none());
 }

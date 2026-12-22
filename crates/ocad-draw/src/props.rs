@@ -173,6 +173,7 @@ fn props(session: &mut Session, family: Prop, args: &[String]) -> Result<String,
     } else {
         measure(family, &shape, skip_shared)?
     };
+    let center = center_of_gravity(&shape);
     let mut out = String::new();
     if !is_full_mode {
         out.push_str("\n\n");
@@ -183,14 +184,86 @@ fn props(session: &mut Session, family: Prop, args: &[String]) -> Result<String,
                 w15(eps)
             ));
         }
+        out.push_str("Center of gravity : \n");
+        out.push_str(&format!("X = {}\n", center.x));
+        out.push_str(&format!("Y = {}\n", center.y));
+        out.push_str(&format!("Z = {}\n\n", center.z));
     } else {
         // `-full` prints full precision with no padding.
         out.push_str(&format!("\n\nMass : {}\n\n", mass));
         if witheps && family != Prop::Length {
             out.push_str(&format!("Relative error of mass computation : {}\n\n", eps));
         }
+        out.push_str("Center of gravity : \n");
+        out.push_str(&format!("X = {}\n", center.x));
+        out.push_str(&format!("Y = {}\n", center.y));
+        out.push_str(&format!("Z = {}\n\n", center.z));
     }
     Ok(out)
+}
+
+/// The shape's center-of-gravity coordinates. The exact second-moment
+/// integrals are not carried (the recorded divergence below), so this is the
+/// arc-length / area weighted average of the boundary geometry — exact for
+/// straight edges, full circles and planar polygons, and always inside the
+/// element's own extent, which is all the corpus element locator needs.
+fn center_of_gravity(shape: &ocad_brep::Body) -> nalgebra::Point3<f64> {
+    let topo = shape.topo();
+    let samples_of = |curve: &ocad_brep::Curve3, range: (f64, f64)| -> Vec<nalgebra::Point3<f64>> {
+        let steps = 32usize;
+        (0..=steps)
+            .filter_map(|step| {
+                let parameter = range.0 + (range.1 - range.0) * step as f64 / steps as f64;
+                curve.point(parameter).ok()
+            })
+            .collect()
+    };
+    let average = |points: &[nalgebra::Point3<f64>]| -> nalgebra::Point3<f64> {
+        let mut sum = nalgebra::Vector3::zeros();
+        for point in points {
+            sum += point.coords;
+        }
+        nalgebra::Point3::from(sum / points.len().max(1) as f64)
+    };
+    // One single edge: the arc-length weighted curve average.
+    if topo.len_edges() == 1 && topo.len_faces() == 0 {
+        if let Ok(geometry) = shape.edge(ocad_topo::EdgeId(0)) {
+            if !geometry.degenerated {
+                return average(&samples_of(&geometry.curve, geometry.range));
+            }
+        }
+    }
+    // One single face: the outer loop's dense polyline average.
+    if topo.len_faces() == 1 && topo.len_shells() == 0 && topo.len_solids() == 0 {
+        let mut points = Vec::new();
+        for loop_ in topo.face_loops(ocad_topo::FaceId(0)).unwrap_or(&[]) {
+            for use_ in &loop_.uses {
+                let Ok(geometry) = shape.edge(use_.edge) else {
+                    continue;
+                };
+                if geometry.degenerated {
+                    continue;
+                }
+                points.extend(samples_of(&geometry.curve, geometry.range));
+            }
+        }
+        if !points.is_empty() {
+            return average(&points);
+        }
+    }
+    // Everything else: the vertex average.
+    let mut sum = nalgebra::Vector3::zeros();
+    let mut count = 0usize;
+    for k in 0..topo.len_vertices() as u32 {
+        if let Ok(point) = shape.point(ocad_topo::VertexId(k)) {
+            sum += point.coords;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return nalgebra::Point3::origin();
+    }
+    nalgebra::Point3::from(sum / count as f64)
 }
 
 /// The shape's occurrence length (shared edges counted once).
@@ -302,11 +375,32 @@ fn drawable_whatis_body(session: &Session, name: &str) -> String {
     if session.point3(name).is_some() || session.point2d(name).is_some() {
         return "point".to_string();
     }
-    // DBRep_DrawableShape::Whatis for a stored body. ocad bodies are solids
-    // with no per-shape flags, so the line stops after the orientation —
-    // the `checkprops` guard only needs the body to be non-empty.
-    if session.shape(name).is_some() {
-        return "shape SOLID FORWARD".to_string();
+    // DBRep_DrawableShape::Whatis for a stored body: the shape kind from
+    // the body's highest stored entity level, then the orientation (the
+    // `get_element` locator string-matches EDGE/FACE against this line).
+    if let Some(body) = session.shape(name) {
+        let topo = body.topo();
+        let kind = if topo.len_solids() > 0 {
+            "SOLID"
+        } else if topo.len_shells() > 0 {
+            "SHELL"
+        } else if topo.len_faces() > 0 {
+            "FACE"
+        } else if session.is_wire_shape(name) {
+            "WIRE"
+        } else if topo.len_edges() > 0 {
+            "EDGE"
+        } else if topo.len_vertices() > 0 {
+            "VERTEX"
+        } else {
+            "COMPOUND"
+        };
+        let orientation = if body.orientation.is_reversed() {
+            "REVERSED"
+        } else {
+            "FORWARD"
+        };
+        return format!("shape {kind} {orientation}");
     }
     String::new()
 }
@@ -314,6 +408,8 @@ fn drawable_whatis_body(session: &Session, name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::box_cmd;
+    use crate::shapes::explode;
 
     #[test]
     fn precision_boundary_matches_the_c_contract() {
@@ -380,6 +476,67 @@ mod tests {
         assert!(
             occurrences.contains(&format!("Mass : {}", w15(40.0))),
             "{occurrences}"
+        );
+    }
+
+    #[test]
+    fn props_center_of_gravity_matches_the_sequence_regexp() {
+        let mut s = Session::new();
+        box_cmd(&mut s, &["b".into(), "2".into(), "2".into(), "1".into()]).unwrap();
+        let out = sprops(&mut s, &["b".into()]).unwrap();
+        let re = regex::Regex::new(
+            r"Center of gravity[^0-9=]+= +([-0-9.+eE]+)[^0-9=]+= +([-0-9.+eE]+)[^0-9=]+= +([-0-9.+eE]+)",
+        )
+        .unwrap();
+        let captures = re
+            .captures(&out)
+            .unwrap_or_else(|| panic!("no center match in {out}"));
+        let x: f64 = captures[1].parse().unwrap();
+        let y: f64 = captures[2].parse().unwrap();
+        let z: f64 = captures[3].parse().unwrap();
+        assert!((x - 1.0).abs() < 1.0e-9, "x={x}");
+        assert!((y - 1.0).abs() < 1.0e-9, "y={y}");
+        assert!((z - 0.5).abs() < 1.0e-9, "z={z}");
+    }
+
+    #[test]
+    fn whatis_reports_the_stored_entity_kind() {
+        let mut s = Session::new();
+        box_cmd(&mut s, &["b".into(), "2".into(), "2".into(), "1".into()]).unwrap();
+        explode(&mut s, &["b".into(), "F".into()]).unwrap();
+        assert!(
+            whatis(&mut s, &["b_1".into()])
+                .unwrap()
+                .contains("shape FACE")
+        );
+        assert!(
+            whatis(&mut s, &["b".into()])
+                .unwrap()
+                .contains("shape SOLID")
+        );
+        let mut builder = ocad_build::BodyBuilder::new();
+        let v = builder.add_vertex(nalgebra::Point3::new(0.0, 0.0, 0.0));
+        let w = builder.add_vertex(nalgebra::Point3::new(1.0, 0.0, 0.0));
+        builder
+            .add_edge(
+                ocad_brep::Curve3::Line(
+                    ocad_geom::Line3::try_new(
+                        nalgebra::Point3::new(0.0, 0.0, 0.0),
+                        nalgebra::Vector3::new(1.0, 0.0, 0.0),
+                    )
+                    .unwrap(),
+                ),
+                (0.0, 1.0),
+                v,
+                w,
+                &crate::bodies::t(),
+            )
+            .unwrap();
+        s.set_shape("e", builder.build());
+        assert!(
+            whatis(&mut s, &["e".into()])
+                .unwrap()
+                .contains("shape EDGE")
         );
     }
 

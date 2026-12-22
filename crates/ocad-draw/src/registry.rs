@@ -10,6 +10,8 @@
 use crate::blend;
 use crate::booleans;
 use crate::boptest;
+use crate::bounds;
+use crate::chamfer;
 use crate::checks;
 use crate::cirtan;
 use crate::commands;
@@ -315,6 +317,21 @@ impl Registry {
                     name: "dump",
                     bind: None,
                     handler: curves::dump,
+                },
+                Command {
+                    name: "countshapes",
+                    bind: None,
+                    handler: commands::countshapes,
+                },
+                Command {
+                    name: "distmini",
+                    bind: None,
+                    handler: extrema::distmini,
+                },
+                Command {
+                    name: "bounding",
+                    bind: None,
+                    handler: bounds::bounding,
                 },
                 Command {
                     name: "reverse",
@@ -1079,6 +1096,11 @@ impl Registry {
                     name: "blend",
                     bind: None,
                     handler: blend::blend,
+                },
+                Command {
+                    name: "chamf",
+                    bind: Some(Bind::Arg),
+                    handler: chamfer::chamf,
                 },
                 Command {
                     name: "fillet2d",

@@ -170,9 +170,21 @@ pub fn dval(session: &mut Session, args: &[String]) -> Result<String, String> {
     if args.len() != 1 {
         return Err("dval: expected exactly one variable name".to_string());
     }
-    let value = try_real(session, &args[0])
-        .ok_or_else(|| format!("syntax error: {:?} is not a number", args[0]))?;
+    // The reference prints Atof's value even when parsing failed (an unset
+    // name answers zero without turning into a Tcl error).
+    let value = crate::expr::atof(&args[0], session);
     Ok(crate::props::occt_double_17(value))
+}
+
+#[cfg(test)]
+mod dval_tests {
+    use super::*;
+
+    #[test]
+    fn dval_prints_zero_for_an_unset_variable() {
+        let mut session = Session::new();
+        assert_eq!(dval(&mut session, &["SCALE".into()]).unwrap(), "0");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -355,6 +367,70 @@ pub fn nbshapes(session: &mut Session, args: &[String]) -> Result<String, String
         push_extent(&mut out, &extent_counts(&body));
     }
     Ok(out)
+}
+
+/// `countshapes shape`: the per-type census with a running distinct total
+/// (`SHAPE` counts every distinct sub-shape across the type loops, not the
+/// per-type sum). The chamfer sequence scripts regexp the EDGE and FACE rows
+/// to explode the rebuilt result.
+pub fn countshapes(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.is_empty() {
+        return Err("countshapes: no shape name given".to_string());
+    }
+    const NAMES: [&str; 8] = [
+        " VERTEX     : ",
+        " EDGE       : ",
+        " WIRE       : ",
+        " FACE       : ",
+        " SHELL      : ",
+        " SOLID      : ",
+        " COMPSOLID  : ",
+        " COMPOUND   : ",
+    ];
+    let mut out = String::new();
+    for name in args {
+        let Some(body) = session.shape(name) else {
+            continue;
+        };
+        out.push_str(&format!("Number of shapes in {name}\n"));
+        let counts = extent_counts(&body);
+        let total: usize = counts.iter().sum();
+        for (label, count) in NAMES.iter().zip(counts.iter()) {
+            out.push_str(label);
+            out.push_str(&count.to_string());
+            out.push('\n');
+        }
+        out.push_str(" SHAPE      : ");
+        out.push_str(&total.to_string());
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod countshapes_tests {
+    use super::*;
+
+    #[test]
+    fn countshapes_rows_match_the_sequence_regexp() {
+        let mut s = Session::new();
+        box_cmd(&mut s, &["b".into(), "2".into(), "2".into(), "1".into()]).unwrap();
+        let out = countshapes(&mut s, &["b".into()]).unwrap();
+        let edge_row = out
+            .lines()
+            .find(|line| line.starts_with(" EDGE"))
+            .expect("EDGE row");
+        let mut captures = 0;
+        let re = regex::Regex::new(r"EDGE[^0-9]+([0-9]+)").unwrap();
+        if let Some(captures_match) = re.captures(&out) {
+            captures = captures_match[1].parse().unwrap();
+        }
+        assert_eq!(captures, 12, "EDGE count from {out}");
+        assert!(out.contains(" VERTEX     : 8"), "{out}");
+        assert!(edge_row.starts_with(" EDGE       : "), "{edge_row}");
+        assert!(out.contains(" SHAPE      : 34"), "{out}");
+        assert!(countshapes(&mut s, &[]).is_err());
+    }
 }
 
 /// The sub-shape census of one ocad body in the `TopAbs_ShapeEnum` order

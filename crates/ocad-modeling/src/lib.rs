@@ -23,7 +23,9 @@ pub mod port;
 pub mod slice;
 pub mod trace;
 
-pub use blend::{BlendError, ChamferSpec, chamfer, fillet, vertex_chamfer};
+pub use blend::{
+    BlendError, ChamferRequest, ChamferSpec, chamfer, chamfer_edges, fillet, vertex_chamfer,
+};
 pub use boolean::{BoolError, BoolOp, boolean};
 pub use builder::{
     Builder, STAGE_ORDER, StageSnapshot, boolean_with_builder, section_with_builder,

@@ -25,7 +25,7 @@ fn unwrap_curve(curve: &Curve3) -> &Curve3 {
     }
 }
 
-fn find_target_edge(body: &Body, edge_shape: &Body) -> Option<ocad_topo::EdgeId> {
+pub(crate) fn find_target_edge(body: &Body, edge_shape: &Body) -> Option<ocad_topo::EdgeId> {
     let source = edge_shape.edge(ocad_topo::EdgeId(0)).ok()?;
     let source_range = source.range;
     let p0 = source.curve.point(source_range.0).ok()?;
