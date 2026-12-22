@@ -18,8 +18,8 @@ use nalgebra::{Point3, Vector3};
 
 use crate::geom::MappedFile;
 use crate::pmi::{
-    AngularSelection, MaterialRequirement, PmiAttachment, PmiFrame, PmiModel, PmiQualifier,
-    ShapeAspectKind, ToleranceKind, ZoneDefinition, ZoneShape,
+    AngularSelection, MaterialRequirement, PmiAttachment, PmiDatumReference, PmiFrame, PmiModel,
+    PmiQualifier, ShapeAspectKind, ToleranceKind, ZoneDefinition, ZoneShape,
 };
 use crate::source::MappedBody;
 use crate::write::{
@@ -462,7 +462,12 @@ impl PmiWriter<'_> {
                 .map(|attachment| attachment.shape_aspect);
             let aspect_ref = self.reference(aspect);
             let name = self.string_opt(dimension.name.as_deref());
-            let body = match (dimension.is_location, dimension.is_angular, dimension.path) {
+            let path = if self.options.schema == crate::write::StepSchema::Ap242 {
+                dimension.path
+            } else {
+                None
+            };
+            let body = match (dimension.is_location, dimension.is_angular, path) {
                 (false, false, Some(path)) => format!(
                     "DIMENSIONAL_SIZE_WITH_PATH({aspect_ref},{name},{})",
                     self.reference(Some(path))
@@ -597,16 +602,24 @@ impl PmiWriter<'_> {
                 tolerance_keyword(tolerance.kind)
             )];
             if !tolerance.datum_references.is_empty() {
-                let mut references = Vec::with_capacity(tolerance.datum_references.len());
-                for (index, reference) in tolerance.datum_references.iter().enumerate() {
-                    let datum = self.reference(Some(reference.datum));
-                    let entry = self.alloc_extra(format!("DATUM_REFERENCE({},{datum})", index + 1));
-                    references.push(format!("#{entry}"));
+                if self.options.schema == crate::write::StepSchema::Ap242 {
+                    let system = self.datum_system(&tolerance.datum_references)?;
+                    groups.push(format!(
+                        "GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE((#{system}))"
+                    ));
+                } else {
+                    let mut references = Vec::with_capacity(tolerance.datum_references.len());
+                    for (index, reference) in tolerance.datum_references.iter().enumerate() {
+                        let datum = self.reference(Some(reference.datum));
+                        let entry =
+                            self.alloc_extra(format!("DATUM_REFERENCE({},{datum})", index + 1));
+                        references.push(format!("#{entry}"));
+                    }
+                    groups.push(format!(
+                        "GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE(({}))",
+                        references.join(",")
+                    ));
                 }
-                groups.push(format!(
-                    "GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE(({}))",
-                    references.join(",")
-                ));
             }
             let mut modifiers = Vec::new();
             if let Some(requirement) = tolerance.material_requirement {
@@ -871,6 +884,21 @@ impl PmiWriter<'_> {
         let plane = self.alloc_extra(format!("PLANE('',#{axis})"));
         self.add_record(id, format!("ADVANCED_FACE('',(#{bound}),#{plane},.T.)"))?;
         Ok(())
+    }
+
+    fn datum_system(&mut self, references: &[PmiDatumReference]) -> Result<u64, WriteError> {
+        let mut compartments = Vec::with_capacity(references.len());
+        for reference in references {
+            let datum = self.reference(Some(reference.datum));
+            let compartment =
+                self.alloc_extra(format!("DATUM_REFERENCE_COMPARTMENT('',$,$,.F.,{datum},$)"));
+            compartments.push(format!("#{compartment}"));
+        }
+        let system = self.alloc_extra(format!(
+            "DATUM_SYSTEM('',$,$,.F.,({}))",
+            compartments.join(",")
+        ));
+        Ok(system)
     }
 
     fn attachment_aspect_ref(&mut self, attachment: Option<&PmiAttachment>) -> String {
@@ -1610,6 +1638,23 @@ ENDSEC;\nEND-ISO-10303-21;\n";
     }
 
     #[test]
+    fn pmi_datum_references_follow_the_schema_branch() {
+        let ap242 = StepWriteOptions {
+            schema: crate::write::StepSchema::Ap242,
+            ..StepWriteOptions::default()
+        };
+        let (original, converted, written) = roundtrip(ZONE_FIXTURE, &ap242);
+        assert!(
+            written.contains("DATUM_REFERENCE_COMPARTMENT(")
+                && written.contains("DATUM_SYSTEM(")
+                && written.contains("GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE((#"),
+            "{written}"
+        );
+        assert!(!written.contains("DATUM_REFERENCE(1,#"), "{written}");
+        assert_models_close(&original, &converted);
+    }
+
+    #[test]
     fn pmi_with_path_dimensions_round_trip() {
         let fixture = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
 #1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
@@ -1634,7 +1679,11 @@ ENDSEC;\nEND-ISO-10303-21;\n";
 #21=SHAPE_ASPECT('path','',#4,.T.);\n\
 #22=SHAPE_ASPECT('','',#4,.T.);\n\
 ENDSEC;\nEND-ISO-10303-21;\n";
-        let (original, converted, written) = roundtrip(fixture, &StepWriteOptions::default());
+        let ap242 = StepWriteOptions {
+            schema: crate::write::StepSchema::Ap242,
+            ..StepWriteOptions::default()
+        };
+        let (original, converted, written) = roundtrip(fixture, &ap242);
         assert!(written.contains("DIMENSIONAL_SIZE_WITH_PATH("), "{written}");
         assert!(
             written.contains("DIMENSIONAL_LOCATION_WITH_PATH("),
@@ -1648,6 +1697,16 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 .any(|dimension| dimension.path == Some(21))
         );
         assert_models_close(&original, &converted);
+        // The non-AP242 path writes the plain dimension classes and drops
+        // the path attribute, matching the reference writer.
+        let (_, ap214_back, ap214_written) = roundtrip(fixture, &StepWriteOptions::default());
+        assert!(!ap214_written.contains("_WITH_PATH("), "{ap214_written}");
+        assert!(
+            ap214_back
+                .dimensions
+                .iter()
+                .all(|dimension| dimension.path.is_none())
+        );
     }
 
     const TARGET_ATTACHMENT_FIXTURE: &str = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
