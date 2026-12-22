@@ -1387,6 +1387,28 @@ pub struct TessellatedWireRecord {
     pub geometric_model_link: Option<u64>,
 }
 
+/// A `TESSELLATED_VERTEX` point reference into a coordinates list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TessellatedVertexRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Referenced `COORDINATES_LIST`.
+    pub coordinates: u64,
+    /// Optional linked topology vertex (`VERTEX_POINT`).
+    pub topological_link: Option<u64>,
+    /// Point index into the coordinate list (zero-based).
+    pub point_index: u32,
+}
+
+/// A `TESSELLATED_SHAPE_REPRESENTATION_WITH_ACCURACY_PARAMETERS` wrapper.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TessellatedAccuracyRepresentationRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Written tessellation accuracy parameters in order.
+    pub parameters: Vec<f64>,
+}
+
 /// A `TESSELLATED_POINT_SET` over a coordinates list.
 #[derive(Debug, Clone)]
 pub struct TessellatedPointSetRecord {
@@ -1838,9 +1860,16 @@ pub struct MappedFile {
     pub tessellated_faces: Vec<TessellatedFaceRecord>,
     /// Tessellated edge records, straight or piecewise cubic Bezier.
     pub tessellated_edges: Vec<TessellatedEdgeRecord>,
+    /// `TESSELLATED_VERTEX` records.
+    pub tessellated_vertices: Vec<TessellatedVertexRecord>,
+    /// `TESSELLATED_WIRE` records.
     pub tessellated_wires: Vec<TessellatedWireRecord>,
+    /// `TESSELLATED_POINT_SET` records.
     pub tessellated_point_sets: Vec<TessellatedPointSetRecord>,
+    /// `TRIANGULATED_SURFACE_SET` / complex records.
     pub triangulated_surface_sets: Vec<TriangulatedSurfaceSetRecord>,
+    /// Tessellated shape representations carrying accuracy parameters.
+    pub tessellated_accuracy_representations: Vec<TessellatedAccuracyRepresentationRecord>,
     pub subedges: Vec<SubedgeRecord>,
     pub subfaces: Vec<SubfaceRecord>,
     pub seam_edges: Vec<SeamEdgeRecord>,
@@ -2355,6 +2384,8 @@ impl GeometryMapper {
             let connecting =
                 has("tessellated_connecting_edge") || has("cubic_tessellated_connecting_edge");
             self.record_tessellated_edge(id, &params, cubic, connecting)
+        } else if has("tessellated_vertex") && simple {
+            self.record_tessellated_vertex(id, &params)
         } else if has("tessellated_wire") && simple {
             self.record_tessellated_wire(id, &params)
         } else if has("tessellated_point_set") && simple {
@@ -2363,6 +2394,8 @@ impl GeometryMapper {
             && simple
         {
             self.record_triangulated_surface_set(id, &params)
+        } else if has("tessellated_shape_representation_with_accuracy_parameters") && simple {
+            self.record_tessellated_accuracy_representation(id, &params)
         } else if has("subedge") && simple {
             self.record_subtopology(id, &params, TopologyRef::Subedge)
         } else if has("subface") && simple {
@@ -3242,7 +3275,6 @@ impl GeometryMapper {
     }
 
     fn record_tessellated_point_set(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
-        eprintln!("DBG point_set id={id} params={}", params.len());
         // (name, coordinates, point_list)
         let coordinates = ref_id(params.get(1))?;
         let point_list = tessellated_index_list(params.get(2))?;
@@ -3253,6 +3285,51 @@ impl GeometryMapper {
                 coordinates,
                 point_list,
             });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_tessellated_vertex(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        // (name, coordinates, topological_link?, point_index)
+        let coordinates = ref_id(params.get(1))?;
+        let topological_link = opt_ref(params.get(2))?;
+        let raw = params
+            .get(3)
+            .and_then(number_of)
+            .ok_or(Skip::Bad("tessellated vertex point index"))?;
+        if !raw.is_finite() || raw < 1.0 || raw.fract().abs() > 1e-9 {
+            return Err(Skip::Bad("tessellated vertex point index"));
+        }
+        let point_index = u32::try_from(raw as i64 - 1)
+            .map_err(|_| Skip::Bad("tessellated vertex point index"))?;
+        self.file
+            .tessellated_vertices
+            .push(TessellatedVertexRecord {
+                id,
+                coordinates,
+                topological_link,
+                point_index,
+            });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_tessellated_accuracy_representation(
+        &mut self,
+        id: u64,
+        params: &[Param],
+    ) -> Result<(), Skip> {
+        // (name, items, context_of_items, tessellation_accuracy_parameters)
+        let Some(Param::List(values)) = params.get(3) else {
+            return Err(Skip::Bad("tessellated accuracy parameters"));
+        };
+        let mut parameters = Vec::with_capacity(values.len());
+        for value in values {
+            parameters.push(number_of(value).ok_or(Skip::Bad("tessellated accuracy parameter"))?);
+        }
+        self.file
+            .tessellated_accuracy_representations
+            .push(TessellatedAccuracyRepresentationRecord { id, parameters });
         self.built.insert(id, Built::Other);
         Ok(())
     }
@@ -10249,6 +10326,23 @@ ENDSEC;\nEND-ISO-10303-21;\n";
     }
 
     #[test]
+    fn tessellated_accuracy_representation_records_extract() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=TESSELLATED_SOLID('s',(),$);\n\
+#2=TESSELLATED_SHAPE_REPRESENTATION_WITH_ACCURACY_PARAMETERS('',(#1),$,(0.1,0.5));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        assert_eq!(
+            file.tessellated_accuracy_representations,
+            vec![TessellatedAccuracyRepresentationRecord {
+                id: 2,
+                parameters: vec![0.1, 0.5],
+            }]
+        );
+        assert_eq!(file.assembly().rep_items.get(&2), Some(&vec![1]));
+    }
+
+    #[test]
     fn subtopology_records_extract() {
         let file = parse_text(
             "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n\
@@ -10290,6 +10384,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
              #4=TESSELLATED_EDGE('e1',#1,$,(0,1));\n\
              #5=TESSELLATED_EDGE('e2',#1,$,(1,2));\n\
              #6=TRIANGULATED_SURFACE_SET('tri',#1,4,((0.,0.,1.)),(0,1,2,3),((1,2,3)));\n\
+             #7=TESSELLATED_VERTEX('v',#1,$,4);\n\
              ENDSEC;\nEND-ISO-10303-21;\n",
         )
         .unwrap();
@@ -10300,6 +10395,15 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(file.tessellated_wires.len(), 1);
         assert_eq!(file.tessellated_wires[0].items, vec![4, 5]);
         assert_eq!(file.tessellated_wires[0].geometric_model_link, None);
+        assert_eq!(
+            file.tessellated_vertices,
+            vec![TessellatedVertexRecord {
+                id: 7,
+                coordinates: 1,
+                topological_link: None,
+                point_index: 3,
+            }]
+        );
         assert_eq!(file.triangulated_surface_sets.len(), 1);
         let tri = &file.triangulated_surface_sets[0];
         assert_eq!(tri.coordinates, 1);

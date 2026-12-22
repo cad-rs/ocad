@@ -587,7 +587,7 @@ fn keep_keyword(groups: &[&str]) -> bool {
         || has("mapped_item")
         || (groups
             .iter()
-            .any(|group| group.ends_with("shape_representation"))
+            .any(|group| crate::access::is_shape_representation_name(group))
             && !groups
                 .iter()
                 .any(|group| group.ends_with("representation_context")))

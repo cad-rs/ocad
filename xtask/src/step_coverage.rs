@@ -209,6 +209,8 @@ const OCCT_ABSTRACT_SUPERTYPES: &[&str] = &[
     "colour",
     "camera_model",
     "cartesian_transformation_operator",
+    "tessellated_item",
+    "tessellated_structured_item",
 ];
 
 /// OCCT data-only records: OCCT reads them as model data but never

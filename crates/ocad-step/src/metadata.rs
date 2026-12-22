@@ -714,7 +714,9 @@ fn carries_item_name(groups: &[&str]) -> bool {
         || has("pcurve")
         || has("surface_curve")
         || has("seam_curve")
-        || groups.iter().any(|g| g.ends_with("shape_representation"))
+        || groups
+            .iter()
+            .any(|g| crate::access::is_shape_representation_name(g))
 }
 
 struct CurveStyleRaw {
@@ -788,7 +790,7 @@ impl StyleContextData {
         };
         let is_shape_or_generic_rep = |name: &str| {
             name == "representation"
-                || name.ends_with("shape_representation")
+                || crate::access::is_shape_representation_name(name)
                 || is_presentation_rep(name)
         };
         let mut mapped_sources = Vec::new();

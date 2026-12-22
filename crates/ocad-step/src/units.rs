@@ -196,12 +196,7 @@ pub(crate) fn unit_factor(
 /// Whether the entity is a shape representation (items plus a context), not
 /// a representation *context* whose keyword also carries the suffix.
 fn is_shape_rep(keyword: &str) -> bool {
-    keyword
-        .split('&')
-        .any(|group| group.ends_with("shape_representation"))
-        && !keyword
-            .split('&')
-            .any(|group| group.ends_with("representation_context"))
+    crate::access::is_shape_representation_keyword(keyword)
 }
 
 /// Whether the item entity is a B-rep record a solid or shell model is built

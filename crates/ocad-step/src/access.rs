@@ -21,6 +21,21 @@ pub(crate) fn has_group(entity: &Entity, group: &str) -> bool {
     keyword_has_group(&entity.keyword, group)
 }
 
+/// Whether `name` is a concrete shape-representation entity keyword.
+pub(crate) fn is_shape_representation_name(name: &str) -> bool {
+    name.ends_with("shape_representation")
+        || name == "tessellated_shape_representation_with_accuracy_parameters"
+}
+
+/// Whether an entity keyword (simple or complex) carries a shape
+/// representation and is not a representation context.
+pub(crate) fn is_shape_representation_keyword(keyword: &str) -> bool {
+    keyword.split('&').any(is_shape_representation_name)
+        && !keyword
+            .split('&')
+            .any(|group| group.ends_with("representation_context"))
+}
+
 /// Numeric value of a real, integer or typed parameter.
 pub(crate) fn number_of(param: &Param) -> Option<f64> {
     match param {

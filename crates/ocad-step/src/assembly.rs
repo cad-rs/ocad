@@ -2149,10 +2149,7 @@ impl AssemblyFacts {
         assembly.products = products;
 
         for (&id, entity) in instances {
-            let groups: Vec<&str> = entity.keyword.split('&').collect();
-            let is_shape_rep = groups.iter().any(|g| g.ends_with("shape_representation"))
-                && !groups.iter().any(|g| g.ends_with("representation_context"));
-            if !is_shape_rep {
+            if !crate::access::is_shape_representation_keyword(&entity.keyword) {
                 continue;
             }
             if let Some(Param::List(items)) = entity.params.get(1) {
