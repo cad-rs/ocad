@@ -1986,7 +1986,7 @@ fn solve_mitre_point(
         unknowns[4 + 2 * index] = v;
     }
     let eps = 1.0e-6;
-    for _iteration in 0..32 {
+    for _iteration in 0..64 {
         let current = residuals(&unknowns)?;
         if current
             .iter()
@@ -2219,22 +2219,48 @@ fn resolve_offset_corner(
             // rides one more distance along the normal (both proved to be
             // inside the Newton basin in the isolation test).
             out.push(point);
+            // The push variant rides |d| along the normal regardless of the
+            // carrier's own signed distance (the isolation test converges
+            // from this seed shape; a signed push can invert the direction).
             out.push(Point3::from(
-                point.coords + normal * plans[index].surface_distance,
+                point.coords + normal * plans[index].surface_distance.abs(),
             ));
         }
         out
     };
     match indices.len() {
         3 => {
-            for (seed_index, seed) in proposals.iter().enumerate() {
+            // Trial 1 (the isolation test's converging configuration):
+            // x from the first proposal, each carrier's uv from its OWN
+            // proposal's projection. Trials 2+: each proposal as x with all
+            // uvs from that proposal.
+            if proposals.len() == 2 * carriers.len() {
+                let mut uvs = Vec::with_capacity(carriers.len());
+                let mut ok = true;
+                for (index, carrier) in carriers.iter().enumerate() {
+                    match carrier_uvs_at(std::slice::from_ref(carrier), proposals[2 * index + 1]) {
+                        Some(mut pair) => uvs.append(&mut pair),
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok
+                    && let Some((x, _)) =
+                        solve_mitre_point(&carriers, proposals[1], &uvs, None, vertex_tolerance)
+                {
+                    return Some(x);
+                }
+            }
+            for seed in &proposals {
                 let Some(uvs) = carrier_uvs_at(&carriers, *seed) else {
-                    eprintln!("DBG seed {seed_index} uv fail");
                     continue;
                 };
-                match solve_mitre_point(&carriers, *seed, &uvs, None, vertex_tolerance) {
-                    Some((x, _)) => return Some(x),
-                    None => continue,
+                if let Some((x, _)) =
+                    solve_mitre_point(&carriers, *seed, &uvs, None, vertex_tolerance)
+                {
+                    return Some(x);
                 }
             }
             None
