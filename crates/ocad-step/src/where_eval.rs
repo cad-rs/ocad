@@ -312,6 +312,10 @@ enum CmpOp {
     Le,
     Gt,
     Ge,
+    /// `:=:` instance identity.
+    SameAs,
+    /// `:<>:` instance inequality.
+    NotSameAs,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -445,6 +449,16 @@ impl Parser {
 
     fn parse_cmp_op(&mut self) -> Option<CmpOp> {
         match self.peek() {
+            Some(Tok::Punct(':')) => {
+                self.pos += 1;
+                if self.eat_punct('=') && self.eat_punct(':') {
+                    Some(CmpOp::SameAs)
+                } else if self.eat_punct('<') && self.eat_punct('>') && self.eat_punct(':') {
+                    Some(CmpOp::NotSameAs)
+                } else {
+                    None
+                }
+            }
             Some(Tok::Punct('=')) => {
                 self.pos += 1;
                 Some(CmpOp::Eq)
@@ -2564,6 +2578,15 @@ fn tri_or(a: Value, b: Value) -> Value {
     }
 }
 
+/// `:=:` instance equality: identity for entity references, plain equality
+/// for everything else.
+fn instance_same_as(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Ref(x), Value::Ref(y)) => x == y,
+        _ => values_equal(a, b),
+    }
+}
+
 fn compare(op: CmpOp, a: Value, b: Value) -> Value {
     if matches!(a, Value::Unknown | Value::Derived | Value::Unset)
         || matches!(b, Value::Unknown | Value::Derived | Value::Unset)
@@ -2573,6 +2596,8 @@ fn compare(op: CmpOp, a: Value, b: Value) -> Value {
     match op {
         CmpOp::Eq => Value::Bool(values_equal(&a, &b)),
         CmpOp::Ne => Value::Bool(!values_equal(&a, &b)),
+        CmpOp::SameAs => Value::Bool(instance_same_as(&a, &b)),
+        CmpOp::NotSameAs => Value::Bool(!instance_same_as(&a, &b)),
         CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge => {
             let ordering = match (&a, &b) {
                 (Value::Int(x), Value::Int(y)) => x.partial_cmp(y),
@@ -3299,5 +3324,34 @@ mod tests {
             ),
             Outcome::True
         );
+    }
+
+    #[test]
+    fn instance_comparison_operators_are_evaluated() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n\
+             #1=PRODUCT_DEFINITION_SHAPE('','',#2);\n\
+             #2=PRODUCT_DEFINITION_SHAPE('','',#1);\n\
+             ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        let schema = ap214();
+        let entity = schema.entity("cartesian_point").unwrap();
+        let params = &file.entities.get(&1).unwrap().params;
+        let inverse = build_inverse(schema, &file);
+        let evaluate_on = |expression: &str| {
+            evaluate(
+                schema, &file, &inverse, 1, entity, params, None, expression,
+            )
+        };
+        // Entity references compare by instance identity: #1 and #2 name
+        // distinct instances even though they share shape and structure.
+        assert_eq!(evaluate_on("#1 :=: #1"), Outcome::True);
+        assert_eq!(evaluate_on("#1 :=: #2"), Outcome::False);
+        assert_eq!(evaluate_on("#1 :<>: #2"), Outcome::True);
+        assert_eq!(evaluate_on("#1 :<>: #1"), Outcome::False);
+        // Simple values fall back to plain equality.
+        assert_eq!(evaluate_on("'a' :=: 'a'"), Outcome::True);
+        assert_eq!(evaluate_on("'a' :=: 'b'"), Outcome::False);
+        assert_eq!(evaluate_on("1 :<>: 2"), Outcome::True);
     }
 }
