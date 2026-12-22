@@ -240,7 +240,7 @@ fn normalized_trimmed_body(body: &Body) -> Option<Body> {
 /// shells and solids rebuild over the remapped faces.
 pub(crate) fn stabilize_face_order(target: &Body, result: Body) -> Body {
     let topo = result.topo();
-    let face_count = topo.len_faces() as usize;
+    let face_count = topo.len_faces();
     if face_count == 0 {
         return result;
     }
@@ -285,7 +285,7 @@ pub(crate) fn stabilize_face_order(target: &Body, result: Body) -> Body {
             builder.add_vertex(point);
         }
     }
-    let mut edges: Vec<Option<EdgeId>> = vec![None; topo.len_edges() as usize];
+    let mut edges: Vec<Option<EdgeId>> = vec![None; topo.len_edges()];
     for k in 0..topo.len_edges() as u32 {
         let old = EdgeId(k);
         let Ok(edge_geometry) = result.edge(old) else {
@@ -419,7 +419,7 @@ pub(crate) fn stabilize_face_order(target: &Body, result: Body) -> Body {
             return result;
         };
         if builder
-            .add_solid_with_voids(ShellId(shell.0 as u32), voids.to_vec())
+            .add_solid_with_voids(ShellId(shell.0), voids.to_vec())
             .is_err()
         {
             return result;
