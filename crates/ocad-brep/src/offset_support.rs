@@ -102,6 +102,34 @@ pub(crate) fn offset_derivatives(
 
 /// Position, first and second partials, and natural normal of a carried
 /// surface.
+/// Position, first and second partials, and natural normal at an
+/// arbitrary parameter: analytic surfaces extend by their closed forms,
+/// splines extend the end polynomial; the other carried surfaces have no
+/// extension contract and stay in-domain (the in-domain jet errors
+/// outside).
+pub(crate) fn surface_jet_extended(
+    surface: &Surface,
+    u: f64,
+    v: f64,
+) -> Result<SurfaceJet, BodyError> {
+    if let Some(analytic) = surface.analytic() {
+        return ocad_geom::analytic_jet(&analytic, u, v).map_err(|_| BodyError::Evaluation);
+    }
+    match surface {
+        Surface::Spline(s) => spline_jet_extended(s, u, v),
+        // The extrusion's extension rides the basis curve's own extended
+        // evaluation (the mitre pcurves sample the wall carrier past the
+        // source trimming).
+        Surface::Extrusion(s) => {
+            let (basis_point, du) = s.basis_point_and_derivative(u)?;
+            let point = basis_point + s.dir * v;
+            let duu = s.basis.second_derivative_extended(u)?;
+            finish_jet(point, du, s.dir, duu, Vector3::zeros(), Vector3::zeros())
+        }
+        _ => surface_jet(surface, u, v),
+    }
+}
+
 pub(crate) fn surface_jet(surface: &Surface, u: f64, v: f64) -> Result<SurfaceJet, BodyError> {
     if let Some(analytic) = surface.analytic() {
         return ocad_geom::analytic_jet(&analytic, u, v).map_err(|_| BodyError::Evaluation);
@@ -291,6 +319,18 @@ fn spline_jet(
     if !(u0..=u1).contains(&u) || !(v0..=v1).contains(&v) {
         return Err(BodyError::OutOfDomain);
     }
+    spline_jet_extended(surface, u, v)
+}
+
+/// The jet at an arbitrary parameter, extending the end polynomial past
+/// the clamped domain: the span lookup clamps to the end span, so the
+/// clamped-span polynomial evaluates naturally past the trimming (the
+/// same extension the offset carriers' basis evaluation uses).
+fn spline_jet_extended(
+    surface: &ocad_geom::BSplineSurface,
+    u: f64,
+    v: f64,
+) -> Result<SurfaceJet, BodyError> {
     let degree_u = surface.degree_u();
     let degree_v = surface.degree_v();
     let n_u = surface.n_u();

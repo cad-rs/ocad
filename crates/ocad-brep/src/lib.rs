@@ -203,6 +203,28 @@ impl Curve3 {
         }
     }
 
+    /// Second derivative at an arbitrary parameter, extending the
+    /// polynomial carriers past their clamped domains (the offset-mitre
+    /// sections evaluate their bases past the source trimming; the
+    /// reference's offset curves use the same natural extension). A nested
+    /// offset keeps its in-domain closed form: past the domain it needs
+    /// the basis third derivative, which has no extension contract here.
+    pub fn second_derivative_extended(&self, t: f64) -> Result<nalgebra::Vector3<f64>, BodyError> {
+        match self {
+            Curve3::Line(c) => Ok(c.second_derivative()),
+            Curve3::Circle(c) => Ok(c.second_derivative(t)),
+            Curve3::Ellipse(c) => Ok(c.second_derivative(t)),
+            Curve3::Parabola(c) => Ok(c.second_derivative()),
+            Curve3::Hyperbola(c) => Ok(c.second_derivative(t)),
+            Curve3::Spline(c) => c
+                .point_derivatives_extended(t)
+                .map(|(_, _, d2)| d2)
+                .map_err(|_| BodyError::Evaluation),
+            Curve3::Trimmed(t2) => t2.basis.second_derivative_extended(t),
+            Curve3::Offset(_) => self.second_derivative(t),
+        }
+    }
+
     /// Third derivative at `t`. A nested offset refuses (its own third
     /// derivative rides the basis fourth derivative, not carried).
     pub fn third_derivative(&self, t: f64) -> Result<nalgebra::Vector3<f64>, BodyError> {
@@ -797,17 +819,16 @@ impl Surface {
                 .point_and_derivatives_extended(u, v)
                 .map_err(|_| BodyError::Evaluation),
             Surface::Offset(offset) => {
-                let (point, du, dv) = offset
-                    .basis
-                    .point_and_derivatives_extended(u, v)
+                // The displacement rotates the normal, so the offset
+                // partials ride the basis second derivatives (the same
+                // closed form the in-domain derivatives arm carries; the
+                // provenance note lives in docs/offset-shell-design.md).
+                let (basis, distance) =
+                    offset_support::flattened_offset(offset).map_err(|_| BodyError::Evaluation)?;
+                let jet = offset_support::surface_jet_extended(&basis, u, v)?;
+                let (du, dv) = ocad_geom::offset_first_derivatives(&jet, distance)
                     .map_err(|_| BodyError::Evaluation)?;
-                let n = du.cross(&dv);
-                let length = n.norm();
-                if length <= 1.0e-300 {
-                    return Err(BodyError::Evaluation);
-                }
-                let n = n / length;
-                let point = point.coords + n * offset.distance;
+                let point = jet.point.coords + jet.normal * distance;
                 Ok((Point3::from(point), du, dv))
             }
             Surface::Extrusion(swept) => {

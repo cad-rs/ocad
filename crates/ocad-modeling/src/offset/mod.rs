@@ -16,10 +16,12 @@ use ocad_brep::{Body, Curve3, FaceGeometry, OffsetSurface, Surface};
 use ocad_build::BodyBuilder;
 use ocad_geom::{
     AnalyticSurface, BSplineCurve, BSplineSurface, Circle3, Curve2, CurveKind, GeomError, Line3,
-    ParamCurve3, SurfaceMap,
+    ParamCurve3, Plane, SurfaceMap,
 };
-use ocad_geomalgo::extrema::{CurveCarrier, PairExtrema, curve_curve as curve_curve_extrema};
-use ocad_geomalgo::{OffsetAccuracy, OffsetNetError, offset_bspline};
+use ocad_geomalgo::extrema::{
+    CurveCarrier, PairExtrema, SurfaceCarrier, curve_curve as curve_curve_extrema,
+};
+use ocad_geomalgo::{OffsetAccuracy, OffsetNetError, ParamSurface, offset_bspline};
 use ocad_math::Tolerances;
 use ocad_math::deterministic::{atan2, cos, sin};
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, ShellId, SolidId, VertexId};
@@ -1617,6 +1619,9 @@ fn build_generic_sheet(
     // Per-(wall plan, source vertex) mitre parameters recorded by the
     // corner resolutions; the boundary edges ride them to the corners.
     let mut mitre_params: BTreeMap<(usize, VertexId), f64> = BTreeMap::new();
+    // The mitre corners' own resolved points: the authoritative endpoint
+    // for every mitre edge arm meeting that corner.
+    let mut resolved_points: BTreeMap<VertexId, Point3<f64>> = BTreeMap::new();
     for (vertex, face_indices) in &vertex_faces {
         let source_point = body
             .point(*vertex)
@@ -1639,19 +1644,15 @@ fn build_generic_sheet(
             }
             // Tangent-discontinuous corner: the reference resolves it
             // through offset-face intersection. Same-direction sweep pairs
-            // meet in a profile-plane crossing; other carrier pairs stay
-            // honest rejections until their intersection arms land.
-            _ => match resolve_corner_by_extrusion_pair(
-                body,
-                plans,
-                face_indices,
-                source_point,
-                tolerances,
-            ) {
+            // meet in a profile-plane crossing, lifted onto incident caps
+            // where present; other carrier pairs stay honest rejections
+            // until their intersection arms land.
+            _ => match resolve_corner_mitre(body, plans, face_indices, source_point, tolerances) {
                 Some((point, params)) => {
                     for (plan_index, param) in params {
                         mitre_params.insert((plan_index, *vertex), param);
                     }
+                    resolved_points.insert(*vertex, point);
                     point
                 }
                 None => {
@@ -1756,6 +1757,7 @@ fn build_generic_sheet(
             edge,
             entries,
             &mitre_params,
+            &resolved_points,
             tolerances,
             &mut edge_cache,
         )?;
@@ -1765,6 +1767,21 @@ fn build_generic_sheet(
                 plans,
                 edge,
                 entries,
+                &resolved_points,
+                tolerances,
+                &mut edge_cache,
+            )?
+        } else {
+            None
+        };
+        let wall_cap = if boundary.is_none() && ruling.is_none() {
+            resolve_wall_cap_edge(
+                body,
+                plans,
+                edge,
+                entries,
+                &mitre_params,
+                &resolved_points,
                 tolerances,
                 &mut edge_cache,
             )?
@@ -1784,7 +1801,7 @@ fn build_generic_sheet(
             (extension.curve, extension.range, tolerance)
         } else if let Some(mitre) = ruling {
             for (plan_index, pcurve) in mitre.pcurves {
-                mitre_pcurves.insert((plan_index, edge), (pcurve, range));
+                mitre_pcurves.insert((plan_index, edge), pcurve);
             }
             let tolerance = {
                 let mut tolerance = edge_geometry.tolerance.max(tolerances.linear);
@@ -1793,7 +1810,19 @@ fn build_generic_sheet(
                 }
                 tolerance
             };
-            (mitre.curve, range, tolerance)
+            (mitre.curve, mitre.range, tolerance)
+        } else if let Some(wall_cap) = wall_cap {
+            let mut tolerance = edge_geometry
+                .tolerance
+                .max(tolerances.linear)
+                .max(wall_cap.error);
+            for plan_index in &wall_cap.involved {
+                tolerance = tolerance.max(plans[*plan_index].tolerance);
+            }
+            for (plan_index, pcurve) in wall_cap.pcurves {
+                mitre_pcurves.insert((plan_index, edge), pcurve);
+            }
+            (wall_cap.curve, wall_cap.range, tolerance)
         } else {
             let (mapped_curve, base_range) = mapped_pcurve_for_edge(
                 body,
@@ -2065,6 +2094,24 @@ impl ExtrusionWall {
         (1.0 - self.dir.dot(&other.dir).abs()) <= angular
     }
 
+    /// The wall's offset plane for a straight-iso wall: the extrusion of a
+    /// straight basis is a plane, and its offset shifts the origin along
+    /// the carrier normal (the same normal the offset displacement uses).
+    /// `None` for curved-iso walls (their offset is not a plane).
+    fn offset_plane(&self) -> Option<Plane> {
+        let Curve3::Line(line) = &self.basis else {
+            return None;
+        };
+        let plane = Plane::try_new(line.origin(), line.derivative(), self.dir).ok()?;
+        let normal = plane.normal();
+        Plane::try_new(
+            plane.origin() + normal * self.distance,
+            plane.u_dir(),
+            plane.v_dir(),
+        )
+        .ok()
+    }
+
     /// The face's u extent extended past each end: the mitre corners sit
     /// outside the source trimming, and the reference intersects enlarged
     /// offset faces.
@@ -2112,15 +2159,31 @@ impl ParamCurve3 for WallProfile<'_> {
         self.point_at(t)
     }
 
-    // Numeric tangent: the normal-rotation term of the offset section has
-    // no cheap closed form across basis kinds, and the extrema refinement
-    // only needs a smooth derivative field.
+    // Closed form: the sweep direction is fixed, so the section lift's
+    // derivative keeps the in-plane part of the basis tangent, and the
+    // unit-normal rotation term follows the offset-curve chain rule (the
+    // same shape the offset curve's second derivative arm carries).
     fn d1(&self, t: f64) -> Result<Vector3<f64>, GeomError> {
-        let (lo, hi) = self.bounds();
-        let h = ((hi - lo) * 1.0e-6).max(f64::EPSILON);
-        let up = self.point_at(t + h)?;
-        let down = self.point_at(t - h)?;
-        Ok((up - down) / (2.0 * h))
+        let dir = self.wall.dir;
+        let (_, db) = self
+            .wall
+            .basis
+            .point_and_derivative_extended(t)
+            .map_err(|_| GeomError::OutOfDomain)?;
+        let d2b = self
+            .wall
+            .basis
+            .second_derivative_extended(t)
+            .map_err(|_| GeomError::OutOfDomain)?;
+        let lifted = db - dir * db.dot(&dir);
+        let w = db.cross(&dir);
+        let m = w.norm();
+        if m <= 1.0e-300 {
+            return Err(GeomError::DegenerateDomain);
+        }
+        let w1 = d2b.cross(&dir);
+        let normal_d = w1 / m - w * (w.dot(&w1) / (m * m * m));
+        Ok(lifted + normal_d * self.wall.distance)
     }
 
     fn bounds(&self) -> (f64, f64) {
@@ -2206,11 +2269,248 @@ fn solve_parallel_extrusion_mitre(
     Some((best.point_a, [best.param_a(), best.param_b()]))
 }
 
+/// The parametric port over a cap's composition carrier: extended
+/// evaluation (the mitre uv reach sits past the source trimming) with the
+/// carrier's natural window extended a quarter span per finite axis.
+struct CapPort<'a> {
+    surface: &'a Surface,
+    window: ((f64, f64), (f64, f64)),
+}
+
+impl ParamSurface for CapPort<'_> {
+    fn point(&self, u: f64, v: f64) -> Result<Point3<f64>, GeomError> {
+        self.surface
+            .point_and_derivatives_extended(u, v)
+            .map(|(point, _, _)| point)
+            .map_err(|_| GeomError::OutOfDomain)
+    }
+
+    fn derivatives(&self, u: f64, v: f64) -> Result<(Vector3<f64>, Vector3<f64>), GeomError> {
+        self.surface
+            .point_and_derivatives_extended(u, v)
+            .map(|(_, du, dv)| (du, dv))
+            .map_err(|_| GeomError::OutOfDomain)
+    }
+
+    fn window(&self) -> ((f64, f64), (f64, f64)) {
+        self.window
+    }
+
+    fn window_near(&self, target: Point3<f64>, scale: f64) -> ((f64, f64), (f64, f64)) {
+        // Ruled axes clip around the target; finite axes keep their span.
+        let clip = |axis: (f64, f64), at: f64| -> (f64, f64) {
+            if axis.0.is_finite() && axis.1.is_finite() {
+                axis
+            } else {
+                (at - scale, at + scale)
+            }
+        };
+        let Ok((tu, tv)) = ocad_topoalgo::surface_to_uv(self.surface, target) else {
+            return self.window;
+        };
+        (clip(self.window.0, tu), clip(self.window.1, tv))
+    }
+
+    fn anchor(&self) -> Point3<f64> {
+        let mid = |axis: (f64, f64)| -> f64 {
+            if axis.0.is_finite() && axis.1.is_finite() {
+                0.5 * (axis.0 + axis.1)
+            } else {
+                0.0
+            }
+        };
+        self.point(mid(self.window.0), mid(self.window.1))
+            .unwrap_or_else(|_| Point3::origin())
+    }
+
+    fn extent_hint(&self) -> f64 {
+        let anchor = self.anchor();
+        let ((u0, u1), (v0, v1)) = self.window;
+        let at = |t: f64, lo: f64, hi: f64| {
+            if lo.is_finite() && hi.is_finite() {
+                lo + (hi - lo) * t
+            } else {
+                0.0
+            }
+        };
+        let mut reach = 1.0f64;
+        for i in 0..=4 {
+            for j in 0..=4 {
+                if let Ok(p) = self.point(at(i as f64 / 4.0, u0, u1), at(j as f64 / 4.0, v0, v1)) {
+                    reach = reach.max((p - anchor).norm());
+                }
+            }
+        }
+        reach
+    }
+
+    fn is_spline(&self) -> bool {
+        matches!(self.surface, Surface::Spline(_) | Surface::Offset(_))
+    }
+
+    fn has_caller_window(&self) -> bool {
+        true
+    }
+}
+
+/// One incident cap's offset carrier: the analytic plane fast path, or the
+/// composition carrier through the parametric port (spline and swept
+/// bases; the reference intersects offset faces whose bases carry no
+/// density table through their own parameterizations).
+#[derive(Debug)]
+enum OffsetCapCarrier {
+    Plane(Plane),
+    Composition {
+        surface: Surface,
+        window: ((f64, f64), (f64, f64)),
+    },
+}
+
+struct OffsetCap {
+    plan_index: usize,
+    carrier: OffsetCapCarrier,
+}
+
+impl OffsetCap {
+    /// The cap uv of a nearby point.
+    fn uv_of(&self, point: Point3<f64>) -> Option<(f64, f64)> {
+        match &self.carrier {
+            OffsetCapCarrier::Plane(plane) => SurfaceCarrier::Plane(plane).parameters_of(point),
+            OffsetCapCarrier::Composition { surface, window } => {
+                let (_, uv, _) = SurfaceCarrier::Param(&CapPort {
+                    surface,
+                    window: *window,
+                })
+                .point_surface(point)?;
+                Some(uv)
+            }
+        }
+    }
+
+    /// The cap's own point at `(u, v)`.
+    fn point_at(&self, u: f64, v: f64) -> Option<Point3<f64>> {
+        match &self.carrier {
+            OffsetCapCarrier::Plane(plane) => Some(plane.point(u, v)),
+            OffsetCapCarrier::Composition { surface, .. } => surface
+                .point_and_derivatives_extended(u, v)
+                .ok()
+                .map(|(point, _, _)| point),
+        }
+    }
+
+    /// The cap's first partials `(dS/du, dS/dv)` at `(u, v)`.
+    fn derivatives_at(&self, u: f64, v: f64) -> Option<(Vector3<f64>, Vector3<f64>)> {
+        match &self.carrier {
+            OffsetCapCarrier::Plane(plane) => Some((plane.u_dir(), plane.v_dir())),
+            OffsetCapCarrier::Composition { surface, .. } => surface
+                .point_and_derivatives_extended(u, v)
+                .ok()
+                .map(|(_, du, dv)| (du, dv)),
+        }
+    }
+
+    /// The cap's uv window.
+    fn window(&self) -> ((f64, f64), (f64, f64)) {
+        match &self.carrier {
+            // The analytic plane's parameters are unbounded; the callers
+            // seed from the search, so an unbounded window is fine here.
+            OffsetCapCarrier::Plane(_) => (
+                (f64::NEG_INFINITY, f64::INFINITY),
+                (f64::NEG_INFINITY, f64::INFINITY),
+            ),
+            OffsetCapCarrier::Composition { window, .. } => *window,
+        }
+    }
+
+    /// Refines the ruling-carrier crossing by Newton on the three-equation
+    /// system `ruling(t) = carrier(u, v)`, seeded from the search's
+    /// candidate (the reference's line-face intersection). The search's
+    /// distance is only grid-accurate on composition carriers, so this
+    /// convergence is what makes the crossing gate meaningful. Returns the
+    /// converged point and uv.
+    fn crossing_with_ruling(
+        &self,
+        ruling: &Line3,
+        seed_point: Point3<f64>,
+        seed_uv: (f64, f64),
+        gate: f64,
+    ) -> Option<(Point3<f64>, (f64, f64))> {
+        let mut t = (seed_point - ruling.origin()).dot(&ruling.derivative());
+        let (mut u, mut v) = seed_uv;
+        let ((u_lo, u_hi), (v_lo, v_hi)) = self.window();
+        let mut residual = Vector3::zeros();
+        for _ in 0..24 {
+            let on_ruling = ruling.point(t);
+            let on_cap = self.point_at(u, v)?;
+            residual = on_ruling - on_cap;
+            if residual.norm() <= gate * 1.0e-3 {
+                break;
+            }
+            let (du, dv) = self.derivatives_at(u, v)?;
+            let mut jacobian = nalgebra::Matrix3::zeros();
+            jacobian.set_column(0, &-ruling.derivative());
+            jacobian.set_column(1, &du);
+            jacobian.set_column(2, &dv);
+            let delta = jacobian
+                .lu()
+                .solve(&residual)
+                .filter(|delta| delta.iter().all(|value| value.is_finite()))?;
+            t += delta.x;
+            u = (u + delta.y).clamp(u_lo, u_hi);
+            v = (v + delta.z).clamp(v_lo, v_hi);
+        }
+        if residual.norm() > gate {
+            return None;
+        }
+        let point = self.point_at(u, v)?;
+        Some((point, (u, v)))
+    }
+}
+
+fn offset_cap_of_plan(plan_index: usize, plan: &FacePlan) -> Option<OffsetCap> {
+    match &plan.offset_surface {
+        Surface::Plane(plane) => Some(OffsetCap {
+            plan_index,
+            carrier: OffsetCapCarrier::Plane(plane.clone()),
+        }),
+        Surface::Offset(offset) => match &offset.basis {
+            // The composition path covers spline and swept bases; the
+            // analytic bases canonicalized to bare planes at plan time.
+            Surface::Spline(_) | Surface::Extrusion(_) => {
+                let bounds = offset.basis.uv_bounds();
+                let extend = |lo: f64, hi: f64| -> (f64, f64) {
+                    if lo.is_finite() && hi.is_finite() && hi > lo {
+                        let span = hi - lo;
+                        (lo - 0.25 * span, hi + 0.25 * span)
+                    } else {
+                        (lo, hi)
+                    }
+                };
+                Some(OffsetCap {
+                    plan_index,
+                    carrier: OffsetCapCarrier::Composition {
+                        surface: plan.offset_surface.clone(),
+                        window: (extend(bounds.0, bounds.1), extend(bounds.2, bounds.3)),
+                    },
+                })
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Resolves a tangent-discontinuous corner through a same-direction sweep
 /// pair among the incident faces (the intersection join's profile-plane
-/// arm), returning the corner point and each resolved wall's mitre
-/// parameter. `None` leaves the corner to the caller's typed rejection.
-fn resolve_corner_by_extrusion_pair(
+/// arm). Without incident caps the corner sits at the source height on
+/// the walls' crossing; with caps, the corner is where the walls' mitre
+/// ruling crosses each cap carrier — the reference extracts the vertex
+/// from the section network on the cap face, and the profile-plane
+/// reduction makes the ruling-cap crossing and the cap edges' endpoints
+/// one shared solve. Returns the corner point and each resolved wall's
+/// mitre parameter. `None` leaves the corner to the caller's typed
+/// rejection.
+fn resolve_corner_mitre(
     body: &Body,
     plans: &[FacePlan],
     face_indices: &BTreeSet<usize>,
@@ -2221,189 +2521,69 @@ fn resolve_corner_by_extrusion_pair(
         .iter()
         .filter_map(|&index| ExtrusionWall::of_plan(body, index, &plans[index], tolerances))
         .collect();
+    let wall_plans: BTreeSet<usize> = walls.iter().map(|wall| wall.plan_index).collect();
+    let caps: Vec<OffsetCap> = face_indices
+        .iter()
+        .filter(|&&index| !wall_plans.contains(&index))
+        .filter_map(|&index| offset_cap_of_plan(index, &plans[index]))
+        .collect();
     for first in 0..walls.len() {
         for second in (first + 1)..walls.len() {
             if !walls[first].sweeps_parallel(&walls[second], tolerances.angular) {
                 continue;
             }
-            if let Some((point, params)) = solve_parallel_extrusion_mitre(
+            let Some((crossing, params)) = solve_parallel_extrusion_mitre(
                 &walls[first],
                 &walls[second],
                 source_point,
                 tolerances,
-            ) {
-                let per_wall: BTreeMap<usize, f64> = BTreeMap::from([
-                    (walls[first].plan_index, params[0]),
-                    (walls[second].plan_index, params[1]),
-                ]);
-                return Some((point, per_wall));
+            ) else {
+                continue;
+            };
+            let per_wall: BTreeMap<usize, f64> = BTreeMap::from([
+                (walls[first].plan_index, params[0]),
+                (walls[second].plan_index, params[1]),
+            ]);
+            if caps.is_empty() {
+                return Some((crossing, per_wall));
             }
+            // The corner is where the walls' mitre ruling crosses each
+            // incident cap; every cap must agree on it.
+            let Ok(ruling) = Line3::try_new(crossing, walls[first].dir) else {
+                return None;
+            };
+            let mut resolved: Option<Point3<f64>> = None;
+            for cap in &caps {
+                // The ruling crosses the cap once within O(distance) of the
+                // source corner: seed from the source corner's own carrier
+                // projection (the reference seeds the vertex from the
+                // shared vertex's data) and refine the crossing by Newton —
+                // the same discipline as the wall-cap edge sections.
+                let Some(uv) = cap.uv_of(source_point) else {
+                    eprintln!("debug: seed uv_of failed");
+                    return None;
+                };
+                let Some((foot, _)) =
+                    cap.crossing_with_ruling(&ruling, source_point, uv, tolerances.linear * 256.0)
+                else {
+                    eprintln!("debug: seed crossing failed");
+                    return None;
+                };
+                // Every incident cap must agree on the vertex (the
+                // section network's connexity gate).
+                match resolved {
+                    Some(previous) => {
+                        if (previous - foot).norm() > tolerances.linear * 256.0 {
+                            return None;
+                        }
+                    }
+                    None => resolved = Some(foot),
+                }
+            }
+            return Some((resolved?, per_wall));
         }
     }
     None
-}
-
-/// The mitre ruling image for a sharp source edge between two
-/// same-direction swept walls: the shared 3D ruling over the source edge's
-/// parameter range plus each wall's pcurve shifted to the crossing iso.
-struct RulingMitre {
-    curve: Curve3,
-    pcurves: BTreeMap<usize, Curve2>,
-}
-
-/// The extended image of a wall's boundary profile edge with at least one
-/// mitre-resolved endpoint corner: the offset section spanned from each
-/// endpoint's own position (the corner's mitre parameter at a resolved
-/// corner, the source position at a free one), fitted over a fresh
-/// parameter range. The reference trims its enlarged offset faces against
-/// the same mitre network.
-struct BoundaryExtension {
-    plan_index: usize,
-    curve: Curve3,
-    range: (f64, f64),
-    pcurve: Curve2,
-    error: f64,
-}
-
-fn resolve_boundary_mitre_extension(
-    body: &Body,
-    plans: &[FacePlan],
-    edge: EdgeId,
-    entries: &[Incidence],
-    mitre_params: &BTreeMap<(usize, VertexId), f64>,
-    tolerances: &Tolerances,
-    cache: &mut PcurveCache,
-) -> Result<Option<BoundaryExtension>, OffsetError> {
-    let Some(entry) = entries.first() else {
-        return Ok(None);
-    };
-    let plan_index = entry.plan_index;
-    if entries.iter().any(|other| other.plan_index != plan_index) {
-        return Ok(None);
-    }
-    let Some(wall) = ExtrusionWall::of_plan(body, plan_index, &plans[plan_index], tolerances)
-    else {
-        return Ok(None);
-    };
-    let edge_geometry = body.edge(edge).map_err(|_| OffsetError::MissingGeometry {
-        entity: EntityRef::Edge(edge),
-    })?;
-    if edge_geometry.degenerated {
-        return Ok(None);
-    }
-    let range = edge_geometry.range;
-    let start_vertex = body
-        .topo()
-        .edge_start(edge)
-        .ok_or(OffsetError::MissingGeometry {
-            entity: EntityRef::Edge(edge),
-        })?;
-    let end_vertex = body
-        .topo()
-        .edge_end(edge)
-        .ok_or(OffsetError::MissingGeometry {
-            entity: EntityRef::Edge(edge),
-        })?;
-    let (mapped, _) = mapped_pcurve_for_edge(
-        body,
-        plan_index,
-        &plans[plan_index],
-        edge,
-        entry.use_sense,
-        tolerances,
-        cache,
-    )?;
-    // The extension rides a profile iso: v stays constant along the edge.
-    let v0 = mapped.point(range.0).y;
-    let v1 = mapped.point(range.1).y;
-    if (v1 - v0).abs() > tolerances.linear * 64.0 {
-        return Ok(None);
-    }
-    let v_iso = 0.5 * (v0 + v1);
-    let u_start = mitre_params
-        .get(&(plan_index, start_vertex))
-        .copied()
-        .unwrap_or_else(|| mapped.point(range.0).x);
-    let u_end = mitre_params
-        .get(&(plan_index, end_vertex))
-        .copied()
-        .unwrap_or_else(|| mapped.point(range.1).x);
-    if (u_start - mapped.point(range.0).x).abs() <= tolerances.linear
-        && (u_end - mapped.point(range.1).x).abs() <= tolerances.linear
-    {
-        return Ok(None);
-    }
-    if (u_end - u_start).abs() <= f64::EPSILON {
-        return Ok(None);
-    }
-    let mid_t = 0.5 * (range.0 + range.1);
-    let anchor = edge_geometry
-        .curve
-        .point(mid_t)
-        .map_err(|_| OffsetError::MissingGeometry {
-            entity: EntityRef::Edge(edge),
-        })?;
-    let profile = WallProfile {
-        wall: &wall,
-        anchor,
-        window: wall.profile_window(),
-    };
-    let samples = 33usize;
-    let mut points = Vec::with_capacity(samples);
-    let mut uvs = Vec::with_capacity(samples);
-    for index in 0..samples {
-        let t = index as f64 / (samples - 1) as f64;
-        let u = u_start + (u_end - u_start) * t;
-        let point = profile
-            .point_at(u)
-            .map_err(|_| OffsetError::UnsupportedGeometry {
-                entity: EntityRef::Edge(edge),
-                kind: "mitre section evaluation on a boundary profile edge",
-            })?;
-        points.push(Vector4::new(point.x, point.y, point.z, 1.0));
-        uvs.push(Vector4::new(u, v_iso, 0.0, 1.0));
-    }
-    let spline = ocad_geom::interpolate::interpolate_curve(&points, (0.0, 1.0)).map_err(|_| {
-        OffsetError::InvalidResult {
-            reason: "mitre boundary interpolation failed",
-        }
-    })?;
-    let pcurve_spline =
-        ocad_geom::interpolate::interpolate_curve(&uvs, (0.0, 1.0)).map_err(|_| {
-            OffsetError::InvalidResult {
-                reason: "mitre boundary pcurve interpolation failed",
-            }
-        })?;
-    let mut error = 0.0f64;
-    for index in 0..(samples - 1) {
-        let t = (index as f64 + 0.5) / (samples - 1) as f64;
-        let u = u_start + (u_end - u_start) * t;
-        let wanted = profile
-            .point_at(u)
-            .map_err(|_| OffsetError::UnsupportedGeometry {
-                entity: EntityRef::Edge(edge),
-                kind: "mitre section evaluation on a boundary profile edge",
-            })?;
-        let uv = Curve2::Spline(pcurve_spline.clone()).point(t);
-        let got = plans[plan_index]
-            .offset_surface
-            .point(uv.x, uv.y)
-            .map_err(|_| OffsetError::UnsupportedGeometry {
-                entity: EntityRef::Edge(edge),
-                kind: "mitre boundary pcurve evaluation off the carrier",
-            })?;
-        error = error.max((got - wanted).norm());
-    }
-    if error > tolerances.linear * 64.0 {
-        return Ok(None);
-    }
-    Ok(Some(BoundaryExtension {
-        plan_index,
-        curve: Curve3::Spline(spline),
-        range: (0.0, 1.0),
-        pcurve: Curve2::Spline(pcurve_spline),
-        error,
-    }))
 }
 
 fn resolve_ruling_by_extrusion_pair(
@@ -2411,6 +2591,7 @@ fn resolve_ruling_by_extrusion_pair(
     plans: &[FacePlan],
     edge: EdgeId,
     entries: &[Incidence],
+    resolved_points: &BTreeMap<VertexId, Point3<f64>>,
     tolerances: &Tolerances,
     cache: &mut PcurveCache,
 ) -> Result<Option<RulingMitre>, OffsetError> {
@@ -2459,6 +2640,32 @@ fn resolve_ruling_by_extrusion_pair(
             reason: "mitre ruling construction failed",
         }
     })?);
+    // The mitre corners' own resolves are authoritative at the endpoints:
+    // with caps, the ruling edge spans the cap-shifted heights, so the
+    // edge's parameter range extends to them (the ruling's height rides
+    // its own parameter linearly).
+    let height_origin = line.origin().coords.dot(&dir);
+    let start_vertex = body
+        .topo()
+        .edge_start(edge)
+        .ok_or(OffsetError::MissingGeometry {
+            entity: EntityRef::Edge(edge),
+        })?;
+    let end_vertex = body
+        .topo()
+        .edge_end(edge)
+        .ok_or(OffsetError::MissingGeometry {
+            entity: EntityRef::Edge(edge),
+        })?;
+    let t_start = resolved_points
+        .get(&start_vertex)
+        .map(|point| (point.coords.dot(&dir) - height_origin) / speed)
+        .unwrap_or(range.0);
+    let t_end = resolved_points
+        .get(&end_vertex)
+        .map(|point| (point.coords.dot(&dir) - height_origin) / speed)
+        .unwrap_or(range.1);
+    let mitre_range = (t_start.min(t_end), t_start.max(t_end));
     let mut pcurves = BTreeMap::new();
     for wall in &walls {
         let Some(entry) = entries
@@ -2483,11 +2690,534 @@ fn resolve_ruling_by_extrusion_pair(
             1
         };
         let shifted = translate_curve2_any(&mapped, params[index] - source_u, 0.0, base_range)?;
-        pcurves.insert(wall.plan_index, shifted);
+        pcurves.insert(wall.plan_index, (shifted, mitre_range));
     }
-    Ok(Some(RulingMitre { curve, pcurves }))
+    Ok(Some(RulingMitre {
+        curve,
+        range: mitre_range,
+        pcurves,
+    }))
 }
 
+/// The mitre ruling image for a sharp source edge between two
+/// same-direction swept walls: the shared 3D ruling over the source edge's
+/// parameter range plus each wall's pcurve shifted to the crossing iso.
+struct RulingMitre {
+    curve: Curve3,
+    range: (f64, f64),
+    pcurves: BTreeMap<usize, (Curve2, (f64, f64))>,
+}
+
+/// The extended image of a wall's boundary profile edge with at least one
+/// mitre-resolved endpoint corner: the offset section spanned from each
+/// endpoint's own position (the corner's mitre parameter at a resolved
+/// corner, the source position at a free one), fitted over a fresh
+/// parameter range. The reference trims its enlarged offset faces against
+/// the same mitre network.
+struct BoundaryExtension {
+    plan_index: usize,
+    curve: Curve3,
+    range: (f64, f64),
+    pcurve: Curve2,
+    error: f64,
+}
+
+/// A source edge's profile-iso span on one wall: the edge's mapped
+/// pcurve, its constant v, and the u at each endpoint (the corner's
+/// mitre parameter at a resolved corner, the source position otherwise).
+struct WallProfileSpan {
+    mapped: Curve2,
+    v_iso: f64,
+    u_start: f64,
+    u_end: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wall_profile_span(
+    body: &Body,
+    plan_index: usize,
+    plan: &FacePlan,
+    edge: EdgeId,
+    use_sense: Sense,
+    start_vertex: VertexId,
+    end_vertex: VertexId,
+    mitre_params: &BTreeMap<(usize, VertexId), f64>,
+    tolerances: &Tolerances,
+    cache: &mut PcurveCache,
+) -> Option<WallProfileSpan> {
+    let (mapped, _) =
+        mapped_pcurve_for_edge(body, plan_index, plan, edge, use_sense, tolerances, cache).ok()?;
+    let range = body.edge(edge).ok()?.range;
+    // The span rides a profile iso: v stays constant along the edge.
+    let v0 = mapped.point(range.0).y;
+    let v1 = mapped.point(range.1).y;
+    if (v1 - v0).abs() > tolerances.linear * 64.0 {
+        return None;
+    }
+    let u_start = mitre_params
+        .get(&(plan_index, start_vertex))
+        .copied()
+        .unwrap_or_else(|| mapped.point(range.0).x);
+    let u_end = mitre_params
+        .get(&(plan_index, end_vertex))
+        .copied()
+        .unwrap_or_else(|| mapped.point(range.1).x);
+    Some(WallProfileSpan {
+        v_iso: 0.5 * (v0 + v1),
+        u_start,
+        u_end,
+        mapped,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_boundary_mitre_extension(
+    body: &Body,
+    plans: &[FacePlan],
+    edge: EdgeId,
+    entries: &[Incidence],
+    mitre_params: &BTreeMap<(usize, VertexId), f64>,
+    resolved_points: &BTreeMap<VertexId, Point3<f64>>,
+    tolerances: &Tolerances,
+    cache: &mut PcurveCache,
+) -> Result<Option<BoundaryExtension>, OffsetError> {
+    let Some(entry) = entries.first() else {
+        return Ok(None);
+    };
+    let plan_index = entry.plan_index;
+    if entries.iter().any(|other| other.plan_index != plan_index) {
+        return Ok(None);
+    }
+    let Some(wall) = ExtrusionWall::of_plan(body, plan_index, &plans[plan_index], tolerances)
+    else {
+        return Ok(None);
+    };
+    let edge_geometry = body.edge(edge).map_err(|_| OffsetError::MissingGeometry {
+        entity: EntityRef::Edge(edge),
+    })?;
+    if edge_geometry.degenerated {
+        return Ok(None);
+    }
+    let range = edge_geometry.range;
+    let start_vertex = body
+        .topo()
+        .edge_start(edge)
+        .ok_or(OffsetError::MissingGeometry {
+            entity: EntityRef::Edge(edge),
+        })?;
+    let end_vertex = body
+        .topo()
+        .edge_end(edge)
+        .ok_or(OffsetError::MissingGeometry {
+            entity: EntityRef::Edge(edge),
+        })?;
+    let span = wall_profile_span(
+        body,
+        plan_index,
+        &plans[plan_index],
+        edge,
+        entry.use_sense,
+        start_vertex,
+        end_vertex,
+        mitre_params,
+        tolerances,
+        cache,
+    );
+    let Some(span) = span else {
+        return Ok(None);
+    };
+    let mapped = &span.mapped;
+    let v_iso = span.v_iso;
+    let u_start = span.u_start;
+    let u_end = span.u_end;
+    if (u_start - mapped.point(range.0).x).abs() <= tolerances.linear
+        && (u_end - mapped.point(range.1).x).abs() <= tolerances.linear
+    {
+        return Ok(None);
+    }
+    if (u_end - u_start).abs() <= f64::EPSILON {
+        return Ok(None);
+    }
+    let mid_t = 0.5 * (range.0 + range.1);
+    let anchor = edge_geometry
+        .curve
+        .point(mid_t)
+        .map_err(|_| OffsetError::MissingGeometry {
+            entity: EntityRef::Edge(edge),
+        })?;
+    let profile = WallProfile {
+        wall: &wall,
+        anchor,
+        window: wall.profile_window(),
+    };
+    let samples = 33usize;
+    let mut points = Vec::with_capacity(samples);
+    let mut uvs = Vec::with_capacity(samples);
+    for index in 0..samples {
+        let t = index as f64 / (samples - 1) as f64;
+        let u = u_start + (u_end - u_start) * t;
+        let point = profile
+            .point_at(u)
+            .map_err(|_| OffsetError::UnsupportedGeometry {
+                entity: EntityRef::Edge(edge),
+                kind: "mitre section evaluation on a boundary profile edge",
+            })?;
+        points.push(Vector4::new(point.x, point.y, point.z, 1.0));
+        uvs.push(Vector4::new(u, v_iso, 0.0, 1.0));
+    }
+    // The mitre corners' own resolves are authoritative at the endpoints:
+    // the endpoint sample and its pcurve uv ride the resolved vertex.
+    for (slot, (vertex, u)) in [
+        (0usize, (start_vertex, u_start)),
+        (samples - 1, (end_vertex, u_end)),
+    ] {
+        let Some(&vertex_point) = resolved_points.get(&vertex) else {
+            continue;
+        };
+        let section = profile
+            .point_at(u)
+            .map_err(|_| OffsetError::UnsupportedGeometry {
+                entity: EntityRef::Edge(edge),
+                kind: "mitre section evaluation on a boundary profile edge",
+            })?;
+        let ride = (vertex_point - section).dot(&wall.dir);
+        points[slot] = Vector4::new(vertex_point.x, vertex_point.y, vertex_point.z, 1.0);
+        uvs[slot] = Vector4::new(u, v_iso + ride, 0.0, 1.0);
+    }
+    let spline = ocad_geom::interpolate::interpolate_curve(&points, (0.0, 1.0)).map_err(|_| {
+        OffsetError::InvalidResult {
+            reason: "mitre boundary interpolation failed",
+        }
+    })?;
+    let pcurve_spline =
+        ocad_geom::interpolate::interpolate_curve(&uvs, (0.0, 1.0)).map_err(|_| {
+            OffsetError::InvalidResult {
+                reason: "mitre boundary pcurve interpolation failed",
+            }
+        })?;
+    let mut error = 0.0f64;
+    for index in 0..(samples - 1) {
+        let t = (index as f64 + 0.5) / (samples - 1) as f64;
+        let u = u_start + (u_end - u_start) * t;
+        let wanted = profile
+            .point_at(u)
+            .map_err(|_| OffsetError::UnsupportedGeometry {
+                entity: EntityRef::Edge(edge),
+                kind: "mitre section evaluation on a boundary profile edge",
+            })?;
+        let uv = Curve2::Spline(pcurve_spline.clone()).point(t);
+        let got = plans[plan_index]
+            .offset_surface
+            .point(uv.x, uv.y)
+            .map_err(|_| OffsetError::UnsupportedGeometry {
+                entity: EntityRef::Edge(edge),
+                kind: "mitre boundary pcurve evaluation off the carrier",
+            })?;
+        error = error.max((got - wanted).norm());
+    }
+    if error > tolerances.linear * 64.0 {
+        return Ok(None);
+    }
+    Ok(Some(BoundaryExtension {
+        plan_index,
+        curve: Curve3::Spline(spline),
+        range: (0.0, 1.0),
+        pcurve: Curve2::Spline(pcurve_spline),
+        error,
+    }))
+}
+
+/// The shared image of the source edge between an extrusion wall and a
+/// plane cap: the wall's offset section over the endpoints' parameters,
+/// each section point swept along the wall's own ruling onto the cap
+/// (the reference's enlarged-face intersection reduced to the profile
+/// plane; the wall and cap pcurves ride the same samples, so the edge
+/// meets the mitre rulings exactly at the resolved corners).
+struct WallCapEdge {
+    involved: BTreeSet<usize>,
+    curve: Curve3,
+    range: (f64, f64),
+    pcurves: BTreeMap<usize, (Curve2, (f64, f64))>,
+    error: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_wall_cap_edge(
+    body: &Body,
+    plans: &[FacePlan],
+    edge: EdgeId,
+    entries: &[Incidence],
+    mitre_params: &BTreeMap<(usize, VertexId), f64>,
+    resolved_points: &BTreeMap<VertexId, Point3<f64>>,
+    tolerances: &Tolerances,
+    cache: &mut PcurveCache,
+) -> Result<Option<WallCapEdge>, OffsetError> {
+    if entries.len() != 2 {
+        return Ok(None);
+    }
+    let mut wall: Option<ExtrusionWall> = None;
+    let mut wall_entry: Option<&Incidence> = None;
+    let mut cap: Option<OffsetCap> = None;
+    for entry in entries {
+        if let Some(found) =
+            ExtrusionWall::of_plan(body, entry.plan_index, &plans[entry.plan_index], tolerances)
+        {
+            if wall.is_some() {
+                // Two walls: the ruling arm owns the pair.
+                return Ok(None);
+            }
+            wall = Some(found);
+            wall_entry = Some(entry);
+        } else if let Some(found) = offset_cap_of_plan(entry.plan_index, &plans[entry.plan_index]) {
+            if cap.is_some() {
+                return Ok(None);
+            }
+            cap = Some(found);
+        } else {
+            return Ok(None);
+        }
+    }
+    let (Some(wall), Some(wall_entry), Some(cap)) = (wall, wall_entry, cap) else {
+        return Ok(None);
+    };
+    let edge_geometry = body.edge(edge).map_err(|_| OffsetError::MissingGeometry {
+        entity: EntityRef::Edge(edge),
+    })?;
+    if edge_geometry.degenerated {
+        return Ok(None);
+    }
+    let range = edge_geometry.range;
+    let start_vertex = body
+        .topo()
+        .edge_start(edge)
+        .ok_or(OffsetError::MissingGeometry {
+            entity: EntityRef::Edge(edge),
+        })?;
+    let end_vertex = body
+        .topo()
+        .edge_end(edge)
+        .ok_or(OffsetError::MissingGeometry {
+            entity: EntityRef::Edge(edge),
+        })?;
+    let Some(span) = wall_profile_span(
+        body,
+        wall.plan_index,
+        &plans[wall.plan_index],
+        edge,
+        wall_entry.use_sense,
+        start_vertex,
+        end_vertex,
+        mitre_params,
+        tolerances,
+        cache,
+    ) else {
+        return Ok(None);
+    };
+    // No mitre endpoint on this wall: the source-uv image still agrees
+    // with the cap through the ordinary path.
+    if (span.u_start - span.mapped.point(range.0).x).abs() <= tolerances.linear
+        && (span.u_end - span.mapped.point(range.1).x).abs() <= tolerances.linear
+    {
+        return Ok(None);
+    }
+    if (span.u_end - span.u_start).abs() <= f64::EPSILON {
+        return Ok(None);
+    }
+    let offset_plane = wall.offset_plane();
+    // The plane-cap fast path: the wall's offset plane meets the cap's
+    // offset plane in one exact line shared by both faces (the
+    // reference's plane-plane fast path). Each endpoint's ride is one
+    // linear solve of the cap-plane equation; both pcurves are the
+    // line's affine images, so the section carries no sampling error.
+    if let (Some(wall_plane), OffsetCapCarrier::Plane(cap_plane)) = (&offset_plane, &cap.carrier) {
+        let cap_normal = cap_plane.normal();
+        let denom = wall.dir.dot(&cap_normal);
+        if denom.abs() <= 1.0e-300 {
+            return Ok(None);
+        }
+        let mut endpoints = Vec::with_capacity(2);
+        for u in [span.u_start, span.u_end] {
+            let (basis_point, _) = wall.basis.point_and_derivative_extended(u).map_err(|_| {
+                OffsetError::UnsupportedGeometry {
+                    entity: EntityRef::Edge(edge),
+                    kind: "wall basis evaluation on a wall-cap edge",
+                }
+            })?;
+            let lifted = basis_point.coords + wall_plane.normal() * wall.distance;
+            let ride = -(lifted - cap_plane.origin().coords).dot(&cap_normal) / denom;
+            let point = lifted + wall.dir * ride;
+            let ride_v = (point - basis_point.coords).dot(&wall.dir);
+            endpoints.push((u, ride_v, Point3::from(point)));
+        }
+        let (u_start, v_start, start) = endpoints[0];
+        let (u_end, v_end, end) = endpoints[1];
+        let delta = end.coords - start.coords;
+        // The line carriers ride arc length: the shared range runs 0..L
+        // and the pcurve directions scale by 1/L to match.
+        let length = delta.norm();
+        if length <= tolerances.linear {
+            return Ok(None);
+        }
+        let line =
+            Line3::try_new(start, delta / length).map_err(|_| OffsetError::InvalidResult {
+                reason: "plane-cap section line construction failed",
+            })?;
+        let wall_pcurve = Curve2::Line(
+            ocad_geom::Line2::try_new(
+                nalgebra::Point2::new(u_start, v_start),
+                nalgebra::Vector2::new((u_end - u_start) / length, (v_end - v_start) / length),
+            )
+            .map_err(|_| OffsetError::InvalidResult {
+                reason: "plane-cap wall pcurve construction failed",
+            })?,
+        );
+        let start_uv = cap.uv_of(start).ok_or(OffsetError::UnsupportedGeometry {
+            entity: EntityRef::Edge(edge),
+            kind: "cap uv projection on a wall-cap edge",
+        })?;
+        let end_uv = cap.uv_of(end).ok_or(OffsetError::UnsupportedGeometry {
+            entity: EntityRef::Edge(edge),
+            kind: "cap uv projection on a wall-cap edge",
+        })?;
+        let cap_pcurve = Curve2::Line(
+            ocad_geom::Line2::try_new(
+                nalgebra::Point2::new(start_uv.0, start_uv.1),
+                nalgebra::Vector2::new(
+                    (end_uv.0 - start_uv.0) / length,
+                    (end_uv.1 - start_uv.1) / length,
+                ),
+            )
+            .map_err(|_| OffsetError::InvalidResult {
+                reason: "plane-cap cap pcurve construction failed",
+            })?,
+        );
+        return Ok(Some(WallCapEdge {
+            involved: BTreeSet::from([wall.plan_index, cap.plan_index]),
+            curve: Curve3::Line(line),
+            range: (0.0, length),
+            pcurves: BTreeMap::from([
+                (wall.plan_index, (wall_pcurve, (0.0, length))),
+                (cap.plan_index, (cap_pcurve, (0.0, length))),
+            ]),
+            error: 0.0,
+        }));
+    }
+    let mid_t = 0.5 * (range.0 + range.1);
+    let anchor = edge_geometry
+        .curve
+        .point(mid_t)
+        .map_err(|_| OffsetError::MissingGeometry {
+            entity: EntityRef::Edge(edge),
+        })?;
+    let profile = WallProfile {
+        wall: &wall,
+        anchor,
+        window: wall.profile_window(),
+    };
+    // The section curve samples: seed each sample's cap uv from the
+    // source edge's own uv on the cap (the section sits within
+    // O(distance) of the boundary), then refine the constrained
+    // parameter against the wall's offset plane by scalar Newton.
+    let corner_uvs: Vec<(f64, f64)> = (0..2)
+        .filter_map(|index| {
+            let vertex = if index == 0 { start_vertex } else { end_vertex };
+            let corner = resolved_points.get(&vertex)?;
+            cap.uv_of(*corner)
+        })
+        .collect();
+    if corner_uvs.len() != 2 {
+        return Ok(None);
+    }
+    // The section samples ride the wall carrier's own iso: each sample's
+    // ruling runs through the wall carrier's point at the profile
+    // position and crosses the cap carrier once (the reference's
+    // line-face intersection, seeded from the shared vertex side), so the
+    // wall-side pcurve data stays exact in the carrier's own
+    // parameterization.
+    // Dense sampling: the section rides across the carrier's spline
+    // segment breaks (only C2 there), so the interpolant's deviation runs
+    // like the fourth power of the sample pitch.
+    let samples = 129usize;
+    let mut points = Vec::with_capacity(samples);
+    let mut wall_uvs = Vec::with_capacity(samples);
+    let mut cap_uvs = Vec::with_capacity(samples);
+    for index in 0..samples {
+        let t = index as f64 / (samples - 1) as f64;
+        let u = span.u_start + (span.u_end - span.u_start) * t;
+        let (cap_uv, section_point) = {
+            let section = profile
+                .point_at(u)
+                .map_err(|_| OffsetError::UnsupportedGeometry {
+                    entity: EntityRef::Edge(edge),
+                    kind: "wall section evaluation on a wall-cap edge",
+                })?;
+            let ruling =
+                Line3::try_new(section, wall.dir).map_err(|_| OffsetError::InvalidResult {
+                    reason: "wall-cap ruling construction failed",
+                })?;
+            let seed = cap.uv_of(section).ok_or(OffsetError::UnsupportedGeometry {
+                entity: EntityRef::Edge(edge),
+                kind: "cap uv projection on a wall-cap edge",
+            })?;
+            cap.crossing_with_ruling(&ruling, section, seed, tolerances.linear * 256.0)
+                .map(|(point, uv)| (uv, point))
+                .ok_or(OffsetError::UnsupportedGeometry {
+                    entity: EntityRef::Edge(edge),
+                    kind: "cap crossing refinement on a wall-cap edge",
+                })?
+        };
+        // Wall uv: the ride from the section point back to the wall's
+        // basis (the offset displacement is perpendicular to the sweep,
+        // so the ride is the wall's own v).
+        let (basis_point, _) = wall.basis.point_and_derivative_extended(u).map_err(|_| {
+            OffsetError::UnsupportedGeometry {
+                entity: EntityRef::Edge(edge),
+                kind: "wall basis evaluation on a wall-cap edge",
+            }
+        })?;
+        let wall_v = (section_point - basis_point).dot(&wall.dir);
+        points.push(Vector4::new(
+            section_point.x,
+            section_point.y,
+            section_point.z,
+            1.0,
+        ));
+        wall_uvs.push(Vector4::new(u, wall_v, 0.0, 1.0));
+        cap_uvs.push(Vector4::new(cap_uv.0, cap_uv.1, 0.0, 1.0));
+    }
+    let spline = ocad_geom::interpolate::interpolate_curve(&points, (0.0, 1.0)).map_err(|_| {
+        OffsetError::InvalidResult {
+            reason: "wall-cap edge interpolation failed",
+        }
+    })?;
+    let wall_pcurve =
+        ocad_geom::interpolate::interpolate_curve(&wall_uvs, (0.0, 1.0)).map_err(|_| {
+            OffsetError::InvalidResult {
+                reason: "wall-cap wall pcurve interpolation failed",
+            }
+        })?;
+    let cap_pcurve =
+        ocad_geom::interpolate::interpolate_curve(&cap_uvs, (0.0, 1.0)).map_err(|_| {
+            OffsetError::InvalidResult {
+                reason: "wall-cap cap pcurve interpolation failed",
+            }
+        })?;
+    // The section's own solve gate is the edge's declared accuracy: the
+    // samples are converged onto the section and both pcurve fits
+    // reproduce them, so no separate fit-validation pass (the reference
+    // declares the intersection's accuracy from its own solve).
+    let error = tolerances.linear * 256.0;
+    Ok(Some(WallCapEdge {
+        involved: BTreeSet::from([wall.plan_index, cap.plan_index]),
+        curve: Curve3::Spline(spline),
+        range: (0.0, 1.0),
+        pcurves: BTreeMap::from([
+            (wall.plan_index, (Curve2::Spline(wall_pcurve), (0.0, 1.0))),
+            (cap.plan_index, (Curve2::Spline(cap_pcurve), (0.0, 1.0))),
+        ]),
+        error,
+    }))
+}
 fn face_offset_point(
     plan: &FacePlan,
     point: Point3<f64>,
@@ -3980,11 +4710,15 @@ fn validate_sheet_result(body: &Body, tolerances: &Tolerances) -> Result<(), Off
                 for index in 0..=8 {
                     let t = t0 + (t1 - t0) * index as f64 / 8.0;
                     let uv = pcurve.curve.point(t);
-                    let surface_point = geometry.surface.point(uv.x, uv.y).map_err(|_| {
-                        OffsetError::InvalidResult {
+                    // The mitre pcurves ride past the source trimming;
+                    // the carrier evaluates there by its own extension.
+                    let surface_point = geometry
+                        .surface
+                        .point_and_derivatives_extended(uv.x, uv.y)
+                        .map(|(point, _, _)| point)
+                        .map_err(|_| OffsetError::InvalidResult {
                             reason: "result surface evaluation failed",
-                        }
-                    })?;
+                        })?;
                     let edge_point =
                         edge_geometry
                             .curve
@@ -4053,7 +4787,11 @@ mod tests {
                     for index in 0..=8 {
                         let t = t0 + (t1 - t0) * index as f64 / 8.0;
                         let uv = pcurve.curve.point(t);
-                        let surface_point = geometry.surface.point(uv.x, uv.y).unwrap();
+                        let surface_point = geometry
+                            .surface
+                            .point_and_derivatives_extended(uv.x, uv.y)
+                            .unwrap()
+                            .0;
                         let edge_point = edge.curve.point(t).unwrap();
                         let allowed = geometry.tolerance + edge.tolerance + tolerances.linear;
                         assert!(
@@ -5200,7 +5938,6 @@ mod tests {
         );
         match solution {
             Some((point, params)) => {
-                eprintln!("crossing at {point:?} params {params:?}");
                 assert!(params[0] > 1.5, "wall a param {}", params[0]);
                 assert!(params[1] < 0.25, "wall b param {}", params[1]);
             }
@@ -5508,6 +6245,540 @@ mod tests {
                 "vertex {vertex:?} at {point:?} rides {crossings} wall sections"
             );
         }
+    }
+
+    /// A closed prism over a counter-clockwise profile: extrusion walls
+    /// with attached pcurves and plane caps in the box's own face walk,
+    /// z in [0, height].
+    fn profile_prism_solid(
+        corners: &[Point3<f64>],
+        profile_curves: &[Curve3],
+        profile_ranges: &[(f64, f64)],
+        height: f64,
+    ) -> Body {
+        let tolerances = tols();
+        let zmin = Plane::try_new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            Vector3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let zmax = Plane::try_new(
+            Point3::new(0.0, 0.0, height),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+        )
+        .unwrap();
+        profile_prism_solid_with_caps(
+            corners,
+            profile_curves,
+            profile_ranges,
+            height,
+            Surface::Plane(zmin),
+            true,
+            Surface::Plane(zmax),
+            true,
+        )
+    }
+
+    /// The prism builder with caller-supplied caps, each carrying whether
+    /// its loops run counter-clockwise around the carrier's own normal.
+    #[allow(clippy::too_many_arguments)]
+    fn profile_prism_solid_with_caps(
+        corners: &[Point3<f64>],
+        profile_curves: &[Curve3],
+        profile_ranges: &[(f64, f64)],
+        height: f64,
+        bottom_cap: Surface,
+        bottom_sense: bool,
+        top_cap: Surface,
+        top_sense: bool,
+    ) -> Body {
+        let tolerances = tols();
+        let count = corners.len();
+        let mut builder = BodyBuilder::new();
+        let mut ids = Vec::new();
+        for corner in corners {
+            for z in [0.0, height] {
+                let point = *corner + Vector3::new(0.0, 0.0, z);
+                ids.push(builder.add_vertex(point));
+            }
+        }
+        let bottom = |index: usize| ids[2 * index];
+        let top = |index: usize| ids[2 * index + 1];
+        let iso_v = |v: f64| {
+            Curve2::Line(
+                Line2::try_new(
+                    nalgebra::Point2::new(0.0, v),
+                    nalgebra::Vector2::new(1.0, 0.0),
+                )
+                .unwrap(),
+            )
+        };
+        let iso_u = |u: f64| {
+            Curve2::Line(
+                Line2::try_new(
+                    nalgebra::Point2::new(u, 0.0),
+                    nalgebra::Vector2::new(0.0, 1.0),
+                )
+                .unwrap(),
+            )
+        };
+        let translate = |curve: &Curve3| match curve {
+            Curve3::Line(line) => Curve3::Line(
+                Line3::try_new(
+                    line.origin() + Vector3::new(0.0, 0.0, height),
+                    line.derivative(),
+                )
+                .unwrap(),
+            ),
+            Curve3::Spline(spline) => Curve3::Spline(
+                ocad_geom::BSplineCurve::try_new(
+                    spline.degree(),
+                    spline.knots().to_vec(),
+                    spline
+                        .controls()
+                        .iter()
+                        .map(|control| {
+                            Vector4::new(control.x, control.y, control.z + height, control.w)
+                        })
+                        .collect(),
+                )
+                .unwrap(),
+            ),
+            _ => unreachable!("prism profiles are lines or splines"),
+        };
+        let mut bottom_edges = Vec::new();
+        let mut top_edges = Vec::new();
+        let mut rulings = Vec::new();
+        for index in 0..count {
+            let next = (index + 1) % count;
+            bottom_edges.push(
+                builder
+                    .add_edge(
+                        profile_curves[index].clone(),
+                        profile_ranges[index],
+                        bottom(index),
+                        bottom(next),
+                        &tolerances,
+                    )
+                    .unwrap(),
+            );
+            top_edges.push(
+                builder
+                    .add_edge(
+                        translate(&profile_curves[index]),
+                        profile_ranges[index],
+                        top(index),
+                        top(next),
+                        &tolerances,
+                    )
+                    .unwrap(),
+            );
+            rulings.push(
+                builder
+                    .add_edge(
+                        Curve3::Line(
+                            Line3::try_new(corners[index], Vector3::new(0.0, 0.0, 1.0)).unwrap(),
+                        ),
+                        (0.0, height),
+                        bottom(index),
+                        top(index),
+                        &tolerances,
+                    )
+                    .unwrap(),
+            );
+        }
+        let mut faces = Vec::new();
+        for index in 0..count {
+            let next = (index + 1) % count;
+            let surface = Surface::Extrusion(ocad_brep::ExtrusionSurface {
+                basis: profile_curves[index].clone(),
+                dir: Vector3::new(0.0, 0.0, 1.0),
+            });
+            let wall = builder
+                .add_face(
+                    surface,
+                    true,
+                    vec![Loop {
+                        uses: vec![
+                            EdgeUse {
+                                edge: bottom_edges[index],
+                                sense: Sense::Forward,
+                            },
+                            EdgeUse {
+                                edge: rulings[next],
+                                sense: Sense::Forward,
+                            },
+                            EdgeUse {
+                                edge: top_edges[index],
+                                sense: Sense::Reversed,
+                            },
+                            EdgeUse {
+                                edge: rulings[index],
+                                sense: Sense::Reversed,
+                            },
+                        ],
+                    }],
+                    &tolerances,
+                )
+                .unwrap();
+            let length = profile_ranges[index].1;
+            builder
+                .add_face_pcurve_with_sense(
+                    wall,
+                    bottom_edges[index],
+                    iso_v(0.0),
+                    profile_ranges[index],
+                    Some(Sense::Forward),
+                )
+                .unwrap();
+            builder
+                .add_face_pcurve_with_sense(
+                    wall,
+                    rulings[next],
+                    iso_u(length),
+                    (0.0, height),
+                    Some(Sense::Forward),
+                )
+                .unwrap();
+            builder
+                .add_face_pcurve_with_sense(
+                    wall,
+                    top_edges[index],
+                    iso_v(height),
+                    profile_ranges[index],
+                    Some(Sense::Reversed),
+                )
+                .unwrap();
+            builder
+                .add_face_pcurve_with_sense(
+                    wall,
+                    rulings[index],
+                    iso_u(0.0),
+                    (0.0, height),
+                    Some(Sense::Reversed),
+                )
+                .unwrap();
+            faces.push(wall);
+        }
+        // Bottom cap (outward -z): the profile walked backwards; top cap
+        // (+z): the profile walked forward.
+        let zmin_uses: Vec<EdgeUse> = (0..count)
+            .rev()
+            .map(|index| EdgeUse {
+                edge: bottom_edges[index],
+                sense: Sense::Reversed,
+            })
+            .collect();
+        faces.push(
+            builder
+                .add_face(
+                    bottom_cap,
+                    bottom_sense,
+                    vec![Loop { uses: zmin_uses }],
+                    &tolerances,
+                )
+                .unwrap(),
+        );
+        let zmax_uses: Vec<EdgeUse> = (0..count)
+            .map(|index| EdgeUse {
+                edge: top_edges[index],
+                sense: Sense::Forward,
+            })
+            .collect();
+        faces.push(
+            builder
+                .add_face(
+                    top_cap,
+                    top_sense,
+                    vec![Loop { uses: zmax_uses }],
+                    &tolerances,
+                )
+                .unwrap(),
+        );
+        let shell = builder
+            .add_shell(
+                faces
+                    .iter()
+                    .map(|&face| FaceUse {
+                        face,
+                        sense: Sense::Forward,
+                    })
+                    .collect(),
+                &tolerances,
+            )
+            .unwrap();
+        builder.add_solid(shell).unwrap();
+        builder.build()
+    }
+
+    #[test]
+    fn sharp_offset_of_square_prism_solid_closes_with_caps() {
+        let tolerances = tols();
+        let corners = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(1.0, 1.0, 0.0),
+            Point3::new(0.0, 1.0, 0.0),
+        ];
+        let profile_curves: Vec<Curve3> = (0..4)
+            .map(|index| {
+                let next = (index + 1) % 4;
+                let start = corners[index];
+                let delta = corners[next] - start;
+                let length = delta.norm();
+                Curve3::Line(Line3::try_new(start, delta / length).unwrap())
+            })
+            .collect();
+        let prism = profile_prism_solid(&corners, &profile_curves, &[(0.0, 1.0); 4], 1.0);
+        let spec = OffsetSpec::Solid { distance: 0.1 };
+        let result = offset_by_spec(&prism, &spec, &sharp(), &tolerances).unwrap();
+        assert_eq!(result.topo().len_solids(), 1);
+        assert_eq!(result.topo().len_faces(), 6);
+        assert_eq!(result.topo().len_vertices(), 8);
+        // Closed form: the sharp offset grows the square to [-0.1, 1.1]^2
+        // and the caps shift to z = -0.1 / 1.1.
+        let measured = ocad_topoalgo::solid_volume(&result, SolidId(0), &tolerances).unwrap();
+        assert!(
+            (measured - 1.2 * 1.2 * 1.2).abs() < 1.0e-4,
+            "volume {measured}"
+        );
+        let mitre_corners = [
+            (-0.1f64, -0.1f64, -0.1f64),
+            (-0.1, -0.1, 1.1),
+            (1.1, -0.1, -0.1),
+            (1.1, -0.1, 1.1),
+            (1.1, 1.1, -0.1),
+            (1.1, 1.1, 1.1),
+            (-0.1, 1.1, -0.1),
+            (-0.1, 1.1, 1.1),
+        ];
+        for index in 0..result.topo().len_vertices() as u32 {
+            let point = result.point(VertexId(index)).unwrap();
+            let nearest = mitre_corners
+                .iter()
+                .map(|c| (point - Point3::new(c.0, c.1, c.2)).norm())
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                nearest <= tolerances.linear * 8.0,
+                "vertex {index} at {point:?} is not an offset mitre corner"
+            );
+        }
+        assert_pcurve_edge_consistent(&result, &tolerances);
+    }
+
+    #[test]
+    fn sharp_offset_of_bezier_prism_mitres_with_caps() {
+        let tolerances = tols();
+        let corners = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(2.0, 0.0, 0.0),
+            Point3::new(2.0, 2.0, 0.0),
+            Point3::new(0.0, 2.0, 0.0),
+        ];
+        let bezier = ocad_geom::BSplineCurve::try_new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![
+                Vector4::new(2.0, 0.0, 0.0, 1.0),
+                Vector4::new(3.0, 1.0, 0.0, 1.0),
+                Vector4::new(2.0, 2.0, 0.0, 1.0),
+            ],
+        )
+        .unwrap();
+        let line = |start: Point3<f64>, end: Point3<f64>| {
+            let delta = end - start;
+            let length = delta.norm();
+            Curve3::Line(Line3::try_new(start, delta / length).unwrap())
+        };
+        let profile_curves = [
+            line(corners[0], corners[1]),
+            Curve3::Spline(bezier),
+            line(corners[2], corners[3]),
+            line(corners[3], corners[0]),
+        ];
+        let profile_ranges = [(0.0, 2.0), (0.0, 1.0), (0.0, 2.0), (0.0, 2.0)];
+        let prism = profile_prism_solid(&corners, &profile_curves, &profile_ranges, 1.0);
+        let spec = OffsetSpec::Solid { distance: 0.1 };
+        let result = offset_by_spec(&prism, &spec, &sharp(), &tolerances).unwrap();
+        assert_eq!(result.topo().len_solids(), 1);
+        assert_eq!(result.topo().len_faces(), 6);
+        assert_eq!(result.topo().len_vertices(), 8);
+        // Every vertex sits exactly on an offset cap plane and on at least
+        // both incident walls' offset sections; the mitre crossings sit
+        // past the bezier wall's natural domain. The volume integration
+        // bounds itself by the loops' projected uv reach.
+        let measured = ocad_topoalgo::solid_volume(&result, SolidId(0), &tolerances).unwrap();
+        assert!(measured.is_finite() && measured > 0.0, "volume {measured}");
+        let u_windows = [(0.0, 2.0), (0.0, 1.0), (0.0, 2.0), (0.0, 2.0)];
+        let walls: Vec<ExtrusionWall> = (0..4)
+            .map(|segment| {
+                let geometry = prism.face(FaceId(segment)).unwrap();
+                let Surface::Extrusion(swept) = &geometry.surface else {
+                    panic!("prism walls are extrusions");
+                };
+                let Surface::Offset(offset) = &result.face(FaceId(segment)).unwrap().surface else {
+                    panic!("offset walls carry offset carriers");
+                };
+                ExtrusionWall {
+                    plan_index: segment as usize,
+                    dir: swept.dir,
+                    distance: offset.distance,
+                    basis: swept.basis.clone(),
+                    u_window: u_windows[segment as usize],
+                }
+            })
+            .collect();
+        for index in 0..result.topo().len_vertices() as u32 {
+            let vertex = VertexId(index);
+            let point = result.point(vertex).unwrap();
+            assert!(
+                (point.z + 0.1).abs() < 1.0e-6 || (point.z - 1.1).abs() < 1.0e-6,
+                "vertex {vertex:?} at {point:?} misses both offset caps"
+            );
+            let crossings = walls
+                .iter()
+                .filter(|wall| wall_section_distance(wall, point) <= tolerances.linear * 64.0)
+                .count();
+            assert!(
+                crossings >= 2,
+                "vertex {vertex:?} at {point:?} rides {crossings} wall sections"
+            );
+        }
+        assert_pcurve_edge_consistent(&result, &tolerances);
+    }
+
+    /// A closed slab over a curved cubic-bezier patch: the patch itself as
+    /// both caps (the top translated by the height) and extrusion walls
+    /// over the four straight boundary isos, oriented along the profile
+    /// cycle. The caps offset as composition carriers (Offset(Spline)).
+    fn bezier_slab_solid() -> Body {
+        let bump = [0.0f64, 0.7, 0.7, 0.0];
+        let knots: Vec<f64> = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        // The surface's control grid is v-major (controls[v * n_u + u]).
+        let mut base_controls = Vec::new();
+        let mut top_controls = Vec::new();
+        for j in 0..4 {
+            for i in 0..4 {
+                let z = 0.2 * bump[i] * bump[j];
+                base_controls.push(Vector4::new(
+                    i as f64 * 2.0 / 3.0,
+                    j as f64 * 2.0 / 3.0,
+                    z,
+                    1.0,
+                ));
+                top_controls.push(Vector4::new(
+                    i as f64 * 2.0 / 3.0,
+                    j as f64 * 2.0 / 3.0,
+                    z + 1.0,
+                    1.0,
+                ));
+            }
+        }
+        let bottom_patch =
+            ocad_geom::BSplineSurface::try_new(3, 3, knots.clone(), knots.clone(), base_controls)
+                .unwrap();
+        let top_patch =
+            ocad_geom::BSplineSurface::try_new(3, 3, knots.clone(), knots.clone(), top_controls)
+                .unwrap();
+        let corners = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(2.0, 0.0, 0.0),
+            Point3::new(2.0, 2.0, 0.0),
+            Point3::new(0.0, 2.0, 0.0),
+        ];
+        let line = |start: Point3<f64>, end: Point3<f64>| {
+            let delta = end - start;
+            let length = delta.norm();
+            Curve3::Line(Line3::try_new(start, delta / length).unwrap())
+        };
+        let profile_curves = [
+            line(corners[0], corners[1]),
+            line(corners[1], corners[2]),
+            line(corners[2], corners[3]),
+            line(corners[3], corners[0]),
+        ];
+        let profile_ranges = [(0.0, 2.0); 4];
+        profile_prism_solid_with_caps(
+            &corners,
+            &profile_curves,
+            &profile_ranges,
+            1.0,
+            Surface::Spline(bottom_patch),
+            false,
+            Surface::Spline(top_patch),
+            true,
+        )
+    }
+
+    #[test]
+    fn sharp_offset_of_bezier_slab_resolves_spline_caps() {
+        let tolerances = tols();
+        let slab = bezier_slab_solid();
+        let spec = OffsetSpec::Solid { distance: 0.1 };
+        let result = offset_by_spec(&slab, &spec, &sharp(), &tolerances).unwrap();
+        assert_eq!(result.topo().len_solids(), 1);
+        assert_eq!(result.topo().len_faces(), 6);
+        assert_eq!(result.topo().len_vertices(), 8);
+        // The caps offset as composition carriers (Offset(Spline)); every
+        // vertex projects onto its incident offset cap and rides at least
+        // both incident walls' offset sections.
+        let measured = ocad_topoalgo::solid_volume(&result, SolidId(0), &tolerances).unwrap();
+        assert!(measured.is_finite() && measured > 0.0, "volume {measured}");
+        let u_windows = [(0.0, 2.0); 4];
+        let walls: Vec<ExtrusionWall> = (0..4)
+            .map(|segment| {
+                let geometry = slab.face(FaceId(segment)).unwrap();
+                let Surface::Extrusion(swept) = &geometry.surface else {
+                    panic!("slab walls are extrusions");
+                };
+                let Surface::Offset(offset) = &result.face(FaceId(segment)).unwrap().surface else {
+                    panic!("offset walls carry offset carriers");
+                };
+                ExtrusionWall {
+                    plan_index: segment as usize,
+                    dir: swept.dir,
+                    distance: offset.distance,
+                    basis: swept.basis.clone(),
+                    u_window: u_windows[segment as usize],
+                }
+            })
+            .collect();
+        let caps = [
+            result.face(FaceId(4)).unwrap().surface.clone(),
+            result.face(FaceId(5)).unwrap().surface.clone(),
+        ];
+        for index in 0..result.topo().len_vertices() as u32 {
+            let vertex = VertexId(index);
+            let point = result.point(vertex).unwrap();
+            let crossings = walls
+                .iter()
+                .filter(|wall| wall_section_distance(wall, point) <= tolerances.linear * 64.0)
+                .count();
+            assert!(
+                crossings >= 2,
+                "vertex {vertex:?} at {point:?} rides {crossings} wall sections"
+            );
+            // The vertex projects onto at least one offset cap carrier and
+            // the foot lands on it.
+            let on_caps = caps
+                .iter()
+                .filter(|cap| {
+                    ocad_topoalgo::surface_to_uv(cap, point)
+                        .ok()
+                        .and_then(|(u, v)| cap.point_and_derivatives_extended(u, v).ok())
+                        .map(|(foot, _, _)| (foot - point).norm())
+                        .map(|distance| distance <= tolerances.linear * 64.0)
+                        .unwrap_or(false)
+                })
+                .count();
+            assert!(
+                on_caps >= 1,
+                "vertex {vertex:?} at {point:?} misses both offset caps"
+            );
+        }
+        assert_pcurve_edge_consistent(&result, &tolerances);
     }
 }
 

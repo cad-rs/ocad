@@ -252,6 +252,13 @@ impl BSplineCurve {
         if !(t0..=t1).contains(&t) {
             return Err(GeomError::OutOfDomain);
         }
+        self.point_derivatives_extended(t)
+    }
+
+    /// Position and the first two derivatives at an arbitrary parameter,
+    /// extending the end polynomial past the clamped domain (the offset
+    /// carriers evaluate their basis through the same natural extension).
+    pub fn point_derivatives_extended(&self, t: f64) -> Result<PointAndPartials, GeomError> {
         let p = self.degree;
         let k = span(&self.knots, self.controls.len(), p, t);
         let ders = basis_funs_derivs(p, &self.knots, t, k, 2);
