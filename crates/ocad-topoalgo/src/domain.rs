@@ -380,18 +380,136 @@ pub fn surface_to_uv_seeded(
             if let Some(canonical) = canonical_offset(surface) {
                 return surface_to_uv_seeded(&canonical, p, seed);
             }
-            // A non-canonical basis (a spline, for example) keeps the offset
-            // as a composition carrier; the projection runs the generic
-            // Gauss-Newton foot over the carrier's own parameterization.
+            // A non-canonical basis (a spline or a swept carrier, for
+            // example) keeps the offset as a composition carrier; the
+            // projection runs the generic Gauss-Newton foot over the
+            // carrier's own parameterization. An unbounded direction
+            // (an extrusion wall's ruling axis) projects through a local
+            // window around the seed instead of a global scan.
+            // An offset over an extrusion reduces exactly to a 1D profile
+            // projection: the offset displacement is the surface normal,
+            // which is perpendicular to the ruling direction, so the query
+            // point's perpendicular component matches the offset profile
+            // curve and the ruling parameter rides along unchanged.
+            if let Surface::Offset(offset) = surface
+                && let Surface::Extrusion(swept) = &offset.basis
+            {
+                let dir = swept.dir;
+                if dir.norm() > 1.0e-12 {
+                    let perp = |vector: nalgebra::Vector3<f64>| vector - dir * vector.dot(&dir);
+                    let (u0, u1) = swept.u_domain();
+                    if u0.is_finite() && u1.is_finite() && u1 > u0 {
+                        let offset_profile = |u: f64| -> Option<nalgebra::Vector3<f64>> {
+                            let basis_point = swept.basis.point(u).ok()?;
+                            let derivative = swept.basis.derivative(u).ok()?;
+                            let normal = derivative.cross(&dir).try_normalize(1.0e-12)?;
+                            Some(perp(basis_point.coords + offset.distance * normal))
+                        };
+                        let target = perp(p.coords);
+                        let samples = 65usize;
+                        let mut best_u = u0;
+                        let mut best_distance = f64::INFINITY;
+                        for index in 0..samples {
+                            let u = u0 + (u1 - u0) * (index as f64 / (samples - 1) as f64);
+                            if let Some(profile_point) = offset_profile(u) {
+                                let distance = (target - profile_point).norm_squared();
+                                if distance < best_distance {
+                                    best_distance = distance;
+                                    best_u = u;
+                                }
+                            }
+                        }
+                        // Local refinement of the profile parameter.
+                        let mut window = (u1 - u0) / (samples - 1) as f64;
+                        for _ in 0..32 {
+                            let step = window / 8.0;
+                            let mut candidate_u = best_u;
+                            let mut candidate_distance = best_distance;
+                            for sign in [-1.0, 1.0] {
+                                let u = (best_u + sign * step).clamp(u0, u1);
+                                if let Some(profile_point) = offset_profile(u) {
+                                    let distance = (target - profile_point).norm_squared();
+                                    if distance < candidate_distance {
+                                        candidate_distance = distance;
+                                        candidate_u = u;
+                                    }
+                                }
+                            }
+                            window *= 0.5;
+                            if (candidate_u - best_u).abs() <= 1.0e-12 {
+                                best_u = candidate_u;
+                                break;
+                            }
+                            best_u = candidate_u;
+                            best_distance = candidate_distance;
+                        }
+                        let normal_at = |u: f64| -> Option<nalgebra::Vector3<f64>> {
+                            let derivative = swept.basis.derivative(u).ok()?;
+                            derivative.cross(&dir).try_normalize(1.0e-12)
+                        };
+                        if let (Some(profile_point), Some(normal)) =
+                            (offset_profile(best_u), normal_at(best_u))
+                        {
+                            let residual = target - profile_point;
+                            if residual.norm() <= 1.0e-5 * (1.0 + p.coords.norm()) {
+                                let basis_point = swept
+                                    .basis
+                                    .point(best_u)
+                                    .map_err(|_| DomainError::Missing)?;
+                                let surface_point = basis_point.coords + offset.distance * normal;
+                                let v = (p.coords - surface_point).dot(&dir);
+                                return Ok((best_u, v));
+                            }
+                        }
+                    }
+                }
+            }
             let bounds = surface.uv_bounds();
-            if ![bounds.0, bounds.1, bounds.2, bounds.3]
+            let (bounds, scan) = if [bounds.0, bounds.1, bounds.2, bounds.3]
                 .iter()
                 .all(|value| value.is_finite())
-                || bounds.1 <= bounds.0
-                || bounds.3 <= bounds.2
+                && bounds.1 > bounds.0
+                && bounds.3 > bounds.2
             {
-                return Err(DomainError::Unsupported);
+                (bounds, true)
+            } else {
+                // An unbounded ruling axis needs a seed. An explicit seed
+                // window comes from the caller; otherwise derive one
+                // deterministically from the extrusion's own geometry
+                // (mid-profile ruling through the query point's height).
+                let (seed_u, seed_v) = match seed {
+                    Some(seed) => seed,
+                    None => {
+                        let Surface::Offset(offset) = surface else {
+                            return Err(DomainError::Unsupported);
+                        };
+                        let Surface::Extrusion(swept) = &offset.basis else {
+                            return Err(DomainError::Unsupported);
+                        };
+                        let (u0, u1) = swept.u_domain();
+                        if !(u0.is_finite() && u1.is_finite() && u1 > u0) {
+                            return Err(DomainError::Unsupported);
+                        }
+                        let u_seed = 0.5 * (u0 + u1);
+                        let Ok(basis_point) = swept.basis.point(u_seed) else {
+                            return Err(DomainError::Unsupported);
+                        };
+                        (u_seed, (p - basis_point).dot(&swept.dir))
+                    }
+                };
+                let span = 1.0f64.max(seed_u.abs()).max(seed_v.abs());
+                (
+                    (seed_u - span, seed_u + span, seed_v - span, seed_v + span),
+                    false,
+                )
+            };
+            if scan {
+                let result = project_surface_uv(surface, p, bounds, seed);
+                return result;
             }
+            // Seeded Newton only: refine from the seed inside the local
+            // window (the same refine `project_surface_uv` runs, without
+            // the coarse basin scan that needs finite bounds).
             project_surface_uv(surface, p, bounds, seed)
         }
         Surface::Revolution(s) => {
@@ -4363,6 +4481,45 @@ mod tests {
         let (u, v) = surface_to_uv(&offset_cyl, point).unwrap();
         assert!(
             (u - cu).abs() < 1.0e-6 && (v - cv).abs() < 1.0e-6,
+            "({u}, {v})"
+        );
+    }
+    /// An offset-over-extrusion carrier (spline basis, unbounded ruling
+    /// axis) projects through the deterministic mid-profile seed without a
+    /// caller seed.
+    #[test]
+    fn offset_extrusion_carrier_projects_without_a_seed() {
+        let row0 = [(0.0, 0.0, 0.0), (0.0, 5.0, 5.0), (2.0, 14.0, 3.0)];
+        let row1 = [(10.0, -5.0, -3.0), (13.0, 3.0, 0.0), (12.0, 10.0, 5.0)];
+        let mut controls = Vec::new();
+        for row in [row0, row1] {
+            for (x, y, z) in row {
+                controls.push(nalgebra::Vector4::new(x, y, z, 1.0));
+            }
+        }
+        let spline = ocad_geom::BSplineSurface::try_new(
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+            controls,
+        )
+        .unwrap();
+        let iso = spline.iso_curve_v(0.0).unwrap();
+        let extrusion = ocad_brep::ExtrusionSurface::try_new(
+            Curve3::Spline(iso),
+            nalgebra::Vector3::new(0.0, 0.0, 20.0),
+        )
+        .unwrap();
+        let carrier = Surface::Offset(Box::new(ocad_brep::OffsetSurface {
+            basis: Surface::Extrusion(extrusion),
+            distance: 1.0,
+        }));
+        let (u0, v0) = (0.4, 7.0);
+        let on_carrier = carrier.point(u0, v0).unwrap();
+        let (u, v) = surface_to_uv(&carrier, on_carrier).unwrap();
+        assert!(
+            (u - u0).abs() < 1.0e-4 && (v - v0).abs() < 1.0e-4,
             "({u}, {v})"
         );
     }

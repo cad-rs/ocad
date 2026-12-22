@@ -1612,6 +1612,9 @@ fn build_generic_sheet(
         }
     }
     let mut new_vertices: BTreeMap<VertexId, VertexId> = BTreeMap::new();
+    // Sharp two-carrier edges whose per-face images disagree carry the true
+    // mitre curve plus the Newton uv pcurves per carrier.
+    let mut mitre_edges: BTreeMap<EdgeId, (Curve3, BTreeMap<usize, Curve2>)> = BTreeMap::new();
     for (vertex, face_indices) in &vertex_faces {
         let source_point = body
             .point(*vertex)
@@ -1620,31 +1623,31 @@ fn build_generic_sheet(
             })?;
         let source_tolerance = body.vertex_tolerance(*vertex).unwrap_or(tolerances.linear);
         let vertex_tolerance = source_tolerance.max(tolerances.linear);
-        let mut candidate: Option<Point3<f64>> = None;
-        let mut chosen: Option<Point3<f64>> = None;
-        for &plan_index in face_indices {
-            let point = face_offset_point(&plans[plan_index], source_point, tolerances)?;
-            match candidate {
-                None => {
-                    candidate = Some(point);
-                    chosen = Some(point);
-                }
-                Some(first) if (point - first).norm() <= vertex_tolerance => {}
-                Some(_) => {
-                    let faces = face_indices
+        let proposals: Vec<Point3<f64>> = face_indices
+            .iter()
+            .map(|&plan_index| face_offset_point(&plans[plan_index], source_point, tolerances))
+            .collect::<Result<Vec<_>, _>>()?;
+        let point = match proposals.first() {
+            Some(first)
+                if proposals
+                    .iter()
+                    .all(|point| (*point - *first).norm() <= vertex_tolerance) =>
+            {
+                *first
+            }
+            // Tangent-discontinuous corner: the vertex sits on the
+            // intersection of the incident offset carriers (the reference's
+            // vertex network), not on any single per-face proposal.
+            _ => resolve_offset_corner(body, *vertex, plans, face_indices, tolerances).ok_or(
+                OffsetError::UnresolvedVertex {
+                    vertex: *vertex,
+                    faces: face_indices
                         .iter()
                         .map(|&index| plans[index].source_face)
-                        .collect();
-                    return Err(OffsetError::UnresolvedVertex {
-                        vertex: *vertex,
-                        faces,
-                    });
-                }
-            }
-        }
-        let point = chosen.ok_or(OffsetError::MissingGeometry {
-            entity: EntityRef::Vertex(*vertex),
-        })?;
+                        .collect(),
+                },
+            )?,
+        };
         let id = builder.add_vertex_with_tolerance(point, vertex_tolerance);
         new_vertices.insert(*vertex, id);
     }
@@ -1772,10 +1775,42 @@ fn build_generic_sheet(
                 range,
                 tolerance,
             ) {
-                return Err(OffsetError::UnsupportedGeometry {
-                    entity: EntityRef::Edge(edge),
-                    kind: "sharp edge between non-planar or non-tangent sheets",
-                });
+                // A sharp edge between carriers: the shared image is the
+                // carriers' mitre curve (the reference's offset-edge image),
+                // not the source-uv image either carrier proposes alone.
+                let faces: [usize; 2] = if plan_index > first_face {
+                    [first_face, plan_index]
+                } else {
+                    [plan_index, first_face]
+                };
+                let Some((curve3, curve_a, curve_b)) =
+                    build_mitre_edge(body, plans, edge, faces, tolerances)
+                else {
+                    return Err(OffsetError::UnsupportedGeometry {
+                        entity: EntityRef::Edge(edge),
+                        kind: "sharp edge between non-planar or non-tangent sheets",
+                    });
+                };
+                let mut pcurves = BTreeMap::new();
+                pcurves.insert(faces[0], curve_a);
+                pcurves.insert(faces[1], curve_b);
+                mitre_edges.insert(edge, (curve3.clone(), pcurves));
+                let new_edge = builder
+                    .add_edge(
+                        curve3,
+                        range,
+                        new_start,
+                        new_end,
+                        &Tolerances {
+                            linear: edge_tolerance,
+                            angular: tolerances.angular,
+                        },
+                    )
+                    .map_err(|_| OffsetError::InvalidResult {
+                        reason: "offset edge construction failed",
+                    })?;
+                new_edges.insert(edge, new_edge);
+                continue;
             }
             edge_tolerance = edge_tolerance.max(plans[plan_index].tolerance);
         }
@@ -1852,15 +1887,26 @@ fn build_generic_sheet(
                 if edge_geometry.degenerated {
                     continue;
                 }
-                let (mapped_curve, _) = mapped_pcurve_for_edge(
-                    body,
-                    plan_index,
-                    plan,
-                    use_.edge,
-                    use_.sense,
-                    tolerances,
-                    &mut edge_cache,
-                )?;
+                let mapped_curve = if let Some((_, pcurves)) = mitre_edges.get(&use_.edge) {
+                    pcurves.get(&plan_index).cloned()
+                } else {
+                    None
+                };
+                let mapped_curve = match mapped_curve {
+                    Some(curve) => curve,
+                    None => {
+                        let (curve, _) = mapped_pcurve_for_edge(
+                            body,
+                            plan_index,
+                            plan,
+                            use_.edge,
+                            use_.sense,
+                            tolerances,
+                            &mut edge_cache,
+                        )?;
+                        curve
+                    }
+                };
                 let range = edge_geometry.range;
                 builder
                     .add_face_pcurve(output_face, new_edge, mapped_curve, range)
@@ -1888,6 +1934,422 @@ fn build_generic_sheet(
     let result = builder.build();
     validate_sheet_result(&result, tolerances)?;
     Ok((result, records))
+}
+
+/// One sharp mitre solve: the world point sits on every incident offset
+/// carrier (`x = S_i'(u_i, v_i)`, the carriers bake in their offsets), with
+/// an optional mitre-plane constraint `(x - q) . t = 0` that pins the
+/// remaining freedom of a two-carrier edge. Square Newton system over the
+/// packed unknowns `(x, uv_1, .., uv_k)` with a numeric Jacobian.
+/// One mitre solve's outcome: the world point plus one uv pair per carrier.
+type MitreSolution = (Point3<f64>, Vec<(f64, f64)>);
+
+#[allow(clippy::too_many_arguments)]
+fn solve_mitre_point(
+    carriers: &[&Surface],
+    seed: Point3<f64>,
+    seed_uvs: &[(f64, f64)],
+    plane: Option<(Point3<f64>, Vector3<f64>)>,
+    anchor: Point3<f64>,
+    bound: f64,
+    tolerance: f64,
+) -> Option<MitreSolution> {
+    let count = carriers.len();
+    let n = 3 + 2 * count;
+    if seed_uvs.len() != count {
+        return None;
+    }
+    let bounds: Vec<(f64, f64, f64, f64)> =
+        carriers.iter().map(|carrier| carrier.uv_bounds()).collect();
+    let residuals = |unknowns: &[f64]| -> Option<Vec<f64>> {
+        let x = Point3::new(unknowns[0], unknowns[1], unknowns[2]);
+        let mut residuals = Vec::with_capacity(3 * count + usize::from(plane.is_some()));
+        for (index, carrier) in carriers.iter().enumerate() {
+            // Jacobian perturbations may step past a finite carrier domain;
+            // clamp every evaluation into it (the clamp matches the main
+            // iteration's own).
+            let mut u = unknowns[3 + 2 * index];
+            let mut v = unknowns[4 + 2 * index];
+            let (u0, u1, v0, v1) = bounds[index];
+            if u1.is_finite() {
+                u = u.clamp(u0, u1);
+            }
+            if v1.is_finite() {
+                v = v.clamp(v0, v1);
+            }
+            let point = carrier.point(u, v).ok()?;
+            residuals.push(x.x - point.x);
+            residuals.push(x.y - point.y);
+            residuals.push(x.z - point.z);
+        }
+        if let Some((origin, direction)) = plane {
+            residuals.push((x - origin).dot(&direction));
+        }
+        Some(residuals)
+    };
+    let mut unknowns = vec![0.0f64; n];
+    unknowns[0] = seed.x;
+    unknowns[1] = seed.y;
+    unknowns[2] = seed.z;
+    for (index, &(u, v)) in seed_uvs.iter().enumerate() {
+        unknowns[3 + 2 * index] = u;
+        unknowns[4 + 2 * index] = v;
+    }
+    // Newton uv steps may leave a finite carrier domain; clamp each axis to
+    // its carrier's own bounds (unbounded axes pass through).
+    let clamp_uvs = |unknowns: &mut [f64]| {
+        for (index, (u0, u1, v0, v1)) in bounds.iter().enumerate() {
+            let u = &mut unknowns[3 + 2 * index];
+            if u1.is_finite() {
+                *u = u.clamp(*u0, *u1);
+            }
+            let v = &mut unknowns[4 + 2 * index];
+            if v1.is_finite() {
+                *v = v.clamp(*v0, *v1);
+            }
+        }
+    };
+    clamp_uvs(&mut unknowns);
+    let eps = 1.0e-6;
+    for _iteration in 0..32 {
+        let current = residuals(&unknowns)?;
+        if current
+            .iter()
+            .fold(0.0f64, |worst, value| worst.max(value.abs()))
+            <= tolerance
+        {
+            break;
+        }
+        let mut jacobian = nalgebra::DMatrix::zeros(n, n);
+        for column in 0..n {
+            let mut plus = unknowns.clone();
+            plus[column] += eps;
+            let mut minus = unknowns.clone();
+            minus[column] -= eps;
+            let plus_residuals = residuals(&plus)?;
+            let minus_residuals = residuals(&minus)?;
+            for row in 0..current.len() {
+                jacobian[(row, column)] =
+                    (plus_residuals[row] - minus_residuals[row]) / (2.0 * eps);
+            }
+        }
+        let delta = jacobian.lu().solve(&nalgebra::DVector::from_iterator(
+            current.len(),
+            current.iter().map(|value| -value),
+        ))?;
+        if !delta.iter().all(|value| value.is_finite()) {
+            return None;
+        }
+        // Damped step: accept the longest prefix scaling that lowers the
+        // residual norm (a full Newton step can overshoot across a clamped
+        // carrier domain and oscillate).
+        let current_norm = current
+            .iter()
+            .fold(0.0f64, |worst, value| worst.max(value.abs()));
+        let mut accepted = false;
+        for divisor in [1.0f64, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0] {
+            let mut candidate = unknowns.clone();
+            for (index, value) in delta.iter().enumerate() {
+                candidate[index] += value / divisor;
+            }
+            clamp_uvs(&mut candidate);
+            let candidate_x = Point3::new(candidate[0], candidate[1], candidate[2]);
+            if (candidate_x - anchor).norm() > bound {
+                continue;
+            }
+            if let Some(candidate_residuals) = residuals(&candidate)
+                && candidate_residuals
+                    .iter()
+                    .fold(0.0f64, |worst, value| worst.max(value.abs()))
+                    < current_norm
+            {
+                unknowns = candidate;
+                accepted = true;
+                break;
+            }
+        }
+        if !accepted {
+            return None;
+        }
+    }
+    let residuals = residuals(&unknowns)?;
+    let worst = residuals
+        .iter()
+        .fold(0.0f64, |worst, value| worst.max(value.abs()));
+    let x = Point3::new(unknowns[0], unknowns[1], unknowns[2]);
+    if worst > tolerance {
+        return None;
+    }
+    let uvs = (0..count)
+        .map(|index| (unknowns[3 + 2 * index], unknowns[4 + 2 * index]))
+        .collect();
+    Some((x, uvs))
+}
+
+/// Seed uv pairs: each carrier's own projection of the seed point.
+type UvPair = (f64, f64);
+
+fn carrier_uvs_at(carriers: &[&Surface], seed: Point3<f64>) -> Option<Vec<UvPair>> {
+    carriers
+        .iter()
+        .map(|carrier| {
+            // Composition carriers share their basis parameterization, and
+            // the seed points here sit on the basis surface — project there
+            // (the offset carrier's own projection has no branch ambiguity).
+            let surface = match carrier {
+                Surface::Offset(offset) => &offset.basis,
+                other => other,
+            };
+            ocad_topoalgo::surface_to_uv(surface, seed).ok()
+        })
+        .collect()
+}
+
+/// The mitre seed for a two-carrier sharp edge: the exact corner of two
+/// offset half-planes `q + d (n_a + n_b) / (1 + n_a . n_b)`, good enough as
+/// a Newton seed for curved carriers.
+fn mitre_seed(
+    source: Point3<f64>,
+    proposals: &[Point3<f64>],
+    distances: &[f64],
+    tolerance: f64,
+) -> Option<Point3<f64>> {
+    if proposals.len() != 2 || distances.len() != 2 {
+        return None;
+    }
+    let normal_of = |proposal: Point3<f64>, distance: f64| -> Option<Vector3<f64>> {
+        let vector = proposal - source;
+        let length = vector.norm();
+        if distance.abs() <= tolerance || length <= tolerance {
+            return None;
+        }
+        (vector / distance).try_normalize(1.0e-12)
+    };
+    let (Some(n_a), Some(n_b)) = (
+        normal_of(proposals[0], distances[0]),
+        normal_of(proposals[1], distances[1]),
+    ) else {
+        return Some(Point3::from(
+            0.5 * (proposals[0].coords + proposals[1].coords),
+        ));
+    };
+    let denominator = 1.0 + n_a.dot(&n_b);
+    if denominator.abs() <= 1.0e-9 {
+        return Some(Point3::from(
+            0.5 * (proposals[0].coords + proposals[1].coords),
+        ));
+    }
+    let distance = 0.5 * (distances[0] + distances[1]);
+    Some(source + (n_a + n_b) * (distance / denominator))
+}
+
+/// The tangent of the source edge the two faces share at `vertex` (either
+/// end; the mitre-plane constraint is direction-blind).
+fn shared_edge_tangent_at_vertex(
+    body: &Body,
+    first_face: FaceId,
+    second_face: FaceId,
+    vertex: VertexId,
+) -> Option<Vector3<f64>> {
+    let topo = body.topo();
+    for index in 0..topo.len_edges() as u32 {
+        let edge = EdgeId(index);
+        let touches = topo.edge_start(edge) == Some(vertex) || topo.edge_end(edge) == Some(vertex);
+        if !touches {
+            continue;
+        }
+        let used_by = [first_face, second_face]
+            .iter()
+            .filter(|face| {
+                topo.face_loops(**face)
+                    .unwrap_or(&[])
+                    .iter()
+                    .any(|loop_| loop_.uses.iter().any(|use_| use_.edge == edge))
+            })
+            .count();
+        if used_by == 2
+            && let Ok(geometry) = body.edge(edge)
+            && let Ok(derivative) = geometry.curve.derivative(geometry.range.0)
+            && let Some(tangent) = derivative.try_normalize(1.0e-12)
+        {
+            return Some(tangent);
+        }
+    }
+    None
+}
+
+/// Resolves one sharp corner onto the intersection of its incident offset
+/// carriers. Three carriers square directly; two carriers square through
+/// their shared edge's mitre plane.
+fn resolve_offset_corner(
+    body: &Body,
+    vertex: VertexId,
+    plans: &[FacePlan],
+    face_indices: &BTreeSet<usize>,
+    tolerances: &Tolerances,
+) -> Option<Point3<f64>> {
+    let source = body.point(vertex).ok()?;
+    let indices: Vec<usize> = face_indices.iter().copied().collect();
+    let carriers: Vec<&Surface> = indices.iter().map(|&i| &plans[i].offset_surface).collect();
+    let proposals: Vec<Point3<f64>> = indices
+        .iter()
+        .map(|&i| face_offset_point(&plans[i], source, tolerances).ok())
+        .collect::<Option<Vec<_>>>()?;
+    let distances: Vec<f64> = indices.iter().map(|&i| plans[i].surface_distance).collect();
+    let vertex_tolerance = body
+        .vertex_tolerance(vertex)
+        .unwrap_or(tolerances.linear)
+        .max(tolerances.linear);
+    let bound =
+        4.0 * distances.iter().fold(0.0f64, |a, d| a.max(d.abs())) + 20.0 * tolerances.linear;
+    match indices.len() {
+        3 => {
+            for seed in &proposals {
+                let Some(uvs) = carrier_uvs_at(&carriers, *seed) else {
+                    continue;
+                };
+                if let Some((x, _)) = solve_mitre_point(
+                    &carriers,
+                    *seed,
+                    &uvs,
+                    None,
+                    source,
+                    bound,
+                    vertex_tolerance,
+                ) {
+                    return Some(x);
+                }
+            }
+            None
+        }
+        2 => {
+            let tangent = shared_edge_tangent_at_vertex(
+                body,
+                plans[indices[0]].source_face,
+                plans[indices[1]].source_face,
+                vertex,
+            )?;
+            let plane = (source, tangent);
+            let mut seeds = Vec::new();
+            if let Some(seed) = mitre_seed(source, &proposals, &distances, vertex_tolerance) {
+                seeds.push(seed);
+            }
+            seeds.extend(proposals.iter().copied());
+            for seed in &seeds {
+                let Some(uvs) = carrier_uvs_at(&carriers, *seed) else {
+                    continue;
+                };
+                if let Some((x, _)) = solve_mitre_point(
+                    &carriers,
+                    *seed,
+                    &uvs,
+                    Some(plane),
+                    source,
+                    bound,
+                    vertex_tolerance,
+                ) {
+                    return Some(x);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Builds the true sharp-edge image of one source edge between two offset
+/// carriers: for each source parameter, the mitre Newton solve with the
+/// edge-tangent plane constraint. Returns the 3D image curve plus one 2D
+/// pcurve per carrier (the Newton uv paths, which the carriers satisfy
+/// exactly).
+fn build_mitre_edge(
+    body: &Body,
+    plans: &[FacePlan],
+    edge: EdgeId,
+    faces: [usize; 2],
+    tolerances: &Tolerances,
+) -> Option<(Curve3, Curve2, Curve2)> {
+    let geometry = body.edge(edge).ok()?;
+    if geometry.degenerated {
+        return None;
+    }
+    let (start, end) = geometry.range;
+    if end <= start {
+        return None;
+    }
+    let carriers = [
+        &plans[faces[0]].offset_surface,
+        &plans[faces[1]].offset_surface,
+    ];
+    let distances = [
+        plans[faces[0]].surface_distance,
+        plans[faces[1]].surface_distance,
+    ];
+    let bound =
+        4.0 * distances.iter().fold(0.0f64, |a, d| a.max(d.abs())) + 20.0 * tolerances.linear;
+    let tolerance = tolerances
+        .linear
+        .max(geometry.tolerance)
+        .max(plans[faces[0]].tolerance)
+        .max(plans[faces[1]].tolerance);
+    let samples = 17usize;
+    let mut points = Vec::with_capacity(samples);
+    let mut uvs_a = Vec::with_capacity(samples);
+    let mut uvs_b = Vec::with_capacity(samples);
+    let mut params = Vec::with_capacity(samples);
+    let mut previous: Option<MitreSolution> = None;
+    for index in 0..samples {
+        let t = start + (end - start) * (index as f64 / (samples - 1) as f64);
+        let q = geometry.curve.point(t).ok()?;
+        let tangent = geometry.curve.derivative(t).ok()?.try_normalize(1.0e-12)?;
+        let plane = (q, tangent);
+        let mut seeds: Vec<MitreSolution> = Vec::new();
+        if let Some(previous) = &previous {
+            seeds.push(previous.clone());
+        }
+        let proposals: Vec<Point3<f64>> = faces
+            .iter()
+            .map(|&plan_index| face_offset_point(&plans[plan_index], q, tolerances).ok())
+            .collect::<Option<Vec<_>>>()?;
+        if let Some(seed) = mitre_seed(q, &proposals, &distances, tolerance) {
+            if let Some(uvs) = carrier_uvs_at(&carriers, seed) {
+                seeds.push((seed, uvs));
+            }
+        }
+        for proposal in &proposals {
+            if let Some(uvs) = carrier_uvs_at(&carriers, *proposal) {
+                seeds.push((*proposal, uvs));
+            }
+        }
+        let mut solved = None;
+        for (seed, uvs) in &seeds {
+            if let Some(solution) =
+                solve_mitre_point(&carriers, *seed, uvs, Some(plane), q, bound, tolerance)
+            {
+                solved = Some(solution);
+                break;
+            }
+        }
+        let (x, uvs) = solved?;
+        if uvs.len() != 2 {
+            return None;
+        }
+        points.push(Vector4::new(x.x, x.y, x.z, 1.0));
+        uvs_a.push(Vector4::new(uvs[0].0, uvs[0].1, 0.0, 1.0));
+        uvs_b.push(Vector4::new(uvs[1].0, uvs[1].1, 0.0, 1.0));
+        params.push(t);
+        previous = Some((x, uvs));
+    }
+    let curve3 = ocad_geom::interpolate::interpolate_curve_with_params(&points, &params)
+        .ok()
+        .map(Curve3::Spline)?;
+    let curve_a = ocad_geom::interpolate::interpolate_curve_with_params(&uvs_a, &params)
+        .ok()
+        .map(Curve2::Spline)?;
+    let curve_b = ocad_geom::interpolate::interpolate_curve_with_params(&uvs_b, &params)
+        .ok()
+        .map(Curve2::Spline)?;
+    Some((curve3, curve_a, curve_b))
 }
 
 fn face_offset_point(
