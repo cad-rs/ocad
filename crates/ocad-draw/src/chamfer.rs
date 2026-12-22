@@ -3,10 +3,12 @@
 
 use std::collections::BTreeSet;
 
-use ocad_brep::Body;
+use nalgebra::Point3;
+
+use ocad_brep::{Body, Curve3};
 use ocad_kernel::precision::LINEAR;
 use ocad_modeling::{ChamferRequest, ChamferSpec, chamfer_edges};
-use ocad_topo::FaceId;
+use ocad_topo::{FaceId, Loop, Sense};
 
 use crate::bodies::t;
 use crate::session::{Session, real};
@@ -24,21 +26,99 @@ fn is_face_shape(body: &Body) -> bool {
     topo.len_faces() == 1 && topo.len_shells() == 0 && topo.len_solids() == 0
 }
 
+fn bare_curve(curve: &Curve3) -> &Curve3 {
+    match curve {
+        Curve3::Trimmed(trimmed) => bare_curve(&trimmed.basis),
+        Curve3::Offset(offset) => bare_curve(&offset.basis),
+        other => other,
+    }
+}
+
+/// Carrier supports match when their kinds agree and their placement does:
+/// lines by direction, circles by center/radius/normal, anything else by
+/// kind alone (the endpoint check covers position).
+fn carriers_match(a: &Curve3, b: &Curve3) -> bool {
+    match (bare_curve(a), bare_curve(b)) {
+        (Curve3::Line(la), Curve3::Line(lb)) => {
+            let da = la.derivative().normalize();
+            let db = lb.derivative().normalize();
+            da.dot(&db).abs() > 1.0 - 1.0e-7
+        }
+        (Curve3::Circle(ca), Curve3::Circle(cb)) => {
+            let scale = ca.radius().max(1.0);
+            (ca.center() - cb.center()).norm() <= 1.0e-6 * scale
+                && (ca.radius() - cb.radius()).abs() <= 1.0e-6 * scale
+                && ca.normal().cross(&cb.normal()).norm() <= 1.0e-5
+        }
+        (Curve3::Ellipse(_), Curve3::Ellipse(_))
+        | (Curve3::Parabola(_), Curve3::Parabola(_))
+        | (Curve3::Hyperbola(_), Curve3::Hyperbola(_))
+        | (Curve3::Spline(_), Curve3::Spline(_)) => true,
+        _ => false,
+    }
+}
+
+/// One loop use described without arena indices: the sense, the endpoints
+/// and the carrier curve. Sub-shape extraction renumbers edges, so faces
+/// must be matched by this signature instead of raw loop ids.
+type UseSignature = (Sense, Point3<f64>, Point3<f64>, Curve3);
+
+fn loop_signature(body: &Body, loop_: &Loop) -> Option<Vec<UseSignature>> {
+    let topo = body.topo();
+    let mut signature = Vec::with_capacity(loop_.uses.len());
+    for use_ in &loop_.uses {
+        let start = topo
+            .edge_start(use_.edge)
+            .and_then(|v| body.point(v).ok())?;
+        let end = topo.edge_end(use_.edge).and_then(|v| body.point(v).ok())?;
+        let curve = body.edge(use_.edge).ok()?.curve.clone();
+        signature.push((use_.sense, start, end, curve));
+    }
+    Some(signature)
+}
+
+fn signatures_match(a: &[UseSignature], b: &[UseSignature]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(
+            |((sense_a, start_a, end_a, curve_a), (sense_b, start_b, end_b, curve_b))| {
+                sense_a == sense_b
+                    && (*start_a - *start_b).norm() <= 1.0e-6
+                    && (*end_a - *end_b).norm() <= 1.0e-6
+                    && carriers_match(curve_a, curve_b)
+            },
+        )
+}
+
 fn find_target_face(body: &Body, face_shape: &Body) -> Option<FaceId> {
     let child = face_shape.face(FaceId(0)).ok()?;
     let child_loops = face_shape.topo().face_loops(FaceId(0))?;
+    let child_signature: Vec<Vec<UseSignature>> = child_loops
+        .iter()
+        .map(|loop_| loop_signature(face_shape, loop_))
+        .collect::<Option<_>>()?;
     let topo = body.topo();
     for i in 0..topo.len_faces() as u32 {
         let face = FaceId(i);
         let Ok(geometry) = body.face(face) else {
             continue;
         };
-        if geometry.surface == child.surface && geometry.sense == child.sense {
-            if let Some(loops) = topo.face_loops(face) {
-                if loops == child_loops {
-                    return Some(face);
-                }
-            }
+        if geometry.surface != child.surface || geometry.sense != child.sense {
+            continue;
+        }
+        let Some(loops) = topo.face_loops(face) else {
+            continue;
+        };
+        let signature: Vec<Vec<UseSignature>> = loops
+            .iter()
+            .map(|loop_| loop_signature(body, loop_))
+            .collect::<Option<_>>()?;
+        if signature.len() == child_signature.len()
+            && signature
+                .iter()
+                .zip(&child_signature)
+                .all(|(a, b)| signatures_match(a, b))
+        {
+            return Some(face);
         }
     }
     None
@@ -189,5 +269,30 @@ mod tests {
         assert!((volume(&session, "result2") - 990.0).abs() < 1.0e-6);
         assert!(chamf(&mut session, &[]).unwrap().contains("Construction"));
         assert!(chamf(&mut session, &args(&["r"])).is_err());
+    }
+
+    #[test]
+    fn reference_face_resolves_when_extraction_renumbers_edges() {
+        let mut session = Session::new();
+        commands::box_cmd(&mut session, &args(&["b", "0", "0", "0", "10", "10", "10"])).unwrap();
+        let target = session.shape("b").unwrap();
+        session.set_shape("Ed", target);
+        shapes::explode(&mut session, &args(&["Ed", "E"])).unwrap();
+        shapes::explode(&mut session, &args(&["b", "F"])).unwrap();
+        // Extracted face sub-shapes renumber their edges to a compact range;
+        // every face of the box must still resolve, including the ones whose
+        // original loop ids fall outside that range.
+        let target = session.shape("Ed").unwrap();
+        for index in 1..=6u32 {
+            let name = format!("b_{index}");
+            let Some(face_shape) = session.shape(&name) else {
+                continue;
+            };
+            assert_eq!(
+                find_target_face(&target, &face_shape),
+                Some(ocad_topo::FaceId(index - 1)),
+                "reference face {name} did not resolve"
+            );
+        }
     }
 }

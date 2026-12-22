@@ -1546,3 +1546,21 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   混合选择端到端测试）；`blend/simple` 215 ok 无回归。
 - **限制**: 墙面-平面直线棱（developable 倒角类）、带相邻残余棱、开放壳/
   样条棱倒角仍是后续片；顺序倒角中间几何上的带相邻棱按参考语义留错。
+
+## 69. 2026-12-22 第六十七轮: 参考面匹配对子形状 id 重映射的免疫
+
+rebase 到 origin/main (`face_body` 重写为顶点/边压缩 + pcurve 重映射的提取)
+后 `chamfer` 语料 151 ok 跌至 102 ok (51 例 ok→fail):
+
+- **根因**: `chamfer.rs::find_target_face` 以 `loops == child_loops` 逐 id
+  比较环结构定位 `sh_*` 参考面；重写后的子形状环引用压缩边 id，与主形状
+  原始 id 永不相等 (恰好紧凑的 box 底面例外)，dist_angle/dist_dist 两族
+  参考面形态全部失效 (`No suitable edges to chamfer`)；equal_dist 无参考
+  面不受影响，与翻转分布吻合。
+- **修复**: 环比较改为几何签名 (每 use: sense + 端点对 + 载体匹配——
+  Line 按方向、Circle 按中心/半径/法向、其余按类别)，id 无关。
+- **结果**: `chamfer` 全网格 **155 ok / 106 failed / 18 skipped**，与变基
+  前基线逐案 diff 仅 4 处且全部 fail→ok (`dist_angle_sequence`/
+  `dist_dist_sequence` 的 A4、C2: id 巧合错配的顺序用例现按几何正确解
+  析)；新增 `reference_face_resolves_when_extraction_renumbers_edges`
+  回归测试 (box 全 6 面逐一解析)。
