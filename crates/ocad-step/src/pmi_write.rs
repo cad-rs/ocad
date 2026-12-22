@@ -18,8 +18,8 @@ use nalgebra::{Point3, Vector3};
 
 use crate::geom::MappedFile;
 use crate::pmi::{
-    AngularSelection, MaterialRequirement, PmiAttachment, PmiDatumReference, PmiFrame, PmiModel,
-    PmiQualifier, ShapeAspectKind, ToleranceKind, ZoneDefinition, ZoneShape,
+    AngularSelection, MaterialRequirement, PmiAttachment, PmiFrame, PmiModel, PmiQualifier,
+    ShapeAspectKind, ToleranceKind, ZoneDefinition, ZoneShape,
 };
 use crate::source::MappedBody;
 use crate::write::{
@@ -196,6 +196,7 @@ pub(crate) fn model_max_id(model: &PmiModel) -> u64 {
     let mut max = 0u64;
     for dimension in &model.dimensions {
         bump(&mut max, dimension.entity_id);
+        bump_opt(&mut max, dimension.path);
         bump_opt(&mut max, dimension.limits_and_fits);
         bump_qualifiers(&mut max, &dimension.nominal_qualifiers);
         bump_qualifiers(&mut max, &dimension.upper_limit_qualifiers);
@@ -461,18 +462,28 @@ impl PmiWriter<'_> {
                 .map(|attachment| attachment.shape_aspect);
             let aspect_ref = self.reference(aspect);
             let name = self.string_opt(dimension.name.as_deref());
-            let body = match (dimension.is_location, dimension.is_angular) {
-                (false, false) => format!("DIMENSIONAL_SIZE({aspect_ref},{name})"),
-                (false, true) => format!(
+            let body = match (dimension.is_location, dimension.is_angular, dimension.path) {
+                (false, false, Some(path)) => format!(
+                    "DIMENSIONAL_SIZE_WITH_PATH({aspect_ref},{name},{})",
+                    self.reference(Some(path))
+                ),
+                (false, false, None) => format!("DIMENSIONAL_SIZE({aspect_ref},{name})"),
+                (false, true, _) => format!(
                     "ANGULAR_SIZE({aspect_ref},{name},{})",
                     self.angular_selection_opt(dimension.angle_selection)?
                 ),
-                (true, false) => format!(
+                (true, false, Some(path)) => format!(
+                    "DIMENSIONAL_LOCATION_WITH_PATH({name},$,{},{},{})",
+                    self.attachment_aspect_ref(dimension.attachments.first()),
+                    self.attachment_aspect_ref(dimension.attachments.get(1)),
+                    self.reference(Some(path))
+                ),
+                (true, false, None) => format!(
                     "DIMENSIONAL_LOCATION({name},$,{},{})",
                     self.attachment_aspect_ref(dimension.attachments.first()),
                     self.attachment_aspect_ref(dimension.attachments.get(1))
                 ),
-                (true, true) => format!(
+                (true, true, _) => format!(
                     "ANGULAR_LOCATION({name},$,{},{},{})",
                     self.attachment_aspect_ref(dimension.attachments.first()),
                     self.attachment_aspect_ref(dimension.attachments.get(1)),
@@ -586,9 +597,15 @@ impl PmiWriter<'_> {
                 tolerance_keyword(tolerance.kind)
             )];
             if !tolerance.datum_references.is_empty() {
-                let system = self.datum_system(&tolerance.datum_references)?;
+                let mut references = Vec::with_capacity(tolerance.datum_references.len());
+                for (index, reference) in tolerance.datum_references.iter().enumerate() {
+                    let datum = self.reference(Some(reference.datum));
+                    let entry = self.alloc_extra(format!("DATUM_REFERENCE({},{datum})", index + 1));
+                    references.push(format!("#{entry}"));
+                }
                 groups.push(format!(
-                    "GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE((#{system}))"
+                    "GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE(({}))",
+                    references.join(",")
                 ));
             }
             let mut modifiers = Vec::new();
@@ -854,21 +871,6 @@ impl PmiWriter<'_> {
         let plane = self.alloc_extra(format!("PLANE('',#{axis})"));
         self.add_record(id, format!("ADVANCED_FACE('',(#{bound}),#{plane},.T.)"))?;
         Ok(())
-    }
-
-    fn datum_system(&mut self, references: &[PmiDatumReference]) -> Result<u64, WriteError> {
-        let mut compartments = Vec::with_capacity(references.len());
-        for reference in references {
-            let datum = self.reference(Some(reference.datum));
-            let compartment =
-                self.alloc_extra(format!("DATUM_REFERENCE_COMPARTMENT('',$,$,.F.,{datum},$)"));
-            compartments.push(format!("#{compartment}"));
-        }
-        let system = self.alloc_extra(format!(
-            "DATUM_SYSTEM('',$,$,.F.,({}))",
-            compartments.join(",")
-        ));
-        Ok(system)
     }
 
     fn attachment_aspect_ref(&mut self, attachment: Option<&PmiAttachment>) -> String {
@@ -1343,6 +1345,7 @@ mod tests {
             assert_eq!(a.is_location, b.is_location);
             assert_eq!(a.is_angular, b.is_angular);
             assert_eq!(a.angle_selection, b.angle_selection);
+            assert_eq!(a.path, b.path);
             assert_close(a.nominal_mm, b.nominal_mm);
             assert_close(a.upper_deviation_mm, b.upper_deviation_mm);
             assert_close(a.lower_deviation_mm, b.lower_deviation_mm);
@@ -1595,7 +1598,55 @@ ENDSEC;\nEND-ISO-10303-21;\n";
 
     #[test]
     fn pmi_zone_definitions_and_modifiers_round_trip() {
-        let (original, converted, _) = roundtrip(ZONE_FIXTURE, &StepWriteOptions::default());
+        let (original, converted, written) = roundtrip(ZONE_FIXTURE, &StepWriteOptions::default());
+        assert!(written.contains("DATUM_REFERENCE(1,#"), "{written}");
+        assert!(written.contains("DATUM_REFERENCE(2,#"), "{written}");
+        assert!(
+            written.contains("GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE((#"),
+            "{written}"
+        );
+        assert!(!written.contains("DATUM_SYSTEM("), "{written}");
+        assert_models_close(&original, &converted);
+    }
+
+    #[test]
+    fn pmi_with_path_dimensions_round_trip() {
+        let fixture = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#2=( PLANE_ANGLE_UNIT() NAMED_UNIT(*) SI_UNIT($,.RADIAN.) );\n\
+#3=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2)) REPRESENTATION_CONTEXT('C','3D') );\n\
+#4=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#5=CARTESIAN_POINT('',(0.,0.,10.));\n\
+#6=DIRECTION('',(0.,0.,1.));\n\
+#7=VECTOR('',#6,1.);\n\
+#8=LINE('',#4,#7);\n\
+#9=VERTEX_POINT('',#4);\n\
+#10=VERTEX_POINT('',#5);\n\
+#11=EDGE_CURVE('',#9,#10,#8,.T.);\n\
+#12=SHAPE_ASPECT('','',#4,.T.);\n\
+#13=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#12,#4,#11);\n\
+#14=( LENGTH_MEASURE_WITH_UNIT() MEASURE_REPRESENTATION_ITEM() MEASURE_WITH_UNIT(POSITIVE_LENGTH_MEASURE(50.),#1) REPRESENTATION_ITEM('nominal value') );\n\
+#15=SHAPE_DIMENSION_REPRESENTATION('',(#14),#3);\n\
+#16=DIMENSIONAL_SIZE_WITH_PATH(#12,'path size',#21);\n\
+#17=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#16,#15);\n\
+#18=DIMENSIONAL_LOCATION_WITH_PATH('path location',$,#12,#22,#21);\n\
+#19=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#18,#15);\n\
+#21=SHAPE_ASPECT('path','',#4,.T.);\n\
+#22=SHAPE_ASPECT('','',#4,.T.);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let (original, converted, written) = roundtrip(fixture, &StepWriteOptions::default());
+        assert!(written.contains("DIMENSIONAL_SIZE_WITH_PATH("), "{written}");
+        assert!(
+            written.contains("DIMENSIONAL_LOCATION_WITH_PATH("),
+            "{written}"
+        );
+        assert_eq!(original.dimensions.len(), 2);
+        assert!(
+            original
+                .dimensions
+                .iter()
+                .any(|dimension| dimension.path == Some(21))
+        );
         assert_models_close(&original, &converted);
     }
 

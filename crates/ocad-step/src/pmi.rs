@@ -64,6 +64,8 @@ pub struct PmiDimension {
     pub is_angular: bool,
     /// Angular selection token (`EQUAL` / `LARGE` / `SMALL`), when present.
     pub angle_selection: Option<AngularSelection>,
+    /// Referenced path shape aspect of a `DIMENSIONAL_*_WITH_PATH`.
+    pub path: Option<u64>,
     /// Nominal value in millimetres.
     pub nominal_mm: Option<f64>,
     /// Upper deviation magnitude in millimetres from plus/minus tolerance.
@@ -1708,6 +1710,13 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
                 .collect()
         };
         let name = first_string(&entity.params);
+        let path = if simple_keyword(entity, "dimensional_size_with_path") {
+            entity.params.get(2).and_then(reference)
+        } else if simple_keyword(entity, "dimensional_location_with_path") {
+            entity.params.get(4).and_then(reference)
+        } else {
+            None
+        };
         let angle_selection = if simple_keyword(entity, "angular_size") {
             angular_selection_at(&entity.params, 2)
         } else if simple_keyword(entity, "angular_location") {
@@ -1792,6 +1801,7 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
             is_location,
             is_angular,
             angle_selection,
+            path,
             nominal_mm,
             upper_deviation_mm: tolerance.upper_mm,
             lower_deviation_mm: tolerance.lower_mm,
