@@ -2691,7 +2691,13 @@ fn try_blend_revolved_rims(
         let mut bottom_blend = parsed.existing_bottom;
         if bottom_selected {
             let (wall_distance, cap_distance) =
-                rim_distances(spec, wall_face, parsed.low_cap_face, &bottom_section, tol)?;
+                rim_distances(spec, wall_face, parsed.low_cap_face, &bottom_section, tol)
+                    .map_err(|e| {
+                        chamfer_debug(|| format!(
+                            "RIM decline low cap: {e}"
+                        ));
+                        e
+                    })?;
             bottom_blend = Some(if matches!(spec, BlendSpec::Fillet { .. }) {
                 RimBlend::Fillet {
                     radius: wall_distance,
@@ -2706,7 +2712,13 @@ fn try_blend_revolved_rims(
         let mut top_blend = parsed.existing_top;
         if top_selected {
             let (wall_distance, cap_distance) =
-                rim_distances(spec, wall_face, parsed.top_cap_face, &top_section, tol)?;
+                rim_distances(spec, wall_face, parsed.top_cap_face, &top_section, tol)
+                    .map_err(|e| {
+                        chamfer_debug(|| format!(
+                            "RIM decline top cap: {e}"
+                        ));
+                        e
+                    })?;
             top_blend = Some(if matches!(spec, BlendSpec::Fillet { .. }) {
                 RimBlend::Fillet {
                     radius: wall_distance,
@@ -2951,7 +2963,13 @@ fn try_blend_apex_cone_rim(
         height: rim_axial,
     };
     let section = rim_section(wall, true);
-    let (wall_distance, cap_distance) = rim_distances(spec, wall_face, cap_face, &section, tol)?;
+    let (wall_distance, cap_distance) = rim_distances(spec, wall_face, cap_face, &section, tol)
+        .map_err(|e| {
+            chamfer_debug(|| format!(
+                "RIM decline section: {e}"
+            ));
+            e
+        })?;
     let blend = if matches!(spec, BlendSpec::Fillet { .. }) {
         RimBlend::Fillet {
             radius: wall_distance,
@@ -11166,7 +11184,13 @@ fn try_blend_revolved_sector_apex_rim(
         height,
     };
     let section = rim_section(wall, false);
-    let (wall_distance, cap_distance) = rim_distances(spec, wall_face, cap_face, &section, tol)?;
+    let (wall_distance, cap_distance) = rim_distances(spec, wall_face, cap_face, &section, tol)
+        .map_err(|e| {
+            chamfer_debug(|| format!(
+                "RIM decline section: {e}"
+            ));
+            e
+        })?;
     let blend = if matches!(spec, BlendSpec::Fillet { .. }) {
         RimBlend::Fillet {
             radius: wall_distance,
