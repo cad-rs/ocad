@@ -250,9 +250,12 @@ enum Expr {
     },
     Usedin(Box<Expr>, String),
     Xor(Box<Expr>, Box<Expr>),
-    SetDifference(Box<Expr>, Box<Expr>),
-    SetIntersection(Box<Expr>, Box<Expr>),
+    Sub(Box<Expr>, Box<Expr>),
+    Add(Box<Expr>, Box<Expr>),
+    Mul(Box<Expr>, Box<Expr>),
+    Div(Box<Expr>, Box<Expr>),
     BagToSet(Box<Expr>),
+    ListToSet(Box<Expr>),
     UsingRepresentations(Box<Expr>),
     UsingItems {
         item: Box<Expr>,
@@ -271,6 +274,10 @@ enum Expr {
     GetShapeAspects(Box<Expr>),
     MemberOf(Box<Expr>, Box<Expr>),
     SpaceDimension(Box<Expr>),
+    ItemInContext(Box<Expr>, Box<Expr>),
+    ListFaceLoops(Box<Expr>),
+    MixedLoopTypeSet(Box<Expr>),
+    MsbShells(Box<Expr>),
     Attr {
         names: Vec<String>,
         indices: Vec<Expr>,
@@ -363,23 +370,36 @@ impl Parser {
     }
 
     fn parse_and(&mut self) -> Option<Expr> {
-        let mut left = self.parse_set()?;
+        let mut left = self.parse_compare()?;
         while self.eat_ident("and") {
-            let right = self.parse_set()?;
+            let right = self.parse_compare()?;
             left = Expr::And(Box::new(left), Box::new(right));
         }
         Some(left)
     }
 
-    fn parse_set(&mut self) -> Option<Expr> {
-        let mut left = self.parse_compare()?;
+    fn parse_compare(&mut self) -> Option<Expr> {
+        let left = self.parse_additive()?;
+        if let Some(op) = self.parse_cmp_op() {
+            let right = self.parse_additive()?;
+            return Some(Expr::Compare(op, Box::new(left), Box::new(right)));
+        }
+        if self.eat_ident("in") {
+            let right = self.parse_additive()?;
+            return Some(Expr::In(Box::new(left), Box::new(right)));
+        }
+        Some(left)
+    }
+
+    fn parse_additive(&mut self) -> Option<Expr> {
+        let mut left = self.parse_multiplicative()?;
         loop {
             if self.eat_punct('-') {
-                let right = self.parse_compare()?;
-                left = Expr::SetDifference(Box::new(left), Box::new(right));
-            } else if self.eat_punct('*') {
-                let right = self.parse_compare()?;
-                left = Expr::SetIntersection(Box::new(left), Box::new(right));
+                let right = self.parse_multiplicative()?;
+                left = Expr::Sub(Box::new(left), Box::new(right));
+            } else if self.eat_punct('+') {
+                let right = self.parse_multiplicative()?;
+                left = Expr::Add(Box::new(left), Box::new(right));
             } else {
                 break;
             }
@@ -387,15 +407,18 @@ impl Parser {
         Some(left)
     }
 
-    fn parse_compare(&mut self) -> Option<Expr> {
-        let left = self.parse_unary()?;
-        if let Some(op) = self.parse_cmp_op() {
-            let right = self.parse_unary()?;
-            return Some(Expr::Compare(op, Box::new(left), Box::new(right)));
-        }
-        if self.eat_ident("in") {
-            let right = self.parse_unary()?;
-            return Some(Expr::In(Box::new(left), Box::new(right)));
+    fn parse_multiplicative(&mut self) -> Option<Expr> {
+        let mut left = self.parse_unary()?;
+        loop {
+            if self.eat_punct('*') {
+                let right = self.parse_unary()?;
+                left = Expr::Mul(Box::new(left), Box::new(right));
+            } else if self.eat_punct('/') {
+                let right = self.parse_unary()?;
+                left = Expr::Div(Box::new(left), Box::new(right));
+            } else {
+                break;
+            }
         }
         Some(left)
     }
@@ -460,6 +483,26 @@ impl Parser {
                 Tok::Num(n) => Some(Expr::Value(parse_negative(&n))),
                 _ => None,
             },
+            Tok::Punct('{') => {
+                let low = self.parse_additive()?;
+                let low_op = match self.next()? {
+                    Tok::Punct('<') if self.eat_punct('=') => CmpOp::Le,
+                    Tok::Punct('<') => CmpOp::Lt,
+                    _ => return None,
+                };
+                let mid = self.parse_additive()?;
+                let high_op = match self.next()? {
+                    Tok::Punct('<') if self.eat_punct('=') => CmpOp::Le,
+                    Tok::Punct('<') => CmpOp::Lt,
+                    _ => return None,
+                };
+                let high = self.parse_additive()?;
+                self.eat_punct('}');
+                Some(Expr::And(
+                    Box::new(Expr::Compare(low_op, Box::new(low), Box::new(mid.clone()))),
+                    Box::new(Expr::Compare(high_op, Box::new(mid), Box::new(high))),
+                ))
+            }
             Tok::Punct('#') => match self.next()? {
                 Tok::Num(n) => n.parse::<u64>().ok().map(|id| Expr::Value(Value::Ref(id))),
                 _ => None,
@@ -507,6 +550,40 @@ impl Parser {
                     let right = self.parse_expr()?;
                     self.eat_punct(')');
                     Some(Expr::Xor(Box::new(left), Box::new(right)))
+                }
+                "list_to_set" => {
+                    self.eat_punct('(');
+                    let value = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::ListToSet(Box::new(value)))
+                }
+                "item_in_context" => {
+                    self.eat_punct('(');
+                    let item = self.parse_expr()?;
+                    if !self.eat_punct(',') {
+                        return None;
+                    }
+                    let context = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::ItemInContext(Box::new(item), Box::new(context)))
+                }
+                "list_face_loops" => {
+                    self.eat_punct('(');
+                    let value = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::ListFaceLoops(Box::new(value)))
+                }
+                "mixed_loop_type_set" => {
+                    self.eat_punct('(');
+                    let value = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::MixedLoopTypeSet(Box::new(value)))
+                }
+                "msb_shells" => {
+                    self.eat_punct('(');
+                    let value = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::MsbShells(Box::new(value)))
                 }
                 "bag_to_set" => {
                     self.eat_punct('(');
@@ -857,20 +934,150 @@ impl Ctx<'_> {
                 (Value::Bool(a), Value::Bool(b)) => Value::Bool(a != b),
                 _ => Value::Unknown,
             },
-            Expr::SetDifference(a, b) => match (self.eval(a), self.eval(b)) {
+            Expr::Add(a, b) => match (self.eval(a), self.eval(b)) {
+                (Value::List(left), Value::List(right)) => {
+                    let mut out = left;
+                    for item in right {
+                        if !out.iter().any(|existing| values_equal(existing, &item)) {
+                            out.push(item);
+                        }
+                    }
+                    Value::List(out)
+                }
+                (Value::Str(left), Value::Str(right)) => Value::Str(format!("{left}{right}")),
+                (Value::Int(left), Value::Int(right)) => Value::Int(left + right),
+                (Value::Int(left), Value::Real(right)) => Value::Real(left as f64 + right),
+                (Value::Real(left), Value::Int(right)) => Value::Real(left + right as f64),
+                (Value::Real(left), Value::Real(right)) => Value::Real(left + right),
+                _ => Value::Unknown,
+            },
+            Expr::Sub(a, b) => match (self.eval(a), self.eval(b)) {
                 (Value::List(left), Value::List(right)) => Value::List(
                     left.into_iter()
                         .filter(|item| !right.iter().any(|other| values_equal(item, other)))
                         .collect(),
                 ),
+                (Value::Int(left), Value::Int(right)) => Value::Int(left - right),
+                (Value::Int(left), Value::Real(right)) => Value::Real(left as f64 - right),
+                (Value::Real(left), Value::Int(right)) => Value::Real(left - right as f64),
+                (Value::Real(left), Value::Real(right)) => Value::Real(left - right),
                 _ => Value::Unknown,
             },
-            Expr::SetIntersection(a, b) => match (self.eval(a), self.eval(b)) {
+            Expr::Mul(a, b) => match (self.eval(a), self.eval(b)) {
                 (Value::List(left), Value::List(right)) => Value::List(
                     left.into_iter()
                         .filter(|item| right.iter().any(|other| values_equal(item, other)))
                         .collect(),
                 ),
+                (Value::Int(left), Value::Int(right)) => Value::Int(left * right),
+                (Value::Int(left), Value::Real(right)) => Value::Real(left as f64 * right),
+                (Value::Real(left), Value::Int(right)) => Value::Real(left * right as f64),
+                (Value::Real(left), Value::Real(right)) => Value::Real(left * right),
+                _ => Value::Unknown,
+            },
+            Expr::Div(a, b) => match (self.eval(a), self.eval(b)) {
+                (Value::Int(left), Value::Int(right)) if right != 0 => {
+                    Value::Real(left as f64 / right as f64)
+                }
+                (Value::Int(left), Value::Real(right)) if right != 0.0 => {
+                    Value::Real(left as f64 / right)
+                }
+                (Value::Real(left), Value::Int(right)) if right != 0 => {
+                    Value::Real(left / right as f64)
+                }
+                (Value::Real(left), Value::Real(right)) if right != 0.0 => {
+                    Value::Real(left / right)
+                }
+                _ => Value::Unknown,
+            },
+            Expr::ListToSet(value) => match self.eval(value) {
+                Value::List(items) => {
+                    let mut out = Vec::new();
+                    for item in items {
+                        if !out.iter().any(|existing| values_equal(existing, &item)) {
+                            out.push(item);
+                        }
+                    }
+                    Value::List(out)
+                }
+                _ => Value::Unknown,
+            },
+            Expr::ItemInContext(item, context) => match (self.eval(item), self.eval(context)) {
+                (Value::Ref(item), Value::Ref(context)) => {
+                    Value::Bool(self.item_in_context(item, context, &mut BTreeSet::new()))
+                }
+                _ => Value::Unknown,
+            },
+            Expr::ListFaceLoops(value) => match self.eval(value) {
+                Value::Ref(face) => {
+                    let Value::List(bounds) = self.ref_attr(face, "bounds") else {
+                        return Value::Unknown;
+                    };
+                    let mut out = Vec::new();
+                    for bound in bounds {
+                        let Value::Ref(bound) = bound else {
+                            return Value::Unknown;
+                        };
+                        match self.ref_attr(bound, "bound") {
+                            Value::Ref(loop_) => {
+                                if !out
+                                    .iter()
+                                    .any(|existing| values_equal(existing, &Value::Ref(loop_)))
+                                {
+                                    out.push(Value::Ref(loop_));
+                                }
+                            }
+                            _ => return Value::Unknown,
+                        }
+                    }
+                    Value::List(out)
+                }
+                _ => Value::Unknown,
+            },
+            Expr::MixedLoopTypeSet(value) => match self.eval(value) {
+                Value::List(items) if items.len() <= 1 => Value::Bool(false),
+                Value::List(items) => {
+                    let Some(first_poly) = items.first().and_then(|item| match item {
+                        Value::Ref(id) => Some(self.instance_is_subtype(*id, "poly_loop")),
+                        _ => None,
+                    }) else {
+                        return Value::Unknown;
+                    };
+                    let mut mixed = false;
+                    for item in &items {
+                        let Value::Ref(id) = item else {
+                            return Value::Unknown;
+                        };
+                        if self.instance_is_subtype(*id, "poly_loop") != first_poly {
+                            mixed = true;
+                            break;
+                        }
+                    }
+                    Value::Bool(mixed)
+                }
+                _ => Value::Unknown,
+            },
+            Expr::MsbShells(value) => match self.eval(value) {
+                Value::Ref(brep) => {
+                    let Value::Ref(outer) = self.ref_attr(brep, "outer") else {
+                        return Value::Unknown;
+                    };
+                    let mut out = vec![Value::Ref(outer)];
+                    if self.instance_is_subtype(brep, "brep_with_voids") {
+                        match self.ref_attr(brep, "voids") {
+                            Value::List(voids) => {
+                                for void in voids {
+                                    if !out.iter().any(|existing| values_equal(existing, &void)) {
+                                        out.push(void);
+                                    }
+                                }
+                            }
+                            Value::Unset => {}
+                            _ => return Value::Unknown,
+                        }
+                    }
+                    Value::List(out)
+                }
                 _ => Value::Unknown,
             },
             Expr::BagToSet(value) => match self.eval(value) {
@@ -1157,6 +1364,30 @@ impl Ctx<'_> {
                     .is_some_and(|actual| self.schema.is_subtype(actual, base_entity))
             })
         })
+    }
+
+    /// Whether `item` is used by a representation in `context`, directly or
+    /// through intervening representation items.
+    fn item_in_context(&self, item: u64, context: u64, visited: &mut BTreeSet<u64>) -> bool {
+        for representation in self.usedin_refs(item, "representation", "items") {
+            if self.ref_attr(representation, "context_of_items") == Value::Ref(context) {
+                return true;
+            }
+        }
+        if !visited.insert(item) {
+            return false;
+        }
+        for id in self.using_items(item, &BTreeSet::new()) {
+            for representation in self.usedin_refs(id, "representation", "items") {
+                if self.ref_attr(representation, "context_of_items") == Value::Ref(context) {
+                    return true;
+                }
+            }
+            if self.item_in_context(id, context, visited) {
+                return true;
+            }
+        }
+        false
     }
 
     fn ref_typed_name(&self, target: u64, name: &str) -> Option<String> {
@@ -1710,6 +1941,102 @@ mod tests {
                 "#6 in using_representations(#1)"
             ),
             Outcome::True
+        );
+    }
+
+    #[test]
+    fn geometric_context_and_topology_functions_are_evaluated() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n\
+             #1=REPRESENTATION_CONTEXT('ctx','');\n\
+             #2=REPRESENTATION('rep',(#3),#1);\n\
+             #3=ADVANCED_FACE('face',(#4),#11,.T.);\n\
+             #4=FACE_BOUND('',#5,.T.);\n\
+             #5=EDGE_LOOP('',(#6));\n\
+             #6=ORIENTED_EDGE('','',#7,.T.);\n\
+             #7=EDGE_CURVE('','#8','#8',#9,.T.);\n\
+             #8=VERTEX_POINT('',#10);\n\
+             #9=LINE('',#12,VECTOR('',#13,1.));\n\
+             #10=CARTESIAN_POINT('',(0.,0.,0.));\n\
+             #11=PLANE('',#14);\n\
+             #12=CARTESIAN_POINT('',(0.,0.,0.));\n\
+             #13=DIRECTION('',(1.,0.,0.));\n\
+             #14=AXIS2_PLACEMENT_3D('',#10,#13,#15);\n\
+             #15=DIRECTION('',(0.,0.,1.));\n\
+             #16=CLOSED_SHELL('',(#3));\n\
+             #17=MANIFOLD_SOLID_BREP('solid',#16);\n\
+             #18=CLOSED_SHELL('',(#3));\n\
+             #19=BREP_WITH_VOIDS('voided',#16,(#18));\n\
+             #20=POLY_LOOP('',(#10,#12,#10));\n\
+             ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        let schema = ap214();
+        let inverse = build_inverse(schema, &file);
+        let evaluate_on = |id: u64, expression: &str| {
+            let entity = schema
+                .entity(&file.entities.get(&id).unwrap().keyword)
+                .unwrap();
+            let params = &file.entities.get(&id).unwrap().params;
+            evaluate(
+                schema, &file, &inverse, id, entity, params, None, expression,
+            )
+        };
+        assert_eq!(evaluate_on(3, "item_in_context(self,#1)"), Outcome::True);
+        assert_eq!(
+            evaluate_on(3, "sizeof(list_face_loops(self)) = 1"),
+            Outcome::True
+        );
+        assert_eq!(
+            evaluate_on(
+                3,
+                "not mixed_loop_type_set(list_to_set(list_face_loops(self)))"
+            ),
+            Outcome::True
+        );
+        assert_eq!(
+            evaluate_on(3, "mixed_loop_type_set([#5,#20])"),
+            Outcome::True
+        );
+        assert_eq!(
+            evaluate_on(17, "sizeof(msb_shells(self)) = 1"),
+            Outcome::True
+        );
+        assert_eq!(
+            evaluate_on(19, "sizeof(msb_shells(self)) = 2"),
+            Outcome::True
+        );
+        assert_eq!(
+            evaluate_on(2, "sizeof(list_to_set([#3]) + list_to_set([#3,#5])) = 2"),
+            Outcome::True
+        );
+        assert_eq!(
+            evaluate_on(3, "'AUTOMOTIVE_DESIGN.' + 'ADVANCED_FACE' in typeof(self)"),
+            Outcome::True
+        );
+        assert_eq!(
+            evaluate_on(17, "sizeof(msb_shells(self)) + 1 = 2"),
+            Outcome::True
+        );
+        assert_eq!(
+            evaluate_on(17, "sizeof(msb_shells(self)) * 2 = 2"),
+            Outcome::True
+        );
+        assert_eq!(
+            evaluate_on(17, "sizeof(msb_shells(self)) - 2 = -1"),
+            Outcome::True
+        );
+        assert_eq!(
+            evaluate_on(17, "(sizeof(msb_shells(self)) + 2) / 3 = 1"),
+            Outcome::True
+        );
+        assert_eq!(evaluate_on(17, "1 / 0 = 1"), Outcome::Unknown);
+        assert_eq!(
+            evaluate_on(17, "{ 1 < = ( sizeof(msb_shells(self)) + 2 ) < = 3 }"),
+            Outcome::True
+        );
+        assert_eq!(
+            evaluate_on(17, "{ 4 < = sizeof(msb_shells(self)) < = 5 }"),
+            Outcome::False
         );
     }
 
