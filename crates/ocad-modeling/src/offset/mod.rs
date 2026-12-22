@@ -1287,10 +1287,14 @@ fn face_surface_safe_distance(surface: &Surface, tolerances: &Tolerances) -> f64
             }
             best
         }
-        Surface::Spline(_)
-        | Surface::Extrusion(_)
-        | Surface::Revolution(_)
-        | Surface::Offset(_) => f64::INFINITY,
+        // Swept carriers: the sampled profile curvature radius (the same
+        // deterministic estimate the fold gate uses). Spline and offset
+        // carriers keep the unbounded answer until their own curvature
+        // sampling slice lands.
+        Surface::Extrusion(_) | Surface::Revolution(_) => {
+            swept_min_curvature_radius(surface, tolerances).unwrap_or(f64::INFINITY)
+        }
+        Surface::Spline(_) | Surface::Offset(_) => f64::INFINITY,
     }
     .max(tolerances.linear)
 }
@@ -3931,6 +3935,16 @@ mod tests {
             Surface::Offset(_)
         ));
         assert_pcurve_edge_consistent(&result, &tols());
+
+        // The safe-offset query answers the sampled meridian minimum (the
+        // arc radius 1.0), not an unbounded guess.
+        let safe = max_safe_offset(&body, OffsetKind::Face, &tols()).unwrap();
+        assert!(
+            (safe.max_distance - 1.0).abs() <= 1.0e-3,
+            "max_safe {}",
+            safe.max_distance
+        );
+        assert_eq!(safe.binding, Some(EntityRef::Face(face)));
 
         // At the meridian radius the surface folds: typed rejection with a
         // maximum safe distance at the sampled radius.
