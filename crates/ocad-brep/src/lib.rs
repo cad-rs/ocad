@@ -758,6 +758,51 @@ impl Surface {
             }
         }
     }
+
+    /// Position and partials at an arbitrary parameter, extending the
+    /// polynomial carriers past their clamped domains (the offset-mitre
+    /// corners live outside the source faces' trimming; the reference's
+    /// offset surfaces evaluate their basis by the same natural extension).
+    pub fn point_and_derivatives_extended(
+        &self,
+        u: f64,
+        v: f64,
+    ) -> Result<SurfacePartials, BodyError> {
+        match self {
+            Surface::Spline(s) => s
+                .point_and_derivatives_extended(u, v)
+                .map_err(|_| BodyError::Evaluation),
+            Surface::Offset(offset) => {
+                let (point, du, dv) = offset
+                    .basis
+                    .point_and_derivatives_extended(u, v)
+                    .map_err(|_| BodyError::Evaluation)?;
+                let n = du.cross(&dv);
+                let length = n.norm();
+                if length <= 1.0e-300 {
+                    return Err(BodyError::Evaluation);
+                }
+                let n = n / length;
+                let point = point.coords + n * offset.distance;
+                Ok((Point3::from(point), du, dv))
+            }
+            Surface::Extrusion(swept) => {
+                let (basis_point, basis_du) = swept
+                    .basis
+                    .point_and_derivative(u)
+                    .or_else(|_| match &swept.basis {
+                        Curve3::Spline(spline) => spline
+                            .point_and_derivative_extended(u)
+                            .map_err(|_| BodyError::Evaluation),
+                        _ => Err(BodyError::Evaluation),
+                    })
+                    .map_err(|_| BodyError::Evaluation)?;
+                let point = basis_point.coords + swept.dir * v;
+                Ok((Point3::from(point), basis_du, swept.dir))
+            }
+            _ => self.point_and_derivatives(u, v),
+        }
+    }
 }
 
 /// An offset surface (the reference's offset surface): the basis surface pushed by

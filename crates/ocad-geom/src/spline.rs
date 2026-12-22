@@ -162,6 +162,17 @@ impl BSplineCurve {
         if !(t0..=t1).contains(&t) {
             return Err(GeomError::OutOfDomain);
         }
+        self.point_and_derivative_extended(t)
+    }
+
+    /// Position and first derivative at an arbitrary parameter, extending the
+    /// end polynomial past the clamped domain (the pinned end span's de Boor
+    /// evaluation IS the polynomial extension — the reference's offset
+    /// surfaces rely on evaluating their basis past the original trimming).
+    pub fn point_and_derivative_extended(
+        &self,
+        t: f64,
+    ) -> Result<(Point3<f64>, Vector3<f64>), GeomError> {
         let p = self.degree;
         let k = span(&self.knots, self.controls.len(), p, t);
         if p < BASIS_STACK {
@@ -1564,6 +1575,17 @@ impl BSplineSurface {
         if !(u0..=u1).contains(&u) || !(v0..=v1).contains(&v) {
             return Err(GeomError::OutOfDomain);
         }
+        self.point_and_derivatives_extended(u, v)
+    }
+
+    /// Position and partials at an arbitrary parameter, extending the end
+    /// polynomial past the clamped domain (the same natural extension the
+    /// offset carriers evaluate their basis through).
+    pub fn point_and_derivatives_extended(
+        &self,
+        u: f64,
+        v: f64,
+    ) -> Result<PointAndPartials, GeomError> {
         let ku = span(&self.knots_u, self.n_u, self.degree_u, u);
         let kv = span(&self.knots_v, self.n_v, self.degree_v, v);
         let u_start = ku - self.degree_u;

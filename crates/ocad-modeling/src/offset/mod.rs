@@ -1959,8 +1959,27 @@ fn solve_mitre_point(
     if seed_uvs.len() != count {
         return None;
     }
-    let bounds: Vec<(f64, f64, f64, f64)> =
-        carriers.iter().map(|carrier| carrier.uv_bounds()).collect();
+    // The mitre corner lives slightly outside the source trimming: widen
+    // each finite carrier axis by a quarter span so the Newton uv may step
+    // into the extension band (the carriers evaluate their end polynomials
+    // there).
+    let bounds: Vec<(f64, f64, f64, f64)> = carriers
+        .iter()
+        .map(|carrier| {
+            let (u0, u1, v0, v1) = carrier.uv_bounds();
+            let widen = |lo: f64, hi: f64| -> (f64, f64) {
+                if hi.is_finite() && lo.is_finite() {
+                    let span = (hi - lo).max(1.0);
+                    (lo - 0.25 * span, hi + 0.25 * span)
+                } else {
+                    (lo, hi)
+                }
+            };
+            let (u0, u1) = widen(u0, u1);
+            let (v0, v1) = widen(v0, v1);
+            (u0, u1, v0, v1)
+        })
+        .collect();
     let residuals = |unknowns: &[f64]| -> Option<Vec<f64>> {
         let x = Point3::new(unknowns[0], unknowns[1], unknowns[2]);
         let mut residuals = Vec::with_capacity(3 * count + usize::from(plane.is_some()));
