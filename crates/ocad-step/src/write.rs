@@ -1172,8 +1172,12 @@ impl Context {
         let mut items = Vec::new();
         let mut solid_items = Vec::new();
         let mut surface_items = Vec::new();
+        let mut curve_items = Vec::new();
         let mut styled_items = Vec::new();
         for part in &product.parts {
+            let curve_only = part.body.topo().len_faces() == 0
+                && part.body.topo().len_shells() == 0
+                && part.body.topo().len_solids() == 0;
             if let Some(colour) = part.colour {
                 if colour
                     .iter()
@@ -1210,6 +1214,8 @@ impl Context {
             for (item, is_solid) in body_items {
                 if is_solid {
                     solid_items.push(item);
+                } else if curve_only {
+                    curve_items.push(item);
                 } else {
                     surface_items.push(item);
                 }
@@ -1268,7 +1274,8 @@ impl Context {
         for (_, placement, _) in &children {
             items.push(placement.id());
         }
-        let representation = self.representation(&items, &solid_items, &surface_items);
+        let representation =
+            self.representation(&items, &solid_items, &surface_items, &curve_items);
         let shape = self
             .builder
             .add(format!("PRODUCT_DEFINITION_SHAPE('','',#{definition})"));
@@ -1460,36 +1467,54 @@ impl Context {
 
     fn product_chain(&mut self, name: &str) -> Result<(u64, u64), WriteError> {
         let application = self.application;
-        let product_context = self
-            .builder
-            .add(format!("PRODUCT_CONTEXT('',#{application},'mechanical')"));
+        let ap203 = self.options.schema == StepSchema::Ap203;
+        let product_context = self.builder.add(if ap203 {
+            format!("MECHANICAL_CONTEXT('',#{application},'mechanical')")
+        } else {
+            format!("PRODUCT_CONTEXT('',#{application},'mechanical')")
+        });
         let product = self.builder.add(format!(
             "PRODUCT('{}','{}','',(#{product_context}))",
             escape_text(name),
             escape_text(name)
         ));
+        let category = if ap203 { "detail" } else { "part" };
         self.builder.add(format!(
-            "PRODUCT_RELATED_PRODUCT_CATEGORY('part',$,(#{product}))"
+            "PRODUCT_RELATED_PRODUCT_CATEGORY('{category}',$,(#{product}))"
         ));
-        let formation = self
-            .builder
-            .add(format!("PRODUCT_DEFINITION_FORMATION('','',#{product})"));
-        let definition_context = self.builder.add(format!(
-            "PRODUCT_DEFINITION_CONTEXT('part definition',#{application},'design')"
-        ));
+        let formation = self.builder.add(if ap203 {
+            format!(
+                "PRODUCT_DEFINITION_FORMATION_WITH_SPECIFIED_SOURCE('','',#{product},.NOT_KNOWN.)"
+            )
+        } else {
+            format!("PRODUCT_DEFINITION_FORMATION('','',#{product})")
+        });
+        let definition_context = self.builder.add(if ap203 {
+            format!("DESIGN_CONTEXT('',#{application},'design')")
+        } else {
+            format!("PRODUCT_DEFINITION_CONTEXT('part definition',#{application},'design')")
+        });
         let definition = self.builder.add(format!(
             "PRODUCT_DEFINITION('design','',#{formation},#{definition_context})"
         ));
         Ok((product, definition))
     }
 
-    fn representation(&mut self, items: &[u64], solids: &[u64], surfaces: &[u64]) -> u64 {
+    fn representation(
+        &mut self,
+        items: &[u64],
+        solids: &[u64],
+        surfaces: &[u64],
+        curves: &[u64],
+    ) -> u64 {
         let keyword = if self.options.tessellated && (!solids.is_empty() || !surfaces.is_empty()) {
             "TESSELLATED_SHAPE_REPRESENTATION"
-        } else if !solids.is_empty() && surfaces.is_empty() {
+        } else if !solids.is_empty() && surfaces.is_empty() && curves.is_empty() {
             "ADVANCED_BREP_SHAPE_REPRESENTATION"
-        } else if solids.is_empty() && !surfaces.is_empty() {
+        } else if solids.is_empty() && !surfaces.is_empty() && curves.is_empty() {
             "MANIFOLD_SURFACE_SHAPE_REPRESENTATION"
+        } else if solids.is_empty() && surfaces.is_empty() && !curves.is_empty() {
+            "GEOMETRICALLY_BOUNDED_WIREFRAME_SHAPE_REPRESENTATION"
         } else {
             "SHAPE_REPRESENTATION"
         };
@@ -4081,6 +4106,65 @@ mod tests {
             assert!(first.contains("SI_UNIT(.MILLI.,.METRE.)"));
             assert!(first.contains("PRODUCT_DEFINITION("));
         }
+    }
+
+    #[test]
+    fn ap203_writes_the_specified_source_product_chain() {
+        let body = box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
+        let options = StepWriteOptions {
+            schema: StepSchema::Ap203,
+            ..StepWriteOptions::default()
+        };
+        let text = write_step(&[&body], &options).unwrap();
+        assert!(text.contains("MECHANICAL_CONTEXT('',#"), "{text}");
+        assert!(text.contains("DESIGN_CONTEXT('',#"), "{text}");
+        assert!(
+            text.contains("PRODUCT_DEFINITION_FORMATION_WITH_SPECIFIED_SOURCE('','',#"),
+            "{text}"
+        );
+        assert!(text.contains(".NOT_KNOWN.)"), "{text}");
+        assert!(
+            text.contains("PRODUCT_RELATED_PRODUCT_CATEGORY('detail',$,(#"),
+            "{text}"
+        );
+        assert!(!text.contains("PRODUCT_CONTEXT("), "{text}");
+        assert!(!text.contains("PRODUCT_DEFINITION_FORMATION("), "{text}");
+        let back = &read_bodies(&text)[0];
+        assert_eq!(back.topo().len_faces(), 6);
+    }
+
+    #[test]
+    fn wireframe_body_uses_wireframe_shape_representation() {
+        let tols = Tolerances::spike();
+        let mut builder = ocad_build::BodyBuilder::new();
+        let v0 = builder.add_vertex(Point3::origin());
+        let v1 = builder.add_vertex(Point3::new(1.0, 0.0, 0.0));
+        builder
+            .add_edge(
+                Curve3::Line(
+                    ocad_geom::Line3::try_new(Point3::origin(), Vector3::new(1.0, 0.0, 0.0))
+                        .unwrap(),
+                ),
+                (0.0, 1.0),
+                v0,
+                v1,
+                &tols,
+            )
+            .unwrap();
+        let body = builder.build();
+        let text = write_step(&[&body], &StepWriteOptions::default()).unwrap();
+        assert!(text.contains("GEOMETRIC_CURVE_SET("), "{text}");
+        assert!(
+            text.contains("GEOMETRICALLY_BOUNDED_WIREFRAME_SHAPE_REPRESENTATION("),
+            "{text}"
+        );
+        assert!(
+            !text.contains("MANIFOLD_SURFACE_SHAPE_REPRESENTATION("),
+            "{text}"
+        );
+        let back = &read_bodies(&text)[0];
+        assert_eq!(back.topo().len_edges(), 1);
+        assert_eq!(back.topo().len_faces(), 0);
     }
 
     #[test]
