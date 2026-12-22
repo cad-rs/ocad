@@ -1602,7 +1602,7 @@ fn every_occt_reader_class_is_accounted_for() {
     let ledger: std::collections::BTreeSet<String> = ocad_step::read_ledger::all_keywords()
         .map(|k| k.replace('_', ""))
         .collect();
-    let canon = |s: &str| s.replace('_', "").to_string();
+    let _canon = |s: &str| s.replace('_', "").to_string();
     let mut unaccounted = Vec::new();
     for line in snapshot.lines() {
         if line.starts_with("//") || line.trim().is_empty() {
