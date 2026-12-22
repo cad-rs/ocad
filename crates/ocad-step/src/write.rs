@@ -1172,15 +1172,11 @@ impl Context {
         let mut items = Vec::new();
         let mut solid_items = Vec::new();
         let mut surface_items = Vec::new();
-        let mut bounded_surface_items = Vec::new();
         let mut curve_items = Vec::new();
         let mut styled_items = Vec::new();
+        let mut shape_count = 0usize;
         for part in &product.parts {
             let curve_only = part.body.topo().len_faces() == 0
-                && part.body.topo().len_shells() == 0
-                && part.body.topo().len_solids() == 0;
-            let surface_set = !self.options.tessellated
-                && part.body.topo().len_faces() > 0
                 && part.body.topo().len_shells() == 0
                 && part.body.topo().len_solids() == 0;
             if let Some(colour) = part.colour {
@@ -1216,13 +1212,12 @@ impl Context {
                 self.topologies.push(topology);
             }
             let mut part_items = Vec::with_capacity(body_items.len());
+            shape_count += body_items.len();
             for (item, is_solid) in body_items {
                 if is_solid {
                     solid_items.push(item);
                 } else if curve_only {
                     curve_items.push(item);
-                } else if surface_set {
-                    bounded_surface_items.push(item);
                 } else {
                     surface_items.push(item);
                 }
@@ -1285,8 +1280,8 @@ impl Context {
             &items,
             &solid_items,
             &surface_items,
-            &bounded_surface_items,
             &curve_items,
+            shape_count,
         );
         let shape = self
             .builder
@@ -1517,35 +1512,17 @@ impl Context {
         items: &[u64],
         solids: &[u64],
         surfaces: &[u64],
-        bounded_surfaces: &[u64],
         curves: &[u64],
+        shape_count: usize,
     ) -> u64 {
-        let keyword = if self.options.tessellated && (!solids.is_empty() || !surfaces.is_empty()) {
+        let keyword = if self.options.tessellated && shape_count > 0 {
             "TESSELLATED_SHAPE_REPRESENTATION"
-        } else if !solids.is_empty()
-            && surfaces.is_empty()
-            && bounded_surfaces.is_empty()
-            && curves.is_empty()
-        {
+        } else if shape_count == 1 && !solids.is_empty() {
             "ADVANCED_BREP_SHAPE_REPRESENTATION"
-        } else if solids.is_empty()
-            && !surfaces.is_empty()
-            && bounded_surfaces.is_empty()
-            && curves.is_empty()
-        {
+        } else if shape_count == 1 && !surfaces.is_empty() {
             "MANIFOLD_SURFACE_SHAPE_REPRESENTATION"
-        } else if solids.is_empty()
-            && surfaces.is_empty()
-            && bounded_surfaces.is_empty()
-            && !curves.is_empty()
-        {
+        } else if shape_count == 1 && !curves.is_empty() {
             "GEOMETRICALLY_BOUNDED_WIREFRAME_SHAPE_REPRESENTATION"
-        } else if solids.is_empty()
-            && surfaces.is_empty()
-            && !bounded_surfaces.is_empty()
-            && curves.is_empty()
-        {
-            "GEOMETRICALLY_BOUNDED_SURFACE_SHAPE_REPRESENTATION"
         } else {
             "SHAPE_REPRESENTATION"
         };
@@ -1924,7 +1901,8 @@ impl<'a> BodyWriter<'a> {
     ) -> Result<Vec<(u64, bool)>, WriteError> {
         let topo = body.topo();
         self.face_surfaces.clear();
-        if topo.len_solids() == 0 && topo.len_shells() == 0 {
+        let face_only = topo.len_solids() == 0 && topo.len_shells() == 0;
+        if face_only && topo.len_faces() == 0 {
             let loose_name = if name.is_empty() {
                 labels.body.as_deref().unwrap_or("")
             } else {
@@ -2085,6 +2063,18 @@ impl<'a> BodyWriter<'a> {
             ));
             items.push((item, false));
         }
+        if face_only {
+            let shell = self.builder.add(format!(
+                "OPEN_SHELL('{}',({}))",
+                escape_text(name),
+                refs(&self.face_ids)
+            ));
+            let item = self.builder.add(format!(
+                "SHELL_BASED_SURFACE_MODEL('{}',(#{shell}))",
+                escape_text(name)
+            ));
+            items.push((item, false));
+        }
         if items.is_empty() {
             return Err(WriteError::Invalid("body has no solid or shell"));
         }
@@ -2148,10 +2138,9 @@ impl<'a> BodyWriter<'a> {
             .ok_or(WriteError::Missing("vertex"))
     }
 
-    /// Writes a shell- and solid-free body (loose geometric-set geometry):
-    /// bounded faces become `CURVE_BOUNDED_SURFACE` items, free edges
-    /// trimmed curves and isolated vertices points inside one
-    /// `GEOMETRIC_SET` / `GEOMETRIC_CURVE_SET`.
+    /// Writes a face-less, shell-less body (loose curve geometry): edges
+    /// become trimmed curves and isolated vertices points inside one
+    /// `GEOMETRIC_CURVE_SET`.
     fn written_topology(
         &self,
         items: &[(u64, bool)],
@@ -2188,117 +2177,8 @@ impl<'a> BodyWriter<'a> {
     ) -> Result<Vec<(u64, bool)>, WriteError> {
         let topo = body.topo();
         let mut items = Vec::new();
-        let mut face_edges: BTreeSet<EdgeId> = BTreeSet::new();
-        for face_index in 0..topo.len_faces() {
-            let face_id = FaceId(face_index as u32);
-            let face = body
-                .face(face_id)
-                .map_err(|_| WriteError::Missing("face geometry"))?;
-            let (surface, reverse_u, reverse_v) =
-                self.write_face_surface_with_flip(face, !face.sense)?;
-            let loops = body
-                .topo()
-                .face_loops(face_id)
-                .ok_or(WriteError::Missing("face loops"))?;
-            let mut boundaries = Vec::with_capacity(loops.len());
-            for (loop_index, lp) in loops.iter().enumerate() {
-                let mut segments = Vec::with_capacity(lp.uses.len());
-                for use_ in &lp.uses {
-                    face_edges.insert(use_.edge);
-                    let geometry = body
-                        .edge(use_.edge)
-                        .map_err(|_| WriteError::Missing("edge geometry"))?;
-                    if geometry.degenerated {
-                        continue;
-                    }
-                    let curve = self.write_loose_curve_item(&geometry.curve, geometry.range)?;
-                    let pcurve_refs = match body.face_pcurve_for_use(face_id, use_.edge, use_.sense)
-                    {
-                        Some(pcurve) => {
-                            let curve2 = self.write_pcurve_curve(
-                                pcurve,
-                                &face.surface,
-                                reverse_u,
-                                reverse_v,
-                            )?;
-                            let representation = self.builder.add_dedup(format!(
-                                "DEFINITIONAL_REPRESENTATION('',(#{curve2}),#{})",
-                                self.context_2d
-                            ));
-                            vec![
-                                self.builder
-                                    .add_dedup(format!("PCURVE('',#{surface},#{representation})")),
-                            ]
-                        }
-                        None => Vec::new(),
-                    };
-                    let parent_curve = if pcurve_refs.is_empty() {
-                        curve
-                    } else {
-                        self.builder.add_dedup(format!(
-                            "SURFACE_CURVE('',#{curve},({}),.PCURVE_S1.)",
-                            refs(&pcurve_refs)
-                        ))
-                    };
-                    let start = body
-                        .topo()
-                        .edge_start(use_.edge)
-                        .ok_or(WriteError::Missing("edge start"))?;
-                    let end = body
-                        .topo()
-                        .edge_end(use_.edge)
-                        .ok_or(WriteError::Missing("edge end"))?;
-                    let edge_same_sense = match (
-                        geometry.curve.point(geometry.range.0),
-                        body.point(start),
-                        body.point(end),
-                    ) {
-                        (Ok(q), Ok(ps), Ok(pe)) => (q - ps).norm() <= (q - pe).norm(),
-                        _ => true,
-                    };
-                    let segment_sense = if use_.sense.is_forward() {
-                        edge_same_sense
-                    } else {
-                        !edge_same_sense
-                    };
-                    let segment = self.builder.add_dedup(format!(
-                        "COMPOSITE_CURVE_SEGMENT(.CONTINUOUS.,{},#{parent_curve})",
-                        logical(segment_sense)
-                    ));
-                    segments.push(segment);
-                }
-                if segments.is_empty() {
-                    continue;
-                }
-                let keyword = if is_outer_loop(&face.outer, loop_index) {
-                    "OUTER_BOUNDARY_CURVE"
-                } else {
-                    "BOUNDARY_CURVE"
-                };
-                boundaries.push(
-                    self.builder
-                        .add_dedup(format!("{keyword}('',({}),.F.)", refs(&segments))),
-                );
-            }
-            if boundaries.is_empty() {
-                if matches!(face.surface, Surface::Spline(_)) && face.window.is_none() {
-                    items.push(surface);
-                } else {
-                    return Err(WriteError::Invalid("loose face has no boundary"));
-                }
-            } else {
-                let item = self.builder.add_dedup(format!(
-                    "CURVE_BOUNDED_SURFACE('',#{surface},({}),.F.)",
-                    refs(&boundaries)
-                ));
-                items.push(item);
-            }
-        }
         for edge_index in 0..topo.len_edges() {
             let edge_id = EdgeId(edge_index as u32);
-            if face_edges.contains(&edge_id) {
-                continue;
-            }
             let geometry = body
                 .edge(edge_id)
                 .map_err(|_| WriteError::Missing("edge geometry"))?;
@@ -2329,15 +2209,11 @@ impl<'a> BodyWriter<'a> {
         if items.is_empty() {
             return Err(WriteError::Invalid("body has no solid or shell"));
         }
-        let keyword = if topo.len_faces() > 0 {
-            "GEOMETRIC_SET"
-        } else {
-            "GEOMETRIC_CURVE_SET"
-        };
         let loose_name = escape_text(name);
-        let id = self
-            .builder
-            .add(format!("{keyword}('{loose_name}',({}))", refs(&items)));
+        let id = self.builder.add(format!(
+            "GEOMETRIC_CURVE_SET('{loose_name}',({}))",
+            refs(&items)
+        ));
         Ok(vec![(id, false)])
     }
 
@@ -4225,8 +4101,12 @@ mod tests {
         let body = builder.build();
         let text = write_step(&[&body], &StepWriteOptions::default()).unwrap();
         assert!(
-            text.contains("ORIENTED_SURFACE(.F.) DEGENERATE_TOROIDAL_SURFACE(#")
-                && text.contains(",2.3,5.1,.T.)"),
+            text.contains("DEGENERATE_TOROIDAL_SURFACE(") && text.contains(",2.3,5.1,.T.)"),
+            "text:\n{text}"
+        );
+        assert!(text.contains("ADVANCED_FACE("), "text:\n{text}");
+        assert!(
+            text.contains("MANIFOLD_SURFACE_SHAPE_REPRESENTATION("),
             "text:\n{text}"
         );
         let bodies = read_bodies(&text);
@@ -4715,8 +4595,13 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let body = b.build();
         let text = write_step(&[&body], &StepWriteOptions::default()).unwrap();
         assert!(
-            text.contains("RECTANGULAR_TRIMMED_SURFACE('',#") && text.contains(".F.,.T.)"),
+            text.contains("RECTANGULAR_TRIMMED_SURFACE('',#") && text.contains("ADVANCED_FACE("),
             "loose reversed window missing:\n{text}"
+        );
+        assert!(
+            text.contains("SHELL_BASED_SURFACE_MODEL(")
+                && text.contains("MANIFOLD_SURFACE_SHAPE_REPRESENTATION("),
+            "loose face shell model missing:\n{text}"
         );
         let back = &read_bodies(&text)[0];
         let face = FaceId(0);
@@ -4736,7 +4621,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
     }
 
     #[test]
-    fn loose_unwindowed_face_sense_round_trips_through_oriented_surface() {
+    fn loose_unwindowed_face_sense_round_trips_through_advanced_face() {
         use ocad_topo::{EdgeUse, Sense};
         let tols = Tolerances::spike();
         let make_body = |sense: bool| -> Body {
@@ -4810,12 +4695,14 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 .unwrap();
             b.build()
         };
-        for (sense, expect_oriented, outward_z) in [(false, true, -1.0), (true, false, 1.0)] {
+        for (sense, outward_z) in [(false, -1.0), (true, 1.0)] {
             let body = make_body(sense);
             let text = write_step(&[&body], &StepWriteOptions::default()).unwrap();
-            assert_eq!(
-                text.contains("ORIENTED_SURFACE(.F.) PLANE("),
-                expect_oriented,
+            assert!(text.contains("ADVANCED_FACE("), "{text}");
+            assert!(!text.contains("ORIENTED_SURFACE("), "{text}");
+            assert!(
+                text.contains("SHELL_BASED_SURFACE_MODEL(")
+                    && text.contains("MANIFOLD_SURFACE_SHAPE_REPRESENTATION("),
                 "{text}"
             );
             let back = &read_bodies(&text)[0];
@@ -4846,14 +4733,12 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             ..StepWriteOptions::default()
         };
         let body = make_body(false);
-        assert!(matches!(
-            write_step(&[&body], &ap203),
-            Err(WriteError::UnsupportedGeometry(_))
-        ));
+        let text = write_step(&[&body], &ap203).unwrap();
+        assert!(text.contains("ADVANCED_FACE("), "{text}");
     }
 
     #[test]
-    fn loose_unwindowed_spline_face_sense_uses_oriented_complex_surface() {
+    fn loose_unwindowed_spline_face_sense_round_trips_through_advanced_face() {
         let tols = Tolerances::spike();
         for rational in [false, true] {
             let weight = |w: f64| if rational { w } else { 1.0 };
@@ -4877,23 +4762,17 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             let body = b.build();
             let text = write_step(&[&body], &StepWriteOptions::default()).unwrap();
             assert!(
-                text.contains("GEOMETRIC_REPRESENTATION_ITEM() ORIENTED_SURFACE(.F.)")
-                    && text.contains("B_SPLINE_SURFACE(1,1,"),
+                text.contains("ADVANCED_FACE(") && text.contains("B_SPLINE_SURFACE"),
                 "{text}"
             );
             assert!(
-                text.contains("GEOMETRICALLY_BOUNDED_SURFACE_SHAPE_REPRESENTATION("),
+                text.contains("SHELL_BASED_SURFACE_MODEL(")
+                    && text.contains("MANIFOLD_SURFACE_SHAPE_REPRESENTATION("),
                 "{text}"
             );
-            assert!(
-                !text.contains("MANIFOLD_SURFACE_SHAPE_REPRESENTATION("),
-                "{text}"
-            );
+            assert!(!text.contains("GEOMETRICALLY_BOUNDED_SURFACE"), "{text}");
             if rational {
-                assert!(
-                    text.contains("ORIENTED_SURFACE(.F.) RATIONAL_B_SPLINE_SURFACE("),
-                    "{text}"
-                );
+                assert!(text.contains("RATIONAL_B_SPLINE_SURFACE("), "{text}");
             } else {
                 assert!(!text.contains("RATIONAL_B_SPLINE_SURFACE"), "{text}");
             }
