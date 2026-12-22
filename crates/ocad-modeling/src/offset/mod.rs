@@ -1986,7 +1986,7 @@ fn solve_mitre_point(
         unknowns[4 + 2 * index] = v;
     }
     let eps = 1.0e-6;
-    for _iteration in 0..64 {
+    for iteration in 0..64 {
         let current = residuals(&unknowns)?;
         if current
             .iter()
