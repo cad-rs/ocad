@@ -6469,4 +6469,90 @@ mod solid_tests {
             "{error:?}"
         );
     }
+    /// The N1 corner Newton in isolation (the same carriers as the ocad-brep
+    /// test that converges): three offset carriers for the beziersurf prism's
+    /// (0,0) corner — two extrusion walls and the cap — must solve the 9×9
+    /// system from the per-carrier pushed proposals.
+    #[test]
+    fn mitre_corner_newton_converges_for_prism_carriers() {
+        use ocad_geom::BSplineSurface;
+        let row0 = [(0.0f64, 0.0, 0.0), (0.0, 5.0, 5.0), (2.0, 14.0, 3.0)];
+        let row1 = [(10.0, -5.0, -3.0), (13.0, 3.0, 0.0), (12.0, 10.0, 5.0)];
+        let mut controls = Vec::new();
+        for row in [row0, row1] {
+            for (x, y, z) in row {
+                controls.push(Vector4::new(x, y, z, 1.0));
+            }
+        }
+        let cap = BSplineSurface::try_new(
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+            controls,
+        )
+        .unwrap();
+        let dir = Vector3::new(0.0, 0.0, 1.0);
+        let iso_v0 = Curve3::Spline(cap.iso_curve_v(0.0).unwrap());
+        let iso_u0 = Curve3::Spline(cap.iso_curve_u(0.0).unwrap());
+        let carriers: Vec<Surface> = vec![
+            Surface::Offset(Box::new(ocad_brep::OffsetSurface {
+                basis: Surface::Extrusion(
+                    ocad_brep::ExtrusionSurface::try_new(iso_v0, dir).unwrap(),
+                ),
+                distance: -1.0,
+            })),
+            Surface::Offset(Box::new(ocad_brep::OffsetSurface {
+                basis: Surface::Extrusion(
+                    ocad_brep::ExtrusionSurface::try_new(iso_u0, dir).unwrap(),
+                ),
+                distance: 1.0,
+            })),
+            Surface::Offset(Box::new(ocad_brep::OffsetSurface {
+                basis: Surface::Spline(cap.clone()),
+                distance: 1.0,
+            })),
+        ];
+        let source = cap.point(0.0, 0.0).unwrap();
+        let carrier_refs: Vec<&Surface> = carriers.iter().collect();
+
+        // Proposals: extended image + |d|·n push (the same shape
+        // resolve_offset_corner generates).
+        let mut proposals = Vec::new();
+        for (index, carrier) in carrier_refs.iter().enumerate() {
+            let Some(uvs) = carrier_uvs_at(std::slice::from_ref(carrier), source) else {
+                panic!("uv fail for carrier {index}");
+            };
+            let Some(&(u, v)) = uvs.first() else {
+                panic!("empty uvs for carrier {index}");
+            };
+            let Ok((point, du, dv)) = carrier.point_and_derivatives_extended(u, v) else {
+                panic!("extended eval fail for carrier {index}");
+            };
+            let Some(normal) = du.cross(&dv).try_normalize(1.0e-12) else {
+                panic!("normal fail for carrier {index}");
+            };
+            let d: f64 = [-1.0, 1.0, 1.0][index];
+            proposals.push(point);
+            proposals.push(Point3::from(point.coords + normal * d.abs()));
+        }
+
+        // Trial 1 (own-proposal uvs): x = proposals[1], uv_i from
+        // proposals[2i+1] projected onto carrier i.
+        let mut uvs = Vec::with_capacity(3);
+        for index in 0..3 {
+            let Some(pair) = carrier_uvs_at(
+                std::slice::from_ref(&carrier_refs[index]),
+                proposals[2 * index + 1],
+            ) else {
+                panic!("own uv fail for carrier {index}");
+            };
+            uvs.extend(pair);
+        }
+        let result = solve_mitre_point(&carrier_refs, proposals[1], &uvs, None, 1.0e-7);
+        assert!(
+            result.is_some(),
+            "corner Newton must converge from own-proposal seeds"
+        );
+    }
 }
