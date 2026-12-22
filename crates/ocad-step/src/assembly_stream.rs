@@ -104,13 +104,6 @@ pub fn read_step_assembly_stream<S: StepChunkSource + ?Sized>(
     let mut pass = StructurePass::default();
     run_pass(source, &mut pass)?;
     let mut prepared = pass.prepare();
-    for (id, keyword) in &prepared.brep_item_keywords {
-        prepared.entities.entry(*id).or_insert_with(|| Entity {
-            id: *id,
-            keyword: keyword.clone(),
-            params: Vec::new(),
-        });
-    }
     let extracted = crate::units::extract(&prepared.entities);
     let mut leaves = GeometryLeafPass::new(
         std::mem::take(&mut prepared.wanted_geometry),
@@ -207,12 +200,19 @@ impl StructurePass {
         let mut face_items = self.face_items;
         face_items.sort_unstable();
         face_items.dedup();
+        let mut entities = self.entities;
+        for (id, keyword) in self.brep_item_keywords {
+            entities.entry(id).or_insert_with(|| Entity {
+                id,
+                keyword,
+                params: Vec::new(),
+            });
+        }
         PreparedStructure {
-            entities: self.entities,
+            entities,
             complex_groups: self.complex_groups,
             wanted_geometry,
             body_items: self.body_items,
-            brep_item_keywords: self.brep_item_keywords,
             face_items,
             frames,
             facts: self.facts,
@@ -225,7 +225,6 @@ struct PreparedStructure {
     complex_groups: BTreeMap<u64, Vec<(String, Vec<Param>)>>,
     wanted_geometry: BTreeSet<u64>,
     body_items: BTreeSet<u64>,
-    brep_item_keywords: BTreeMap<u64, String>,
     face_items: Vec<u64>,
     frames: Vec<CompactFrame>,
     facts: AssemblyFacts,

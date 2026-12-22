@@ -315,6 +315,24 @@ impl Assembly {
             .ok_or(AssemblyError::UnknownInstance(id))
     }
 
+    fn part_data(&self, definition: DefinitionId) -> Result<&PartData, AssemblyError> {
+        let target = self.definition(definition)?;
+        match &target.state {
+            DefinitionState::Part(part) => Ok(part),
+            DefinitionState::Subassembly(_) => Err(AssemblyError::NotPart(definition)),
+        }
+    }
+
+    fn part_data_mut(&mut self, definition: DefinitionId) -> Result<&mut PartData, AssemblyError> {
+        let Some(Some(target)) = self.definitions.get_mut(definition.0 as usize) else {
+            return Err(AssemblyError::UnknownDefinition(definition));
+        };
+        match &mut target.state {
+            DefinitionState::Part(part) => Ok(part),
+            DefinitionState::Subassembly(_) => Err(AssemblyError::NotPart(definition)),
+        }
+    }
+
     /// Top-level occurrences in insertion order.
     pub fn root_instances(&self) -> &[InstanceId] {
         &self.roots
@@ -447,26 +465,15 @@ impl Assembly {
         definition: DefinitionId,
         bodies: Vec<Body>,
     ) -> Result<(), AssemblyError> {
-        let Some(Some(target)) = self.definitions.get_mut(definition.0 as usize) else {
-            return Err(AssemblyError::UnknownDefinition(definition));
-        };
-        match &mut target.state {
-            DefinitionState::Part(part) => {
-                part.bodies = Some(bodies);
-                part.tight_bounds = None;
-                Ok(())
-            }
-            DefinitionState::Subassembly(_) => Err(AssemblyError::NotPart(definition)),
-        }
+        let part = self.part_data_mut(definition)?;
+        part.bodies = Some(bodies);
+        part.tight_bounds = None;
+        Ok(())
     }
 
     /// Bodies attached to a part definition, if loaded.
     pub fn part_bodies(&self, definition: DefinitionId) -> Result<Option<&[Body]>, AssemblyError> {
-        let target = self.definition(definition)?;
-        match &target.state {
-            DefinitionState::Part(part) => Ok(part.bodies.as_deref()),
-            DefinitionState::Subassembly(_) => Err(AssemblyError::NotPart(definition)),
-        }
+        Ok(self.part_data(definition)?.bodies.as_deref())
     }
 
     /// First attached body of a part definition, if any.
@@ -485,20 +492,15 @@ impl Assembly {
         if !bounds.is_valid() {
             return Err(AssemblyError::InvalidBounds);
         }
-        let Some(Some(target)) = self.definitions.get_mut(definition.0 as usize) else {
-            return Err(AssemblyError::UnknownDefinition(definition));
-        };
-        let edit = match &mut target.state {
-            DefinitionState::Part(part) => {
-                let edit = if part.bounds.is_some() {
-                    SpatialEdit::DefinitionBounds(definition)
-                } else {
-                    SpatialEdit::Structural
-                };
-                part.bounds = Some(bounds);
-                edit
-            }
-            DefinitionState::Subassembly(_) => return Err(AssemblyError::NotPart(definition)),
+        let edit = {
+            let part = self.part_data_mut(definition)?;
+            let edit = if part.bounds.is_some() {
+                SpatialEdit::DefinitionBounds(definition)
+            } else {
+                SpatialEdit::Structural
+            };
+            part.bounds = Some(bounds);
+            edit
         };
         self.touch_spatial(edit);
         Ok(())
@@ -506,11 +508,7 @@ impl Assembly {
 
     /// Local-space bounding box attached to a part definition, if any.
     pub fn part_bounds(&self, definition: DefinitionId) -> Result<Option<Bounds>, AssemblyError> {
-        let target = self.definition(definition)?;
-        match &target.state {
-            DefinitionState::Part(part) => Ok(part.bounds),
-            DefinitionState::Subassembly(_) => Err(AssemblyError::NotPart(definition)),
-        }
+        Ok(self.part_data(definition)?.bounds)
     }
 
     /// Cached tight local bounding box previously computed from the part's
@@ -519,11 +517,7 @@ impl Assembly {
         &self,
         definition: DefinitionId,
     ) -> Result<Option<Bounds>, AssemblyError> {
-        let target = self.definition(definition)?;
-        match &target.state {
-            DefinitionState::Part(part) => Ok(part.tight_bounds),
-            DefinitionState::Subassembly(_) => Err(AssemblyError::NotPart(definition)),
-        }
+        Ok(self.part_data(definition)?.tight_bounds)
     }
 
     /// Computes the tight local bounding box from the part's loaded bodies
@@ -536,39 +530,35 @@ impl Assembly {
         &mut self,
         definition: DefinitionId,
     ) -> Result<Bounds, AssemblyError> {
-        if self.part_bodies(definition)?.is_none() {
-            return Err(AssemblyError::BoundsUnavailable(definition));
-        }
-        let bounds = self.compute_part_tight_bounds(definition)?;
-        let Some(Some(target)) = self.definitions.get_mut(definition.0 as usize) else {
-            return Err(AssemblyError::UnknownDefinition(definition));
-        };
-        match &mut target.state {
-            DefinitionState::Part(part) => {
-                part.tight_bounds = Some(bounds);
-                Ok(bounds)
-            }
-            DefinitionState::Subassembly(_) => Err(AssemblyError::NotPart(definition)),
-        }
+        let bounds = self.unioned_body_bounds(definition, true)?;
+        let part = self.part_data_mut(definition)?;
+        part.tight_bounds = Some(bounds);
+        Ok(bounds)
     }
 
-    fn compute_part_tight_bounds(&self, definition: DefinitionId) -> Result<Bounds, AssemblyError> {
-        let bounds = self
-            .part_bodies(definition)?
+    fn unioned_body_bounds(
+        &self,
+        definition: DefinitionId,
+        tight: bool,
+    ) -> Result<Bounds, AssemblyError> {
+        self.part_bodies(definition)?
             .into_iter()
             .flatten()
             .try_fold(None, |total: Option<Bounds>, body| {
-                let body_bounds = ocad_topoalgo::body_bounds_tight(body)
-                    .map(|bounds| Bounds::new(bounds.min, bounds.max))
-                    .filter(Bounds::is_valid)
-                    .ok_or(AssemblyError::BoundsUnavailable(definition))?;
+                let body_bounds = if tight {
+                    ocad_topoalgo::body_bounds_tight(body)
+                } else {
+                    ocad_topoalgo::body_bounds(body)
+                }
+                .map(|bounds| Bounds::new(bounds.min, bounds.max))
+                .filter(Bounds::is_valid)
+                .ok_or(AssemblyError::BoundsUnavailable(definition))?;
                 Ok::<_, AssemblyError>(Some(match total {
                     Some(current) => current.union(&body_bounds),
                     None => body_bounds,
                 }))
             })?
-            .ok_or(AssemblyError::BoundsUnavailable(definition))?;
-        Ok(bounds)
+            .ok_or(AssemblyError::BoundsUnavailable(definition))
     }
 
     /// Computes a conservative local bounding box from the part's loaded
@@ -580,21 +570,7 @@ impl Assembly {
         &mut self,
         definition: DefinitionId,
     ) -> Result<Bounds, AssemblyError> {
-        let bounds = self
-            .part_bodies(definition)?
-            .into_iter()
-            .flatten()
-            .try_fold(None, |total: Option<Bounds>, body| {
-                let body_bounds = ocad_topoalgo::body_bounds(body)
-                    .map(|bounds| Bounds::new(bounds.min, bounds.max))
-                    .filter(Bounds::is_valid)
-                    .ok_or(AssemblyError::BoundsUnavailable(definition))?;
-                Ok::<_, AssemblyError>(Some(match total {
-                    Some(current) => current.union(&body_bounds),
-                    None => body_bounds,
-                }))
-            })?
-            .ok_or(AssemblyError::BoundsUnavailable(definition))?;
+        let bounds = self.unioned_body_bounds(definition, false)?;
         self.set_part_bounds(definition, bounds)?;
         Ok(bounds)
     }
@@ -660,17 +636,10 @@ impl Assembly {
     /// Drops the attached bodies of a part definition while keeping its
     /// bounds and metadata.
     pub fn clear_part_bodies(&mut self, definition: DefinitionId) -> Result<(), AssemblyError> {
-        let Some(Some(target)) = self.definitions.get_mut(definition.0 as usize) else {
-            return Err(AssemblyError::UnknownDefinition(definition));
-        };
-        match &mut target.state {
-            DefinitionState::Part(part) => {
-                part.bodies = None;
-                part.tight_bounds = None;
-                Ok(())
-            }
-            DefinitionState::Subassembly(_) => Err(AssemblyError::NotPart(definition)),
-        }
+        let part = self.part_data_mut(definition)?;
+        part.bodies = None;
+        part.tight_bounds = None;
+        Ok(())
     }
 
     /// Removes one occurrence from the definition or root that owns it.
@@ -932,20 +901,29 @@ impl Assembly {
         &self,
         mut visit: impl FnMut(PlacedInstance<'_>),
     ) -> Result<(), AssemblyError> {
+        /// One traversal frame: an occurrence, its composed placement and the
+        /// presentation facts inherited from the ancestors above it.
+        struct Frame {
+            id: InstanceId,
+            world: Similarity3,
+            ancestors_visible: bool,
+            ancestor_colour: Option<[f64; 3]>,
+            ancestor_definition_colour: Option<[f64; 3]>,
+        }
         enum Step {
-            Enter(
-                InstanceId,
-                Similarity3,
-                bool,
-                Option<[f64; 3]>,
-                Option<[f64; 3]>,
-            ),
+            Enter(Frame),
             Exit,
         }
         let mut stack: Vec<Step> = Vec::new();
         for &root in self.roots.iter().rev() {
             let row = self.instance(root)?;
-            stack.push(Step::Enter(root, *row.transform(), true, None, None));
+            stack.push(Step::Enter(Frame {
+                id: root,
+                world: *row.transform(),
+                ancestors_visible: true,
+                ancestor_colour: None,
+                ancestor_definition_colour: None,
+            }));
         }
         let mut path: Vec<InstanceId> = Vec::new();
         let max_depth = self.live_definitions.saturating_add(1);
@@ -954,13 +932,14 @@ impl Assembly {
                 Step::Exit => {
                     path.pop();
                 }
-                Step::Enter(
-                    id,
-                    world,
-                    ancestors_visible,
-                    ancestor_colour,
-                    ancestor_definition_colour,
-                ) => {
+                Step::Enter(frame) => {
+                    let Frame {
+                        id,
+                        world,
+                        ancestors_visible,
+                        ancestor_colour,
+                        ancestor_definition_colour,
+                    } = frame;
                     let instance = self.instance(id)?;
                     let definition = self.definition(instance.definition())?;
                     let visible = ancestors_visible && instance.visible();
@@ -987,13 +966,13 @@ impl Assembly {
                         for &child_id in children.iter().rev() {
                             let child = self.instance(child_id)?;
                             let child_world = world.compose(child.transform());
-                            stack.push(Step::Enter(
-                                child_id,
-                                child_world,
-                                visible,
-                                child_colour,
-                                child_definition_colour,
-                            ));
+                            stack.push(Step::Enter(Frame {
+                                id: child_id,
+                                world: child_world,
+                                ancestors_visible: visible,
+                                ancestor_colour: child_colour,
+                                ancestor_definition_colour: child_definition_colour,
+                            }));
                         }
                     } else {
                         path.pop();

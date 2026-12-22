@@ -65,9 +65,68 @@ impl BodyBounds {
     }
 }
 
-/// Conservative axis-aligned bounds of `body`, or `None` when the body has no
-/// bounded geometry or contains a carrier without a conservative bound.
-pub fn body_bounds(body: &Body) -> Option<BodyBounds> {
+/// Bounds strategy selecting the conservative or tight curve/surface rules.
+trait BoundsStrategy {
+    fn curve_bounds(curve: &Curve3, range: (f64, f64), depth: usize, out: &mut Accumulator)
+    -> bool;
+    fn surface_bounds(
+        surface: &Surface,
+        window: Option<(f64, f64, f64, f64)>,
+        face_edges: Option<BodyBounds>,
+        depth: usize,
+    ) -> Option<BodyBounds>;
+}
+
+/// Conservative strategy: full analytic/conic hulls, face windows ignored.
+struct ConservativeBounds;
+
+impl BoundsStrategy for ConservativeBounds {
+    fn curve_bounds(
+        curve: &Curve3,
+        range: (f64, f64),
+        depth: usize,
+        out: &mut Accumulator,
+    ) -> bool {
+        include_curve(curve, range, depth, out)
+    }
+
+    fn surface_bounds(
+        surface: &Surface,
+        _window: Option<(f64, f64, f64, f64)>,
+        face_edges: Option<BodyBounds>,
+        depth: usize,
+    ) -> Option<BodyBounds> {
+        include_surface(surface, face_edges, depth)
+    }
+}
+
+/// Tight strategy: exact arc extrema, spline extrema and face windows.
+struct TightBounds;
+
+impl BoundsStrategy for TightBounds {
+    fn curve_bounds(
+        curve: &Curve3,
+        range: (f64, f64),
+        depth: usize,
+        out: &mut Accumulator,
+    ) -> bool {
+        include_curve_tight(curve, range, depth, out)
+    }
+
+    fn surface_bounds(
+        surface: &Surface,
+        window: Option<(f64, f64, f64, f64)>,
+        face_edges: Option<BodyBounds>,
+        depth: usize,
+    ) -> Option<BodyBounds> {
+        match window {
+            Some(window) => include_surface_window_tight(surface, window, face_edges, depth),
+            None => include_surface_tight(surface, face_edges, depth),
+        }
+    }
+}
+
+fn collect_body_bounds<S: BoundsStrategy>(body: &Body) -> Option<BodyBounds> {
     let topo = body.topo();
     let mut accumulator = Accumulator::default();
     for index in 0..topo.len_vertices() {
@@ -86,7 +145,7 @@ pub fn body_bounds(body: &Body) -> Option<BodyBounds> {
             continue;
         }
         let mut local = Accumulator::default();
-        if !include_curve(&geometry.curve, geometry.range, 0, &mut local) {
+        if !S::curve_bounds(&geometry.curve, geometry.range, 0, &mut local) {
             return None;
         }
         let Some(bounds) = local.bounds() else {
@@ -102,25 +161,39 @@ pub fn body_bounds(body: &Body) -> Option<BodyBounds> {
         let Ok(geometry) = body.face(face) else {
             continue;
         };
-        let mut face_acc = Accumulator::default();
-        if let Some(loops) = topo.face_loops(face) {
-            for loop_ in loops {
-                for use_ in &loop_.uses {
-                    if let Some(Some(bounds)) = edge_bounds.get(use_.edge.0 as usize) {
-                        if !face_acc.include_bounds(*bounds) {
-                            return None;
-                        }
-                    }
-                }
-            }
-        }
-        let face_edges = face_acc.bounds();
-        let surface_bounds = include_surface(&geometry.surface, face_edges, 0)?;
+        let face_edges = face_edge_bounds(topo, face, &edge_bounds);
+        let surface_bounds = S::surface_bounds(&geometry.surface, geometry.window, face_edges, 0)?;
         if !accumulator.include_bounds(surface_bounds) {
             return None;
         }
     }
     accumulator.bounds()
+}
+
+fn face_edge_bounds(
+    topo: &ocad_topo::Topology,
+    face: FaceId,
+    edge_bounds: &[Option<BodyBounds>],
+) -> Option<BodyBounds> {
+    let mut accumulator = Accumulator::default();
+    if let Some(loops) = topo.face_loops(face) {
+        for loop_ in loops {
+            for use_ in &loop_.uses {
+                if let Some(Some(bounds)) = edge_bounds.get(use_.edge.0 as usize)
+                    && !accumulator.include_bounds(*bounds)
+                {
+                    return None;
+                }
+            }
+        }
+    }
+    accumulator.bounds()
+}
+
+/// Conservative axis-aligned bounds of `body`, or `None` when the body has no
+/// bounded geometry or contains a carrier without a conservative bound.
+pub fn body_bounds(body: &Body) -> Option<BodyBounds> {
+    collect_body_bounds::<ConservativeBounds>(body)
 }
 
 /// Tighter axis-aligned bounds of `body`.
@@ -132,63 +205,7 @@ pub fn body_bounds(body: &Body) -> Option<BodyBounds> {
 /// without a stored surface window still fall back to their carrier's full
 /// conservative bound when no closed face-domain map exists.
 pub fn body_bounds_tight(body: &Body) -> Option<BodyBounds> {
-    let topo = body.topo();
-    let mut accumulator = Accumulator::default();
-    for index in 0..topo.len_vertices() {
-        let point = body.point(VertexId(index as u32)).ok()?;
-        if !accumulator.include_point(point) {
-            return None;
-        }
-    }
-    let mut edge_bounds: Vec<Option<BodyBounds>> = vec![None; topo.len_edges()];
-    for (index, slot) in edge_bounds.iter_mut().enumerate() {
-        let edge = EdgeId(index as u32);
-        let Ok(geometry) = body.edge(edge) else {
-            continue;
-        };
-        if geometry.degenerated {
-            continue;
-        }
-        let mut local = Accumulator::default();
-        if !include_curve_tight(&geometry.curve, geometry.range, 0, &mut local) {
-            return None;
-        }
-        let Some(bounds) = local.bounds() else {
-            continue;
-        };
-        *slot = Some(bounds);
-        if !accumulator.include_bounds(bounds) {
-            return None;
-        }
-    }
-    for index in 0..topo.len_faces() {
-        let face = FaceId(index as u32);
-        let Ok(geometry) = body.face(face) else {
-            continue;
-        };
-        let mut face_acc = Accumulator::default();
-        if let Some(loops) = topo.face_loops(face) {
-            for loop_ in loops {
-                for use_ in &loop_.uses {
-                    if let Some(Some(bounds)) = edge_bounds.get(use_.edge.0 as usize) {
-                        if !face_acc.include_bounds(*bounds) {
-                            return None;
-                        }
-                    }
-                }
-            }
-        }
-        let face_edges = face_acc.bounds();
-        let surface_bounds = if let Some(window) = geometry.window {
-            include_surface_window_tight(&geometry.surface, window, face_edges, 0)?
-        } else {
-            include_surface_tight(&geometry.surface, face_edges, 0)?
-        };
-        if !accumulator.include_bounds(surface_bounds) {
-            return None;
-        }
-    }
-    accumulator.bounds()
+    collect_body_bounds::<TightBounds>(body)
 }
 
 fn include_curve_tight(
@@ -312,23 +329,15 @@ fn include_param_circle(
     let (t0, t1) = range;
     let span = t1 - t0;
     for axis in 0..3 {
-        let amplitude = x_axis[axis].hypot(y_axis[axis]);
-        if amplitude <= 1e-15 {
+        if x_axis[axis].hypot(y_axis[axis]) <= 1e-15 {
             continue;
         }
         let phase = deterministic::atan2(y_axis[axis], x_axis[axis]);
         for angle in [phase, phase + std::f64::consts::PI] {
-            let contains = span >= std::f64::consts::TAU
-                || (angle - t0).rem_euclid(std::f64::consts::TAU) <= span + 1e-12;
-            if contains {
-                let nearest = if span >= std::f64::consts::TAU {
-                    angle
-                } else {
-                    t0 + (angle - t0).rem_euclid(std::f64::consts::TAU)
-                };
-                if !out.include_point(point_at(nearest)) {
-                    return false;
-                }
+            let offset = (angle - t0).rem_euclid(std::f64::consts::TAU);
+            let in_range = span >= std::f64::consts::TAU || offset <= span + 1e-12;
+            if in_range && !out.include_point(point_at(t0 + offset)) {
+                return false;
             }
         }
     }
@@ -431,82 +440,32 @@ fn include_surface_tight(
         return None;
     }
     match surface {
-        Surface::Plane(_) | Surface::Cylinder(_) | Surface::Cone(_) | Surface::Extrusion(_) => {
-            face_edges
-        }
-        Surface::Sphere(sphere) => {
-            let center = sphere.center();
-            let radius = sphere.radius();
-            let mut out = Accumulator::default();
-            if !(radius.is_finite()
-                && radius >= 0.0
-                && out.include_point(center - Vector3::repeat(radius))
-                && out.include_point(center + Vector3::repeat(radius)))
-            {
-                return None;
-            }
-            out.bounds()
-        }
-        Surface::Torus(torus) => {
-            let center = torus.center();
-            let major = torus.major_radius();
-            let minor = torus.minor_radius();
-            let x_dir = torus.x_dir();
-            let y_dir = torus.y_dir();
-            let z_dir = torus.z_dir();
-            if !(major.is_finite() && minor.is_finite() && major >= 0.0 && minor >= 0.0) {
-                return None;
-            }
-            let mut out = Accumulator::default();
-            for axis in 0..3 {
-                let radial = (major + minor) * x_dir[axis].hypot(y_dir[axis]);
-                let tube = minor * z_dir[axis].abs();
-                let extent = radial + tube;
-                if !out.include_coordinate(axis, center[axis] - extent)
-                    || !out.include_coordinate(axis, center[axis] + extent)
-                {
-                    return None;
-                }
-            }
-            out.bounds()
-        }
         Surface::Spline(spline) => {
             let ((u0, u1), (v0, v1)) = spline.domain();
             include_surface_numerical(surface, u0, u1, v0, v1, &mut Accumulator::default())
         }
-        Surface::Revolution(revolution) => {
-            let mut out = Accumulator::default();
-            if let Some(edges) = face_edges {
-                let rotated = rotate_bounds_about_axis(&edges, revolution.origin, revolution.dir);
-                if !out.include_bounds(rotated) {
-                    return None;
-                }
-            }
-            let (v0, v1) = revolution.basis.domain();
-            if v0.is_finite() && v1.is_finite() {
-                let mut local = Accumulator::default();
-                if include_curve_tight(&revolution.basis, (v0, v1), depth + 1, &mut local)
-                    && let Some(basis_bounds) = local.bounds()
-                {
-                    let rotated =
-                        rotate_bounds_about_axis(&basis_bounds, revolution.origin, revolution.dir);
-                    if !out.include_bounds(rotated) {
-                        return None;
-                    }
-                }
-            }
-            out.bounds()
-        }
-        Surface::Offset(offset) => {
-            if !offset.distance.is_finite() {
-                return None;
-            }
-            let edges = face_edges?;
-            let proxy = edges.expanded(offset.distance);
-            let basis = include_surface_tight(&offset.basis, Some(proxy), depth + 1)?;
-            Some(basis.expanded(offset.distance))
+        _ => include_surface(surface, face_edges, depth),
+    }
+}
+
+/// Adds `bounds` shifted by the `v0..v1` interval along `dir` on every axis.
+fn include_axis_interval(
+    out: &mut Accumulator,
+    bounds: &BodyBounds,
+    dir: &Vector3<f64>,
+    v0: f64,
+    v1: f64,
+) -> bool {
+    for axis in 0..3 {
+        let lo = (v0 * dir[axis]).min(v1 * dir[axis]);
+        let hi = (v0 * dir[axis]).max(v1 * dir[axis]);
+        if !out.include_coordinate(axis, bounds.min[axis] + lo)
+            || !out.include_coordinate(axis, bounds.max[axis] + hi)
+        {
+            return false;
         }
     }
+    true
 }
 
 fn include_surface_window_tight(
@@ -544,14 +503,8 @@ fn include_surface_window_tight(
                 return None;
             }
             let ring = ring.bounds()?;
-            for axis_index in 0..3 {
-                let v_min = (v0 * axis[axis_index]).min(v1 * axis[axis_index]);
-                let v_max = (v0 * axis[axis_index]).max(v1 * axis[axis_index]);
-                if !out.include_coordinate(axis_index, ring.min[axis_index] + v_min)
-                    || !out.include_coordinate(axis_index, ring.max[axis_index] + v_max)
-                {
-                    return None;
-                }
+            if !include_axis_interval(&mut out, &ring, &axis, v0, v1) {
+                return None;
             }
             out.bounds()
         }
@@ -652,15 +605,8 @@ fn include_surface_window_tight(
                 return None;
             }
             let bounds = local.bounds()?;
-            let dir = extrusion.dir;
-            for axis in 0..3 {
-                let v_min = (v0 * dir[axis]).min(v1 * dir[axis]);
-                let v_max = (v0 * dir[axis]).max(v1 * dir[axis]);
-                if !out.include_coordinate(axis, bounds.min[axis] + v_min)
-                    || !out.include_coordinate(axis, bounds.max[axis] + v_max)
-                {
-                    return None;
-                }
+            if !include_axis_interval(&mut out, &bounds, &extrusion.dir, v0, v1) {
+                return None;
             }
             out.bounds()
         }
@@ -862,20 +808,18 @@ fn include_curve(curve: &Curve3, range: (f64, f64), depth: usize, out: &mut Accu
         Curve3::Line(line) => {
             out.include_point(line.point(t0)) && out.include_point(line.point(t1))
         }
-        Curve3::Circle(circle) => include_conic_frame(
+        Curve3::Circle(circle) => include_param_circle(
             circle.center(),
-            circle.x_dir(),
-            circle.y_dir(),
-            circle.radius(),
-            circle.radius(),
+            circle.x_dir() * circle.radius(),
+            circle.y_dir() * circle.radius(),
+            (0.0, std::f64::consts::TAU),
             out,
         ),
-        Curve3::Ellipse(ellipse) => include_conic_frame(
+        Curve3::Ellipse(ellipse) => include_param_circle(
             ellipse.center(),
-            ellipse.x_dir(),
-            ellipse.y_dir(),
-            ellipse.major_radius(),
-            ellipse.minor_radius(),
+            ellipse.x_dir() * ellipse.major_radius(),
+            ellipse.y_dir() * ellipse.minor_radius(),
+            (0.0, std::f64::consts::TAU),
             out,
         ),
         Curve3::Parabola(parabola) => {
@@ -954,33 +898,6 @@ fn include_curve(curve: &Curve3, range: (f64, f64), depth: usize, out: &mut Accu
             out.include_bounds(bounds.expanded(offset.distance))
         }
     }
-}
-
-fn include_conic_frame(
-    center: Point3<f64>,
-    x_dir: Vector3<f64>,
-    y_dir: Vector3<f64>,
-    a: f64,
-    b: f64,
-    out: &mut Accumulator,
-) -> bool {
-    if !center.coords.iter().all(|v| v.is_finite())
-        || !x_dir.iter().all(|v| v.is_finite())
-        || !y_dir.iter().all(|v| v.is_finite())
-        || !a.is_finite()
-        || !b.is_finite()
-    {
-        return false;
-    }
-    for axis in 0..3 {
-        let extent = (a * x_dir[axis]).hypot(b * y_dir[axis]).abs();
-        if !out.include_coordinate(axis, center[axis] - extent)
-            || !out.include_coordinate(axis, center[axis] + extent)
-        {
-            return false;
-        }
-    }
-    true
 }
 
 fn include_surface(

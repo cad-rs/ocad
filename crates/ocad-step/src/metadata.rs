@@ -28,7 +28,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::access::{
-    collect_references, enum_at, list_references, number_param, reference_at, reference_param,
+    enum_at, list_references, number_param, reference_at, reference_param, references_of,
     string_at, text_or_empty,
 };
 use crate::assembly::AssemblyModel;
@@ -800,7 +800,7 @@ impl StyleContextData {
                     self.face_items.push(id);
                 }
             }
-            let group_params = |name: &str| -> Option<&[Param]> {
+            let params_for_group = |name: &str| -> Option<&[Param]> {
                 if simple && entity.keyword == name {
                     return Some(&entity.params);
                 }
@@ -814,7 +814,7 @@ impl StyleContextData {
                 let params = if simple {
                     entity.params.as_slice()
                 } else {
-                    group_params(name).unwrap_or(entity.params.as_slice())
+                    params_for_group(name).unwrap_or(entity.params.as_slice())
                 };
                 (*name, params)
             }) {
@@ -832,16 +832,14 @@ impl StyleContextData {
                     || name.starts_with("over_riding_styled_item")
                     || name.starts_with("context_dependent_over_riding_styled_item")
                 {
-                    if let Some(target) = reference_at(params, 2) {
-                        self.styled_targets.insert(id, target);
-                    } else {
-                        let target = params.iter().find_map(|param| match param {
+                    let target = reference_at(params, 2).or_else(|| {
+                        params.iter().find_map(|param| match param {
                             Param::Reference(reference) => Some(*reference),
                             _ => None,
-                        });
-                        if let Some(target) = target {
-                            self.styled_targets.insert(id, target);
-                        }
+                        })
+                    });
+                    if let Some(target) = target {
+                        self.styled_targets.insert(id, target);
                     }
                 }
                 if is_presentation_rep(name) {
@@ -869,23 +867,14 @@ impl StyleContextData {
                     }
                 }
             }
-            if let Some(refs) = complex_groups.get(&id) {
-                for (_, params) in refs {
-                    for param in params {
-                        let mut references = Vec::new();
-                        collect_references(param, &mut references);
-                        if references.len() == 1 {
-                            self.containers.entry(references[0]).or_insert(id);
-                        }
-                    }
-                }
-            } else {
-                for param in &entity.params {
-                    let mut references = Vec::new();
-                    collect_references(param, &mut references);
-                    for reference in references {
-                        self.containers.entry(reference).or_insert(id);
-                    }
+            let all_params: Box<dyn Iterator<Item = &Param>> = match complex_groups.get(&id) {
+                Some(groups) => Box::new(groups.iter().flat_map(|(_, params)| params.iter())),
+                None => Box::new(entity.params.iter()),
+            };
+            for param in all_params {
+                let references = references_of(param);
+                if references.len() == 1 {
+                    self.containers.entry(references[0]).or_insert(id);
                 }
             }
         }
@@ -908,9 +897,26 @@ struct StyleContextResolver<'a> {
     data: &'a StyleContextData,
 }
 
+const MAX_CONTEXT_DEPTH: usize = 10;
+
 impl StyleContextResolver<'_> {
+    /// Resolves candidates to occurrences and accepts the result only when
+    /// every resolvable candidate agrees.
+    fn resolve_unique(&self, candidates: impl Iterator<Item = u64>, depth: usize) -> Option<u64> {
+        let mut resolved = None;
+        for candidate in candidates {
+            if let Some(occurrence) = self.occurrence_of(candidate, depth + 1) {
+                if resolved.is_some_and(|previous| previous != occurrence) {
+                    return None;
+                }
+                resolved = Some(occurrence);
+            }
+        }
+        resolved
+    }
+
     fn occurrence_of(&self, id: u64, depth: usize) -> Option<u64> {
-        if depth > 10 {
+        if depth > MAX_CONTEXT_DEPTH {
             return None;
         }
         if self
@@ -947,18 +953,8 @@ impl StyleContextResolver<'_> {
             }
         }
         if let Some(reps) = self.data.item_representations.get(&id) {
-            let mut resolved = None;
-            for &rep in reps {
-                if rep == id {
-                    continue;
-                }
-                if let Some(occurrence) = self.occurrence_of(rep, depth + 1) {
-                    if resolved.is_some_and(|previous| previous != occurrence) {
-                        return None;
-                    }
-                    resolved = Some(occurrence);
-                }
-            }
+            let resolved =
+                self.resolve_unique(reps.iter().copied().filter(|&rep| rep != id), depth);
             if resolved.is_some() {
                 return resolved;
             }
@@ -979,18 +975,8 @@ impl StyleContextResolver<'_> {
                     return Some(occurrence);
                 }
             }
-            let mut resolved = None;
-            for &item in items {
-                if item == id {
-                    continue;
-                }
-                if let Some(occurrence) = self.occurrence_of(item, depth + 1) {
-                    if resolved.is_some_and(|previous| previous != occurrence) {
-                        return None;
-                    }
-                    resolved = Some(occurrence);
-                }
-            }
+            let resolved =
+                self.resolve_unique(items.iter().copied().filter(|&item| item != id), depth);
             if resolved.is_some() {
                 return resolved;
             }

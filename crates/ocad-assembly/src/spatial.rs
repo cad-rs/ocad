@@ -225,37 +225,17 @@ impl SpatialIndex {
         for edit in edits {
             match *edit {
                 SpatialEdit::Instance(instance) => {
-                    let start = self
-                        .instance_entries
-                        .partition_point(|(id, _)| *id < instance);
-                    let end = self
-                        .instance_entries
-                        .partition_point(|(id, _)| *id <= instance);
-                    affected.extend(
-                        self.instance_entries[start..end]
-                            .iter()
-                            .map(|&(_, entry)| entry),
-                    );
+                    affected.extend(entries_for_key(&self.instance_entries, instance));
                 }
                 SpatialEdit::DefinitionBounds(definition) => {
-                    let start = self
-                        .definition_entries
-                        .partition_point(|(id, _)| *id < definition);
-                    let end = self
-                        .definition_entries
-                        .partition_point(|(id, _)| *id <= definition);
-                    affected.extend(
-                        self.definition_entries[start..end]
-                            .iter()
-                            .map(|&(_, entry)| entry),
-                    );
+                    affected.extend(entries_for_key(&self.definition_entries, definition));
                 }
                 SpatialEdit::Structural => return Ok(None),
             }
         }
         affected.sort_unstable();
         affected.dedup();
-        let mut changed_entries = Vec::new();
+        let mut updates = Vec::new();
         for index in affected {
             let Some(entry) = self.entries.get(index as usize).copied() else {
                 return Ok(None);
@@ -269,17 +249,20 @@ impl SpatialIndex {
                 return Ok(None);
             };
             if bounds != entry.bounds || visible != entry.visible {
-                let Some(slot) = self.entries.get_mut(index as usize) else {
-                    return Ok(None);
-                };
-                slot.bounds = bounds;
-                slot.visible = visible;
-                changed_entries.push(index);
+                updates.push((index, bounds, visible));
             }
         }
-        if changed_entries.is_empty() {
+        if updates.is_empty() {
             self.revision = revision;
             return Ok(Some(IndexUpdate::UpToDate));
+        }
+        let changed_entries: Vec<u32> = updates.iter().map(|(index, _, _)| *index).collect();
+        for (index, bounds, visible) in updates {
+            let Some(slot) = self.entries.get_mut(index as usize) else {
+                return Ok(None);
+            };
+            slot.bounds = bounds;
+            slot.visible = visible;
         }
         let mut dirty: BTreeSet<u32> = BTreeSet::new();
         for index in changed_entries {
@@ -625,6 +608,13 @@ fn build_reverse_indexes(
     })
 }
 
+/// Entry indexes recorded for `key` in a sorted `(key, entry)` table.
+fn entries_for_key<T: Copy + Ord>(entries: &[(T, u32)], key: T) -> impl Iterator<Item = u32> + '_ {
+    let start = entries.partition_point(|(id, _)| *id < key);
+    let end = entries.partition_point(|(id, _)| *id <= key);
+    entries[start..end].iter().map(|&(_, entry)| entry)
+}
+
 fn evaluate_entry(
     assembly: &Assembly,
     path: &[InstanceId],
@@ -761,20 +751,20 @@ fn build_node(
         bounds = bounds.union(&entry.bounds);
     }
     if order.len() <= LEAF_SIZE {
-        let visible_count = order
-            .iter()
-            .filter(|&&entry_index| {
-                entries
-                    .get(entry_index as usize)
-                    .is_some_and(|entry| entry.visible)
-            })
-            .count();
-        let visible_bounds = compute_visible_bounds(
-            &order
-                .iter()
-                .filter_map(|&entry_index| entries.get(entry_index as usize).copied())
-                .collect::<Vec<_>>(),
-        );
+        let mut visible_count = 0u32;
+        let mut visible_bounds: Option<Bounds> = None;
+        for &entry_index in order.iter() {
+            let entry = entries
+                .get(entry_index as usize)
+                .ok_or(AssemblyError::IdSpaceExhausted)?;
+            if entry.visible {
+                visible_count = visible_count.saturating_add(1);
+                visible_bounds = Some(match visible_bounds {
+                    Some(current) => current.union(&entry.bounds),
+                    None => entry.bounds,
+                });
+            }
+        }
         let node_id = u32::try_from(nodes.len()).map_err(|_| AssemblyError::IdSpaceExhausted)?;
         for &entry_index in order.iter() {
             if let Some(slot) = entry_leaves.get_mut(entry_index as usize) {
@@ -784,8 +774,7 @@ fn build_node(
         nodes.push(Node {
             bounds,
             visible_bounds,
-            visible_count: u32::try_from(visible_count)
-                .map_err(|_| AssemblyError::IdSpaceExhausted)?,
+            visible_count,
             kind: NodeKind::Leaf {
                 start: u32::try_from(base).map_err(|_| AssemblyError::IdSpaceExhausted)?,
                 count: u32::try_from(order.len()).map_err(|_| AssemblyError::IdSpaceExhausted)?,
@@ -847,34 +836,23 @@ fn build_node(
         nodes,
         entry_leaves,
     )?;
-    let visible_count = {
-        let (Some(left_node), Some(right_node)) =
-            (nodes.get(left as usize), nodes.get(right as usize))
-        else {
+    {
+        let Some(node) = nodes.get_mut(node_id as usize) else {
             return Err(AssemblyError::IdSpaceExhausted);
         };
-        left_node
-            .visible_count
-            .saturating_add(right_node.visible_count)
-    };
-    let visible_bounds = {
-        let (Some(left_node), Some(right_node)) =
-            (nodes.get(left as usize), nodes.get(right as usize))
-        else {
-            return Err(AssemblyError::IdSpaceExhausted);
-        };
-        match (left_node.visible_bounds, right_node.visible_bounds) {
-            (Some(left), Some(right)) => Some(left.union(&right)),
-            (Some(bounds), None) | (None, Some(bounds)) => Some(bounds),
-            (None, None) => None,
-        }
-    };
+        node.kind = NodeKind::Inner { left, right };
+    }
+    let snapshot = nodes
+        .get(node_id as usize)
+        .copied()
+        .ok_or(AssemblyError::IdSpaceExhausted)?;
+    let refreshed =
+        refresh_node(&snapshot, nodes, entries, order).ok_or(AssemblyError::IdSpaceExhausted)?;
     let Some(node) = nodes.get_mut(node_id as usize) else {
         return Err(AssemblyError::IdSpaceExhausted);
     };
-    node.kind = NodeKind::Inner { left, right };
-    node.visible_count = visible_count;
-    node.visible_bounds = visible_bounds;
+    node.visible_count = refreshed.visible_count;
+    node.visible_bounds = refreshed.visible_bounds;
     Ok(node_id)
 }
 

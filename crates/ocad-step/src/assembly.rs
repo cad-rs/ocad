@@ -1852,6 +1852,21 @@ pub(crate) struct AssemblyFacts {
     rep_links: Vec<(u64, u64, u64)>,
 }
 
+fn text_at(params: &[Param], at: usize) -> String {
+    match params.get(at) {
+        Some(Param::Str(value)) => value.clone(),
+        _ => String::new(),
+    }
+}
+
+/// The first non-empty value, or an empty string when every value is empty.
+fn first_non_empty(values: impl IntoIterator<Item = String>) -> String {
+    values
+        .into_iter()
+        .find(|value| !value.is_empty())
+        .unwrap_or_default()
+}
+
 impl AssemblyFacts {
     pub(crate) fn frame_pair_ids(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         self.transformation_items.values().copied()
@@ -1864,18 +1879,9 @@ impl AssemblyFacts {
         let has = |name: &str| groups.contains(&name);
         let params = &entity.params;
         let simple = groups.len() == 1;
-        let name_of = |at: usize| match params.get(at) {
-            Some(Param::Str(s)) => s.clone(),
-            _ => String::new(),
-        };
         if simple && entity.keyword == "product" {
-            let identifier = name_of(0);
-            let raw_name = name_of(1);
-            let name = if raw_name.is_empty() {
-                identifier.clone()
-            } else {
-                raw_name
-            };
+            let identifier = text_at(params, 0);
+            let name = first_non_empty([text_at(params, 1), identifier.clone()]);
             self.product_info.insert(
                 entity.id,
                 ProductRecord {
@@ -1883,7 +1889,7 @@ impl AssemblyFacts {
                     definition: 0,
                     identifier,
                     name,
-                    description: name_of(2),
+                    description: text_at(params, 2),
                     shape_rep: None,
                 },
             );
@@ -1951,16 +1957,8 @@ impl AssemblyFacts {
             return true;
         }
         if simple && entity.keyword == "next_assembly_usage_occurrence" {
-            let description = name_of(2);
-            let raw_name = name_of(1);
-            let identifier = name_of(0);
-            let name = if !description.is_empty() {
-                description
-            } else if !raw_name.is_empty() {
-                raw_name
-            } else {
-                identifier
-            };
+            let name =
+                first_non_empty([text_at(params, 2), text_at(params, 1), text_at(params, 0)]);
             self.occurrences.push(OccurrenceRecord {
                 id: entity.id,
                 name,
