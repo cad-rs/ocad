@@ -280,6 +280,12 @@ enum Expr {
     ListFaceLoops(Box<Expr>),
     MixedLoopTypeSet(Box<Expr>),
     MsbShells(Box<Expr>),
+    DotProduct(Box<Expr>, Box<Expr>),
+    AssociatedSurface(Box<Expr>),
+    PathHeadToTail(Box<Expr>),
+    NmsfSurfaceCheck(Box<Expr>),
+    NmsfCurveCheck(Box<Expr>),
+    AdvancedFaceProperties(Box<Expr>),
     Attr {
         names: Vec<String>,
         indices: Vec<Expr>,
@@ -586,6 +592,46 @@ impl Parser {
                     let value = self.parse_expr()?;
                     self.eat_punct(')');
                     Some(Expr::MsbShells(Box::new(value)))
+                }
+                "dot_product" => {
+                    self.eat_punct('(');
+                    let left = self.parse_expr()?;
+                    if !self.eat_punct(',') {
+                        return None;
+                    }
+                    let right = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::DotProduct(Box::new(left), Box::new(right)))
+                }
+                "associated_surface" => {
+                    self.eat_punct('(');
+                    let value = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::AssociatedSurface(Box::new(value)))
+                }
+                "path_head_to_tail" => {
+                    self.eat_punct('(');
+                    let value = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::PathHeadToTail(Box::new(value)))
+                }
+                "nmsf_surface_check" => {
+                    self.eat_punct('(');
+                    let value = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::NmsfSurfaceCheck(Box::new(value)))
+                }
+                "nmsf_curve_check" => {
+                    self.eat_punct('(');
+                    let value = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::NmsfCurveCheck(Box::new(value)))
+                }
+                "advanced_face_properties" => {
+                    self.eat_punct('(');
+                    let value = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::AdvancedFaceProperties(Box::new(value)))
                 }
                 "bag_to_set" => {
                     self.eat_punct('(');
@@ -1084,6 +1130,63 @@ impl Ctx<'_> {
                 }
                 _ => Value::Unknown,
             },
+            Expr::DotProduct(a, b) => {
+                let (left, right) = (self.eval(a), self.eval(b));
+                if matches!(left, Value::Unset | Value::Derived | Value::Unknown)
+                    || matches!(right, Value::Unset | Value::Derived | Value::Unknown)
+                {
+                    return Value::Unknown;
+                }
+                let (Some(left), Some(right)) = (
+                    self.direction_ratios_of(&left),
+                    self.direction_ratios_of(&right),
+                ) else {
+                    return Value::Unknown;
+                };
+                if left.len() != right.len() {
+                    return Value::Unknown;
+                }
+                let (Some(left), Some(right)) = (normalise_vec(&left), normalise_vec(&right))
+                else {
+                    return Value::Unknown;
+                };
+                Value::Real(dot3(&left, &right))
+            }
+            Expr::AssociatedSurface(value) => match self.eval(value) {
+                Value::Ref(id) if self.instance_is_subtype(id, "pcurve") => {
+                    match self.ref_attr(id, "basis_surface") {
+                        Value::Ref(basis) => Value::Ref(basis),
+                        _ => Value::Unknown,
+                    }
+                }
+                Value::Ref(id) => Value::Ref(id),
+                _ => Value::Unknown,
+            },
+            Expr::PathHeadToTail(value) => match self.eval(value) {
+                Value::Ref(path) => match self.path_head_to_tail(path) {
+                    Some(ok) => Value::Bool(ok),
+                    None => Value::Unknown,
+                },
+                _ => Value::Unknown,
+            },
+            Expr::NmsfSurfaceCheck(value) => match self.eval(value) {
+                Value::Ref(surf) => match self.nmsf_surface_check(surf, &mut Vec::new()) {
+                    Some(ok) => Value::Bool(ok),
+                    None => Value::Unknown,
+                },
+                _ => Value::Unknown,
+            },
+            Expr::NmsfCurveCheck(value) => match self.eval(value) {
+                Value::Ref(cv) => match self.nmsf_curve_check(cv, &mut Vec::new()) {
+                    Some(ok) => Value::Bool(ok),
+                    None => Value::Unknown,
+                },
+                _ => Value::Unknown,
+            },
+            Expr::AdvancedFaceProperties(value) => match self.eval(value) {
+                Value::Ref(face) => Value::Bool(self.advanced_face_properties(face)),
+                _ => Value::Unknown,
+            },
             Expr::BagToSet(value) => match self.eval(value) {
                 Value::List(items) => {
                     let mut out: Vec<Value> = Vec::new();
@@ -1392,6 +1495,267 @@ impl Ctx<'_> {
             }
         }
         false
+    }
+
+    /// Whether the optional logical `self_intersect` flag is not TRUE (FALSE
+    /// or UNKNOWN per the reference checks). Unreadable values count as
+    /// unknown.
+    fn self_intersect_not_true(&self, id: u64) -> bool {
+        !matches!(self.ref_attr(id, "self_intersect"), Value::Bool(true))
+    }
+
+    fn nmsf_surface_check(&self, surf: u64, visited: &mut Vec<u64>) -> Option<bool> {
+        if visited.contains(&surf) {
+            return None;
+        }
+        visited.push(surf);
+        if self.instance_is_subtype(surf, "elementary_surface") {
+            return Some(true);
+        }
+        if self.instance_is_subtype(surf, "swept_surface") {
+            let Value::Ref(curve) = self.ref_attr(surf, "swept_curve") else {
+                return None;
+            };
+            return self.nmsf_curve_check(curve, visited);
+        }
+        if self.instance_is_subtype(surf, "offset_surface") && self.self_intersect_not_true(surf) {
+            let Value::Ref(basis) = self.ref_attr(surf, "basis_surface") else {
+                return None;
+            };
+            return self.nmsf_surface_check(basis, visited);
+        }
+        if self.instance_is_subtype(surf, "surface_replica") {
+            let Value::Ref(parent) = self.ref_attr(surf, "parent_surface") else {
+                return None;
+            };
+            return self.nmsf_surface_check(parent, visited);
+        }
+        if self.instance_is_subtype(surf, "b_spline_surface") && self.self_intersect_not_true(surf)
+        {
+            return Some(true);
+        }
+        Some(false)
+    }
+
+    fn nmsf_curve_check(&self, cv: u64, visited: &mut Vec<u64>) -> Option<bool> {
+        if visited.contains(&cv) {
+            return None;
+        }
+        visited.push(cv);
+        // A complex curve combining a bounded/conic/replica/line/offset
+        // branch is not valid in a non-manifold surface model.
+        let branches = [
+            "bounded_curve",
+            "conic",
+            "curve_replica",
+            "line",
+            "offset_curve_3d",
+        ]
+        .iter()
+        .filter(|name| self.instance_is_subtype(cv, name))
+        .count();
+        if branches > 1 {
+            return Some(false);
+        }
+        if self.instance_is_subtype(cv, "b_spline_curve") && self.self_intersect_not_true(cv) {
+            return Some(true);
+        }
+        if self.instance_is_subtype(cv, "conic") || self.instance_is_subtype(cv, "line") {
+            return Some(true);
+        }
+        if self.instance_is_subtype(cv, "curve_replica") {
+            let Value::Ref(parent) = self.ref_attr(cv, "parent_curve") else {
+                return None;
+            };
+            return self.nmsf_curve_check(parent, visited);
+        }
+        if self.instance_is_subtype(cv, "offset_curve_3d") && self.self_intersect_not_true(cv) {
+            let Value::Ref(basis) = self.ref_attr(cv, "basis_curve") else {
+                return None;
+            };
+            if self.instance_is_subtype(basis, "polyline") {
+                return Some(false);
+            }
+            return self.nmsf_curve_check(basis, visited);
+        }
+        if self.instance_is_subtype(cv, "pcurve") {
+            let Value::Ref(representation) = self.ref_attr(cv, "reference_to_curve") else {
+                return None;
+            };
+            let Value::List(items) = self.ref_attr(representation, "items") else {
+                return None;
+            };
+            let Some(Value::Ref(item)) = items.first() else {
+                return None;
+            };
+            let curve_ok = self.nmsf_curve_check(*item, visited)?;
+            let Value::Ref(basis) = self.ref_attr(cv, "basis_surface") else {
+                return None;
+            };
+            let surface_ok = self.nmsf_surface_check(basis, visited)?;
+            return Some(curve_ok && surface_ok);
+        }
+        if self.instance_is_subtype(cv, "surface_curve") {
+            let Value::Ref(curve_3d) = self.ref_attr(cv, "curve_3d") else {
+                return None;
+            };
+            if self.nmsf_curve_check(curve_3d, visited) == Some(true) {
+                let Value::List(associated) = self.ref_attr(cv, "associated_geometry") else {
+                    return None;
+                };
+                for geometry in &associated {
+                    let Value::Ref(id) = geometry else {
+                        return None;
+                    };
+                    if self.instance_is_subtype(*id, "surface")
+                        && self.nmsf_surface_check(*id, visited) != Some(true)
+                    {
+                        return Some(false);
+                    }
+                    if self.instance_is_subtype(*id, "pcurve")
+                        && self.nmsf_curve_check(*id, visited) != Some(true)
+                    {
+                        return Some(false);
+                    }
+                }
+                return Some(true);
+            }
+            return Some(false);
+        }
+        if self.instance_is_subtype(cv, "polyline") {
+            let Value::List(points) = self.ref_attr(cv, "points") else {
+                return None;
+            };
+            return Some(points.len() >= 3);
+        }
+        Some(false)
+    }
+
+    fn advanced_face_properties(&self, face: u64) -> bool {
+        if self.instance_is_subtype(face, "advanced_face") {
+            return true;
+        }
+        if self.instance_is_subtype(face, "subface") {
+            if let Value::Ref(parent) = self.ref_attr(face, "parent_face") {
+                return self.advanced_face_properties(parent);
+            }
+        }
+        false
+    }
+
+    fn path_head_to_tail(&self, path: u64) -> Option<bool> {
+        let Value::List(edges) = self.ref_attr(path, "edge_list") else {
+            return None;
+        };
+        let mut ends = Vec::with_capacity(edges.len());
+        for edge in &edges {
+            let Value::Ref(id) = edge else {
+                return None;
+            };
+            ends.push(self.oriented_edge_ends(*id)?);
+        }
+        for window in ends.windows(2) {
+            if window[0].1 != window[1].0 {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
+    /// oriented_edge start/end resolved through `edge_element` and the
+    /// orientation flip (the reference derived formulas; WR1 forbids nested
+    /// oriented elements).
+    fn oriented_edge_ends(&self, edge: u64) -> Option<(Value, Value)> {
+        let Value::Bool(orientation) = self.ref_attr(edge, "orientation") else {
+            return None;
+        };
+        let Value::Ref(element) = self.ref_attr(edge, "edge_element") else {
+            return None;
+        };
+        let start = self.ref_attr(element, "edge_start");
+        let end = self.ref_attr(element, "edge_end");
+        if matches!(start, Value::Derived | Value::Unknown)
+            || matches!(end, Value::Derived | Value::Unknown)
+        {
+            return None;
+        }
+        if orientation {
+            Some((start, end))
+        } else {
+            Some((end, start))
+        }
+    }
+
+    /// Direction ratios from a direction instance or a computed ratio list.
+    fn direction_ratios_of(&self, value: &Value) -> Option<Vec<f64>> {
+        match value {
+            Value::Ref(id) => self.instance_direction_ratios(*id),
+            Value::List(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    match item {
+                        Value::Real(v) => out.push(*v),
+                        Value::Int(v) => out.push(*v as f64),
+                        _ => return None,
+                    }
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
+    fn instance_direction_ratios(&self, id: u64) -> Option<Vec<f64>> {
+        let Value::List(items) = self.ref_attr(id, "direction_ratios") else {
+            return None;
+        };
+        let mut out = Vec::with_capacity(items.len());
+        for item in &items {
+            match item {
+                Value::Real(v) => out.push(*v),
+                Value::Int(v) => out.push(*v as f64),
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+
+    /// Reads an optional direction attribute: `Ok(None)` when the attribute
+    /// is absent, `Err` when it cannot be resolved.
+    fn optional_direction(&self, id: u64, name: &str) -> Result<Option<Vec<f64>>, ()> {
+        match self.ref_attr(id, name) {
+            Value::Ref(target) => self.instance_direction_ratios(target).ok_or(()).map(Some),
+            Value::Unset => Ok(None),
+            _ => Err(()),
+        }
+    }
+
+    /// The derived `p` frame of an `axis2_placement_3d`, following the
+    /// reference build_axes / first_proj_axis / cross_product construction.
+    fn axis2_placement_3d_p(&self, placement: u64) -> Value {
+        let (Ok(axis), Ok(ref_direction)) = (
+            self.optional_direction(placement, "axis"),
+            self.optional_direction(placement, "ref_direction"),
+        ) else {
+            return Value::Unknown;
+        };
+        // NVL(normalise(axis), default z axis).
+        let d1 = match &axis {
+            Some(v) => normalise_vec(v).unwrap_or_else(|| vec![0.0, 0.0, 1.0]),
+            None => vec![0.0, 0.0, 1.0],
+        };
+        let Some(p1) = first_proj_axis(&d1, ref_direction.as_ref()) else {
+            return Value::Unknown;
+        };
+        let Some(p2) = normalise_vec(&cross3(&d1, &p1)) else {
+            return Value::Unknown;
+        };
+        Value::List(
+            vec![p1, p2, d1]
+                .into_iter()
+                .map(|v| Value::List(v.into_iter().map(Value::Real).collect()))
+                .collect(),
+        )
     }
 
     fn ref_typed_name(&self, target: u64, name: &str) -> Option<String> {
@@ -1704,6 +2068,11 @@ impl Ctx<'_> {
         let Some(schema_entity) = self.schema.entity(&entity.keyword) else {
             return Value::Unknown;
         };
+        // Derived attributes are not serialized and therefore absent from the
+        // attribute tables; `p` is computed from the placement inputs.
+        if name == "p" && schema_entity.name == "axis2_placement_3d" {
+            return self.axis2_placement_3d_p(target);
+        }
         let Some(index) = schema_entity
             .attributes
             .iter()
@@ -1853,6 +2222,57 @@ fn compare(op: CmpOp, a: Value, b: Value) -> Value {
             }
         }
     }
+}
+
+fn normalise_vec(v: &[f64]) -> Option<Vec<f64>> {
+    let magnitude = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+    if magnitude > 0.0 {
+        Some(v.iter().map(|x| x / magnitude).collect())
+    } else {
+        None
+    }
+}
+
+fn dot3(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+fn cross3(a: &[f64], b: &[f64]) -> Vec<f64> {
+    vec![
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn project_out(v: &[f64], axis: &[f64]) -> Vec<f64> {
+    let factor = dot3(v, axis);
+    v.iter().zip(axis).map(|(x, y)| x - factor * y).collect()
+}
+
+/// `first_proj_axis(z, arg)` per the reference; `arg` is the optional
+/// ref_direction.
+fn first_proj_axis(z: &[f64], arg: Option<&Vec<f64>>) -> Option<Vec<f64>> {
+    let v = match arg {
+        None => {
+            if z == [1.0, 0.0, 0.0] || z == [-1.0, 0.0, 0.0] {
+                vec![0.0, 1.0, 0.0]
+            } else {
+                vec![1.0, 0.0, 0.0]
+            }
+        }
+        Some(v) => {
+            if v.len() != 3 {
+                return None;
+            }
+            let cross = cross3(v, z);
+            if dot3(&cross, &cross) == 0.0 {
+                return None;
+            }
+            normalise_vec(v)?
+        }
+    };
+    normalise_vec(&project_out(&v, z))
 }
 
 fn values_equal(a: &Value, b: &Value) -> bool {
@@ -2137,6 +2557,116 @@ mod tests {
                 "'AUTOMOTIVE_DESIGN.CHARACTERIZED_PRODUCT_DEFINITION' in typeof(self)"
             ),
             Outcome::True
+        );
+    }
+
+    #[test]
+    fn geometric_validity_functions_follow_reference_bodies() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n\
+             #1=DIRECTION('',(0.,0.,1.));\n\
+             #2=CARTESIAN_POINT('',(0.,0.,0.));\n\
+             #3=AXIS2_PLACEMENT_3D('',#2,#1,$);\n\
+             #4=PLANE('',#3);\n\
+             #5=DIRECTION('',(1.,0.,0.));\n\
+             #6=DIRECTION('',(0.,1.,0.));\n\
+             #7=DIRECTION('',(3.,0.,0.));\n\
+             #11=DIRECTION('',(1.,1.));\n\
+             #24=PLANE('',#3);\n\
+             #25=PLANE('',#3);\n\
+             #30=VECTOR('',#5,1.);\n\
+             #27=LINE('',#2,#30);\n\
+             #26=DEFINITIONAL_REPRESENTATION('',(#27),$);\n\
+             #28=PCURVE('',#24,#26);\n\
+             #29=PCURVE('',#25,#26);\n\
+             #31=PCURVE('',#24,#26);\n\
+             #41=CARTESIAN_POINT('',(1.,0.,0.));\n\
+             #42=CARTESIAN_POINT('',(1.,1.,0.));\n\
+             #43=VECTOR('',#5,1.);\n\
+             #44=LINE('',#2,#43);\n\
+             #45=EDGE_CURVE('',#2,#41,#44,.T.);\n\
+             #46=VECTOR('',#6,1.);\n\
+             #47=LINE('',#41,#46);\n\
+             #48=EDGE_CURVE('',#41,#42,#47,.T.);\n\
+             #49=ORIENTED_EDGE('',*,*,#45,.T.);\n\
+             #50=ORIENTED_EDGE('',*,*,#48,.T.);\n\
+             #51=ORIENTED_EDGE('',*,*,#48,.F.);\n\
+             #52=PATH('',(#49,#50));\n\
+             #53=PATH('',(#49,#51));\n\
+             #60=SURFACE_OF_LINEAR_EXTRUSION('',#44,#1);\n\
+             #61=SURFACE_REPLICA('',#24,#3);\n\
+             #62=OFFSET_SURFACE('',#24,1.,.T.);\n\
+             #65=EDGE_LOOP('',(#49));\n\
+             #63=FACE_BOUND('',#65,.T.);\n\
+             #70=ADVANCED_FACE('',(#63),#24,.T.);\n\
+             #71=SUBFACE('',(#63),#70);\n\
+             ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        let schema = ap214();
+        let inverse = build_inverse(schema, &file);
+        let evaluate_on = |id: u64, expression: &str| {
+            let entity = schema
+                .entity(&file.entities.get(&id).unwrap().keyword)
+                .unwrap();
+            let params = &file.entities.get(&id).unwrap().params;
+            evaluate(
+                schema, &file, &inverse, id, entity, params, None, expression,
+            )
+        };
+        // dot_product: orthogonal, parallel after normalise, dimension check.
+        assert_eq!(evaluate_on(4, "dot_product(#5, #6) = 0"), Outcome::True);
+        assert_eq!(evaluate_on(4, "dot_product(#5, #7) = 1"), Outcome::True);
+        assert_eq!(evaluate_on(4, "dot_product(#1, #5) = 0"), Outcome::True);
+        assert_eq!(evaluate_on(4, "dot_product(#5, #11) = 0"), Outcome::Unknown);
+        // The derived p frame of the plane's placement.
+        assert_eq!(
+            evaluate_on(4, "dot_product(self.position.p[3], #1) = 1"),
+            Outcome::True
+        );
+        assert_eq!(
+            evaluate_on(4, "dot_product(self.position.p[1], #5) = 1"),
+            Outcome::True
+        );
+        assert_eq!(
+            evaluate_on(4, "dot_product(self.position.p[2], #6) = 1"),
+            Outcome::True
+        );
+        assert_eq!(
+            evaluate_on(4, "dot_product(self.position.p[3], #5) <> 0"),
+            Outcome::False
+        );
+        // associated_surface unwraps pcurves and passes surfaces through.
+        assert_eq!(
+            evaluate_on(4, "associated_surface(#28) <> associated_surface(#29)"),
+            Outcome::True
+        );
+        assert_eq!(
+            evaluate_on(4, "associated_surface(#28) = associated_surface(#31)"),
+            Outcome::True
+        );
+        assert_eq!(
+            evaluate_on(4, "associated_surface(#24) = #24"),
+            Outcome::True
+        );
+        // path_head_to_tail over oriented edges with orientation flips.
+        assert_eq!(evaluate_on(52, "path_head_to_tail(self)"), Outcome::True);
+        assert_eq!(evaluate_on(53, "path_head_to_tail(self)"), Outcome::False);
+        // nmsf_surface_check per the reference surface ladder.
+        assert_eq!(evaluate_on(24, "nmsf_surface_check(#24)"), Outcome::True);
+        assert_eq!(evaluate_on(24, "nmsf_surface_check(#60)"), Outcome::True);
+        assert_eq!(evaluate_on(24, "nmsf_surface_check(#61)"), Outcome::True);
+        assert_eq!(evaluate_on(24, "nmsf_surface_check(#62)"), Outcome::False);
+        assert_eq!(
+            evaluate_on(70, "advanced_face_properties(self)"),
+            Outcome::True
+        );
+        assert_eq!(
+            evaluate_on(24, "advanced_face_properties(#71)"),
+            Outcome::True
+        );
+        assert_eq!(
+            evaluate_on(24, "advanced_face_properties(#24)"),
+            Outcome::False
         );
     }
 
