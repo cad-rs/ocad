@@ -2009,7 +2009,7 @@ mod compound_tests {
         }));
         let wall_b = Surface::Offset(Box::new(OffsetSurface {
             basis: Surface::Extrusion(ExtrusionSurface::try_new(iso_u0, dir).unwrap()),
-            distance: -1.0,
+            distance: 1.0,
         }));
         let cap_carrier = Surface::Offset(Box::new(OffsetSurface {
             basis: Surface::Spline(cap.clone()),

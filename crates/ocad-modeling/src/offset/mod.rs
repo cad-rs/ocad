@@ -1950,8 +1950,6 @@ fn solve_mitre_point(
     seed: Point3<f64>,
     seed_uvs: &[(f64, f64)],
     plane: Option<(Point3<f64>, Vector3<f64>)>,
-    anchor: Point3<f64>,
-    bound: f64,
     tolerance: f64,
 ) -> Option<MitreSolution> {
     let count = carriers.len();
@@ -2017,35 +2015,11 @@ fn solve_mitre_point(
         if !delta.iter().all(|value| value.is_finite()) {
             return None;
         }
-        // Damped step: accept the longest prefix scaling that lowers the
-        // residual norm (a full Newton step can overshoot across a clamped
-        // carrier domain and oscillate).
-        let current_norm = current
-            .iter()
-            .fold(0.0f64, |worst, value| worst.max(value.abs()));
-        let mut accepted = false;
-        for divisor in [1.0f64, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0] {
-            let mut candidate = unknowns.clone();
-            for (index, value) in delta.iter().enumerate() {
-                candidate[index] += value / divisor;
-            }
-            let candidate_x = Point3::new(candidate[0], candidate[1], candidate[2]);
-            if (candidate_x - anchor).norm() > bound {
-                continue;
-            }
-            if let Some(candidate_residuals) = residuals(&candidate)
-                && candidate_residuals
-                    .iter()
-                    .fold(0.0f64, |worst, value| worst.max(value.abs()))
-                    < current_norm
-            {
-                unknowns = candidate;
-                accepted = true;
-                break;
-            }
-        }
-        if !accepted {
-            return None;
+        // Full Newton step (the isolation test converges with full steps;
+        // damping can reject the descending direction when the numeric
+        // Jacobian is slightly off from the clamp boundary).
+        for (index, value) in delta.iter().enumerate() {
+            unknowns[index] += value;
         }
     }
     let residuals = residuals(&unknowns)?;
@@ -2228,8 +2202,6 @@ fn resolve_offset_corner(
         .vertex_tolerance(vertex)
         .unwrap_or(tolerances.linear)
         .max(tolerances.linear);
-    let bound =
-        4.0 * distances.iter().fold(0.0f64, |a, d| a.max(d.abs())) + 20.0 * tolerances.linear;
     let proposals: Vec<Point3<f64>> = {
         let mut out = Vec::new();
         for (&index, carrier) in indices.iter().zip(carriers.iter()) {
@@ -2260,15 +2232,7 @@ fn resolve_offset_corner(
                     eprintln!("DBG seed {seed_index} uv fail");
                     continue;
                 };
-                match solve_mitre_point(
-                    &carriers,
-                    *seed,
-                    &uvs,
-                    None,
-                    source,
-                    bound,
-                    vertex_tolerance,
-                ) {
+                match solve_mitre_point(&carriers, *seed, &uvs, None, vertex_tolerance) {
                     Some((x, _)) => return Some(x),
                     None => continue,
                 }
@@ -2292,15 +2256,9 @@ fn resolve_offset_corner(
                 let Some(uvs) = carrier_uvs_at(&carriers, *seed) else {
                     continue;
                 };
-                if let Some((x, _)) = solve_mitre_point(
-                    &carriers,
-                    *seed,
-                    &uvs,
-                    Some(plane),
-                    source,
-                    bound,
-                    vertex_tolerance,
-                ) {
+                if let Some((x, _)) =
+                    solve_mitre_point(&carriers, *seed, &uvs, Some(plane), vertex_tolerance)
+                {
                     return Some(x);
                 }
             }
@@ -2338,8 +2296,6 @@ fn build_mitre_edge(
         plans[faces[0]].surface_distance,
         plans[faces[1]].surface_distance,
     ];
-    let bound =
-        4.0 * distances.iter().fold(0.0f64, |a, d| a.max(d.abs())) + 20.0 * tolerances.linear;
     let tolerance = tolerances
         .linear
         .max(geometry.tolerance)
@@ -2376,8 +2332,7 @@ fn build_mitre_edge(
         }
         let mut solved = None;
         for (seed, uvs) in &seeds {
-            if let Some(solution) =
-                solve_mitre_point(&carriers, *seed, uvs, Some(plane), q, bound, tolerance)
+            if let Some(solution) = solve_mitre_point(&carriers, *seed, uvs, Some(plane), tolerance)
             {
                 solved = Some(solution);
                 break;
