@@ -1465,9 +1465,7 @@ pub fn chamfer_edges(
                     .find(|&candidate| {
                         after_curved
                             .face(candidate)
-                            .is_ok_and(|face_geometry| {
-                                face_geometry.surface == reference_surface
-                            })
+                            .is_ok_and(|face_geometry| face_geometry.surface == reference_surface)
                     })
             });
             remapped_entries.insert(
@@ -2205,10 +2203,8 @@ fn log_unclaimed_edge_fingerprints(body: &Body, edges: &[EdgeId]) {
                     }
                     _ => text.push_str(" other-curve"),
                 }
-                let full = ((geometry.range.1 - geometry.range.0)
-                    - std::f64::consts::TAU)
-                    .abs()
-                    <= 1.0e-6;
+                let full =
+                    ((geometry.range.1 - geometry.range.0) - std::f64::consts::TAU).abs() <= 1.0e-6;
                 text.push_str(&format!(
                     " full={full} degenerated={}",
                     geometry.degenerated
@@ -2227,7 +2223,9 @@ fn log_unclaimed_edge_fingerprints(body: &Body, edges: &[EdgeId]) {
                                 .count()
                         })
                         .unwrap_or(0);
-                    if uses > 0 && let Ok(face_geometry) = body.face(face) {
+                    if uses > 0
+                        && let Ok(face_geometry) = body.face(face)
+                    {
                         let kind = match &face_geometry.surface {
                             Surface::Plane(_) => "plane",
                             Surface::Cylinder(_) => "cylinder",

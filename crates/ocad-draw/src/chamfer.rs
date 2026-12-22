@@ -301,7 +301,6 @@ mod tests {
 mod probe_tests {
     use super::*;
     use crate::restore;
-    use ocad_topo::{EdgeId, FaceId};
 
     fn args(words: &[&str]) -> Vec<String> {
         words.iter().map(|word| (*word).to_string()).collect()
