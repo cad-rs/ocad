@@ -2279,13 +2279,7 @@ mod tests {
         crate::surfaces::mkface(&mut s, &["c".into(), "c".into()]).unwrap();
         prism(
             &mut s,
-            &[
-                "s".into(),
-                "c".into(),
-                "0".into(),
-                "0".into(),
-                "20".into(),
-            ],
+            &["s".into(), "c".into(), "0".into(), "0".into(), "20".into()],
         )
         .unwrap();
         let body = s.shape("s").unwrap();

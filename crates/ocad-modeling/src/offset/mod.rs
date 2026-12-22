@@ -898,22 +898,53 @@ fn plan_swept_carrier(
 /// deterministically over the profile parameter (an estimate for the fold
 /// gate; `None` when the profile stays straight or cannot be evaluated).
 fn swept_min_curvature_radius(carrier: &Surface, tolerances: &Tolerances) -> Option<f64> {
-    let Surface::Extrusion(swept) = carrier else {
-        return None;
-    };
-    let dir = swept.dir.try_normalize(1.0e-12)?;
-    let (lo, hi) = swept.basis.domain();
-    if !(lo.is_finite() && hi.is_finite() && hi > lo) {
-        return None;
+    // The offset of a swept carrier folds where its profile curvature
+    // radius crosses the distance. For an extrusion the profile is the
+    // basis curve's perpendicular component; for a revolution it is the
+    // meridian (the basis curve itself, rotated — same curvature).
+    match carrier {
+        Surface::Extrusion(swept) => {
+            let dir = swept.dir.try_normalize(1.0e-12)?;
+            let (lo, hi) = swept.basis.domain();
+            if !(lo.is_finite() && hi.is_finite() && hi > lo) {
+                return None;
+            }
+            swept_profile_radius(&swept.basis, Some(dir), lo, hi, tolerances)
+        }
+        Surface::Revolution(swept) => {
+            let (lo, hi) = swept.basis.domain();
+            if !(lo.is_finite() && hi.is_finite() && hi > lo) {
+                return None;
+            }
+            swept_profile_radius(&swept.basis, None, lo, hi, tolerances)
+        }
+        _ => None,
     }
+}
+
+/// The smallest curvature radius of the swept profile over `[lo, hi]`,
+/// sampled deterministically. `perpendicular` removes the sweep direction's
+/// component (an extrusion profile; a revolution meridian passes `None`).
+fn swept_profile_radius(
+    basis: &Curve3,
+    perpendicular: Option<nalgebra::Vector3<f64>>,
+    lo: f64,
+    hi: f64,
+    tolerances: &Tolerances,
+) -> Option<f64> {
     let samples = 65usize;
     let mut min_radius = f64::INFINITY;
     for index in 0..samples {
         let t = lo + (hi - lo) * (index as f64 / (samples - 1) as f64);
-        let derivative = swept.basis.derivative(t).ok()?;
-        let second = swept.basis.second_derivative(t).ok()?;
-        let d_perp = derivative - dir * derivative.dot(&dir);
-        let dd_perp = second - dir * second.dot(&dir);
+        let derivative = basis.derivative(t).ok()?;
+        let second = basis.second_derivative(t).ok()?;
+        let (d_perp, dd_perp) = match perpendicular {
+            Some(dir) => (
+                derivative - dir * derivative.dot(&dir),
+                second - dir * second.dot(&dir),
+            ),
+            None => (derivative, second),
+        };
         let speed = d_perp.norm();
         if speed <= tolerances.linear {
             // A ruling-parallel profile segment carries no profile curvature.
@@ -1033,6 +1064,18 @@ fn plan_face(
         ),
         Surface::Extrusion(surface) => {
             let carrier = Surface::Extrusion(surface);
+            plan_swept_carrier(
+                face,
+                source_geometry,
+                face_use_sense,
+                surface_distance,
+                outward_displacement,
+                carrier,
+                tolerances,
+            )
+        }
+        Surface::Revolution(surface) => {
+            let carrier = Surface::Revolution(surface);
             plan_swept_carrier(
                 face,
                 source_geometry,
@@ -1500,7 +1543,7 @@ fn base_surface_normal(
             }
             Ok(cross / length)
         }
-        Surface::Extrusion(_) => {
+        Surface::Extrusion(_) | Surface::Revolution(_) => {
             let (u, v) = ocad_topoalgo::surface_to_uv(surface, point).map_err(|_| {
                 OffsetError::MissingGeometry {
                     entity: EntityRef::Face(FaceId(0)),
@@ -1520,10 +1563,6 @@ fn base_surface_normal(
             }
             Ok(cross / length)
         }
-        _ => Err(OffsetError::UnsupportedGeometry {
-            entity: EntityRef::Face(FaceId(0)),
-            kind: "surface normal",
-        }),
     }
 }
 
@@ -3790,6 +3829,123 @@ mod tests {
             body.face(face).unwrap().surface,
             Surface::Spline(_)
         ));
+    }
+
+    #[test]
+    fn revolution_face_offset_keeps_the_exact_carrier_and_folds_beyond_the_meridian() {
+        // A circular-arc meridian revolved about +Z: the surface folds at
+        // the arc radius; offsets inside it stay exact carriers.
+        let arc = ocad_geom::Circle3::try_new(
+            nalgebra::Point3::new(2.0, 0.0, 0.0),
+            nalgebra::Vector3::new(1.0, 0.0, 0.0),
+            nalgebra::Vector3::new(0.0, 0.0, 1.0),
+            1.0,
+        )
+        .unwrap();
+        let basis = Curve3::Trimmed(Box::new(ocad_brep::TrimmedCurve3 {
+            basis: Curve3::Circle(arc),
+            u1: 0.0,
+            u2: std::f64::consts::FRAC_PI_2,
+            sense: true,
+        }));
+        let surface = ocad_brep::RevolutionSurface::try_new(
+            basis,
+            nalgebra::Point3::origin(),
+            nalgebra::Vector3::new(0.0, 0.0, 1.0),
+        )
+        .unwrap();
+        let mut builder = BodyBuilder::new();
+        let point_at = |u: f64, v: f64| Surface::Revolution(surface.clone()).point(u, v).unwrap();
+        let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+        let vertices: Vec<VertexId> = corners
+            .iter()
+            .map(|&(u, v)| builder.add_vertex(point_at(u, v)))
+            .collect();
+        let sample = |fixed_u: Option<f64>, fixed_v: Option<f64>| -> Curve3 {
+            let mut points = Vec::new();
+            for index in 0..=8 {
+                let t = index as f64 / 8.0;
+                let p = match (fixed_u, fixed_v) {
+                    (None, Some(v)) => point_at(t, v),
+                    (Some(u), None) => point_at(u, t),
+                    _ => panic!("single fixed coordinate required"),
+                };
+                points.push(Vector4::new(p.x, p.y, p.z, 1.0));
+            }
+            Curve3::Spline(ocad_geom::interpolate::interpolate_curve(&points, (0.0, 1.0)).unwrap())
+        };
+        let edges = [
+            (sample(None, Some(0.0)), vertices[0], vertices[1]),
+            (sample(Some(1.0), None), vertices[1], vertices[2]),
+            (sample(None, Some(1.0)), vertices[3], vertices[2]),
+            (sample(Some(0.0), None), vertices[0], vertices[3]),
+        ];
+        let mut edge_ids = Vec::new();
+        for (curve, start, end) in edges {
+            edge_ids.push(
+                builder
+                    .add_edge(curve, (0.0, 1.0), start, end, &tols())
+                    .unwrap(),
+            );
+        }
+        let loop_ = Loop {
+            uses: vec![
+                EdgeUse {
+                    edge: edge_ids[0],
+                    sense: Sense::Forward,
+                },
+                EdgeUse {
+                    edge: edge_ids[1],
+                    sense: Sense::Forward,
+                },
+                EdgeUse {
+                    edge: edge_ids[2],
+                    sense: Sense::Reversed,
+                },
+                EdgeUse {
+                    edge: edge_ids[3],
+                    sense: Sense::Reversed,
+                },
+            ],
+        };
+        builder
+            .add_face(
+                Surface::Revolution(surface.clone()),
+                true,
+                vec![loop_],
+                &tols(),
+            )
+            .unwrap();
+        let body = builder.build();
+        let face = FaceId(0);
+
+        // Inside the meridian radius: the offset keeps the exact definition.
+        let (result, records) =
+            offset_face_with_records(&body, face, 0.2, &sharp(), &tols()).unwrap();
+        assert_open_sheet(&result);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].accuracy, OffsetAccuracy::Exact);
+        assert_eq!(records[0].bound, 0.0);
+        assert!(matches!(
+            result.face(records[0].output_face).unwrap().surface,
+            Surface::Offset(_)
+        ));
+        assert_pcurve_edge_consistent(&result, &tols());
+
+        // At the meridian radius the surface folds: typed rejection with a
+        // maximum safe distance at the sampled radius.
+        let error = offset_face(&body, face, 1.0, &sharp(), &tols()).unwrap_err();
+        match error {
+            OffsetError::Folded {
+                entity: Some(EntityRef::Face(found)),
+                max_safe,
+                ..
+            } => {
+                assert_eq!(found, face);
+                assert!(max_safe > 0.9 && max_safe <= 1.0 + 1.0e-6, "{max_safe}");
+            }
+            other => panic!("expected folded, got {other:?}"),
+        }
     }
 
     #[test]
