@@ -1834,8 +1834,9 @@ impl MappedFile {
 /// Extracts assembly facts from the buffered instances into `file`. Called
 /// once from [`crate::geom::GeometryMapper::finalize`] so the walkers see
 /// the complete record set.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct AssemblyFacts {
+    schema: &'static crate::schema::Schema,
     product_info: BTreeMap<u64, ProductRecord>,
     formation_product: BTreeMap<u64, u64>,
     definition_formation: BTreeMap<u64, u64>,
@@ -1850,6 +1851,32 @@ pub(crate) struct AssemblyFacts {
     cdsr_pds: BTreeMap<u64, u64>,
     occurrences: Vec<OccurrenceRecord>,
     rep_links: Vec<(u64, u64, u64)>,
+}
+
+impl Default for AssemblyFacts {
+    // The relationship classes named access touches keep their attribute
+    // layouts across schema editions, so the default schema serves the
+    // streaming path; the non-streaming path overrides it with the file's
+    // own schema in `extract_assembly`.
+    fn default() -> Self {
+        Self {
+            schema: crate::schema::ap214(),
+            product_info: BTreeMap::new(),
+            formation_product: BTreeMap::new(),
+            definition_formation: BTreeMap::new(),
+            product_definition_formations: BTreeSet::new(),
+            product_definitions: BTreeSet::new(),
+            pds_definition: BTreeMap::new(),
+            sdr_pairs: Vec::new(),
+            shape_sdr_pairs: Vec::new(),
+            transformation_items: BTreeMap::new(),
+            relationship_operators: BTreeMap::new(),
+            cdsr_relationship: BTreeMap::new(),
+            cdsr_pds: BTreeMap::new(),
+            occurrences: Vec::new(),
+            rep_links: Vec::new(),
+        }
+    }
 }
 
 fn text_at(params: &[Param], at: usize) -> String {
@@ -1937,7 +1964,11 @@ impl AssemblyFacts {
             && (entity.keyword == "shape_representation_relationship"
                 || entity.keyword == "representation_relationship")
         {
-            if let (Ok(rep1), Ok(rep2)) = (ref_id(params.get(2)), ref_id(params.get(3))) {
+            // Named access: rep_1/rep_2 resolve through the schema so an
+            // edition adding or reordering attributes cannot shift them.
+            let named =
+                |name| crate::schema::named_param(self.schema, &entity.keyword, params, name);
+            if let (Ok(rep1), Ok(rep2)) = (ref_id(named("rep_1")), ref_id(named("rep_2"))) {
                 self.rep_links.push((entity.id, rep1, rep2));
             }
             return true;
@@ -1946,10 +1977,20 @@ impl AssemblyFacts {
             && (entity.keyword == "representation_relationship_with_transformation"
                 || entity.keyword == "shape_representation_relationship_with_transformation")
         {
+            // AP203 writers emit the leaf spelling; its serialization
+            // matches the with-transformation layout (the leaf adds no
+            // attributes), and the tables carry only the latter.
+            let layout = match entity.keyword.as_str() {
+                "shape_representation_relationship_with_transformation" => {
+                    "representation_relationship_with_transformation"
+                }
+                other => other,
+            };
+            let named = |name| crate::schema::named_param(self.schema, layout, params, name);
             if let (Ok(rep1), Ok(rep2), Ok(operator)) = (
-                ref_id(params.get(2)),
-                ref_id(params.get(3)),
-                ref_id(params.get(4)),
+                ref_id(named("rep_1")),
+                ref_id(named("rep_2")),
+                ref_id(named("transformation_operator")),
             ) {
                 self.relationship_operators
                     .insert(entity.id, (rep1, rep2, operator));
@@ -1979,10 +2020,14 @@ impl AssemblyFacts {
                 || has("shape_representation_relationship_with_transformation"))
             && !simple
         {
+            // Complex groups concatenate their own parameters, so named
+            // access walks the groups instead of trusting fixed offsets.
+            let named =
+                |name| crate::schema::named_param(self.schema, &entity.keyword, params, name);
             if let (Ok(rep1), Ok(rep2), Ok(operator)) = (
-                ref_id(params.get(2)),
-                ref_id(params.get(3)),
-                ref_id(params.get(4)),
+                ref_id(named("rep_1")),
+                ref_id(named("rep_2")),
+                ref_id(named("transformation_operator")),
             ) {
                 self.relationship_operators
                     .insert(entity.id, (rep1, rep2, operator));
@@ -2154,7 +2199,23 @@ pub(crate) fn extract_assembly(
     instances: &BTreeMap<u64, Entity>,
     file: &mut MappedFile,
 ) -> Result<crate::metadata::StyleContextData, StepError> {
-    let mut facts = AssemblyFacts::default();
+    let mut facts = AssemblyFacts {
+        schema: crate::schema::schema_for_file(file),
+        product_info: BTreeMap::new(),
+        formation_product: BTreeMap::new(),
+        definition_formation: BTreeMap::new(),
+        product_definition_formations: BTreeSet::new(),
+        product_definitions: BTreeSet::new(),
+        pds_definition: BTreeMap::new(),
+        sdr_pairs: Vec::new(),
+        shape_sdr_pairs: Vec::new(),
+        transformation_items: BTreeMap::new(),
+        relationship_operators: BTreeMap::new(),
+        cdsr_relationship: BTreeMap::new(),
+        cdsr_pds: BTreeMap::new(),
+        occurrences: Vec::new(),
+        rep_links: Vec::new(),
+    };
     for entity in instances.values() {
         facts.ingest(entity);
     }
@@ -2950,7 +3011,7 @@ transformation&shape_representation_relationship"
             let occurrence = &file.assembly().occurrences[0];
             let placement = occurrence
                 .placement
-                .expect("transformed relationship linked");
+                .unwrap_or_else(|| panic!("transformed relationship linked for {keyword}"));
             assert_eq!(
                 (placement.child_rep, placement.parent_rep),
                 (70, 71),

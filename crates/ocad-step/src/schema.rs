@@ -172,6 +172,49 @@ impl Schema {
     }
 }
 
+/// Resolves an attribute by name against the schema declaration.
+///
+/// Works for simple and complex instances: complex groups concatenate
+/// their own parameters, so the walk advances by each group's own
+/// attribute count and looks the name up in the declaring group. A
+/// simple instance serializes either every attribute or omits the
+/// derived ones; the layout matching the parameter count wins.
+pub fn named_param<'a>(
+    schema: &Schema,
+    keyword: &str,
+    params: &'a [Param],
+    name: &str,
+) -> Option<&'a Param> {
+    if !keyword.contains('&') {
+        let schema_entity = schema.entity(keyword)?;
+        let index = match params.len() == schema_entity.attributes.len() {
+            true => schema_entity
+                .attributes
+                .iter()
+                .position(|attr| attr.name == name)?,
+            false => schema_entity
+                .attributes
+                .iter()
+                .enumerate()
+                .filter(|(_, attr)| !attr.derived)
+                .position(|(_, attr)| attr.name == name)?,
+        };
+        return params.get(index);
+    }
+    let mut offset = 0usize;
+    for group in keyword.split('&') {
+        let schema_entity = schema.entity(group)?;
+        let own = schema_entity.own_attributes;
+        let end = offset.checked_add(own.len())?;
+        let slice = params.get(offset..end)?;
+        if let Some(index) = own.iter().position(|attr| attr.name == name) {
+            return slice.get(index);
+        }
+        offset = end;
+    }
+    None
+}
+
 pub fn ap214() -> &'static Schema {
     &schema_data::AUTOMOTIVE_DESIGN
 }
@@ -210,5 +253,60 @@ fn collect_strings(params: &[Param], out: &mut String) {
             Param::Typed(_, inner) => collect_strings(std::slice::from_ref(inner), out),
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::Param;
+
+    #[test]
+    fn named_param_resolves_through_complex_groups_in_any_order() {
+        let schema = ap214();
+        // (REPRESENTATION_RELATIONSHIP(name,desc,rep_1,rep_2)
+        //  REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(transform_1))
+        let params = vec![
+            Param::Str(String::new()),
+            Param::Str(String::new()),
+            Param::Reference(10),
+            Param::Reference(11),
+            Param::Reference(12),
+        ];
+        let keyword = "representation_relationship&representation_relationship_with_transformation";
+        assert_eq!(
+            named_param(&schema, keyword, &params, "rep_1"),
+            Some(&Param::Reference(10))
+        );
+        assert_eq!(
+            named_param(&schema, keyword, &params, "transformation_operator"),
+            Some(&Param::Reference(12))
+        );
+        // The same groups written in the reverse order: named access keeps
+        // resolving while positional access would read the wrong slots.
+        let reversed = vec![
+            Param::Reference(12),
+            Param::Str(String::new()),
+            Param::Str(String::new()),
+            Param::Reference(10),
+            Param::Reference(11),
+        ];
+        let reversed_keyword =
+            "representation_relationship_with_transformation&representation_relationship";
+        assert_eq!(
+            named_param(&schema, reversed_keyword, &reversed, "rep_1"),
+            Some(&Param::Reference(10))
+        );
+        assert_eq!(
+            named_param(
+                &schema,
+                reversed_keyword,
+                &reversed,
+                "transformation_operator"
+            ),
+            Some(&Param::Reference(12))
+        );
+        // A name outside the groups stays unresolved.
+        assert_eq!(named_param(&schema, keyword, &params, "items"), None);
     }
 }
