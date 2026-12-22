@@ -12,7 +12,7 @@ mod schema_data;
 #[path = "where_eval.rs"]
 mod where_eval;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::geom::MappedFile;
 use crate::parser::Param;
@@ -86,7 +86,12 @@ pub enum SchemaType {
     /// Reference to an entity.
     Entity(&'static str),
     /// A `SELECT` with named alternatives.
-    Select(&'static [SchemaSelectAlternative]),
+    Select {
+        /// Type name, when the select is a named type.
+        name: Option<&'static str>,
+        /// Alternatives as written in the SELECT.
+        alternatives: &'static [SchemaSelectAlternative],
+    },
     /// An `ENUMERATION` with its allowed values.
     Enumeration {
         /// Type name, when the enumeration is a named type.
@@ -274,6 +279,65 @@ impl Schema {
     }
 }
 
+/// Names of the select types each entity is a member of, precomputed per run.
+///
+/// `TYPEOF` returns "the names of all the data types of which the parameter is
+/// a member" (10303-11); select membership is part of that set because a value
+/// referenced through a select-typed attribute is a member of the select.
+#[derive(Debug, Default)]
+pub struct SelectIndex {
+    members: BTreeMap<&'static str, Vec<&'static str>>,
+}
+
+impl SelectIndex {
+    /// Builds the index for `schema`.
+    pub fn build(schema: &Schema) -> Self {
+        let mut members: BTreeMap<&'static str, Vec<&'static str>> = BTreeMap::new();
+        for (ty_index, ty) in schema.types.iter().enumerate() {
+            let SchemaType::Select {
+                name: Some(name), ..
+            } = ty
+            else {
+                continue;
+            };
+            for entity in schema.entities {
+                if select_reaches(schema, ty_index as u32, entity, &mut Vec::new()) {
+                    members.entry(entity.name).or_default().push(name);
+                }
+            }
+        }
+        for names in members.values_mut() {
+            names.sort_unstable();
+        }
+        Self { members }
+    }
+
+    /// Select type names of which `entity_name` is a member, sorted ascending.
+    pub fn names(&self, entity_name: &str) -> &[&'static str] {
+        self.members
+            .get(entity_name)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+}
+
+fn select_reaches(schema: &Schema, ty: u32, entity: &SchemaEntity, visited: &mut Vec<u32>) -> bool {
+    if visited.contains(&ty) {
+        return false;
+    }
+    visited.push(ty);
+    let Some(SchemaType::Select { alternatives, .. }) = schema.type_at(ty) else {
+        return false;
+    };
+    alternatives.iter().any(|alt| match schema.type_at(alt.ty) {
+        Some(SchemaType::Entity(name)) => schema
+            .entity(name)
+            .is_some_and(|alt_entity| schema.is_subtype(entity, alt_entity)),
+        Some(SchemaType::Select { .. }) => select_reaches(schema, alt.ty, entity, visited),
+        _ => false,
+    })
+}
+
 /// The AP214 schema table.
 pub fn ap214() -> &'static Schema {
     &schema_data::AUTOMOTIVE_DESIGN
@@ -366,6 +430,7 @@ pub fn validate_schema(file: &MappedFile, schema: &Schema) -> SchemaValidationRe
         }
     }
     let inverse = where_eval::build_inverse(schema, file);
+    let selects = SelectIndex::build(schema);
     let mut where_rules_evaluated = 0usize;
     let mut where_rules_failed = 0usize;
     for (id, entity) in &file.entities {
@@ -380,6 +445,7 @@ pub fn validate_schema(file: &MappedFile, schema: &Schema) -> SchemaValidationRe
                 schema,
                 file,
                 &inverse,
+                &selects,
                 *id,
                 schema_entity,
                 &entity.params,
@@ -423,6 +489,7 @@ pub fn validate_schema(file: &MappedFile, schema: &Schema) -> SchemaValidationRe
                     schema,
                     file,
                     &inverse,
+                    &selects,
                     *id,
                     schema_entity,
                     params,
@@ -606,7 +673,9 @@ impl CheckCtx<'_> {
                 max,
                 unique,
             } => self.check_aggregate(param, *name, *element, *min, *max, *unique, ty_index),
-            SchemaType::Select(alts) => self.check_select(param, alts),
+            SchemaType::Select {
+                alternatives: alts, ..
+            } => self.check_select(param, alts),
             SchemaType::Unknown(name) => {
                 self.push(
                     SchemaIssueSeverity::Warning,
@@ -931,7 +1000,7 @@ impl CheckCtx<'_> {
                 }
                 // A typed value may name a nested select alternative.
                 for alt in alts {
-                    if matches!(self.schema.type_at(alt.ty), Some(SchemaType::Select(_))) {
+                    if matches!(self.schema.type_at(alt.ty), Some(SchemaType::Select { .. })) {
                         let mark = self.issues.len();
                         if self.check(param, alt.ty) {
                             return true;

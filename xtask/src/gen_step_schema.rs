@@ -799,7 +799,10 @@ fn flatten(
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum ResolvedType {
     Entity(String),
-    Select(Vec<(String, u32)>),
+    Select {
+        name: Option<String>,
+        alternatives: Vec<(String, u32)>,
+    },
     Enumeration {
         name: Option<String>,
         values: Vec<String>,
@@ -879,14 +882,21 @@ fn resolve_type(
                 resolved.push((alt.clone(), idx));
             }
             let key = format!(
-                "select:{}",
+                "select:{}:{}",
+                type_name.unwrap_or(""),
                 resolved
                     .iter()
                     .map(|(n, i)| format!("{n}={i}"))
                     .collect::<Vec<_>>()
                     .join("|")
             );
-            Ok(table.intern(ResolvedType::Select(resolved), key))
+            Ok(table.intern(
+                ResolvedType::Select {
+                    name: type_name.map(str::to_string),
+                    alternatives: resolved,
+                },
+                key,
+            ))
         }
         TypeExpr::Enumeration(values) => {
             let key = format!("enum:{}:{}", type_name.unwrap_or(""), values.join(","));
@@ -995,16 +1005,21 @@ fn emit_schema(
             ResolvedType::Entity(name) => {
                 writeln!(out, "    SchemaType::Entity({name:?}),").unwrap();
             }
-            ResolvedType::Select(alts) => {
-                write!(out, "    SchemaType::Select(&[").unwrap();
-                for (name, idx) in alts {
+            ResolvedType::Select { name, alternatives } => {
+                write!(out, "    SchemaType::Select {{ name: ").unwrap();
+                match name {
+                    Some(n) => write!(out, "Some({n:?})").unwrap(),
+                    None => write!(out, "None").unwrap(),
+                }
+                write!(out, ", alternatives: &[").unwrap();
+                for (alt_name, idx) in alternatives {
                     write!(
                         out,
-                        "SchemaSelectAlternative {{ name: {name:?}, ty: {idx} }}, "
+                        "SchemaSelectAlternative {{ name: {alt_name:?}, ty: {idx} }}, "
                     )
                     .unwrap();
                 }
-                writeln!(out, "]),").unwrap();
+                writeln!(out, "] }},").unwrap();
             }
             ResolvedType::Enumeration { name, values } => {
                 write!(out, "    SchemaType::Enumeration {{ name: ").unwrap();
@@ -1168,6 +1183,16 @@ pub fn run(args: &[String]) -> Result<(), String> {
     emit_schema(&mut out, &name242, &entities242, &types242)
         .map_err(|e| format!("AP242 emit: {e}"))?;
     std::fs::write(&out_path, out).map_err(|e| format!("write {out_path}: {e}"))?;
+    // The workspace fmt gate covers generated files too.
+    let status = std::process::Command::new("rustfmt")
+        .arg("--edition")
+        .arg("2024")
+        .arg(&out_path)
+        .status()
+        .map_err(|e| format!("run rustfmt: {e}"))?;
+    if !status.success() {
+        return Err("rustfmt failed on the generated schema data".to_string());
+    }
     println!(
         "wrote {} ({} AP214 entities, {} AP242 entities)",
         out_path,

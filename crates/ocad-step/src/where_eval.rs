@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 
 use crate::geom::MappedFile;
 use crate::parser::Param;
-use crate::schema::{Schema, SchemaEntity};
+use crate::schema::{Schema, SchemaEntity, SelectIndex};
 
 /// Result of evaluating one WHERE rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +106,7 @@ pub(crate) fn evaluate(
     schema: &Schema,
     file: &MappedFile,
     inverse: &InverseIndex,
+    selects: &SelectIndex,
     entity_id: u64,
     entity: &SchemaEntity,
     params: &[Param],
@@ -124,6 +125,7 @@ pub(crate) fn evaluate(
         schema,
         file,
         inverse,
+        selects,
         entity_id,
         entity,
         params,
@@ -847,6 +849,7 @@ struct Ctx<'a> {
     schema: &'a Schema,
     file: &'a MappedFile,
     inverse: &'a InverseIndex,
+    selects: &'a SelectIndex,
     entity_id: u64,
     entity: &'a SchemaEntity,
     params: &'a [Param],
@@ -911,6 +914,7 @@ impl Ctx<'_> {
                         schema: self.schema,
                         file: self.file,
                         inverse: self.inverse,
+                        selects: self.selects,
                         entity_id: self.entity_id,
                         entity: self.entity,
                         params: self.params,
@@ -1539,9 +1543,7 @@ impl Ctx<'_> {
             let value = self.resolve_attr(names, indices);
             if let Value::Ref(target) = value {
                 if let Some(entity) = self.file.entities.get(&target) {
-                    if let Some(schema_entity) = self.schema.entity(&entity.keyword) {
-                        return Value::List(self.type_names(schema_entity.name));
-                    }
+                    return Value::List(self.entity_type_names(&entity.keyword));
                 }
             }
         }
@@ -1558,8 +1560,32 @@ impl Ctx<'_> {
             _ => vec![self.entity.name.to_string()],
         };
         let mut out = Vec::new();
-        for name in names {
-            out.extend(self.type_names(&name));
+        for name in &names {
+            out.extend(self.entity_type_names(name));
+        }
+        out
+    }
+
+    /// Type names of the instance named by `keyword`, which may be an
+    /// `&`-joined complex group: each group's own name forms (even when the
+    /// group is not in the schema) plus, for known groups, ancestors and the
+    /// select types the group is a member of.
+    fn entity_type_names(&self, keyword: &str) -> Vec<Value> {
+        let mut out = Vec::new();
+        for name in keyword.split('&') {
+            let lower = name.to_ascii_lowercase();
+            out.extend(self.type_names(&lower));
+            if let Some(schema_entity) = self.schema.entity(&lower) {
+                for select in self.selects.names(schema_entity.name) {
+                    out.push(Value::Str((*select).to_string()));
+                    out.push(Value::Str(select.to_uppercase()));
+                    out.push(Value::Str(format!(
+                        "{}.{}",
+                        self.schema.name.to_uppercase(),
+                        select.to_uppercase()
+                    )));
+                }
+            }
         }
         out
     }
@@ -1853,6 +1879,24 @@ mod tests {
     use crate::schema::ap214;
     use crate::test_support::parse_text;
 
+    /// Test wrapper building the select index per call.
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate(
+        schema: &Schema,
+        file: &MappedFile,
+        inverse: &InverseIndex,
+        entity_id: u64,
+        entity: &SchemaEntity,
+        params: &[Param],
+        complex: Option<&ComplexView<'_>>,
+        expression: &str,
+    ) -> Outcome {
+        let selects = SelectIndex::build(schema);
+        super::evaluate(
+            schema, file, inverse, &selects, entity_id, entity, params, complex, expression,
+        )
+    }
+
     #[test]
     fn get_shape_aspects_is_evaluated() {
         let file = parse_text(
@@ -2037,6 +2081,62 @@ mod tests {
         assert_eq!(
             evaluate_on(17, "{ 4 < = sizeof(msb_shells(self)) < = 5 }"),
             Outcome::False
+        );
+    }
+
+    #[test]
+    fn typeof_exposes_select_membership() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n\
+             #1=PRODUCT_DEFINITION_SHAPE('','',#2);\n\
+             #2=PRODUCT_DEFINITION('design','',#3,#4);\n\
+             #3=PRODUCT_DEFINITION_FORMATION('','',#5);\n\
+             #4=PRODUCT_CONTEXT('',#6,'');\n\
+             #5=PRODUCT('p','p','',#6);\n\
+             #6=APPLICATION_CONTEXT('');\n\
+             ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        let schema = ap214();
+        let inverse = build_inverse(schema, &file);
+        let evaluate_on = |id: u64, expression: &str| {
+            let entity = schema
+                .entity(&file.entities.get(&id).unwrap().keyword)
+                .unwrap();
+            let params = &file.entities.get(&id).unwrap().params;
+            evaluate(
+                schema, &file, &inverse, id, entity, params, None, expression,
+            )
+        };
+        // product_definition_shape.wr1 as written in the schema.
+        assert_eq!(
+            evaluate_on(
+                1,
+                "sizeof ( [ 'AUTOMOTIVE_DESIGN.CHARACTERIZED_PRODUCT_DEFINITION' , 'AUTOMOTIVE_DESIGN.CHARACTERIZED_OBJECT' ] * typeof ( self \\ property_definition . definition ) ) > 0"
+            ),
+            Outcome::True
+        );
+        // A select the value is not a member of stays absent.
+        assert_eq!(
+            evaluate_on(
+                1,
+                "sizeof ( [ 'AUTOMOTIVE_DESIGN.CHARACTERIZED_OBJECT' ] * typeof ( self \\ property_definition . definition ) ) = 0"
+            ),
+            Outcome::True
+        );
+        // Nested select names are exposed too, bare and schema-qualified.
+        assert_eq!(
+            evaluate_on(
+                1,
+                "'AUTOMOTIVE_DESIGN.CHARACTERIZED_DEFINITION' in typeof(self\\property_definition.definition)"
+            ),
+            Outcome::True
+        );
+        assert_eq!(
+            evaluate_on(
+                2,
+                "'AUTOMOTIVE_DESIGN.CHARACTERIZED_PRODUCT_DEFINITION' in typeof(self)"
+            ),
+            Outcome::True
         );
     }
 
