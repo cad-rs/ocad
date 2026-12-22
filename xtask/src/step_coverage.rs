@@ -1543,6 +1543,96 @@ fn take_value(args: &[String], i: &mut usize, name: &str) -> Result<String, Stri
         .ok_or_else(|| format!("{name} needs a value"))
 }
 
+/// Abstract supertypes: OCCT keeps a reader for internal dispatch but
+/// files always carry a concrete subtype.
+const OCCT_ABSTRACT_SUPERTYPES: &[&str] = &[
+    "conic",
+    "curve",
+    "surface",
+    "edge",
+    "face",
+    "loop",
+    "path",
+    "vertex",
+    "point",
+    "solid_model",
+    "elementary_surface",
+    "swept_surface",
+    "connected_face_set",
+    "connected_edge_set",
+    "placement",
+    "topological_representation_item",
+    "geometric_representation_item",
+    "bounded_curve",
+    "bounded_surface",
+    "representation",
+    "representation_item",
+    "pcursor",
+    "colour",
+    "camera_model",
+    "cartesian_transformation_operator",
+];
+
+/// OCCT data-only records: OCCT reads them as model data but never
+/// translates them to shapes; the reader ignores them the same way.
+const OCCT_DATA_ONLY: &[&str] = &[
+    "subedge",
+    "subface",
+    "seam_edge",
+    "oriented_path",
+    "csg_solid",
+    "boolean_result",
+    "block",
+    "half_space_solid",
+    "boxed_half_space",
+    "solid_replica",
+    "right_angular_wedge",
+    "su_parameters",
+    "precision_qualifier",
+    "tangent",
+    "extension",
+    "template",
+    "template_instance",
+    "euler_angles",
+];
+
+#[test]
+fn every_occt_reader_class_is_accounted_for() {
+    let snapshot = include_str!("occt_reader_classes.txt");
+    let ledger: std::collections::BTreeSet<String> = ocad_step::read_ledger::all_keywords()
+        .map(|k| k.replace('_', ""))
+        .collect();
+    let canon = |s: &str| s.replace('_', "").to_string();
+    let mut unaccounted = Vec::new();
+    for line in snapshot.lines() {
+        if line.starts_with("//") || line.trim().is_empty() {
+            continue;
+        }
+        let (name, _domain) = line.split_once('\t').unwrap_or((line, ""));
+        if name.is_empty() {
+            continue;
+        }
+        if OCCT_ABSTRACT_SUPERTYPES.contains(&name) || OCCT_DATA_ONLY.contains(&name) {
+            continue;
+        }
+        let bare = name.replace('_', "");
+        let status = classify(name).0;
+        let by_prefix = ocad_step::read_ledger::prefix_status(name);
+        let accounted = status != Status::Unknown
+            || ledger.contains(&bare)
+            || by_prefix.is_some()
+            || bare.ends_with("shaperepresentation")
+            || bare.ends_with("tolerance");
+        if !accounted {
+            unaccounted.push(name);
+        }
+    }
+    assert!(
+        unaccounted.is_empty(),
+        "OCCT reader classes missing from the ledger: {unaccounted:?}"
+    );
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
