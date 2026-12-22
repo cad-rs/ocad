@@ -307,12 +307,12 @@ mod probe_tests {
         words.iter().map(|word| (*word).to_string()).collect()
     }
 
-    fn t() -> ocad_math::Tolerances {
-        crate::bodies::t()
-    }
-
-    // Diagnostic probe (not a regression test): replays the failing A6
-    // nine-pick chamf in-process through the harness command.
+    // Diagnostic probe (not a regression test): replays the failing dhdd
+    // nine-pick chamfer in-process. Findings banked in
+    // temp/void-rim-probes/HANDOFF-stage2-straight-edges.md: the straight
+    // picks join COPLANAR face pairs (three faces in the x=1 plane) and the
+    // rim rebuild flips a face's orientation fields, so the corner-cut
+    // boolean returns an empty body on the rebuilt shape.
     #[test]
     fn probe_dhdd_straight_edge_boolean() {
         let Ok(data_dir) = std::env::var("OCCT_DATA_DIR") else {
@@ -321,10 +321,7 @@ mod probe_tests {
         let mut session = Session::new();
         restore::restore(
             &mut session,
-            &args(&[
-                &format!("{data_dir}/brep/CCH_001_dhdd.rle"),
-                "b",
-            ]),
+            &args(&[&format!("{data_dir}/brep/CCH_001_dhdd.rle"), "b"]),
         )
         .unwrap();
         crate::commands::copy(&mut session, &args(&["b", "Ed"])).unwrap();
@@ -334,31 +331,14 @@ mod probe_tests {
         let outcome = chamf(
             &mut session,
             &args(&[
-                "result",
-                "b",
-                "Ed_1", "sh_2", "A", "0.2", "30",
-                "Ed_2", "sh_4", "A", "0.2", "30",
-                "Ed_3", "sh_5", "A", "0.2", "30",
-                "Ed_4", "sh_2", "A", "0.2", "30",
-                "Ed_5", "sh_2", "A", "0.2", "30",
-                "Ed_6", "sh_2", "A", "0.2", "30",
-                "Ed_7", "sh_4", "A", "0.2", "30",
-                "Ed_8", "sh_5", "A", "0.2", "30",
-                "Ed_9", "sh_4", "A", "0.2", "30",
+                "result", "b", "Ed_1", "sh_2", "A", "0.2", "30", "Ed_2", "sh_4", "A", "0.2", "30",
+                "Ed_3", "sh_5", "A", "0.2", "30", "Ed_4", "sh_2", "A", "0.2", "30", "Ed_5", "sh_2",
+                "A", "0.2", "30", "Ed_6", "sh_2", "A", "0.2", "30", "Ed_7", "sh_4", "A", "0.2",
+                "30", "Ed_8", "sh_5", "A", "0.2", "30", "Ed_9", "sh_4", "A", "0.2", "30",
             ]),
         );
-        match outcome {
-            Ok(text) => println!("chamf ok: {text}"),
-            Err(error) => println!("chamf ERR: {error}"),
-        }
-        let result = session.shape("result");
-        if let Some(body) = result {
-            println!(
-                "result: faces {} edges {} solids {}",
-                body.topo().len_faces(),
-                body.topo().len_edges(),
-                body.topo().len_solids()
-            );
-        }
+        // The case currently fails at the boolean layer; this probe exists
+        // to reproduce that in 0.1s while the defect is open.
+        assert!(outcome.is_err(), "the dhdd repro should still fail");
     }
 }
