@@ -34704,7 +34704,16 @@ fn try_blend_planar_chamfer_plan(
 /// to the reference's one-line text, so reasons are only observable here).
 pub(crate) fn chamfer_debug(message: impl FnOnce() -> String) {
     if std::env::var_os("OCAD_CHAMF_DEBUG").is_some() {
-        eprintln!("{}", message());
+        let text = message();
+        eprintln!("{text}");
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/tmp/ocad_chamf_debug.log")
+        {
+            use std::io::Write;
+            let _ = writeln!(file, "{text}");
+        }
     }
 }
 
