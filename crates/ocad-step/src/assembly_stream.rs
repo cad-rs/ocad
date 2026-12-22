@@ -2,16 +2,18 @@
 //!
 //! The regular mapper buffers every DATA entity before resolving. This
 //! module reads the product structure from a replayable chunk source with
-//! memory proportional to the structure instead: the first pass keeps the
-//! product/occurrence/placement definitions, shape-representation item
-//! lists, style metadata, unit records and a compact index of placement
-//! frames; geometry records stream past. A second pass keeps only the
-//! placement points and directions referenced by occurrences.
+//! memory proportional to the structure instead: the first pass turns
+//! product/occurrence/placement records directly into compact assembly facts,
+//! keeps only small style, shape-representation, mapping and unit entities
+//! plus compact placement frames, and lets geometry records stream past. A
+//! second pass keeps only the placement points and directions referenced by
+//! occurrences and maps them straight into a minimal [`crate::MappedFile`].
 //!
-//! The filtered facts then go through the regular mapper extraction and
-//! [`build_step_assembly_filtered`], so definitions, occurrences, transforms
-//! and metadata agree with [`crate::build_step_assembly`]. Local part bounds
-//! stay empty because no geometry is mapped; callers fill them later with
+//! Those compact facts feed the same assembly, metadata and mapping
+//! extraction and [`build_step_assembly_filtered`] as the full reader, so
+//! definitions, occurrences, transforms and metadata agree with
+//! [`crate::build_step_assembly`]. Local part bounds stay empty because no
+//! geometry is mapped; callers fill them later with
 //! [`crate::StepAssembly::load_definition_geometry`] or
 //! [`crate::StepAssembly::load_geometry`].
 //!
@@ -26,17 +28,20 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use nalgebra::{Point2, Point3, Vector2, Vector3};
 use ocad_math::Tolerances;
 use thiserror::Error;
 
 use crate::access::collect_references;
+use crate::assembly::AssemblyFacts;
 use crate::assembly_build::{
     AssemblyBuildOptions, StepAssembly, build_step_assembly_filtered, keyword_builds_body,
 };
 use crate::brep::BrepError;
 use crate::error::StepError;
-use crate::geom::GeometryMapper;
+use crate::geom::{AxisFrame, GeometryMapper, MappedDirection, MappedFile, MappedPoint};
 use crate::parser::{Driver, Entity, EntitySink, Param};
+use crate::units::{ExtractedUnits, FileUnits};
 
 /// Supplies one STEP document as chunks, restartable for multi-pass reads.
 pub trait StepChunkSource {
@@ -98,13 +103,21 @@ pub fn read_step_assembly_stream<S: StepChunkSource + ?Sized>(
 ) -> Result<StepAssembly, StepAssemblyStreamError> {
     let mut pass = StructurePass::default();
     run_pass(source, &mut pass)?;
-    let prepared = pass.prepare();
-    let mut pick = PickPass {
-        wanted: prepared.wanted_geometry.clone(),
-        ..PickPass::default()
-    };
-    run_pass(source, &mut pick)?;
-    let (file, body_items) = assemble_filtered_file(prepared, pick)?;
+    let mut prepared = pass.prepare();
+    for (id, keyword) in &prepared.brep_item_keywords {
+        prepared.entities.entry(*id).or_insert_with(|| Entity {
+            id: *id,
+            keyword: keyword.clone(),
+            params: Vec::new(),
+        });
+    }
+    let extracted = crate::units::extract(&prepared.entities);
+    let mut leaves = GeometryLeafPass::new(
+        std::mem::take(&mut prepared.wanted_geometry),
+        extracted.units,
+    );
+    run_pass(source, &mut leaves)?;
+    let (file, body_items) = assemble_structure_file(prepared, extracted, leaves)?;
     let assembly = build_step_assembly_filtered(
         &file,
         tolerances,
@@ -143,40 +156,20 @@ struct StructurePass {
     frames: Vec<CompactFrame>,
     body_items: BTreeSet<u64>,
     brep_item_keywords: BTreeMap<u64, String>,
+    face_items: Vec<u64>,
+    facts: AssemblyFacts,
 }
 
 impl StructurePass {
     fn prepare(self) -> PreparedStructure {
         let mut wanted_frames: BTreeSet<u64> = BTreeSet::new();
-        for entity in self.entities.values() {
-            let groups: Vec<&str> = entity.keyword.split('&').collect();
-            if groups == ["item_defined_transformation"] {
-                for index in [2, 3] {
-                    if let Some(Param::Reference(id)) = entity.params.get(index) {
-                        wanted_frames.insert(*id);
-                    }
-                }
-            }
+        for (item1, item2) in self.facts.frame_pair_ids() {
+            wanted_frames.insert(item1);
+            wanted_frames.insert(item2);
         }
-        let mut frames: BTreeMap<u64, CompactFrame> = BTreeMap::new();
-        for frame in &self.frames {
-            if wanted_frames.contains(&frame.id) {
-                frames.insert(frame.id, *frame);
-            }
-        }
+        let mut frames = Vec::new();
         let mut wanted_geometry: BTreeSet<u64> = BTreeSet::new();
-        let mut entities = self.entities;
-        for (&id, frame) in &frames {
-            wanted_geometry.insert(frame.location);
-            if frame.axis != 0 {
-                wanted_geometry.insert(frame.axis);
-            }
-            if frame.ref_dir != 0 {
-                wanted_geometry.insert(frame.ref_dir);
-            }
-            entities.insert(id, frame_entity(frame));
-        }
-        for entity in entities.values() {
+        for entity in self.entities.values() {
             let groups: Vec<&str> = entity.keyword.split('&').collect();
             if groups.contains(&"cartesian_transformation_operator_3d") {
                 let mut references = Vec::new();
@@ -185,13 +178,44 @@ impl StructurePass {
                 }
                 wanted_geometry.extend(references);
             }
+            if groups.iter().any(|group| {
+                matches!(
+                    *group,
+                    "representation_map" | "mapped_item" | "camera_usage"
+                )
+            }) {
+                for param in &entity.params {
+                    let mut references = Vec::new();
+                    collect_references(param, &mut references);
+                    wanted_frames.extend(references);
+                }
+            }
         }
+        let mut emitted = BTreeSet::new();
+        for frame in &self.frames {
+            if wanted_frames.contains(&frame.id) && emitted.insert(frame.id) {
+                frames.push(*frame);
+                wanted_geometry.insert(frame.location);
+                if frame.axis != 0 {
+                    wanted_geometry.insert(frame.axis);
+                }
+                if frame.ref_dir != 0 {
+                    wanted_geometry.insert(frame.ref_dir);
+                }
+            }
+        }
+        let mut face_items = self.face_items;
+        face_items.sort_unstable();
+        face_items.dedup();
         PreparedStructure {
-            entities,
+            entities: self.entities,
             complex_groups: self.complex_groups,
             wanted_geometry,
             body_items: self.body_items,
             brep_item_keywords: self.brep_item_keywords,
+            face_items,
+            frames,
+            facts: self.facts,
         }
     }
 }
@@ -202,29 +226,21 @@ struct PreparedStructure {
     wanted_geometry: BTreeSet<u64>,
     body_items: BTreeSet<u64>,
     brep_item_keywords: BTreeMap<u64, String>,
-}
-
-fn frame_entity(frame: &CompactFrame) -> Entity {
-    let optional = |id: u64| match id {
-        0 => Param::Unset,
-        id => Param::Reference(id),
-    };
-    Entity {
-        id: frame.id,
-        keyword: "axis2_placement_3d".to_string(),
-        params: vec![
-            Param::Str(String::new()),
-            Param::Reference(frame.location),
-            optional(frame.axis),
-            optional(frame.ref_dir),
-        ],
-    }
+    face_items: Vec<u64>,
+    frames: Vec<CompactFrame>,
+    facts: AssemblyFacts,
 }
 
 impl EntitySink for StructurePass {
     fn entity(&mut self, entity: Entity) -> Result<(), StepError> {
         let groups: Vec<&str> = entity.keyword.split('&').collect();
         let simple = groups.len() == 1;
+        if groups
+            .iter()
+            .any(|group| matches!(*group, "advanced_face" | "face_surface" | "oriented_face"))
+        {
+            self.face_items.push(entity.id);
+        }
         if simple && groups[0] == "axis2_placement_3d" {
             if let Some(frame) = compact_frame(&entity) {
                 self.frames.push(frame);
@@ -237,6 +253,9 @@ impl EntitySink for StructurePass {
         if crate::units::is_brep_item(&entity.keyword) {
             self.brep_item_keywords
                 .insert(entity.id, entity.keyword.clone());
+        }
+        if self.facts.ingest(&entity) {
+            return Ok(());
         }
         if keep_keyword(&groups) {
             self.entities.insert(entity.id, entity);
@@ -257,7 +276,7 @@ impl EntitySink for StructurePass {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct PickPass {
     wanted: BTreeSet<u64>,
     entities: BTreeMap<u64, Entity>,
@@ -623,6 +642,9 @@ fn is_style_keyword(groups: &[&str]) -> bool {
                 | "presentation_view"
                 | "surface_texture_representation"
                 | "mechanical_design_geometric_presentation_representation"
+                | "presentation_representation"
+                | "presentation_set"
+                | "draughting_model"
                 | "mechanical_design_and_draughting_relationship"
                 | "presentation_style_assignment"
                 | "presentation_style_by_context"
@@ -655,31 +677,204 @@ fn filtered_mapper(
     Ok(mapper)
 }
 
-fn assemble_filtered_file(
+fn assemble_structure_file(
     prepared: PreparedStructure,
-    picked: PickPass,
-) -> Result<(crate::geom::MappedFile, BTreeSet<u64>), StepError> {
+    extracted: ExtractedUnits,
+    leaves: GeometryLeafPass,
+) -> Result<(MappedFile, BTreeSet<u64>), StepError> {
     let PreparedStructure {
-        mut entities,
-        mut complex_groups,
+        entities,
+        complex_groups,
         body_items,
-        brep_item_keywords,
+        face_items,
+        frames,
+        facts,
         ..
     } = prepared;
-    for (id, entity) in picked.entities {
-        entities.insert(id, entity);
+    let mut file = MappedFile {
+        units: extracted.units,
+        uncertainty_mm: extracted.uncertainty_mm,
+        ..MappedFile::default()
+    };
+    for (id, point) in leaves.points {
+        file.model.insert_point(id, point);
     }
-    complex_groups.extend(picked.complex_groups);
-    for (id, keyword) in brep_item_keywords {
-        entities.entry(id).or_insert_with(|| Entity {
-            id,
-            keyword,
-            params: Vec::new(),
-        });
+    for (id, direction) in leaves.directions {
+        file.model.insert_direction(id, direction);
     }
-    let mapper = filtered_mapper(entities, complex_groups)?;
-    let file = mapper.finalize_structure()?;
+    for frame in frames {
+        let Some(MappedPoint::P3(origin)) = file.model.point(frame.location) else {
+            continue;
+        };
+        let origin = *origin;
+        let z = if frame.axis == 0 {
+            Vector3::new(0.0, 0.0, 1.0)
+        } else {
+            match file.model.direction(frame.axis) {
+                Some(MappedDirection::D3(direction)) => *direction,
+                _ => continue,
+            }
+        };
+        let x_hint = if frame.ref_dir == 0 {
+            None
+        } else {
+            match file.model.direction(frame.ref_dir) {
+                Some(MappedDirection::D3(direction)) => Some(*direction),
+                _ => continue,
+            }
+        };
+        if let Some(axis_frame) = AxisFrame::from_directions(origin, z, x_hint) {
+            file.model.insert_frame(frame.id, axis_frame);
+        }
+    }
+    file.complex_groups = complex_groups;
+    let mut context = facts.finalize(&entities, &mut file)?;
+    context.set_face_items(face_items);
+    let metadata = crate::metadata::extract_metadata_with_context(
+        &entities,
+        &file.complex_groups,
+        &file.assembly,
+        &context,
+    );
+    file.metadata = metadata;
+    crate::mapping::extract_mappings(&entities, &mut file);
     Ok((file, body_items))
+}
+
+#[derive(Default)]
+struct GeometryLeafPass {
+    wanted: BTreeSet<u64>,
+    points: BTreeMap<u64, MappedPoint>,
+    directions: BTreeMap<u64, MappedDirection>,
+    units: FileUnits,
+}
+
+impl GeometryLeafPass {
+    fn new(wanted: BTreeSet<u64>, units: FileUnits) -> Self {
+        Self {
+            wanted,
+            units,
+            ..Self::default()
+        }
+    }
+}
+
+impl EntitySink for GeometryLeafPass {
+    fn entity(&mut self, entity: Entity) -> Result<(), StepError> {
+        if !self.wanted.contains(&entity.id) || entity.keyword.contains('&') {
+            return Ok(());
+        }
+        if let Some(point) = parse_point_leaf(&entity, self.units) {
+            self.points.insert(entity.id, point);
+        } else if let Some(direction) = parse_direction_leaf(&entity) {
+            self.directions.insert(entity.id, direction);
+        }
+        Ok(())
+    }
+}
+
+fn number_value(param: &Param) -> Option<f64> {
+    match param {
+        Param::Real(value) => Some(*value),
+        Param::Int(value) => Some(*value as f64),
+        _ => None,
+    }
+}
+
+fn coordinate_values(params: &[Param]) -> Option<Vec<f64>> {
+    let Some(Param::List(items)) = params.get(1) else {
+        return None;
+    };
+    items.iter().map(number_value).collect()
+}
+
+fn parse_point_leaf(entity: &Entity, units: FileUnits) -> Option<MappedPoint> {
+    let keyword = entity.keyword.as_str();
+    if keyword == "cartesian_point" {
+        let values = coordinate_values(&entity.params)?;
+        return match values.as_slice() {
+            [x, y] => Some(MappedPoint::P2(Point2::new(*x, *y))),
+            [x, y, z] => {
+                let point = Point3::new(
+                    x * units.length_to_mm,
+                    y * units.length_to_mm,
+                    z * units.length_to_mm,
+                );
+                point
+                    .coords
+                    .iter()
+                    .all(|value| value.is_finite())
+                    .then_some(MappedPoint::P3(point))
+            }
+            _ => None,
+        };
+    }
+    if matches!(
+        keyword,
+        "cylindrical_point" | "spherical_point" | "polar_point"
+    ) {
+        use ocad_math::deterministic::{cos, sin};
+        let raw_r = number_value(entity.params.get(1)?)?;
+        let raw_theta = number_value(entity.params.get(2)?)?;
+        if !raw_r.is_finite() || !raw_theta.is_finite() || raw_r < 0.0 {
+            return None;
+        }
+        let theta = raw_theta * units.angle_to_rad;
+        return match keyword {
+            "cylindrical_point" => {
+                let raw_z = number_value(entity.params.get(3)?)?;
+                if !raw_z.is_finite() {
+                    return None;
+                }
+                let r = raw_r * units.length_to_mm;
+                Some(MappedPoint::P3(Point3::new(
+                    r * cos(theta),
+                    r * sin(theta),
+                    raw_z * units.length_to_mm,
+                )))
+            }
+            "spherical_point" => {
+                let raw_phi = number_value(entity.params.get(3)?)?;
+                if !raw_phi.is_finite() {
+                    return None;
+                }
+                let phi = raw_phi * units.angle_to_rad;
+                let r = raw_r * units.length_to_mm;
+                let sin_theta = sin(theta);
+                Some(MappedPoint::P3(Point3::new(
+                    r * sin_theta * cos(phi),
+                    r * sin_theta * sin(phi),
+                    r * cos(theta),
+                )))
+            }
+            "polar_point" => Some(MappedPoint::P2(Point2::new(
+                raw_r * cos(theta),
+                raw_r * sin(theta),
+            ))),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn parse_direction_leaf(entity: &Entity) -> Option<MappedDirection> {
+    if entity.keyword != "direction" {
+        return None;
+    }
+    let values = coordinate_values(&entity.params)?;
+    match values.as_slice() {
+        [x, y] => {
+            let vector = Vector2::new(*x, *y);
+            let norm = vector.norm();
+            (norm.is_finite() && norm >= 1e-12).then_some(MappedDirection::D2(vector / norm))
+        }
+        [x, y, z] => {
+            let vector = Vector3::new(*x, *y, *z);
+            let norm = vector.norm();
+            (norm.is_finite() && norm >= 1e-12).then_some(MappedDirection::D3(vector / norm))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]

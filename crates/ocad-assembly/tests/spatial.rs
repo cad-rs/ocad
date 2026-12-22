@@ -113,6 +113,28 @@ fn ray_query_returns_entries_sorted_by_entry_distance() {
 }
 
 #[test]
+fn part_tight_bounds_are_cached_and_cleared_with_bodies() {
+    let mut assembly = Assembly::new("tight-cache");
+    let part = assembly.add_part(Metadata::named("box")).unwrap();
+    assert_eq!(assembly.part_tight_bounds(part).unwrap(), None);
+    assert_eq!(
+        assembly.set_part_tight_bounds_from_bodies(part),
+        Err(ocad_assembly::AssemblyError::BoundsUnavailable(part))
+    );
+    let body = ocad_build::prim::box_solid([1.0, 2.0, 3.0], 2.0, 4.0, 6.0).unwrap();
+    assembly.set_part_bodies(part, vec![body]).unwrap();
+    assert_eq!(assembly.part_tight_bounds(part).unwrap(), None);
+    let bounds = assembly.set_part_tight_bounds_from_bodies(part).unwrap();
+    assert_eq!(
+        bounds,
+        Bounds::new(Point3::new(1.0, 2.0, 3.0), Point3::new(3.0, 6.0, 9.0))
+    );
+    assert_eq!(assembly.part_tight_bounds(part).unwrap(), Some(bounds));
+    assembly.clear_part_bodies(part).unwrap();
+    assert_eq!(assembly.part_tight_bounds(part).unwrap(), None);
+}
+
+#[test]
 fn spatial_revision_skips_unchanged_updates_and_tracks_spatial_edits() {
     let mut assembly = Assembly::new("revision");
     let part = assembly.add_part(Metadata::named("box")).unwrap();
@@ -289,6 +311,58 @@ fn update_refits_local_bounds_changes() {
     assert_eq!(index.query_bounds(&probe), vec![0]);
     let bounds = index.bounds().unwrap();
     assert!((bounds.max.x - 5.0).abs() < 1e-12);
+}
+
+#[test]
+fn incremental_refit_tracks_subassembly_visibility_and_visible_bounds() {
+    let mut assembly = Assembly::new("incremental-visible");
+    let part = assembly.add_part(Metadata::named("pin")).unwrap();
+    assembly.set_part_bounds(part, unit_box_bounds()).unwrap();
+    let sub = assembly.add_subassembly(Metadata::named("stage")).unwrap();
+    let child = assembly
+        .place(Parent::Definition(sub), part, Similarity3::identity())
+        .unwrap();
+    let first = assembly
+        .place(Parent::Root, sub, translation(10.0, 0.0, 0.0))
+        .unwrap();
+    let second = assembly
+        .place(Parent::Root, sub, translation(20.0, 0.0, 0.0))
+        .unwrap();
+    let mut index = SpatialIndex::build(&assembly).unwrap();
+
+    assembly.set_instance_visible(first, false).unwrap();
+    assert_eq!(index.update(&assembly).unwrap(), IndexUpdate::Refitted);
+    assert_eq!(index.visible_len(), 1);
+    assert_eq!(
+        index.visible_bounds().unwrap(),
+        Bounds::new(Point3::new(20.0, 0.0, 0.0), Point3::new(21.0, 1.0, 1.0))
+    );
+    let hidden_probe = Bounds::new(Point3::new(10.2, 0.2, 0.2), Point3::new(10.8, 0.8, 0.8));
+    assert!(index.query_bounds(&hidden_probe).is_empty());
+    let visible_probe = Bounds::new(Point3::new(20.2, 0.2, 0.2), Point3::new(20.8, 0.8, 0.8));
+    assert_eq!(index.query_bounds(&visible_probe), vec![1]);
+
+    assembly.set_instance_visible(first, true).unwrap();
+    assert_eq!(index.update(&assembly).unwrap(), IndexUpdate::Refitted);
+    assert_eq!(index.visible_len(), 2);
+    assert_eq!(index.query_bounds(&hidden_probe), vec![0]);
+
+    assembly
+        .set_part_bounds(
+            part,
+            Bounds::new(Point3::new(0.0, 0.0, 0.0), Point3::new(0.0, 0.0, 0.0)),
+        )
+        .unwrap();
+    assert_eq!(index.update(&assembly).unwrap(), IndexUpdate::Refitted);
+    assert_eq!(
+        index.visible_bounds().unwrap(),
+        Bounds::new(Point3::new(10.0, 0.0, 0.0), Point3::new(20.0, 0.0, 0.0))
+    );
+    let fresh = SpatialIndex::build(&assembly).unwrap();
+    assert_eq!(index.bounds(), fresh.bounds());
+    assert_eq!(index.visible_bounds(), fresh.visible_bounds());
+    assert!(index.query_bounds(&hidden_probe).is_empty());
+    let _ = (child, second);
 }
 
 #[test]

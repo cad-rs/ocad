@@ -57,3 +57,7 @@
 
 - 若需要子装配定义默认色向下继承，可在祖先色链后增加更低优先级的 definition 颜色层.
 - 可按需缓存 `visible_world_bounds` 或与空间索引共享可见盒；当前按遍历 O(n) 求解.
+
+## 后续更新
+
+- 子装配 definition 默认色兜底已于 ADR 0024 实现（优先级仍为 occurrence 覆盖最高）; 可见包围盒缓存可由 `SpatialIndex::visible_bounds` 提供.

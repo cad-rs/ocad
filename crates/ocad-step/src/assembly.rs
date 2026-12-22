@@ -1834,31 +1834,32 @@ impl MappedFile {
 /// Extracts assembly facts from the buffered instances into `file`. Called
 /// once from [`crate::geom::GeometryMapper::finalize`] so the walkers see
 /// the complete record set.
-pub(crate) fn extract_assembly(
-    instances: &BTreeMap<u64, Entity>,
-    file: &mut MappedFile,
-) -> Result<(), StepError> {
-    let mut assembly = AssemblyModel::default();
-    let mut product_info: BTreeMap<u64, ProductRecord> = BTreeMap::new();
-    // formation id -> product id; definition id -> formation id.
-    let mut formation_product: BTreeMap<u64, u64> = BTreeMap::new();
-    let mut definition_formation: BTreeMap<u64, u64> = BTreeMap::new();
-    let mut product_definition_formations: BTreeSet<u64> = BTreeSet::new();
-    let mut product_definitions: BTreeSet<u64> = BTreeSet::new();
-    // product-definition-shape id -> definition id.
-    let mut pds_definition: BTreeMap<u64, u64> = BTreeMap::new();
-    // SDR (pds id -> rep id) pairs; linked after the pass because SDRs
-    // may precede their PDS in file order.
-    let mut sdr_pairs: Vec<(u64, u64)> = Vec::new();
-    // item-defined-transformation id -> (item1, item2).
-    let mut transformation_items: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
-    // shape-representation-relationship id -> (child_rep, parent_rep, operator).
-    let mut relationship_operators: BTreeMap<u64, (u64, u64, u64)> = BTreeMap::new();
-    // CDSR id -> relationship id; CDSR id -> PDS id.
-    let mut cdsr_relationship: BTreeMap<u64, u64> = BTreeMap::new();
-    let mut cdsr_pds: BTreeMap<u64, u64> = BTreeMap::new();
+#[derive(Debug, Default)]
+pub(crate) struct AssemblyFacts {
+    product_info: BTreeMap<u64, ProductRecord>,
+    formation_product: BTreeMap<u64, u64>,
+    definition_formation: BTreeMap<u64, u64>,
+    product_definition_formations: BTreeSet<u64>,
+    product_definitions: BTreeSet<u64>,
+    pds_definition: BTreeMap<u64, u64>,
+    sdr_pairs: Vec<(u64, u64)>,
+    shape_sdr_pairs: Vec<(u64, u64)>,
+    transformation_items: BTreeMap<u64, (u64, u64)>,
+    relationship_operators: BTreeMap<u64, (u64, u64, u64)>,
+    cdsr_relationship: BTreeMap<u64, u64>,
+    cdsr_pds: BTreeMap<u64, u64>,
+    occurrences: Vec<OccurrenceRecord>,
+    rep_links: Vec<(u64, u64, u64)>,
+}
 
-    for (&id, entity) in instances {
+impl AssemblyFacts {
+    pub(crate) fn frame_pair_ids(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.transformation_items.values().copied()
+    }
+
+    /// Parses one entity into the compact assembly facts, returning whether
+    /// the entity was consumed (so streaming passes do not retain it).
+    pub(crate) fn ingest(&mut self, entity: &Entity) -> bool {
         let groups: Vec<&str> = entity.keyword.split('&').collect();
         let has = |name: &str| groups.contains(&name);
         let params = &entity.params;
@@ -1868,7 +1869,6 @@ pub(crate) fn extract_assembly(
             _ => String::new(),
         };
         if simple && entity.keyword == "product" {
-            // PRODUCT(id, name, description, frame_of_reference).
             let identifier = name_of(0);
             let raw_name = name_of(1);
             let name = if raw_name.is_empty() {
@@ -1876,10 +1876,10 @@ pub(crate) fn extract_assembly(
             } else {
                 raw_name
             };
-            product_info.insert(
-                id,
+            self.product_info.insert(
+                entity.id,
                 ProductRecord {
-                    id,
+                    id: entity.id,
                     definition: 0,
                     identifier,
                     name,
@@ -1887,63 +1887,70 @@ pub(crate) fn extract_assembly(
                     shape_rep: None,
                 },
             );
-        } else if simple
+            return true;
+        }
+        if simple
             && (entity.keyword == "product_definition_formation"
                 || entity.keyword == "product_definition_formation_with_specified_source")
         {
-            // (name, description, of_product[, source]); the with-specified-
-            // source subtype (AP203/AP242) keeps the first three attributes.
-            product_definition_formations.insert(id);
+            self.product_definition_formations.insert(entity.id);
             if let Ok(product) = ref_id(params.get(2)) {
-                formation_product.insert(id, product);
+                self.formation_product.insert(entity.id, product);
             }
-        } else if simple
+            return true;
+        }
+        if simple
             && (entity.keyword == "product_definition"
                 || entity.keyword == "product_definition_with_associated_documents")
         {
-            // (name, description, formation, frame[, documents]); the
-            // with-documents subtype (AP203 CC design) keeps the first
-            // four attributes and only appends its document set.
-            product_definitions.insert(id);
+            self.product_definitions.insert(entity.id);
             if let Ok(formation) = ref_id(params.get(2)) {
-                definition_formation.insert(id, formation);
+                self.definition_formation.insert(entity.id, formation);
             }
-        } else if simple && entity.keyword == "product_definition_shape" {
-            // (name, description, definition).
+            return true;
+        }
+        if simple && entity.keyword == "product_definition_shape" {
             if let Ok(definition) = ref_id(params.get(2)) {
-                pds_definition.insert(id, definition);
+                self.pds_definition.insert(entity.id, definition);
             }
-        } else if simple
+            return true;
+        }
+        if simple
             && (entity.keyword == "shape_definition_representation"
                 || entity.keyword == "property_definition_representation")
         {
-            // (definition: PDS, used_representation: rep).
             if let (Ok(pds), Ok(rep)) = (ref_id(params.first()), ref_id(params.get(1))) {
-                sdr_pairs.push((pds, rep));
+                self.sdr_pairs.push((pds, rep));
+                if entity.keyword == "shape_definition_representation" {
+                    self.shape_sdr_pairs.push((pds, rep));
+                }
             }
-        } else if simple
+            return true;
+        }
+        if simple
             && (entity.keyword == "shape_representation_relationship"
                 || entity.keyword == "representation_relationship")
         {
             if let (Ok(rep1), Ok(rep2)) = (ref_id(params.get(2)), ref_id(params.get(3))) {
-                assembly.rep_links.push((rep1, rep2));
+                self.rep_links.push((entity.id, rep1, rep2));
             }
-        } else if simple
+            return true;
+        }
+        if simple
             && (entity.keyword == "representation_relationship_with_transformation"
                 || entity.keyword == "shape_representation_relationship_with_transformation")
         {
-            // Simple subtype instance: inherited name, description, rep_1,
-            // rep_2 plus the transformation operator.
             if let (Ok(rep1), Ok(rep2), Ok(operator)) = (
                 ref_id(params.get(2)),
                 ref_id(params.get(3)),
                 ref_id(params.get(4)),
             ) {
-                relationship_operators.insert(id, (rep1, rep2, operator));
+                self.relationship_operators
+                    .insert(entity.id, (rep1, rep2, operator));
             }
-        } else if simple && entity.keyword == "next_assembly_usage_occurrence" {
-            // (id, name, description, relating (parent), related (child),
-            //  reference_designator).
+            return true;
+        }
+        if simple && entity.keyword == "next_assembly_usage_occurrence" {
             let description = name_of(2);
             let raw_name = name_of(1);
             let identifier = name_of(0);
@@ -1954,186 +1961,206 @@ pub(crate) fn extract_assembly(
             } else {
                 identifier
             };
-            assembly.occurrences.push(OccurrenceRecord {
-                id,
+            self.occurrences.push(OccurrenceRecord {
+                id: entity.id,
                 name,
                 parent_definition: ref_id(params.get(3)).unwrap_or(0),
                 child_definition: ref_id(params.get(4)).unwrap_or(0),
                 placement: None,
             });
-        } else if simple && entity.keyword == "item_defined_transformation" {
-            // (name, description, transform_item1, transform_item2).
+            return true;
+        }
+        if simple && entity.keyword == "item_defined_transformation" {
             if let (Ok(item1), Ok(item2)) = (ref_id(params.get(2)), ref_id(params.get(3))) {
-                transformation_items.insert(id, (item1, item2));
+                self.transformation_items.insert(entity.id, (item1, item2));
             }
-        } else if has("representation_relationship")
+            return true;
+        }
+        if has("representation_relationship")
             && (has("representation_relationship_with_transformation")
                 || has("shape_representation_relationship_with_transformation"))
             && !simple
         {
-            // Complex instance: representation_relationship(name, description,
-            // rep1, rep2) + representation_relationship_with_transformation(
-            // transformation_operator) [+ shape_representation_relationship()].
-            // The shape group is optional for a general representation pair.
             if let (Ok(rep1), Ok(rep2), Ok(operator)) = (
                 ref_id(params.get(2)),
                 ref_id(params.get(3)),
                 ref_id(params.get(4)),
             ) {
-                relationship_operators.insert(id, (rep1, rep2, operator));
+                self.relationship_operators
+                    .insert(entity.id, (rep1, rep2, operator));
             }
-        } else if simple && entity.keyword == "context_dependent_shape_representation" {
-            // (definition: relationship, represented_product_relation: PDS).
+            return true;
+        }
+        if simple && entity.keyword == "context_dependent_shape_representation" {
             if let (Ok(relationship), Ok(pds)) = (ref_id(params.first()), ref_id(params.get(1))) {
-                cdsr_relationship.insert(id, relationship);
-                cdsr_pds.insert(id, pds);
+                self.cdsr_relationship.insert(entity.id, relationship);
+                self.cdsr_pds.insert(entity.id, pds);
+            }
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn finalize(
+        mut self,
+        instances: &BTreeMap<u64, Entity>,
+        file: &mut MappedFile,
+    ) -> Result<crate::metadata::StyleContextData, StepError> {
+        let mut assembly = AssemblyModel::default();
+        self.occurrences.sort_by_key(|occurrence| occurrence.id);
+        for occurrence in &mut self.occurrences {
+            if let Some(&definition) = self.pds_definition.get(&occurrence.parent_definition) {
+                occurrence.parent_definition = definition;
+            }
+            if let Some(&definition) = self.pds_definition.get(&occurrence.child_definition) {
+                occurrence.child_definition = definition;
             }
         }
-    }
 
-    // Some writers name the relating/related side of an occurrence by the
-    // PRODUCT_DEFINITION_SHAPE wrapper instead of its product definition;
-    // resolve such references through the shape map so the occurrence tree
-    // still links to the real definitions.
-    for occurrence in &mut assembly.occurrences {
-        if let Some(&definition) = pds_definition.get(&occurrence.parent_definition) {
-            occurrence.parent_definition = definition;
+        let mut definition_rep: BTreeMap<u64, u64> = BTreeMap::new();
+        for &(pds, rep) in &self.sdr_pairs {
+            if let Some(&definition) = self.pds_definition.get(&pds) {
+                definition_rep.entry(definition).or_insert(rep);
+            }
         }
-        if let Some(&definition) = pds_definition.get(&occurrence.child_definition) {
-            occurrence.child_definition = definition;
-        }
-    }
 
-    // Link SDR pairs (PDS entities may be defined after the SDR that
-    // references them; first representation per definition wins, matching
-    // the one-representation-per-product corpus — see tech-selection SS10).
-    let mut definition_rep: BTreeMap<u64, u64> = BTreeMap::new();
-    for (pds, rep) in &sdr_pairs {
-        if let Some(&definition) = pds_definition.get(pds) {
-            definition_rep.entry(definition).or_insert(*rep);
-        }
-    }
-
-    // Resolve operators into placements (IDT entities and cartesian
-    // transformation operators may be defined after the referencing
-    // relationship in file order, so this links in a pass). Invalid
-    // operators (non-positive scale, non-orthonormal, left-handed, or with
-    // unresolvable references) are rejected: the placement stays unset and
-    // the eventual occurrence is refused by the walkers instead of being
-    // placed at a silently wrong identity.
-    let mut relationship_placements: BTreeMap<u64, InstancePlacement> = BTreeMap::new();
-    let mut rejected_operators: BTreeMap<u64, &'static str> = BTreeMap::new();
-    for (&relationship, &(rep1, rep2, operator)) in &relationship_operators {
-        if let Some(&(item1, item2)) = transformation_items.get(&operator) {
-            relationship_placements.insert(
-                relationship,
-                InstancePlacement {
-                    child_rep: rep1,
-                    parent_rep: rep2,
-                    item1,
-                    item2,
-                    operator: None,
-                },
-            );
-            continue;
-        }
-        let Some(operator_entity) = instances.get(&operator) else {
-            continue;
-        };
-        let groups: Vec<&str> = operator_entity.keyword.split('&').collect();
-        if !groups
-            .iter()
-            .any(|g| g.eq_ignore_ascii_case("cartesian_transformation_operator_3d"))
-        {
-            continue;
-        }
-        match parse_similarity_operator(operator_entity, file) {
-            Ok(transform) => {
+        let mut relationship_placements: BTreeMap<u64, InstancePlacement> = BTreeMap::new();
+        let mut rejected_operators: BTreeMap<u64, &'static str> = BTreeMap::new();
+        for (&relationship, &(rep1, rep2, operator)) in &self.relationship_operators {
+            if let Some(&(item1, item2)) = self.transformation_items.get(&operator) {
                 relationship_placements.insert(
                     relationship,
                     InstancePlacement {
                         child_rep: rep1,
                         parent_rep: rep2,
-                        item1: 0,
-                        item2: 0,
-                        operator: Some(transform),
+                        item1,
+                        item2,
+                        operator: None,
                     },
                 );
+                continue;
             }
-            Err(reason) => {
-                rejected_operators.insert(relationship, reason);
-            }
-        }
-    }
-
-    // The definition slot of a NAUO's PDS points at the NAUO entity itself.
-    for (pds, &relationship) in &cdsr_relationship {
-        let Some(&pds_id) = cdsr_pds.get(pds) else {
-            continue;
-        };
-        let Some(&definition) = pds_definition.get(&pds_id) else {
-            continue;
-        };
-        if let Some(&reason) = rejected_operators.get(&relationship) {
-            if let Some(occurrence) = assembly.occurrences.iter_mut().find(|o| o.id == definition) {
-                assembly.rejected_occurrences.insert(occurrence.id, reason);
-            }
-            continue;
-        }
-        let Some(placement) = relationship_placements.get(&relationship) else {
-            continue;
-        };
-        if let Some(occurrence) = assembly.occurrences.iter_mut().find(|o| o.id == definition) {
-            occurrence.placement = Some(*placement);
-        }
-    }
-
-    // One record per product definition: several definitions may share a
-    // formation (and its product), so the product metadata repeats while the
-    // shape representation stays attached to its own definition.
-    let mut products = Vec::new();
-    for (&definition, &formation) in &definition_formation {
-        let Some(&product_id) = formation_product.get(&formation) else {
-            continue;
-        };
-        let Some(base) = product_info.get(&product_id) else {
-            continue;
-        };
-        let mut product = base.clone();
-        product.definition = definition;
-        product.shape_rep = definition_rep.get(&definition).copied();
-        products.push(product);
-    }
-    assembly.products = products;
-
-    // Shape-representation items for the walkers. Subtype keywords share the
-    // `..._shape_representation` suffix (ADVANCED_BREP_..., MANIFOLD_SURFACE_
-    // ..., GEOMETRICALLY_BOUNDED_...), matched by suffix rather than token
-    // equality.
-    for (&id, entity) in instances {
-        let groups: Vec<&str> = entity.keyword.split('&').collect();
-        let is_shape_rep = groups.iter().any(|g| g.ends_with("shape_representation"))
-            && !groups.iter().any(|g| g.ends_with("representation_context"));
-        if !is_shape_rep {
-            continue;
-        }
-        if let Some(Param::List(items)) = entity.params.get(1) {
-            let item_ids: Vec<u64> = items
+            let Some(operator_entity) = instances.get(&operator) else {
+                continue;
+            };
+            let groups: Vec<&str> = operator_entity.keyword.split('&').collect();
+            if !groups
                 .iter()
-                .filter_map(|p| match p {
-                    Param::Reference(r) => Some(*r),
-                    _ => None,
-                })
-                .collect();
-            assembly.rep_items.insert(id, item_ids);
+                .any(|g| g.eq_ignore_ascii_case("cartesian_transformation_operator_3d"))
+            {
+                continue;
+            }
+            match parse_similarity_operator(operator_entity, file) {
+                Ok(transform) => {
+                    relationship_placements.insert(
+                        relationship,
+                        InstancePlacement {
+                            child_rep: rep1,
+                            parent_rep: rep2,
+                            item1: 0,
+                            item2: 0,
+                            operator: Some(transform),
+                        },
+                    );
+                }
+                Err(reason) => {
+                    rejected_operators.insert(relationship, reason);
+                }
+            }
         }
-    }
 
-    assembly.product_definition_shapes = pds_definition;
-    assembly.product_definitions = product_definitions;
-    assembly.product_definition_formations = product_definition_formations;
-    file.assembly = assembly;
-    Ok(())
+        for (&pds, &relationship) in &self.cdsr_relationship {
+            let Some(&pds_id) = self.cdsr_pds.get(&pds) else {
+                continue;
+            };
+            let Some(&definition) = self.pds_definition.get(&pds_id) else {
+                continue;
+            };
+            let Ok(index) = self.occurrences.binary_search_by_key(&definition, |o| o.id) else {
+                continue;
+            };
+            if let Some(&reason) = rejected_operators.get(&relationship) {
+                assembly.rejected_occurrences.insert(definition, reason);
+                continue;
+            }
+            let Some(placement) = relationship_placements.get(&relationship) else {
+                continue;
+            };
+            self.occurrences[index].placement = Some(*placement);
+        }
+        assembly.occurrences = self.occurrences;
+
+        let mut products = Vec::new();
+        for (&definition, &formation) in &self.definition_formation {
+            let Some(&product_id) = self.formation_product.get(&formation) else {
+                continue;
+            };
+            let Some(base) = self.product_info.get(&product_id) else {
+                continue;
+            };
+            let mut product = base.clone();
+            product.definition = definition;
+            product.shape_rep = definition_rep.get(&definition).copied();
+            products.push(product);
+        }
+        assembly.products = products;
+
+        for (&id, entity) in instances {
+            let groups: Vec<&str> = entity.keyword.split('&').collect();
+            let is_shape_rep = groups.iter().any(|g| g.ends_with("shape_representation"))
+                && !groups.iter().any(|g| g.ends_with("representation_context"));
+            if !is_shape_rep {
+                continue;
+            }
+            if let Some(Param::List(items)) = entity.params.get(1) {
+                let item_ids: Vec<u64> = items
+                    .iter()
+                    .filter_map(|p| match p {
+                        Param::Reference(r) => Some(*r),
+                        _ => None,
+                    })
+                    .collect();
+                assembly.rep_items.insert(id, item_ids);
+            }
+        }
+        self.rep_links.sort_by_key(|&(id, _, _)| id);
+        assembly
+            .rep_links
+            .extend(self.rep_links.into_iter().map(|(_, a, b)| (a, b)));
+
+        assembly.product_definition_shapes = self.pds_definition;
+        assembly.product_definitions = self.product_definitions;
+        assembly.product_definition_formations = self.product_definition_formations;
+        file.assembly = assembly;
+        let mut pds_by_relationship = BTreeMap::new();
+        for (&pds, &relationship) in &self.cdsr_relationship {
+            if let Some(&pds_id) = self.cdsr_pds.get(&pds) {
+                pds_by_relationship.insert(relationship, pds_id);
+            }
+        }
+        let mut pds_by_representation = BTreeMap::new();
+        for &(pds, representation) in &self.shape_sdr_pairs {
+            pds_by_representation.insert(representation, pds);
+        }
+        let mut context = crate::metadata::StyleContextData::new(
+            self.cdsr_pds,
+            pds_by_relationship,
+            pds_by_representation,
+        );
+        context.populate_links(instances, &file.complex_groups);
+        Ok(context)
+    }
+}
+
+pub(crate) fn extract_assembly(
+    instances: &BTreeMap<u64, Entity>,
+    file: &mut MappedFile,
+) -> Result<crate::metadata::StyleContextData, StepError> {
+    let mut facts = AssemblyFacts::default();
+    for entity in instances.values() {
+        facts.ingest(entity);
+    }
+    facts.finalize(instances, file)
 }
 
 /// Returns the `field_count` attributes of a cartesian transformation

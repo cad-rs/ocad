@@ -28,7 +28,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::access::{
-    enum_at, list_references, number_param, reference_at, reference_param, string_at, text_or_empty,
+    collect_references, enum_at, list_references, number_param, reference_at, reference_param,
+    string_at, text_or_empty,
 };
 use crate::assembly::AssemblyModel;
 use crate::geom::MappedFile;
@@ -400,6 +401,11 @@ pub struct MetadataModel {
     pub plain_item_colours: BTreeMap<u64, u64>,
     /// Items hidden by an invisible styled item or a hidden layer.
     pub hidden_items: BTreeSet<u64>,
+    /// Face presentation items hidden in one assembly occurrence context
+    /// (context-dependent styled items targeting faces).
+    pub contextual_hidden_faces: BTreeMap<u64, BTreeSet<u64>>,
+    /// Face-colour entity ids by assembly occurrence and face item.
+    pub contextual_face_colours: BTreeMap<u64, BTreeMap<u64, u64>>,
     /// Layer assignments in entity-id order.
     pub layers: Vec<LayerRecord>,
     /// Curve style fonts in entity-id order.
@@ -578,6 +584,40 @@ impl MappedFile {
         !self.metadata.hidden_items.contains(&item)
     }
 
+    /// Effective colour of a face item, optionally inside an assembly
+    /// occurrence context.
+    pub fn face_colour_of(&self, face: u64, occurrence: Option<u64>) -> Option<&ColourRgb> {
+        let colour = occurrence
+            .and_then(|occurrence| self.metadata.contextual_face_colours.get(&occurrence))
+            .and_then(|faces| faces.get(&face))
+            .or_else(|| self.metadata.item_colours.get(&face))?;
+        self.metadata.colours.get(colour)
+    }
+
+    /// Per-face visibility of one built body in kernel face order.
+    ///
+    /// A face is hidden by a plain invisible styled item or hidden layer on
+    /// its STEP face item, or by a context-dependent hidden face style for
+    /// `occurrence`. Faces without a STEP source inherit the body item's
+    /// visibility.
+    pub fn face_visibility(
+        &self,
+        source: &crate::source::BodySource,
+        occurrence: Option<u64>,
+    ) -> Vec<bool> {
+        let contextual = occurrence
+            .and_then(|occurrence| self.metadata.contextual_hidden_faces.get(&occurrence));
+        (0..source.faces.len())
+            .map(|index| match source.faces.get(index).copied().flatten() {
+                Some(face) => {
+                    self.item_visible(face)
+                        && !contextual.is_some_and(|hidden| hidden.contains(&face))
+                }
+                None => self.item_visible(source.item),
+            })
+            .collect()
+    }
+
     /// Resolved style colour entity by id.
     pub fn style_colour(&self, id: u64) -> Option<&StyleColour> {
         self.metadata.style_colours.get(&id)
@@ -696,130 +736,282 @@ struct RawStyledItem {
 }
 
 /// Resolves presentation style-context references to assembly occurrences.
-struct StyleContextResolver<'a> {
-    occurrences: BTreeSet<u64>,
-    pds_definition: &'a BTreeMap<u64, u64>,
+/// Extra presentation-context lookup maps resolved from the assembly source.
+#[derive(Debug, Default)]
+pub(crate) struct StyleContextData {
     cdsr_pds: BTreeMap<u64, u64>,
     pds_by_relationship: BTreeMap<u64, u64>,
     pds_by_representation: BTreeMap<u64, u64>,
+    presentation_items: BTreeMap<u64, Vec<u64>>,
+    item_representations: BTreeMap<u64, Vec<u64>>,
+    rep_maps: BTreeMap<u64, u64>,
+    mapped_items: BTreeMap<u64, u64>,
+    styled_targets: BTreeMap<u64, u64>,
+    containers: BTreeMap<u64, u64>,
+    face_items: Vec<u64>,
 }
 
-impl<'a> StyleContextResolver<'a> {
-    fn new(
-        instances: &BTreeMap<u64, Entity>,
-        complex_groups: &BTreeMap<u64, Vec<(String, Vec<Param>)>>,
-        assembly: &'a AssemblyModel,
+impl StyleContextData {
+    pub(crate) fn new(
+        cdsr_pds: BTreeMap<u64, u64>,
+        pds_by_relationship: BTreeMap<u64, u64>,
+        pds_by_representation: BTreeMap<u64, u64>,
     ) -> Self {
-        let occurrences = assembly
-            .occurrences
-            .iter()
-            .map(|occurrence| occurrence.id)
-            .collect();
-        let mut cdsr_pds = BTreeMap::new();
-        let mut pds_by_relationship = BTreeMap::new();
-        let mut pds_by_representation = BTreeMap::new();
-        let record_cdsr = |id: u64,
-                           params: &[Param],
-                           cdsr_pds: &mut BTreeMap<u64, u64>,
-                           pds_by_relationship: &mut BTreeMap<u64, u64>| {
-            if let (Some(relationship), Some(pds)) =
-                (reference_at(params, 0), reference_at(params, 1))
-            {
-                cdsr_pds.insert(id, pds);
-                pds_by_relationship.insert(relationship, pds);
-            }
-        };
-        for (&id, entity) in instances {
-            if entity.keyword.contains('&') {
-                continue;
-            }
-            match entity.keyword.as_str() {
-                "context_dependent_shape_representation" => {
-                    record_cdsr(id, &entity.params, &mut cdsr_pds, &mut pds_by_relationship);
-                }
-                "shape_definition_representation" => {
-                    if let (Some(pds), Some(representation)) = (
-                        reference_at(&entity.params, 0),
-                        reference_at(&entity.params, 1),
-                    ) {
-                        pds_by_representation.insert(representation, pds);
-                    }
-                }
-                _ => {}
-            }
-        }
-        for (&id, groups) in complex_groups {
-            if let Some((_, params)) = groups
-                .iter()
-                .find(|(name, _)| name == "context_dependent_shape_representation")
-            {
-                let refs: Vec<u64> = params
-                    .iter()
-                    .filter_map(|param| match param {
-                        Param::Reference(reference) => Some(*reference),
-                        _ => None,
-                    })
-                    .collect();
-                if let (Some(&relationship), Some(&pds)) = (refs.first(), refs.get(1)) {
-                    cdsr_pds.insert(id, pds);
-                    pds_by_relationship.insert(relationship, pds);
-                }
-            }
-            if let Some((_, params)) = groups
-                .iter()
-                .find(|(name, _)| name == "shape_definition_representation")
-            {
-                let refs: Vec<u64> = params
-                    .iter()
-                    .filter_map(|param| match param {
-                        Param::Reference(reference) => Some(*reference),
-                        _ => None,
-                    })
-                    .collect();
-                if let (Some(&pds), Some(&representation)) = (refs.first(), refs.get(1)) {
-                    pds_by_representation.insert(representation, pds);
-                }
-            }
-        }
         Self {
-            occurrences,
-            pds_definition: &assembly.product_definition_shapes,
             cdsr_pds,
             pds_by_relationship,
             pds_by_representation,
+            ..Self::default()
         }
     }
 
+    pub(crate) fn set_face_items(&mut self, faces: impl IntoIterator<Item = u64>) {
+        self.face_items.clear();
+        self.face_items.extend(faces);
+        self.face_items.sort_unstable();
+        self.face_items.dedup();
+    }
+
+    fn is_face_item(&self, item: u64) -> bool {
+        self.face_items.binary_search(&item).is_ok()
+    }
+
+    pub(crate) fn populate_links(
+        &mut self,
+        instances: &BTreeMap<u64, Entity>,
+        complex_groups: &BTreeMap<u64, Vec<(String, Vec<Param>)>>,
+    ) {
+        let is_presentation_rep = |name: &str| {
+            name.ends_with("presentation_representation")
+                || name.ends_with("presentation_area")
+                || name == "draughting_model"
+        };
+        let is_shape_or_generic_rep = |name: &str| {
+            name == "representation"
+                || name.ends_with("shape_representation")
+                || is_presentation_rep(name)
+        };
+        let mut mapped_sources = Vec::new();
+        for (&id, entity) in instances {
+            let groups: Vec<&str> = entity.keyword.split('&').collect();
+            let simple = groups.len() == 1;
+            for group in &groups {
+                if matches!(*group, "advanced_face" | "face_surface" | "oriented_face") {
+                    self.face_items.push(id);
+                }
+            }
+            let group_params = |name: &str| -> Option<&[Param]> {
+                if simple && entity.keyword == name {
+                    return Some(&entity.params);
+                }
+                complex_groups
+                    .get(&id)?
+                    .iter()
+                    .find(|(group, _)| group == name)
+                    .map(|(_, params)| params.as_slice())
+            };
+            for (name, params) in groups.iter().map(|name| {
+                let params = if simple {
+                    entity.params.as_slice()
+                } else {
+                    group_params(name).unwrap_or(entity.params.as_slice())
+                };
+                (*name, params)
+            }) {
+                if name == "representation_map" || name.ends_with("representation_map") {
+                    if let Some(rep) = reference_at(params, 1) {
+                        self.rep_maps.insert(id, rep);
+                    }
+                }
+                if name == "mapped_item" || name.ends_with("mapped_item") {
+                    if let Some(source) = reference_at(params, 1) {
+                        mapped_sources.push((id, source));
+                    }
+                }
+                if name.starts_with("styled_item")
+                    || name.starts_with("over_riding_styled_item")
+                    || name.starts_with("context_dependent_over_riding_styled_item")
+                {
+                    if let Some(target) = reference_at(params, 2) {
+                        self.styled_targets.insert(id, target);
+                    } else {
+                        let target = params.iter().find_map(|param| match param {
+                            Param::Reference(reference) => Some(*reference),
+                            _ => None,
+                        });
+                        if let Some(target) = target {
+                            self.styled_targets.insert(id, target);
+                        }
+                    }
+                }
+                if is_presentation_rep(name) {
+                    if let Some(Param::List(items)) = params.get(1) {
+                        let refs: Vec<u64> = items
+                            .iter()
+                            .filter_map(|param| match param {
+                                Param::Reference(reference) => Some(*reference),
+                                _ => None,
+                            })
+                            .collect();
+                        self.presentation_items.insert(id, refs);
+                    }
+                }
+                if is_shape_or_generic_rep(name) {
+                    if let Some(Param::List(items)) = params.get(1) {
+                        for item in items {
+                            if let Param::Reference(reference) = item {
+                                self.item_representations
+                                    .entry(*reference)
+                                    .or_default()
+                                    .push(id);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(refs) = complex_groups.get(&id) {
+                for (_, params) in refs {
+                    for param in params {
+                        let mut references = Vec::new();
+                        collect_references(param, &mut references);
+                        if references.len() == 1 {
+                            self.containers.entry(references[0]).or_insert(id);
+                        }
+                    }
+                }
+            } else {
+                for param in &entity.params {
+                    let mut references = Vec::new();
+                    collect_references(param, &mut references);
+                    for reference in references {
+                        self.containers.entry(reference).or_insert(id);
+                    }
+                }
+            }
+        }
+        for (mapped_item, source) in mapped_sources {
+            if let Some(&rep) = self.rep_maps.get(&source) {
+                self.mapped_items.insert(mapped_item, rep);
+            }
+        }
+        self.face_items.sort_unstable();
+        self.face_items.dedup();
+        for reps in self.item_representations.values_mut() {
+            reps.sort_unstable();
+            reps.dedup();
+        }
+    }
+}
+
+struct StyleContextResolver<'a> {
+    assembly: &'a AssemblyModel,
+    data: &'a StyleContextData,
+}
+
+impl StyleContextResolver<'_> {
     fn occurrence_of(&self, id: u64, depth: usize) -> Option<u64> {
-        if depth > 6 {
+        if depth > 10 {
             return None;
         }
-        if self.occurrences.contains(&id) {
+        if self
+            .assembly
+            .occurrences
+            .binary_search_by_key(&id, |occurrence| occurrence.id)
+            .is_ok()
+        {
             return Some(id);
         }
-        if let Some(&definition) = self.pds_definition.get(&id) {
+        if let Some(&definition) = self.assembly.product_definition_shapes.get(&id) {
             return self.occurrence_of(definition, depth + 1);
         }
-        if let Some(&pds) = self.cdsr_pds.get(&id) {
+        if let Some(&pds) = self.data.cdsr_pds.get(&id) {
             return self.occurrence_of(pds, depth + 1);
         }
-        if let Some(&pds) = self.pds_by_relationship.get(&id) {
+        if let Some(&pds) = self.data.pds_by_relationship.get(&id) {
             return self.occurrence_of(pds, depth + 1);
         }
-        if let Some(&pds) = self.pds_by_representation.get(&id) {
+        if let Some(&pds) = self.data.pds_by_representation.get(&id) {
             return self.occurrence_of(pds, depth + 1);
+        }
+        if let Some(&rep) = self.data.rep_maps.get(&id) {
+            return self.occurrence_of(rep, depth + 1);
+        }
+        if let Some(&rep) = self.data.mapped_items.get(&id) {
+            return self.occurrence_of(rep, depth + 1);
+        }
+        if let Some(&target) = self.data.styled_targets.get(&id)
+            && target != id
+        {
+            if let Some(occurrence) = self.occurrence_of(target, depth + 1) {
+                return Some(occurrence);
+            }
+        }
+        if let Some(reps) = self.data.item_representations.get(&id) {
+            let mut resolved = None;
+            for &rep in reps {
+                if rep == id {
+                    continue;
+                }
+                if let Some(occurrence) = self.occurrence_of(rep, depth + 1) {
+                    if resolved.is_some_and(|previous| previous != occurrence) {
+                        return None;
+                    }
+                    resolved = Some(occurrence);
+                }
+            }
+            if resolved.is_some() {
+                return resolved;
+            }
+        }
+        if let Some(items) = self.data.presentation_items.get(&id) {
+            for &(a, b) in &self.assembly.rep_links {
+                let other = if a == id {
+                    Some(b)
+                } else if b == id {
+                    Some(a)
+                } else {
+                    None
+                };
+                if let Some(other) = other
+                    && other != id
+                    && let Some(occurrence) = self.occurrence_of(other, depth + 1)
+                {
+                    return Some(occurrence);
+                }
+            }
+            let mut resolved = None;
+            for &item in items {
+                if item == id {
+                    continue;
+                }
+                if let Some(occurrence) = self.occurrence_of(item, depth + 1) {
+                    if resolved.is_some_and(|previous| previous != occurrence) {
+                        return None;
+                    }
+                    resolved = Some(occurrence);
+                }
+            }
+            if resolved.is_some() {
+                return resolved;
+            }
+        }
+        if let Some(&container) = self.data.containers.get(&id)
+            && container != id
+        {
+            return self.occurrence_of(container, depth + 1);
         }
         None
     }
 }
 
-fn item_is_face(instances: &BTreeMap<u64, Entity>, item: u64) -> bool {
-    instances.get(&item).is_some_and(|entity| {
-        entity
-            .keyword
-            .split('&')
-            .any(|group| matches!(group, "advanced_face" | "face_surface" | "oriented_face"))
-    })
+fn item_is_face(instances: &BTreeMap<u64, Entity>, context: &StyleContextData, item: u64) -> bool {
+    context.is_face_item(item)
+        || instances.get(&item).is_some_and(|entity| {
+            entity
+                .keyword
+                .split('&')
+                .any(|group| matches!(group, "advanced_face" | "face_surface" | "oriented_face"))
+        })
 }
 
 struct PointStyleRaw {
@@ -1143,10 +1335,11 @@ fn group_kind(keyword: &str) -> Option<GroupKind> {
     None
 }
 
-pub(crate) fn extract_metadata(
+pub(crate) fn extract_metadata_with_context(
     instances: &BTreeMap<u64, Entity>,
     complex_groups: &BTreeMap<u64, Vec<(String, Vec<Param>)>>,
     assembly: &AssemblyModel,
+    context: &StyleContextData,
 ) -> MetadataModel {
     let mut metadata = MetadataModel::default();
 
@@ -1171,6 +1364,7 @@ pub(crate) fn extract_metadata(
     let mut colour_assignments: Vec<(bool, u64, u64, u64)> = Vec::new();
     let mut plain_colour_assignments: Vec<(bool, u64, u64, u64)> = Vec::new();
     let mut occurrence_colour_assignments: Vec<(bool, u64, u64, u64)> = Vec::new();
+    let mut face_colour_assignments: Vec<(bool, u64, u64, u64, u64)> = Vec::new();
     let mut raw_styled_items: Vec<RawStyledItem> = Vec::new();
     let mut invisible: BTreeSet<u64> = BTreeSet::new();
 
@@ -1401,7 +1595,10 @@ pub(crate) fn extract_metadata(
                         context: reference_param(params.get(2)),
                     });
             }
-            "mechanical_design_geometric_presentation_representation" => {
+            _ if keyword.ends_with("presentation_representation")
+                || keyword.ends_with("presentation_area")
+                || keyword == "draughting_model" =>
+            {
                 metadata
                     .presentation_representations
                     .push(PresentationRepresentationRecord {
@@ -1476,9 +1673,14 @@ pub(crate) fn extract_metadata(
                     visible: true,
                 });
             }
-            "invisibility" | "context_dependent_invisibility" => {
+            "invisibility" => {
                 for param in params {
                     invisible.extend(list_references(Some(param)));
+                }
+            }
+            "context_dependent_invisibility" => {
+                if let Some(items) = params.first() {
+                    invisible.extend(list_references(Some(items)));
                 }
             }
             _ if keyword == "text_style" || keyword.starts_with("text_style_with_") => {
@@ -1550,7 +1752,26 @@ pub(crate) fn extract_metadata(
         });
     }
     raw_styled_items.sort_by_key(|entry| entry.id);
-    let context_resolver = StyleContextResolver::new(instances, complex_groups, assembly);
+    let presentation_items: BTreeMap<u64, Vec<u64>> = metadata
+        .presentation_representations
+        .iter()
+        .map(|record| (record.id, record.items.clone()))
+        .collect();
+    let mut pending: Vec<u64> = invisible.iter().copied().collect();
+    while let Some(id) = pending.pop() {
+        let Some(items) = presentation_items.get(&id) else {
+            continue;
+        };
+        for &item in items {
+            if invisible.insert(item) {
+                pending.push(item);
+            }
+        }
+    }
+    let context_resolver = StyleContextResolver {
+        assembly,
+        data: context,
+    };
     let assignment_contexts: BTreeMap<u64, u64> = style_assignments
         .iter()
         .filter_map(|assignment| assignment.context.map(|context| (assignment.id, context)))
@@ -1652,10 +1873,8 @@ pub(crate) fn extract_metadata(
             .filter_map(|style_id| assignment_contexts.get(style_id).copied())
             .next_back();
         let contextual = assignment_context.is_some() || !style_context.is_empty();
-        let face_item = item_is_face(instances, item);
-        let context_occurrence = if face_item {
-            None
-        } else if let Some(context) = assignment_context {
+        let face_item = item_is_face(instances, context, item);
+        let context_occurrence = if let Some(context) = assignment_context {
             context_resolver.occurrence_of(context, 0)
         } else {
             style_context
@@ -1664,20 +1883,34 @@ pub(crate) fn extract_metadata(
                 .find_map(|&context| context_resolver.occurrence_of(context, 0))
         };
         if let Some(colour) = colour {
-            colour_assignments.push((over_riding, id, item, colour));
-            if contextual {
+            if contextual && face_item && context_occurrence.is_some() {
                 if let Some(occurrence) = context_occurrence {
-                    occurrence_colour_assignments.push((over_riding, id, occurrence, colour));
+                    face_colour_assignments.push((over_riding, id, occurrence, item, colour));
                 }
             } else {
-                plain_colour_assignments.push((over_riding, id, item, colour));
+                colour_assignments.push((over_riding, id, item, colour));
+                if contextual {
+                    if let Some(occurrence) = context_occurrence {
+                        occurrence_colour_assignments.push((over_riding, id, occurrence, colour));
+                    }
+                } else {
+                    plain_colour_assignments.push((over_riding, id, item, colour));
+                }
             }
         }
         let visible = !invisible.contains(&id);
         if !visible {
             if contextual {
                 if let Some(occurrence) = context_occurrence {
-                    metadata.hidden_items.insert(occurrence);
+                    if face_item {
+                        metadata
+                            .contextual_hidden_faces
+                            .entry(occurrence)
+                            .or_default()
+                            .insert(item);
+                    } else {
+                        metadata.hidden_items.insert(occurrence);
+                    }
                 }
             } else {
                 metadata.hidden_items.insert(item);
@@ -1707,6 +1940,7 @@ pub(crate) fn extract_metadata(
     ] {
         assignments.sort_by_key(|(overriding, id, ..)| (*overriding, *id));
     }
+    face_colour_assignments.sort_by_key(|(overriding, id, ..)| (*overriding, *id));
     for (_, _, target, colour) in colour_assignments {
         metadata.item_colours.insert(target, colour);
     }
@@ -1715,6 +1949,13 @@ pub(crate) fn extract_metadata(
     }
     for (_, _, target, colour) in occurrence_colour_assignments {
         metadata.item_colours.insert(target, colour);
+    }
+    for (_, _, occurrence, face, colour) in face_colour_assignments {
+        metadata
+            .contextual_face_colours
+            .entry(occurrence)
+            .or_default()
+            .insert(face, colour);
     }
     for layer in &metadata.layers {
         if !layer.visible {

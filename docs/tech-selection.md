@@ -10755,3 +10755,167 @@ unknown panic 类失败清零）。
   数字待 release 运行补充.
 
 
+
+
+## 143. 500 MB 级 STEP 流式结构紧凑化与二次遍历修复 (L-04 / F-03, 2026-12-22)
+
+### 143.1 参考 (规则 6, 只读)
+
+竞品台账 `docs/competitor-survey.md` §32; 既有 §18/§19 与 ADR 0009/0010:
+
+- **SolidCore** `crates/solidcore-record/src/step/product.rs:83-101`: `ProductStructure { products, definitions, representations, maps, links, occurrences, roots, styles }` 扁平专用记录；
+- **popkern** `popkern-io/src/step/mapping/product.rs` 扁平产品树，几何与产品分层；
+- **brepkit** `io/src/step/reader.rs` 全实体 HashMap、**springrep** `step/part21.rs` 全文件表（反例）；
+- **OCCT** `STEPCAFControl_Reader.cxx` 产品结构转 XCAF 标签树/样式，不把原始实体作为装配模型；大型 STEP 流式不在其覆盖范围；
+- 本仓 `assembly.rs`/`assembly_stream.rs`/`geom.rs`/`metadata.rs` 与既有基准 §129/§133.
+
+### 143.2 决策
+
+- **共享 compact facts**: `ocad-step::assembly::AssemblyFacts` 按关键字 `ingest` 消费实体：
+  - `PRODUCT` -> `ProductRecord`；`PRODUCT_DEFINITION_FORMATION` -> `formation_product`；`PRODUCT_DEFINITION` -> `definition_formation`；`PRODUCT_DEFINITION_SHAPE` -> `pds_definition`；
+  - `SHAPE_DEFINITION_REPRESENTATION`/`PROPERTY_DEFINITION_REPRESENTATION` -> `sdr_pairs`（shape 单列 `shape_sdr_pairs`）；`REPRESENTATION_RELATIONSHIP(_WITH_TRANSFORMATION)`（含复杂组）-> `rep_links`/`relationship_operators`；
+  - `NEXT_ASSEMBLY_USAGE_OCCURRENCE` -> `OccurrenceRecord`（name 取描述/名称/编号优先级，父/子暂存后经 PDS 映射校正）；`ITEM_DEFINED_TRANSFORMATION` -> `transformation_items`；`CONTEXT_DEPENDENT_SHAPE_REPRESENTATION` -> `cdsr_relationship` + `cdsr_pds`。
+  - `finalize` 按 id 排序 occurrences 后用 `binary_search_by_key` 应用 CDSR placement（消除旧逐 CDSR 线性查找 O(n²)），构建 `AssemblyModel`（含 products/rep_items/rep_links/PDS/PD/PDF/rejected）并返回 `StyleContextData`（CDSR/关系/表示 -> PDS 映射供样式上下文解析）。
+  - 完整路径 `extract_assembly` 与流式路径共用 ingest/finalize；`StyleContextData::populate_links` 提供 representation/presentation/mapped/styled/container 图，流式 `structure` 仍可解析间接样式上下文。
+- **流式 StructurePass 紧凑化**:
+  - `entities` 只保留单位/样式/形状表示/映射/算子等小实体；generic 产品/出现/关系实体被 `AssemblyFacts::ingest` 消费而不保留；
+  - `CompactFrame { id, location, axis, ref_dir }` 紧凑保存 3D 帧；`face_items: Vec<u64>` 收集面实体 id（排序去重）用于流式判断面目标；`body_items`/`brep_item_keywords` 保留；
+  - `prepare` 一次扫描收集 IDT 帧对与 `cartesian_transformation_operator_3d` / `representation_map`/`mapped_item`/`camera_usage` 引用；再单次遍历 `self.frames` 用 `BTreeSet` 去重输出 wanted frames 与 needed point/direction ids（修复旧实现二次循环 `frames.iter().any` 的 O(n²) 去重——1M 合成时结构时间 340 s 的根因）。
+- **第二遍叶子解析**:
+  - `GeometryLeafPass` 实现 `EntitySink`，按 wanted id 集合直接解析 `cartesian_point`（2D/3D + length_to_mm）、`direction`（归一化）、派生 `cylindrical_point`/`spherical_point`/`polar_point`（角度/长度换算，与 `GeometryMapper` 公式一致），不再保留 list/复杂 Entity；
+  - `assemble_structure_file` 手工构建 `MappedFile`：`model.insert_point/insert_direction`，由点/方向构造 `AxisFrame::from_directions` 插入 wanted frames，设置 `units/uncertainty_mm/complex_groups`，再 `facts.finalize` → `metadata::extract_metadata_with_context`（注入 `face_items`）→ `mapping::extract_mappings`，最后 `build_step_assembly_filtered(..., record_bounds=false)`。
+- **清理**: 删除流式专用的 `GeometryMapper::finalize_structure`/`finalize_with_domains` 二分支，`GeometryMapper::finalize` 单路径保留完整语义；`assembly_stream` 文档更新紧凑结构路径.
+
+### 143.3 实现与验证
+
+- `crates/ocad-step/src/{assembly.rs, metadata.rs, geom.rs, assembly_stream.rs, assembly_build.rs}` 上述改动。
+- 测试: `assembly_stream::tests` 13（含分块边界/两遍重放/前向 placement/选择性几何）、`assembly_build::tests` 8、`metadata::tests` 7、`style_write::tests` 3 全部通过；`cargo clippy -p ocad-assembly -p ocad-topoalgo -p ocad-step --all-targets --no-deps -- -D warnings -A missing_docs` 通过。
+- 基准 (`cargo xtask step-assembly-bench`, release, arm64 macOS, chunk 64 KB):
+  - 100k 出现 / 47.07 MB 文件 / 1 原型：structure 3.02 s，geometry 0.96 s，peak RSS 143.4 MB；
+  - 500k 出现 / 241.63 MB 文件 / 1 原型：structure 7.38 s，geometry 5.46 s，peak RSS 652.3 MB（修复二次去重后由 61.5 s 降至 7.4 s）；
+  - 1,000,000 出现 / 485.52 MB 文件 / 1 原型：structure 14.94 s（旧 compact 前 340 s），geometry 10.89 s，index 0.045 s，peak RSS 1,317.5 MB（低于 2 GB gate；旧 50k/24MB 已 305 MB，旧路径按比例会超 2 GB）。
+- 说明: 500 MB 合成只含约 100 原型线框几何，peak 主要由最终 `Assembly` occurrence（1M 实例）、STEP id 映射与 placement frame/record 构成，约 1.3 KB/出现；真实 500 MB 重几何语料的结构驻留应更低；后续可进一步压缩 `StepAssembly` 映射表或按需释放布局.
+
+### 143.4 限制与后续
+
+- 仍为两遍读取（结构 pass + placement 叶子 pass），pass 次数保持既有测试/契约；若需单遍可在第一遍缓存候选点/方向，但会增加重几何语料内存，暂不采用；
+- 记录级局部 bounds 仍不从流式丢弃几何提取，调用方通过 `load_*_geometry_stream` + `set_part_bounds_from_bodies` 补齐；
+- 500 MB 级真实工业语料仍待用实际重型 B-rep 文件补测几何/内存曲线；当前基准生成器为线框原型.
+
+
+## 144. 空间索引编辑后的增量刷新 (L-05 / 大型装配交互, 2026-12-22)
+
+### 144.1 参考 (规则 6, 只读)
+
+竞品台账 `docs/competitor-survey.md` §33; 既有 §13/§26/§31/ADR 0005/0016/0021:
+
+- **popkern** `mesh_bvh.rs:188-255`: 变换后世界叶盒并逆序重算所有节点盒，依赖父先于子索引布局；
+- **cadrs** `assembly/structure.rs:310-335, 615-655` + `part_batches.rs:1028-1040`: 显隐过滤与批次 marks 局部重算；
+- **Workpiece** `cad-ui/src/picking.rs:449-467, 534-600`: `World::stamp` 缓存；
+- **brepkit** `math/src/bvh.rs:12-180`: 静态 BVH；
+- 本仓 `assembly.rs`/`spatial.rs` 与 `assembly-bench`.
+
+### 144.2 决策
+
+- **Assembly 编辑日志**:
+  - 新增 `pub(crate) enum SpatialEdit { Instance(InstanceId), DefinitionBounds(DefinitionId), Structural }` 与环形 `spatial_log: VecDeque<SpatialEdit>`（`SPATIAL_LOG_CAP=4096`）；`touch_spatial(edit)` 递增 `spatial_revision` 并在超容量 pop_front 后 push_back；
+  - 写入点：`place_inner`/`remove_instance`/`move_instance`/`compact`/`remove_definition` -> `Structural`；`set_instance_transform`/`set_instance_visible` -> `Instance(id)`；`set_part_bounds` 旧 bounds 为 Some -> `DefinitionBounds(def)`，旧 None -> `Structural`（新增有界 part 会新增待索引条目）；元数据/body-only 编辑不写日志不递增.
+- **SpatialIndex 增量维护**:
+  - 新增 `Node.parent: u32`（根 `u32::MAX`，布局保持父先子后）、`Node.visible_bounds: Option<Bounds>`（子树可见 entries 并集）；`build_tree` 返回 `BuiltTree { order, nodes, entry_leaves }`，`entry_leaves[entry] = leaf node id`；
+  - 新增反向映射 `ReverseIndexes { instance_entries: Vec<(InstanceId,u32)>, definition_entries: Vec<(DefinitionId,u32)> }`：build/rebuild 时按每个 entry path 展开 `instance_entries`（排序可二分）并按 definition 建 `definition_entries`；
+  - `update`: 修订号相同直接 `UpToDate`；否则取日志区间 `skip = self.revision.wrapping_sub(base)`，若在容量内且无 `Structural` 则 `update_incremental`，否则回退 `update_full`（原全量 collect 比较，结构不变 refit，否则 rebuild 并重建反向映射/entry_leaves）；
+  - `update_incremental`: 对每条日志用二分找受影响 entry 索引，去重；对每个 entry 用 `evaluate_entry(path)` 从 `assembly` 重新组合世界变换/可见性/局部 bounds；无变化时仅推进 revision 返回 `UpToDate`；有变化则从 `entry_leaves` 沿 parent 链收集 dirty node（BTreeSet），按节点索引逆序（子先父后）调用 `refresh_node` 重算 bounds/visible_count/visible_bounds；更新根 `visible_bounds` 后返回 `Refitted`；任何路径无法解析则返回 `None` 回退 `update_full` 保证正确性.
+  - `refresh_node`/`refresh_nodes` 统一计算三字段，`visible_bounds` 叶子按可见 entries 并集、内部按左右子节点并集.
+- **测试/基准**: 新增 `incremental_refit_tracks_subassembly_visibility_and_visible_bounds`（共享子装配两放置：隐藏/恢复一个根 occurrence、修改共享 part bounds 验证 `Refitted`、`visible_bounds`/query 与 fresh build 一致）与 `part_tight_bounds_are_cached_and_cleared_with_bodies`；`assembly-bench` 1M 展开 depth2/fanout10 显隐更新 70 µs（旧全量 O(n)）。
+
+### 144.3 实现与验证
+
+- 代码: `crates/ocad-assembly/src/assembly.rs`（`SpatialEdit`/`spatial_log`/`spatial_log()`/编辑点）、`crates/ocad-assembly/src/spatial.rs`（字段/映射/增量更新/dirty ancestors/visible_bounds）。
+- 验证: `ocad-assembly` 测试 assembly 14 + editing 8 + spatial 15 + visibility 7 + usage 4 全部通过；clippy（三 crate, `-D warnings -A missing_docs`）通过；`cargo xtask assembly-bench --instances 1000000 --prototypes 100 --fanout 10 --depth 2 --queries 1000`: structure 0.0003s, traverse 0.095s, index 0.382s, query 0.0556s, update 0s, visibility_update 0.00007s, peak RSS 257 MB.
+- 文档: `docs/adr/0023-spatial-incremental-refresh.md`, 竞品 §33.
+
+### 144.4 限制与后续
+
+- 结构编辑（增删/重排/compact/新有界 part）仍重建索引 O(n)；可对局部增删做动态 BVH 但参考实现也未做，暂不引入复杂度；
+- 日志容量 4096：落后超过窗口的索引回退全量（仍正确）；多索引共享同一日志只读，不推进/裁剪；
+- 反向映射内存 O(路径总长度 + entries)，深层级超大装配按需评估是否改为压缩 CSR；当前 1M 展开基准 peak 257 MB 可接受.
+
+
+## 145. 祖先定义默认色、面级可见性与 PRESENTATION_REPRESENTATION 间接上下文 (L-06 / L-05 / F-01, 2026-12-22)
+
+### 145.1 参考 (规则 6, 只读)
+
+竞品台账 `docs/competitor-survey.md` §34; 既有 §25/§27/§29/ADR 0015/0017/0019:
+
+- **OCCT** `STEPCAFControl_Reader.cxx:1036-1083` `propagateColorToParts`（父/根色向无自有色子定义填充）、`1232-1310` 样式目标/隐藏检查；`STEPConstruct_Styles.cxx:480-590`（styles 从 MDGPR 收集、invis styled item 收集）；`StepVisual_StyledItem`/`InvisibleItem`；
+- **cadrs** `native/step.rs:1824-2035`（context occurrence_of；面目标排除出现级）；**springrep** `step/read.rs:86-87, 150, 965-1062, 1188-1210`（face_colours 独立于 body colour）；**popkern** `mapping/presentation.rs:31-95`；
+- 本仓 `assembly.rs`, `ocad-step/src/{metadata.rs, assembly_build.rs, assembly_stream.rs}`.
+
+### 145.2 决策
+
+- **祖先 definition 默认色**:
+  - `PlacedInstance` 增 `ancestor_definition_colour: Option<[f64;3]>`；
+  - `visit_placed` Enter 帧携带 `(…, ancestor_colour, ancestor_definition_colour)`；对子节点传 `child_definition_colour = definition.metadata().colour.or(ancestor_definition_colour)`（最近祖先定义色覆盖更外层默认），根本地无祖先定义色；
+  - `resolve_path` 返回 `ResolvedPath { leaf, world, ancestor_colour, ancestor_definition_colour }`，沿路径更新 parent definition 颜色（nearest 覆盖）；`effective_metadata_for`: 先 occurrence overlay definition，若 `colour.is_none()` 填 `ancestor_definition_colour`，最后 `ancestor_colour` 覆盖（外层 occurrence 最高）；名称/编号/描述不继承.
+- **面级呈现**:
+  - `MetadataModel` 增 `contextual_hidden_faces: BTreeMap<u64, BTreeSet<u64>>`（occurrence -> 隐藏面 STEP item）与 `contextual_face_colours: BTreeMap<u64, BTreeMap<u64,u64>>`（occurrence -> face -> colour entity）；
+  - `MappedFile::face_colour_of(face, occurrence)` 上下文面颜色优先，否则 item 级；`MappedFile::face_visibility(&BodySource, occurrence)` 按源 faces 返回 Vec<bool>：普通 `hidden_items` 含面隐藏，occurrence 的 contextual hidden 含面也隐藏，无源面继承 source.item 可见性；
+  - `extract_metadata` 对所有 styled item（含面目标）解析 `context_occurrence`；上下文面目标不写 occurrence 级 colour/hidden，而写 `face_colour_assignments`/`contextual_hidden_faces`；普通面隐藏仍写 `hidden_items[face]`；颜色按 `(over_riding,id)` 排序合并；
+  - `StyleContextData` 增 `presentation_items`, `item_representations`, `rep_maps`, `mapped_items`, `styled_targets`, `containers`, `face_items`；`populate_links` 扫实体/复杂分组建立这些图；`occurrence_of`（深度上限 10）依次解析 occurrence/PDS/CDSR/relationship/representation/rep_map/mapped_item/styled_target/包含该 item 的表示/presentation representation 的 rep_links 与唯一 item 归属/容器上溯；
+  - `INVISIBILITY` 解析后 BFS 展开 presentation representation items（含嵌套、visited 集合）；`CONTEXT_DEPENDENT_INVISIBILITY` 只取 `invisible_items` 列表不把 context 当隐藏目标；
+  - `item_is_face(instances, context, item)` 查 `context.face_items` 或实体 keyword；流式 `StructurePass` 收集 compact `face_items: Vec<u64>` 并 sort/dedup 经 `context.set_face_items` 注入；流式 `is_style_keyword` 保留 `presentation_representation`/`presentation_set`/`draughting_model` 及 `*_presentation_representation`/`*_presentation_area` 实体.
+- **写出**: 既有 `style_write` 已保留 `style_context`/上下文样式与 `INVISIBILITY` 合并；新上下文隐藏面/颜色记录在 `StyledItemRecord` 保持可写出.
+
+### 145.3 实现与验证
+
+- 代码: `crates/ocad-assembly/src/assembly.rs`（祖先 definition 色）、`crates/ocad-step/src/{metadata.rs, assembly.rs, assembly_stream.rs, assembly_build.rs}`.
+- 测试:
+  - `ocad-assembly::tests::visibility::ancestor_definition_default_colour_fills_only_missing_leaf_colour`: 最近祖先 subassembly 定义色、叶定义色优先、occurrence 覆盖优先、最外层 occurrence 最高、`effective_metadata` 与 `visit_placed` 一致；
+  - `assembly_build::tests::contextual_face_styles_and_presentation_representation_contexts`: 上下文样式经 `PRESENTATION_REPRESENTATION` 间接 context 解析到 occurrence #90、面隐藏落 `contextual_hidden_faces` 且不隐藏 occurrence、`face_colour_of`/`face_visibility` 按 occurrence 区分、`INVISIBILITY` 指向 presentation representation 展开隐藏其 styled item 目标 #95、完整与流式可见性一致；
+  - `metadata::tests` 7、`assembly_build::tests` 8、`assembly_stream::tests` 13、`style_write::tests` 3 通过；clippy 三 crate 通过.
+- 文档: `docs/adr/0024-presentation-refinements.md`, 竞品 §34.
+
+### 145.4 限制与后续
+
+- 面级上下文颜色/可见性按 `occurrence -> face STEP id` 暴露；跨共享定义复用出现时由调用方按 `body_source` 面映射消费，尚未在 `ocad-assembly::Metadata` 建 per-face 结构；
+- `PRESENTATION_SET` 仅保留流式关键字，schema 中无属性实体未展开；后续若遇到实际带 items 的 presentation set 文件可扩展；
+- 间接 context 的 presentation representation 只在所有可解析 items 指向同一 occurrence 时落点；多零件演示视图不作为单出现覆盖，保持保守避免污染；
+- `CONTEXT_DEPENDENT_INVISIBILITY` 的 presentation_context 目前不作为隐藏目标且未按 context 条件化，后续可结合视图/演示上下文建模.
+
+
+## 146. E-05 紧致包围盒与缓存 (E-05 / L-04 / L-05, 2026-12-22)
+
+### 146.1 参考 (规则 6, 只读)
+
+竞品台账 `docs/competitor-survey.md` §35; ADR 0007 与 §126:
+
+- **OCCT** `GeomBndLib_Circle.cxx`/`Ellipse.cxx`（弧段端点 + 坐标驻点）、`GeomBndLib_BSplineCurve.cxx`/`GeomBndLib_SplineHelpers.pxx:404-500`（`CurveBoxOptimal` 采样+数值优化）、`GeomBndLib_OptimizationHelpers.pxx`、`BndLib_Add3dCurve/UAddSurface`、`BRepBndLib` `AddOptimal`；
+- **cadrs** `native/kernel.rs:1199-1310, 3831-3870`（解析驻点 + NURBS Newton + AABB 缓存）；**SolidCore** `query/{brep.rs:199-285, edge.rs:203-360}`（approx/locked cache）；**brepkit** `measure/bounding_box.rs:1-260`（曲面类型分支/正权控制点/变换盒）；
+- 本仓 `crates/ocad-topoalgo/src/bounds.rs`, `crates/ocad-assembly/src/assembly.rs`.
+
+### 146.2 决策
+
+- **保持保守 API**: `body_bounds` 原算法/契约不变（严格保守、无采样近似）；
+- **新增 `body_bounds_tight`**:
+  - 顶点全集；边用 `include_curve_tight`: Line 端点；Circle/Ellipse 统一 `include_param_circle(center, x_axis, y_axis, range)`（端点 + 每轴振幅 `hypot(x_k,y_k)`、相位 `atan2` 与反相位在参数范围/周期内取点）；Parabola/Hyperbola 保持端点+驻点；Spline 用 `include_spline_tight`（唯一内部结切分区间，每跨度 `clamp(4*degree,8,32)` 采样，每轴相邻采样一阶导变号二分 64 轮求根）；Trimmed 递归 basis；Offset basis 紧致盒扩 `|distance|`；
+  - 面无 window：Plane/Cylinder/Cone/Extrusion 用边界边紧致盒；Sphere/Torus 解析全盒；Spline 用 `include_surface_numerical`；Revolution 用边界盒+紧致 basis 绕轴旋转；Offset 边界扩 `|d|` 后递归 basis；
+  - 面有 `FaceGeometry.window`：Plane 四角；Cylinder 圆环弧 + v 轴分量解析区间；Cone 边界弧 + 四角；Sphere 两族边界圆（v 固定 u 圆、u 固定 v 圆）+ ±坐标轴方向临界驻点在 UV 窗口内检查；Extrusion tight basis 曲线 (u 窗) + v 方向分量；Torus/Spline/Revolution/Offset 用确定性 UV 数值优化；
+  - `include_surface_numerical`: 11×11 UV 网格评估，按轴取采样最小/最大所在单元格，在邻域单元格内做带收缩步长的坐标模式搜索 24 轮，累加采样点与精化点（非严格保守，契约注释明确紧致近似）。
+- **缓存**: `ocad-assembly::PartData` 增 `tight_bounds: Option<Bounds>`；`Assembly::part_tight_bounds` 读取；`set_part_tight_bounds_from_bodies` 对所有已加载 body 求 `body_bounds_tight` 并集写入缓存（无 body/无界 -> `BoundsUnavailable`，子装配 -> `NotPart`）；`set_part_bodies`/`clear_part_bodies` 清空 `tight_bounds`；既有 `set_part_bounds_from_bodies` 保持保守 `body_bounds` 路径以保护空间索引保守性；
+- **导出**: `ocad-topoalgo::lib` 导出 `body_bounds_tight`.
+
+### 146.3 实现与验证
+
+- 代码: `crates/ocad-topoalgo/src/{bounds.rs, lib.rs}`、`crates/ocad-assembly/src/assembly.rs`.
+- 测试:
+  - `ocad-topoalgo::bounds::tests`: 既有 4 + 新增 4：`tight_primitive_bounds_remain_exact`（box/cyl/cone/sphere/torus）、`tight_conic_arc_bounds_use_the_parameter_range`（1/4 圆弧盒、跨 0 小弧不取整圆）、`tight_sphere_and_cylinder_windows_use_boundary_arcs`（球/柱 UV 窗口解析边界盒）、`tight_spline_curve_solves_coordinate_extrema`（控制点凸包 y=2 -> 实际 Bezier y_max≈1）；共 8 通过；
+  - `ocad-assembly::tests::spatial::part_tight_bounds_are_cached_and_cleared_with_bodies`（无体错误、计算缓存、body 清空失效）；
+  - `ocad-assembly` 全部测试通过；clippy 三 crate 通过.
+- 文档: `docs/adr/0025-tight-body-bounds.md`, 竞品 §35.
+
+### 146.4 限制与后续
+
+- 无窗口的球/环/样条面仍只能按载体全域或边界/控制信息给界，部分面（半球等）会偏松；若面域分类器/pcurve UV 范围接入可把 `include_surface_window_tight` 用于所有面；
+- `body_bounds_tight` 的 spline/surface 数值优化是紧致近似而非严格数学保守界，已与 `body_bounds` 分离并注释契约；空间索引默认仍用保守 `body_bounds`；
+- 数值采样为确定性但网格固定 11×11/模式搜索 24 轮；极端窄峰曲面可能需自适应细分/区间算术；缓存仅挂在 `PartData`，独立 `Body` 查询需调用方自行复用结果；
+- 未按 tolerance 扩张紧致盒；如需要 STL/容差外扩可在消费端 `BodyBounds::expanded`.

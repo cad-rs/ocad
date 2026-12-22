@@ -663,6 +663,18 @@ pub struct MappedModel {
 }
 
 impl MappedModel {
+    pub(crate) fn insert_point(&mut self, id: u64, point: MappedPoint) {
+        self.points.insert(id, point);
+    }
+
+    pub(crate) fn insert_direction(&mut self, id: u64, direction: MappedDirection) {
+        self.directions.insert(id, direction);
+    }
+
+    pub(crate) fn insert_frame(&mut self, id: u64, frame: AxisFrame) {
+        self.frames.insert(id, frame);
+    }
+
     /// Point mapped for `id`, if any.
     pub fn point(&self, id: u64) -> Option<&MappedPoint> {
         self.points.get(&id)
@@ -1943,15 +1955,28 @@ impl GeometryMapper {
 
     /// Resolves every instance in id order and records topology structure.
     /// Content problems are counted, never fatal.
-    pub fn finalize(self) -> Result<MappedFile, StepError> {
-        self.finalize_with_domains(true)
-    }
-
-    /// Resolves a structure-only instance subset: assembly, metadata,
-    /// mappings and unit context are extracted, while semantic domains the
-    /// streaming structure reader never retains stay empty.
-    pub(crate) fn finalize_structure(self) -> Result<MappedFile, StepError> {
-        self.finalize_with_domains(false)
+    pub fn finalize(mut self) -> Result<MappedFile, StepError> {
+        let extracted = crate::units::extract(&self.instances);
+        self.units = extracted.units;
+        self.file.units = extracted.units;
+        self.file.uncertainty_mm = extracted.uncertainty_mm;
+        self.resolve_and_flush();
+        let context = crate::assembly::extract_assembly(&self.instances, &mut self.file)?;
+        self.file.metadata = crate::metadata::extract_metadata_with_context(
+            &self.instances,
+            &self.file.complex_groups,
+            &self.file.assembly,
+            &context,
+        );
+        crate::pmi::extract_pmi(&self.instances, &mut self.file);
+        crate::annotation::extract_annotation(&self.instances, &mut self.file);
+        crate::mapping::extract_mappings(&self.instances, &mut self.file);
+        crate::feature::extract_features(&self.instances, &mut self.file);
+        crate::fea::extract_fea(&self.instances, &mut self.file);
+        crate::kinematics::extract_kinematics(&self.instances, &mut self.file);
+        crate::validation::extract_validation(&self.instances, &mut self.file);
+        self.finish_raw_table();
+        Ok(self.file)
     }
 
     /// Resolves a selective geometry subset with units carried from the
@@ -1967,33 +1992,6 @@ impl GeometryMapper {
         self.file.uncertainty_mm = uncertainty_mm;
         self.resolve_and_flush();
         crate::mapping::extract_mappings(&self.instances, &mut self.file);
-        self.finish_raw_table();
-        Ok(self.file)
-    }
-
-    fn finalize_with_domains(mut self, all_domains: bool) -> Result<MappedFile, StepError> {
-        let extracted = crate::units::extract(&self.instances);
-        self.units = extracted.units;
-        self.file.units = extracted.units;
-        self.file.uncertainty_mm = extracted.uncertainty_mm;
-        self.resolve_and_flush();
-        crate::assembly::extract_assembly(&self.instances, &mut self.file)?;
-        self.file.metadata = crate::metadata::extract_metadata(
-            &self.instances,
-            &self.file.complex_groups,
-            &self.file.assembly,
-        );
-        if all_domains {
-            crate::pmi::extract_pmi(&self.instances, &mut self.file);
-            crate::annotation::extract_annotation(&self.instances, &mut self.file);
-        }
-        crate::mapping::extract_mappings(&self.instances, &mut self.file);
-        if all_domains {
-            crate::feature::extract_features(&self.instances, &mut self.file);
-            crate::fea::extract_fea(&self.instances, &mut self.file);
-            crate::kinematics::extract_kinematics(&self.instances, &mut self.file);
-            crate::validation::extract_validation(&self.instances, &mut self.file);
-        }
         self.finish_raw_table();
         Ok(self.file)
     }

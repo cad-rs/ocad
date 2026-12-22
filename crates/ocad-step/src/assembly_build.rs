@@ -1094,6 +1094,97 @@ ENDSEC;\nEND-ISO-10303-21;\n";
     }
 
     #[test]
+    fn contextual_face_styles_and_presentation_representation_contexts() {
+        let text = TWO_OCCURRENCES.replace(
+            "#200=PRESENTATION_STYLE_ASSIGNMENT(());\n\
+#201=STYLED_ITEM('hide',(#200),#90);\n\
+#202=INVISIBILITY((#201));\n",
+            "#220=COLOUR_RGB('face',0.2,0.3,0.4);\n\
+#221=SURFACE_STYLE_USAGE(.BOTH.,#222);\n\
+#222=SURFACE_SIDE_STYLE('',(#223));\n\
+#223=SURFACE_STYLE_FILL_AREA(#224);\n\
+#224=FILL_AREA_STYLE('',(#225));\n\
+#225=FILL_AREA_STYLE_COLOUR('',#220);\n\
+#226=PRESENTATION_STYLE_ASSIGNMENT((#221));\n\
+#227=CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM('face ctx',(#226),#300,#228,(#315));\n\
+#228=STYLED_ITEM('face base',(),#300);\n\
+#300=ADVANCED_FACE('face',(),#301,.T.);\n\
+#301=PLANE('',#25);\n\
+#315=PRESENTATION_REPRESENTATION('ctx',(#316),#8);\n\
+#316=STYLED_ITEM('',(),#91);\n\
+#317=INVISIBILITY((#227));\n\
+#330=PRESENTATION_STYLE_ASSIGNMENT(());\n\
+#331=STYLED_ITEM('hide occ',(#330),#95);\n\
+#332=MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('hide set',(#331),#8);\n\
+#333=INVISIBILITY((#332));\n",
+        );
+        let tolerances = Tolerances::spike();
+        let file = parse_text(&text);
+        let styled = file
+            .metadata()
+            .styled_items
+            .iter()
+            .find(|item| item.id == 227)
+            .unwrap();
+        assert_eq!(styled.item, 300);
+        assert_eq!(styled.context_occurrence, Some(90));
+        assert!(!styled.visible);
+        assert!(file.metadata().contextual_hidden_faces[&90].contains(&300));
+        assert_eq!(
+            file.face_colour_of(300, Some(90)).map(|colour| [
+                colour.red,
+                colour.green,
+                colour.blue
+            ]),
+            Some([0.2, 0.3, 0.4])
+        );
+        assert!(file.item_visible(90));
+        assert!(!file.item_visible(95));
+
+        let source = crate::source::BodySource {
+            item: 300,
+            faces: vec![Some(300)],
+            ..crate::source::BodySource::default()
+        };
+        assert_eq!(file.face_visibility(&source, Some(90)), vec![false]);
+        assert_eq!(file.face_visibility(&source, Some(95)), vec![true]);
+
+        let step = build_step_assembly(&file, &tolerances, &AssemblyBuildOptions::structure_only())
+            .unwrap();
+        assert!(
+            step.assembly()
+                .instance(step.occurrence_id(90).unwrap())
+                .unwrap()
+                .visible()
+        );
+        assert!(
+            !step
+                .assembly()
+                .instance(step.occurrence_id(95).unwrap())
+                .unwrap()
+                .visible()
+        );
+
+        let mut source = text.as_bytes();
+        let streamed =
+            crate::assembly_stream::read_step_assembly_stream(&mut source, &tolerances).unwrap();
+        assert!(
+            streamed
+                .assembly()
+                .instance(streamed.occurrence_id(90).unwrap())
+                .unwrap()
+                .visible()
+        );
+        assert!(
+            !streamed
+                .assembly()
+                .instance(streamed.occurrence_id(95).unwrap())
+                .unwrap()
+                .visible()
+        );
+    }
+
+    #[test]
     fn scaled_occurrence_placement_is_converted_to_similarity() {
         let text = TWO_LEVEL.replace(
             "#92=ITEM_DEFINED_TRANSFORMATION('','',#25,#87);",

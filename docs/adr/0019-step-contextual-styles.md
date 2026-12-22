@@ -71,3 +71,7 @@ context-dependent styled item 的分组未被识别；写出器也无法重建�
 
 - 支持 `PRESENTATION_REPRESENTATION`/`PresentationSet` 间接上下文.
 - 面级上下文样式接入未来的面级呈现属性模型.
+
+## 后续更新
+
+- 面级上下文样式已落为 occurrence+face 映射并展开 `PRESENTATION_REPRESENTATION` 间接上下文，见 ADR 0024.

@@ -989,3 +989,110 @@
 `Assembly` 新增 `spatial_revision()` 与内部递增点，`SpatialIndex` 保存修订号并在 `update` 相等时直接 `UpToDate`；`SpatialIndex` 新增 `query_ray_into` 复用缓冲；`cargo xtask assembly-bench` 增加显隐切换更新耗时列与 gate。详见 `docs/adr/0021-spatial-revision-and-ray-buffer.md` 与 `docs/tech-selection.md` §142.
 
 
+
+
+## 32. 500 MB 级 STEP 流式结构的紧凑记录与消除二次遍历 (Compact Streaming Structure, 2026-12-22)
+
+**调研问题**: 结构读取原先在 `StructurePass` 中保留产品/出现/关系/CDSR 的完整 `Entity`，再用 `GeometryMapper::finalize_structure` 重建 `MappedFile`；50k 出现 / 24 MB 合成文件已占 305 MB，按记录线性外推到 500 MB 会逼近或超过 2 GB 目标。参考实现如何在流式/结构优先读取下只保留紧凑产品结构记录，而不是把通用实体表留到装配转换阶段？
+
+**核对范围**: 既有 §18 参考实现（SolidCore `crates/solidcore-record/src/step/product.rs:83-101` 的 `ProductStructure` 扁平记录、`step/product.rs:801` 的 `read(ex)`；popkern `popkern-io/src/step/{import.rs, document.rs, mapping/product.rs}`；brepkit `crates/io/src/step/{reader.rs, assembly.rs}`；springrep `src/step/{read.rs, part21.rs}`）；本机 OCCT `STEPCAFControl_Reader.cxx` 的 product/occurrence 转换与 `STEPConstruct_Styles.cxx` 的样式读取；本仓 `crates/ocad-step/src/{assembly.rs, assembly_stream.rs, geom.rs, metadata.rs}`、ADR 0009/0010 与 `docs/tech-selection.md` §129/§133.
+
+| 参照 | 结构记录驻留形态 | 通用实体表是否跨阶段保留 | 放置/样式解析 | 可借鉴 / 差异 |
+|---|---|---|---|---|
+| **SolidCore** | `ProductStructure { products, definitions, representations, maps, links, occurrences, roots, styles }` 扁平紧凑记录 | 整文解析后由产品读取器消费；不把每条出现保留成通用实体 | 由字段直接折叠产品链与 occurrence | 直接采用“出现/产品/关系各自紧凑字段 + 最终一次建模型”；本仓 `AssemblyFacts::ingest` 按关键字把实体消费成 `ProductRecord`/`OccurrenceRecord`/IDT/CDSR 映射，流式 pass 不再保留这些 `Entity` |
+| **popkern** | `StepDocument` + `StepProductNode` 扁平节点 | 导入文档阶段持有全部几何与不透明实体 | 产品树折叠后再建装配 | 借鉴“产品树节点与几何数据分层”；差异：本仓在第一遍即丢弃与结构无关的实体，不在内存保留 opaque bag |
+| **brepkit / springrep** | brepkit `HashMap<u64, StepEntity>`；springrep `part21::File` | 是，建体/放置阶段共用完整实体表 | 完整表建立后读取 placement/style | 反例：其成员表随几何线性增长；本仓通过 `AssemblyFacts` compact ingest 与第二遍只回收 placement 叶子（点/方向）避免通用 `Entity` 常驻 |
+| **OCCT** | 读取工作会话的 STEP 模型 + XCAF 产品树；转换后再建 AIS/样式 | 会话模型包含整文件；大型装配流式加载不在其公开范围 | 产品/关系/样式经 Transfer 到标签树 | 借鉴“结构事实最终落入专用装配模型而非保留原始记录”；差异：本仓用自有增量 parser 与 `AssemblyFacts` 直接产 `AssemblyModel`/`MappedFile`，不建通用会话实体表 |
+| **本仓旧实现** | `StructurePass.entities: BTreeMap<u64, Entity>` 保存全部结构相关实体；帧重建后再用 `GeometryMapper::finalize_structure` | 是；每出现保留 NAUO/PDS/CDSR/relationship/IDT 多个 `Entity` 及参数列表 | 第一遍留实体 + 第二遍 `PickPass` 回收点/方向 | 新实现把 `AssemblyFacts` 放在 `assembly.rs` 复用完整/流式路径；流式 `StructurePass` 只保留样式/单位/映射/算子小实体与 compact frames/face id；第二遍 `GeometryLeafPass` 直接解析点/方向生成 `MappedFile` |
+
+**行业收敛与关键观察**:
+
+1. **紧凑结构事实远小于通用实体表**: 每个 `Entity` 带 `String keyword` 与 `Vec<Param>`（每个参数再含 enum/String），一条出现记录在 STEP 中以 NAUO/PDS/帧/IDT/关系/CDSR 多条实体出现；把这些解析为固定字段（`OccurrenceRecord { id, name, parent_definition, child_definition, placement }`、`ProductRecord`、IDT/CDSR 映射）可消除绝大部分逐记录堆分配。SolidCore 的 `ProductStructure` 与 popkern 的扁平产品节点证明该形态可行.
+2. **组合式复用完整与流式语义**: `AssemblyFacts::ingest` 与 `finalize` 被完整路径 `extract_assembly` 和流式路径共用，复杂关系（复合 `REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION`、`ITEM_DEFINED_TRANSFORMATION`、`CARTESIAN_TRANSFORMATION_OPERATOR_3D`、前向引用）规则只有一处；`finalize` 同时返回 `StyleContextData` 供元数据解析，避免流式结果与完整读取漂移.
+3. **CDSR 放置定位必须有序或哈希**: 旧适配器对每个 CDSR 线性查找 occurrence（O(n²)）；compact `finalize` 先按 id 排序 `occurrences` 再用 `binary_search_by_key` 定位，O(n log n)，500 MB 合成的结构时间由 340 s 降到 15 s（其中还修复了流式帧过滤的二次去重循环）.
+4. **帧索引与叶子回收保持按需比例**: 第一遍仍保留紧凑 `CompactFrame`（4 个 id）及少量被引用点/方向所需 id 集合，避免为放置多扫一遍；第二遍 `GeometryLeafPass` 只保留命中集合中的 3D 点/方向（含派生柱/球/极坐标点与单位换算），直接插入 `MappedFile::model` 并组装 `AxisFrame`，不再经过通用 `GeometryMapper` 全量解析路径.
+5. **剩余内存由最终装配模型主导**: 合成 1M 出现（485.5 MB，线框原型）实测 peak RSS 1,317 MB，约 1.3 KB/出现，主要来自最终 `Assembly` 的 1M occurrence、`StepAssembly` 的 STEP id -> kernel id 映射、`OccurrenceRecord` 与 placement frame；500k 出现（241.6 MB）peak 652 MB 线性对应. 流式结构对真实几何规模只随结构/样式/单位与放置叶子增长，不随未加载几何实体增长.
+
+### 路线结论
+
+`crates/ocad-step/src/assembly.rs`: 新增 `AssemblyFacts`（`ingest` 消费产品/PD/PDF/PDS/SDR/关系/CDSR/NAUO/IDT 为紧凑 map/vec，`finalize` 排序 occurrence 后二分定位 placement、构建 `AssemblyModel` 与 `StyleContextData`）；`extract_assembly` 与流式路径共用。`assembly_stream.rs`: `StructurePass` 改为 compact facts + 小实体表 + `CompactFrame`/`face_items`，`prepare` 一次扫描收集所需帧/点/方向，`GeometryLeafPass` 直接解析 MappedPoint/MappedDirection，`assemble_structure_file` 手工组装 `MappedFile`（units → model points/directions/frames → complex groups → facts.finalize → metadata → mappings）。详见 `docs/adr/0022-step-streaming-compact.md` 与 `docs/tech-selection.md` §143.
+
+
+## 33. 空间索引编辑后的增量刷新 (Incremental Spatial Index Refresh, 2026-12-22)
+
+**调研问题**: `SpatialIndex::update` 已有修订号快路径跳过未变装配，但任意变换/显隐/part bounds 编辑仍重新 `collect_entries` 并 `refresh_nodes` 遍历全树 O(n)。百万级装配频繁拖动/显隐单个组件时如何只刷新受影响条目及其祖先节点，同时保证共享子装配和结构编辑正确？
+
+**核对范围**: 既有 §13/§26/§31 参考：popkern `popkern-assembly/src/mesh_bvh.rs:188-255`（扁平节点后序重拟合，依赖父先于子布局，但重拟合所有节点）、`parts_cache.rs:11-26, 63-115`（签名缓存）；cadrs `cadrs_core/src/assembly/structure.rs:310-335, 615-655`（hidden 与祖先传播/展开）及 `cadrs_app/src/part_batches.rs:1028-1040`（集合未变跳过批次重建）；Workpiece `cad-ui/src/picking.rs:449-467, 534-600`（`World::stamp`）；brepkit `crates/math/src/bvh.rs:12-180`（静态 BVH）；本仓 `crates/ocad-assembly/src/{assembly.rs, spatial.rs}`、ADR 0005/0016/0021.
+
+| 参照 | 更新粒度 | 变更通知/映射 | 节点维护 | 可借鉴 / 差异 |
+|---|---|---|---|---|
+| **popkern** | 变换后重生世界叶盒并逆序重算所有节点盒 | 无 per-edit journal；调用方触发 | 父节点索引小于子节点，逆序刷新 | 采用“父先编号、逆序刷新”布局前提；本仓进一步只收集受影响叶到根的 dirty 节点，不再全节点刷新 |
+| **cadrs** | 渲染/批次按 hidden 集合过滤；结构/命令级变更 | 批次 marks 只在相关集合变化时重算 | 无索引节点增量维护 | 借鉴“局部变化只影响局部可见集合”；本仓以反向 occurrence→entry 映射定位受影响叶子 |
+| **Workpiece** | 缓存按 World stamp；拾取按 shown 集合过滤 | 单调 stamp | 静态 BVH | 借鉴 stamp 快路径；本仓修订号进一步带编辑日志 |
+| **brepkit** | 静态 BVH | 无 | 无增量 | 说明多数参考内核不提供编辑增量刷新；本仓在装配级组合“修订日志 + 扁平 BVH 父链 + 反向映射” |
+| **OCCT** | 通用 BVH 包；未见装配级编辑增量契约 | — | — | 仅作为“静态 BVH/通用包”边界引用；本仓实现集中在装配层 |
+| **本仓旧实现** | 未变：修订号 O(1)；有编辑：全量 `collect_entries` + 全节点 `refresh_nodes` O(n) | 仅 `spatial_revision` | 顺序节点数组 | 新实现记录 `SpatialEdit` 日志（结构/实例/定义 bounds），索引保存父指针、叶映射、反向映射，按 dirty ancestors 逆序局部刷新 |
+
+**行业收敛与关键观察**:
+
+1. **日志而非重扫全量**: `Assembly` 在每次空间变更点写入环形 `spatial_log`（容量 4096）：变换/显隐记 `Instance(id)`，part bounds 从无到有记 `Structural`（因为此前未入索引），已有 bounds 修改记 `DefinitionBounds(id)`，结构增删/移动/压缩记 `Structural`。`SpatialIndex` 若修订号落后超出日志窗口或含结构编辑则回退既有全量 collect/refit/rebuild 路径，保证正确性.
+2. **共享子装配需要反向路径映射**: 一个子装配定义中的实例 `InstanceId` 可在多个展开路径下出现；仅按实例 id 找单个条目会漏掉重复放置。构建索引时从每条 entry 的 `path_ids` 建 `instance_entries: Vec<(InstanceId, entry)>`（按 id 排序可二分），并按 entry 的 definition 建 `definition_entries`。变换/显隐子装配实例时取所有包含该实例的路径条目，bounds 修改则取所有该定义的放置叶.
+3. **叶→根差量刷新**: 树节点在 `build_node` 中保持父节点先占位、子节点索引更大，记录 `Node.parent` 与 `entry_leaves[entry] = node`。更新只对发生变化的 entry 自叶向上收集 dirty node；按节点索引逆序（子先父后）重算叶/内部节点的 `bounds`、`visible_count`、`visible_bounds`，避免全树 O(n) refresh.
+4. **可见包围盒也可增量维护**: 每个节点缓存 `visible_bounds: Option<Bounds>`（子树可见条目并集），叶从可见 entries 求并，内部节点取左右子节点并集；根节点值即索引 `visible_bounds()`，因此显隐/变换编辑也能在 O(affected·log n) 内精确更新可见包围盒，而非必须全量扫描.
+5. **无变化仍返回 UpToDate 并推进修订号**: 若日志重放后受影响条目的 bounds/visible 与旧值完全相同（例如设置相同变换），仍消费日志并更新 `revision`，返回 `UpToDate`；这样后续调用继续走快路径.
+
+### 路线结论
+
+`crates/ocad-assembly/src/assembly.rs`: 增加 `SpatialEdit` 与 `spatial_log`（环形上限 4096），所有空间编辑点写入对应日志；`spatial_revision` 语义保持。`spatial.rs`: `Node` 增加 `parent` 与 `visible_bounds`，`SpatialIndex` 保存 `entry_leaves` 与反向 `instance_entries`/`definition_entries`；`update` 在日志覆盖且无结构编辑时走 `update_incremental`，只评估受影响条目、遍历 dirty 祖先链并逆序刷新；结构编辑或日志过期回退 `update_full`。`xtask assembly-bench` 的 1M 展开（depth=2/fanout=10）显隐更新实测 0.00007 s（旧路径需 O(n)）。详见 `docs/adr/0023-spatial-incremental-refresh.md` 与 `docs/tech-selection.md` §144.
+
+
+## 34. 祖先 definition 默认色、面级可见性与 PRESENTATION_REPRESENTATION 间接上下文 (Presentation Refinements, 2026-12-22)
+
+**调研问题**: 1) `effective_metadata` 的祖先颜色链只传播 occurrence 覆盖，STEP 子装配 product 的默认色无法下推给缺色叶件；2) 上下文/普通样式目标为面时，面级可见性与颜色没有独立落点，旧解析甚至因 `face_item` 跳过上下文解析而丢失隐藏；3) `CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM`/`PRESENTATION_STYLE_BY_CONTEXT` 的 style context 可指向 `PRESENTATION_REPRESENTATION` 等间接节点，`INVISIBILITY` 也可列出 presentation representation，旧解析不展开。参考实现分别如何处理？
+
+**核对范围**: 本机 OCCT `STEPCAFControl_Reader.cxx:1036-1083`（`propagateColorToParts`：父/根颜色向无自有颜色子定义传播，子自有颜色优先）、`1232-1310`（styled item 目标映射/组件样式/隐藏检查）、`StepVisual_StyledItem`/`InvisibleItem`；`STEPConstruct_Styles.cxx:480-590`（`LoadStyles` 从 MDGPR/DM items 与独立 styled item 收集，`LoadInvisStyles` 只收集 styled item 目标，未展开 presentation representation）；`temp/face-window-survey/repos/cadrs/crates/cadrs_kernel/src/native/step.rs:1824-2035`（上下文样式链解析到 occurrence，面目标不提升为出现）；`temp/face-window-survey/repos/springrep/src/step/read.rs:86-87, 150, 965-1062, 1188-1210`（面自有颜色与 body 颜色分列）；`temp/face-window-survey/repos/popkern/crates/popkern-io/src/step/mapping/presentation.rs:31-95`；本仓 `crates/ocad-assembly/src/{assembly.rs, metadata.rs?}`、`crates/ocad-step/src/{metadata.rs, assembly_build.rs, assembly_stream.rs}` 与 ADR 0015/0017/0019.
+
+| 参照 | 祖先定义色继承 | 面级呈现落点 | 间接上下文/隐藏展开 | 可借鉴 / 差异 |
+|---|---|---|---|---|
+| **OCCT** | `propagateColorToParts` 递归：父/根有颜色且子 referred shape 无自有颜色时填到子定义，再向下传播；子自有颜色保留 | 样式目标通过 Transfer 映射到 label；XCAF 可把面样式挂在子形状标签；本仓以 `BodySource` 面映射提供独立面状态 | `LoadStyles` 识别 MDGPR/DM 内 styled item；`LoadInvisStyles` 只收取 styled item，不展开 presentation representation | 采用 OCCT 的“祖先定义色只在后代无自有色时填充”默认色语义；面级状态不污染出现/定义；对间接上下文做本仓扩展补全 |
+| **cadrs** | 仅 occurrence appearance 向下传播，无 definition 默认色 | 显式排除面目标映射到 occurrence，面级颜色丢弃 | `occurrence_of` 走 PDS/CDSR/关系/SDR，不处理 presentation set/rep | 沿用“面样式不提升为出现级”；差异：本仓保留面目标上下文解析并把隐藏/颜色落到 occurrence+face 映射 |
+| **springrep** | 仅 body/face 颜色，无装配祖先继承 | `face_colours: Vec<(FaceId, [f64;3])>` 与 body `colour` 分列，通过源 STEP 面 id 映射 | 不解析装配上下文样式 | 直接采用“body 面 id -> 独立面颜色/可见性”数据形态；本仓 `MappedFile::face_colour_of`/`face_visibility(source, occurrence)` 用 `BodySource.faces` 返回内核 FaceId 顺序的布尔/颜色 |
+| **popkern** | 无祖先定义色 | 无面级样式模型 | 只读普通 styled item product 颜色 | 说明面级与间接上下文需由装配/STEP 适配层补齐 |
+
+**行业收敛与关键观察**:
+
+1. **默认色优先级明确为兜底**: OCCT 的传播是填充缺失而非覆盖自有；结合既有 ADR 0017 的外层 occurrence 覆盖优先，本仓最终颜色优先级为：最外层祖先 occurrence metadata 颜色（显式实例覆盖） > 叶 occurrence metadata 颜色 > 叶 definition 颜色 > 最近祖先 subassembly definition 颜色（默认色兜底）。`visit_placed` 帧向上向下传递“最近祖先定义色”（当前 subassembly 定义有色则覆盖外层默认），`resolve_path` 同步计算，`effective_metadata_for` 仅在基础 metadata `colour == None` 时填入默认色，随后再被祖先 occurrence 色覆盖.
+2. **面目标上下文不能丢弃也不能提升**: 旧 `face_item` 分支把面目标 `context_occurrence=None`，导致上下文面隐藏/颜色丢失；新解析对所有目标解析 `context_occurrence`，但按 `item_is_face` 分流：上下文面颜色进 `contextual_face_colours[occurrence][face]`，上下文面隐藏进 `contextual_hidden_faces[occurrence]`，绝不写 `item_colours[occurrence]`/`hidden_items[occurrence]` 去隐藏整个出现；普通面隐藏继续进 `hidden_items[face]`（同时覆盖普通层/样式）.
+3. **面级可见性 API 绑定 STEP 源映射**: `MappedFile::face_visibility(&BodySource, occurrence)` 按 `BodySource.faces`（内核 FaceId 顺序的 STEP 源 id）返回每面可见性：普通 `hidden_items` 含该面即隐藏，或该 occurrence 的 `contextual_hidden_faces` 含该面即隐藏；无 STEP 源合成面继承 body item 可见性。`face_colour_of(face, occurrence)` 优先上下文面颜色，否则 fallback item 级颜色，供适配器/渲染直接按面消费，无需解析 `StyledItemRecord` 列表.
+4. **间接 style 上下文展开**: `StyleContextData` 新增三类图：presentation representation -> items（保留基础/派生 `*presentation_representation` / `*presentation_area` / `draughting_model` 实体）、representation -> items 的反查 `item_representations`、`representation_map`/`mapped_item` 目标与 styled item target 映射；`occurrence_of` 除既有 NAUO/PDS/CDSR/relationship/rep 映射外，还解析 `mapped_item`/`representation_map`、styled item 目标、含该 item 的表示、`assembly.rep_links` 相连表示、presentation representation 的唯一 item 归属，以及容器实体上溯（深度上限 10）。对 presentation representation 的 items 只有全部可解析项指向同一 occurrence 才落到该 occurrence，避免把多零件演示视图误归属为单出现.
+5. **INVISIBILITY 指向 presentation representation 要展开**: 解析 `INVISIBILITY` 后，对被引用 id 若是 presentation representation，则把其 items 加入隐藏集合（BFS 支持嵌套，带 visited 防环）；因此 representation 内列出的 styled item 变为不可见（其目标隐藏），列出的 layer assignment 变隐藏层。`CONTEXT_DEPENDENT_INVISIBILITY` 只取 `invisible_items` 参数，不再把 `presentation_context` 当目标误加入隐藏集合.
+
+### 路线结论
+
+`ocad-assembly`: `PlacedInstance` 增 `ancestor_definition_colour`，`visit_placed`/`resolve_path`/`effective_metadata_for` 实现“最近祖先定义默认色兜底，occurrence 覆盖优先”。`ocad-step`: `MetadataModel` 增 `contextual_hidden_faces`/`contextual_face_colours`，`MappedFile` 增 `face_colour_of`/`face_visibility`；`extract_metadata` 展开 presentation representation 隐藏项、上下文面样式分流；`StyleContextData` 增 representation/presentation/mapped/styled/container 图并在流式/完整路径共用；流式 `StructurePass` 保留 `presentation_representation`/`presentation_set` 样式关键字并收集紧凑 `face_items` 供 `item_is_face` 判定（避免流式丢弃面实体后把面当普通项）。详见 `docs/adr/0024-presentation-refinements.md` 与 `docs/tech-selection.md` §145.
+
+
+## 35. E-05 紧致包围盒与缓存 (Tight Body Bounds & Cache, 2026-12-22)
+
+**调研问题**: 现有 `ocad_topoalgo::body_bounds` 取保守界：圆弧/椭圆按整圆展开、样条用控制点凸包、面窗口未使用；`set_part_bounds_from_bodies` 每次从头计算。E-05 要求“二次曲线曲面解析解、其余数值优化”的紧致包围盒及缓存，参考实现如何组织最优盒算法与缓存？
+
+**核对范围**: 本机 OCCT `GeomBndLib_Circle.cxx`（弧段端点 + 每坐标 `atan2` 驻点角度在参数范围内取极值）、`GeomBndLib_Ellipse.cxx`（同类参数化极值）、`GeomBndLib_BSplineCurve.cxx`/`GeomBndLib_SplineHelpers.pxx:404-500`（分段填盒 + 坐标数值优化，`CurveBoxOptimal`）、`GeomBndLib_OptimizationHelpers.pxx`、`BndLib_Add3dCurve.cxx`/`BndLib_AddSurface.cxx`（`AddOptimal` 入口）、`BRepBndLib` `AddOptimal`；`temp/face-window-survey/repos/cadrs/crates/cadrs_kernel/src/native/kernel.rs:1199-1310, 3831-3870`（`extent_along` 解析驻点 + NURBS Newton、面内极值、AABB 缓存）；`temp/face-window-survey/repos/solidcore/crates/solidcore-kernel/src/query/{brep.rs:199-285, edge.rs:203-360}`（可选 approx/容差扩张/locked 缓存）；`temp/face-window-survey/repos/brepkit/crates/operations/src/measure/bounding_box.rs:1-260`（按曲面类型分支、NURBS 正权控制点、变换后精确求交/控制盒）；本仓 `crates/ocad-topoalgo/src/bounds.rs`、`crates/ocad-assembly/src/assembly.rs`、ADR 0007.
+
+| 参照 | 二次曲线/弧段 | 样条/自由曲面 | 面域/窗口 | 缓存 | 可借鉴 / 差异 |
+|---|---|---|---|---|---|
+| **OCCT** | `Circle`/`Ellipse` 解析端点 + 驻点角度；`BndLib_Add3dCurve::AddOptimal` 分派 | `CurveBoxOptimal` 采样 + `AdjustExtrT` 数值坐标优化；`GeomBndLib_BSplineSurface` 同类 | `AddOptimal` 接收面 UV 参数域；解析曲面按类型解析/优化 | 无内置 per-body 缓存，调用方/BRepBndLib 选项控制 | 采用其“解析弧段端点+驻点、样条数值坐标优化、面窗口参与求界”的 E-05 结构；差异：本仓不移植其 PSO/采样框架，使用确定性采样 + 坐标模式搜索，并明确区分保守 `body_bounds` 与紧致 `body_bounds_tight` |
+| **cadrs** | 边解析驻点 | NURBS Newton 求极值 | 面内部法向/极值 | AABB 缓存 | 借鉴 per-body/part 缓存槽与样条极值精化；本仓把紧致结果缓存到 `PartData.tight_bounds` 并在 body 替换/清空时失效 |
+| **SolidCore** | 顶点 + 边盒 + 面盒 | 可选 approx 降级 | 曲面盒 | locked 缓存可选 | 借鉴独立 tight/approx 计算入口与缓存失效；差异：本仓不默认按 tolerance 扩张，改用单独缓存 API 保持保守默认路径不变 |
+| **brepkit** | 平面不扩展、球/环解析、柱/锥边采样、NURBS 控制点凸包 | 正权控制点凸包 | transformed 精确求交/控制盒 | 无 | 借鉴按曲面类型分支；差异：本仓不采样作为保守替代，紧致函数则对 spline/freeform 做数值精化并注释其非严格保守契约 |
+
+**行业收敛与关键观察**:
+
+1. **弧段解析必须检查参数区间与周期**: 整圆盒 `center ± hypot(a*x_k, b*y_k)` 对部分圆弧过松。新 `include_param_circle` 统一处理圆/椭圆/球/锥/柱窗口边界：包含端点；对每轴按 `A cos(t) + B sin(t)` 求相位 `atan2(B,A)` 与反相位，若在 `[t0,t1]` 内（范围 ≥ 2π 视作全覆盖）则纳入该点；驻点角度用 `rem_euclid(TAU)` 归一到区间起点.
+2. **样条曲线按坐标一阶导变号求根**: `include_curve_tight` 对 `Curve3::Spline` 按结跨度采样（每跨度 `4*degree` 钳 8..32），端点/采样点纳入累计器，对每个坐标沿相邻采样检测导数变号并二分 64 次精化到极值参数；不变量是输出包含真实曲线的紧致近似极值而非控制点凸包.
+3. **自由曲面采样 + 局部模式搜索**: 非解析面/球窗口外推采用 11×11 确定性 UV 采样定位每轴初值，再在候选网格单元内做带收缩步长的坐标模式搜索（24 轮），覆盖 spline/torus/revolution/offset 窗口；球/柱/锥窗口使用解析边界弧与临界方向（球 ±轴在 UV 窗口内的驻点），平面四角、拉伸为 basis 紧致曲线盒加 v 方向分量，避免对二次曲面做采样近似.
+4. **保守与紧致契约分开**: 既有 `body_bounds` 继续作为严格保守界（保证不受采样误差影响，供 `set_part_bounds_from_bodies` 使用）；新增 `body_bounds_tight` 供 E-05 紧致查询/可选缓存路径；`Assembly::set_part_tight_bounds_from_bodies` 计算并写入 `PartData.tight_bounds`，`part_tight_bounds` 读取缓存，`set_part_bodies`/`clear_part_bodies` 清空缓存，避免陈旧盒.
+5. **内存/性能取舍**: 紧致边/面极值缓存到 part 槽位后重复查询 O(1)；曲面数值细化对自由曲面可能较贵（~O(121+细化) 次求值/面），因此作为显式 API 而非默认保守路径；后续可把面窗口 UV 域从 pcurve/面域分类器传入以进一步收紧无窗口部分面.
+
+### 路线结论
+
+`ocad-topoalgo::bounds` 新增 `body_bounds_tight`: 弧段解析极值、样条曲线结跨度采样+导数二分、球/柱/锥窗口解析边界弧与临界方向、平面/拉伸紧致分量、自由曲面确定性采样+模式搜索；`ocad-topoalgo` 导出 `body_bounds_tight`。`ocad-assembly` 增 `PartData.tight_bounds`、`part_tight_bounds` 与 `set_part_tight_bounds_from_bodies`（body 替换/清空失效）。详见 `docs/adr/0025-tight-body-bounds.md` 与 `docs/tech-selection.md` §146.

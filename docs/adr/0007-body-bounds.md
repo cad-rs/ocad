@@ -51,3 +51,7 @@ bounds), 建模/低层构造得到的 `Body` 放进 part 后 `world_bounds` 与 
 
 - 紧致包围盒/E-05 与缓存; 按 tolerance 扩张选项; 若遇到无边界边且非有界载体的
   面, 可接入面域分类后取 surface UV 盒.
+
+## 后续更新
+
+- E-05 紧致盒与 part tight bounds 缓存已于 ADR 0025 实现; 保守 `body_bounds` 仍为默认空间索引路径.

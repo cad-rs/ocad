@@ -14,6 +14,7 @@ use crate::metadata::Metadata;
 struct PartData {
     bodies: Option<Vec<Body>>,
     bounds: Option<Bounds>,
+    tight_bounds: Option<Bounds>,
 }
 
 #[derive(Debug, Clone)]
@@ -132,6 +133,9 @@ pub struct PlacedInstance<'a> {
     /// Colour inherited from the outermost ancestor occurrence metadata,
     /// when an ancestor occurrence carries one.
     pub ancestor_colour: Option<[f64; 3]>,
+    /// Default colour inherited from the nearest ancestor definition when the
+    /// leaf metadata carries no colour of its own.
+    pub ancestor_definition_colour: Option<[f64; 3]>,
 }
 
 impl PlacedInstance<'_> {
@@ -145,10 +149,16 @@ impl PlacedInstance<'_> {
         self.definition.is_part()
     }
 
-    /// Occurrence metadata layered over the definition metadata, with an
-    /// outermost ancestor occurrence colour overriding both when present.
+    /// Occurrence metadata layered over the definition metadata, filled from
+    /// the nearest ancestor definition colour when no own colour is set, and
+    /// overridden by the outermost ancestor occurrence colour.
     pub fn effective_metadata(&self) -> Metadata {
-        effective_metadata_for(self.instance, self.definition, self.ancestor_colour)
+        effective_metadata_for(
+            self.instance,
+            self.definition,
+            self.ancestor_colour,
+            self.ancestor_definition_colour,
+        )
     }
 }
 
@@ -177,6 +187,23 @@ pub struct PlacedPart {
     pub visible: bool,
 }
 
+struct ResolvedPath {
+    leaf: InstanceId,
+    world: Similarity3,
+    ancestor_colour: Option<[f64; 3]>,
+    ancestor_definition_colour: Option<[f64; 3]>,
+}
+
+const SPATIAL_LOG_CAP: usize = 4096;
+
+/// One spatial mutation recorded since the index revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpatialEdit {
+    Instance(InstanceId),
+    DefinitionBounds(DefinitionId),
+    Structural,
+}
+
 /// Assembly structure: shared part/sub-assembly definitions and their placed
 /// occurrences.
 ///
@@ -194,6 +221,7 @@ pub struct Assembly {
     live_definitions: usize,
     live_instances: usize,
     spatial_revision: u64,
+    spatial_log: VecDeque<SpatialEdit>,
 }
 
 impl Assembly {
@@ -207,6 +235,7 @@ impl Assembly {
             live_definitions: 0,
             live_instances: 0,
             spatial_revision: 0,
+            spatial_log: VecDeque::new(),
         }
     }
 
@@ -234,8 +263,16 @@ impl Assembly {
         self.spatial_revision
     }
 
-    fn touch_spatial(&mut self) {
+    fn touch_spatial(&mut self, edit: SpatialEdit) {
         self.spatial_revision = self.spatial_revision.wrapping_add(1);
+        if self.spatial_log.len() == SPATIAL_LOG_CAP {
+            self.spatial_log.pop_front();
+        }
+        self.spatial_log.push_back(edit);
+    }
+
+    pub(crate) fn spatial_log(&self) -> &VecDeque<SpatialEdit> {
+        &self.spatial_log
     }
 
     /// Adds an empty part definition with the given metadata.
@@ -358,7 +395,7 @@ impl Assembly {
                 }
             }
         }
-        self.touch_spatial();
+        self.touch_spatial(SpatialEdit::Structural);
         Ok(id)
     }
 
@@ -416,6 +453,7 @@ impl Assembly {
         match &mut target.state {
             DefinitionState::Part(part) => {
                 part.bodies = Some(bodies);
+                part.tight_bounds = None;
                 Ok(())
             }
             DefinitionState::Subassembly(_) => Err(AssemblyError::NotPart(definition)),
@@ -450,13 +488,19 @@ impl Assembly {
         let Some(Some(target)) = self.definitions.get_mut(definition.0 as usize) else {
             return Err(AssemblyError::UnknownDefinition(definition));
         };
-        match &mut target.state {
+        let edit = match &mut target.state {
             DefinitionState::Part(part) => {
+                let edit = if part.bounds.is_some() {
+                    SpatialEdit::DefinitionBounds(definition)
+                } else {
+                    SpatialEdit::Structural
+                };
                 part.bounds = Some(bounds);
+                edit
             }
             DefinitionState::Subassembly(_) => return Err(AssemblyError::NotPart(definition)),
-        }
-        self.touch_spatial();
+        };
+        self.touch_spatial(edit);
         Ok(())
     }
 
@@ -467,6 +511,64 @@ impl Assembly {
             DefinitionState::Part(part) => Ok(part.bounds),
             DefinitionState::Subassembly(_) => Err(AssemblyError::NotPart(definition)),
         }
+    }
+
+    /// Cached tight local bounding box previously computed from the part's
+    /// loaded bodies, if any.
+    pub fn part_tight_bounds(
+        &self,
+        definition: DefinitionId,
+    ) -> Result<Option<Bounds>, AssemblyError> {
+        let target = self.definition(definition)?;
+        match &target.state {
+            DefinitionState::Part(part) => Ok(part.tight_bounds),
+            DefinitionState::Subassembly(_) => Err(AssemblyError::NotPart(definition)),
+        }
+    }
+
+    /// Computes the tight local bounding box from the part's loaded bodies
+    /// and caches it on the definition. The cache is cleared when the part's
+    /// bodies are replaced or dropped.
+    ///
+    /// Fails with `BoundsUnavailable` when the part has no bodies, a body
+    /// has no bounded geometry, or a carrier has no tight bound.
+    pub fn set_part_tight_bounds_from_bodies(
+        &mut self,
+        definition: DefinitionId,
+    ) -> Result<Bounds, AssemblyError> {
+        if self.part_bodies(definition)?.is_none() {
+            return Err(AssemblyError::BoundsUnavailable(definition));
+        }
+        let bounds = self.compute_part_tight_bounds(definition)?;
+        let Some(Some(target)) = self.definitions.get_mut(definition.0 as usize) else {
+            return Err(AssemblyError::UnknownDefinition(definition));
+        };
+        match &mut target.state {
+            DefinitionState::Part(part) => {
+                part.tight_bounds = Some(bounds);
+                Ok(bounds)
+            }
+            DefinitionState::Subassembly(_) => Err(AssemblyError::NotPart(definition)),
+        }
+    }
+
+    fn compute_part_tight_bounds(&self, definition: DefinitionId) -> Result<Bounds, AssemblyError> {
+        let bounds = self
+            .part_bodies(definition)?
+            .into_iter()
+            .flatten()
+            .try_fold(None, |total: Option<Bounds>, body| {
+                let body_bounds = ocad_topoalgo::body_bounds_tight(body)
+                    .map(|bounds| Bounds::new(bounds.min, bounds.max))
+                    .filter(Bounds::is_valid)
+                    .ok_or(AssemblyError::BoundsUnavailable(definition))?;
+                Ok::<_, AssemblyError>(Some(match total {
+                    Some(current) => current.union(&body_bounds),
+                    None => body_bounds,
+                }))
+            })?
+            .ok_or(AssemblyError::BoundsUnavailable(definition))?;
+        Ok(bounds)
     }
 
     /// Computes a conservative local bounding box from the part's loaded
@@ -509,7 +611,7 @@ impl Assembly {
             };
             row.transform = transform;
         }
-        self.touch_spatial();
+        self.touch_spatial(SpatialEdit::Instance(instance));
         Ok(())
     }
 
@@ -525,7 +627,7 @@ impl Assembly {
             };
             row.visible = visible;
         }
-        self.touch_spatial();
+        self.touch_spatial(SpatialEdit::Instance(instance));
         Ok(())
     }
 
@@ -564,6 +666,7 @@ impl Assembly {
         match &mut target.state {
             DefinitionState::Part(part) => {
                 part.bodies = None;
+                part.tight_bounds = None;
                 Ok(())
             }
             DefinitionState::Subassembly(_) => Err(AssemblyError::NotPart(definition)),
@@ -583,7 +686,7 @@ impl Assembly {
             *slot = None;
         }
         self.live_instances = self.live_instances.saturating_sub(1);
-        self.touch_spatial();
+        self.touch_spatial(SpatialEdit::Structural);
         Ok(())
     }
 
@@ -649,7 +752,7 @@ impl Assembly {
         if let Some(Some(row)) = self.instances.get_mut(instance.0 as usize) {
             row.parent = parent;
         }
-        self.touch_spatial();
+        self.touch_spatial(SpatialEdit::Structural);
         Ok(())
     }
 
@@ -725,7 +828,7 @@ impl Assembly {
             .collect();
         self.definitions = new_definitions;
         self.instances = new_instances;
-        self.touch_spatial();
+        self.touch_spatial(SpatialEdit::Structural);
         IdMap::from_maps(definition_map, instance_map)
     }
 
@@ -756,31 +859,32 @@ impl Assembly {
             *slot = None;
         }
         self.live_definitions = self.live_definitions.saturating_sub(1);
-        self.touch_spatial();
+        self.touch_spatial(SpatialEdit::Structural);
         Ok(())
     }
 
     /// Composed world transform of an occurrence path, from the root down.
     pub fn world_transform(&self, path: &[InstanceId]) -> Result<Similarity3, AssemblyError> {
-        let (_, world, _) = self.resolve_path(path)?;
-        Ok(world)
+        Ok(self.resolve_path(path)?.world)
     }
 
     /// Effective metadata of the leaf occurrence named by `path`:
     /// occurrence metadata layered over the placed definition's metadata,
-    /// with an outermost ancestor occurrence colour overriding both when
-    /// present.
+    /// filled from the nearest ancestor definition colour when the leaf has
+    /// no colour, and overridden by the outermost ancestor occurrence colour.
     pub fn effective_metadata(&self, path: &[InstanceId]) -> Result<Metadata, AssemblyError> {
-        let (leaf_id, _, ancestor_colour) = self.resolve_path(path)?;
-        let leaf = self.instance(leaf_id)?;
+        let resolved = self.resolve_path(path)?;
+        let leaf = self.instance(resolved.leaf)?;
         let definition = self.definition(leaf.definition())?;
-        Ok(effective_metadata_for(leaf, definition, ancestor_colour))
+        Ok(effective_metadata_for(
+            leaf,
+            definition,
+            resolved.ancestor_colour,
+            resolved.ancestor_definition_colour,
+        ))
     }
 
-    fn resolve_path(
-        &self,
-        path: &[InstanceId],
-    ) -> Result<(InstanceId, Similarity3, Option<[f64; 3]>), AssemblyError> {
+    fn resolve_path(&self, path: &[InstanceId]) -> Result<ResolvedPath, AssemblyError> {
         let Some((first, rest)) = path.split_first() else {
             return Err(AssemblyError::InvalidPath);
         };
@@ -792,6 +896,7 @@ impl Assembly {
         let mut previous_definition = previous.definition();
         let mut leaf = *first;
         let mut ancestor_colour = None;
+        let mut ancestor_definition_colour = None;
         for &id in rest {
             if ancestor_colour.is_none() {
                 ancestor_colour = previous.metadata().and_then(|metadata| metadata.colour);
@@ -800,15 +905,24 @@ impl Assembly {
             if row.parent() != Parent::Definition(previous_definition) {
                 return Err(AssemblyError::InvalidPath);
             }
-            if self.definition(previous_definition)?.is_part() {
+            let parent_definition = self.definition(previous_definition)?;
+            if parent_definition.is_part() {
                 return Err(AssemblyError::InvalidPath);
+            }
+            if let Some(colour) = parent_definition.metadata().colour {
+                ancestor_definition_colour = Some(colour);
             }
             world = world.compose(row.transform());
             previous_definition = row.definition();
             previous = row;
             leaf = id;
         }
-        Ok((leaf, world, ancestor_colour))
+        Ok(ResolvedPath {
+            leaf,
+            world,
+            ancestor_colour,
+            ancestor_definition_colour,
+        })
     }
 
     /// Visits every placed occurrence in pre-order, root first and siblings
@@ -819,13 +933,19 @@ impl Assembly {
         mut visit: impl FnMut(PlacedInstance<'_>),
     ) -> Result<(), AssemblyError> {
         enum Step {
-            Enter(InstanceId, Similarity3, bool, Option<[f64; 3]>),
+            Enter(
+                InstanceId,
+                Similarity3,
+                bool,
+                Option<[f64; 3]>,
+                Option<[f64; 3]>,
+            ),
             Exit,
         }
         let mut stack: Vec<Step> = Vec::new();
         for &root in self.roots.iter().rev() {
             let row = self.instance(root)?;
-            stack.push(Step::Enter(root, *row.transform(), true, None));
+            stack.push(Step::Enter(root, *row.transform(), true, None, None));
         }
         let mut path: Vec<InstanceId> = Vec::new();
         let max_depth = self.live_definitions.saturating_add(1);
@@ -834,7 +954,13 @@ impl Assembly {
                 Step::Exit => {
                     path.pop();
                 }
-                Step::Enter(id, world, ancestors_visible, ancestor_colour) => {
+                Step::Enter(
+                    id,
+                    world,
+                    ancestors_visible,
+                    ancestor_colour,
+                    ancestor_definition_colour,
+                ) => {
                     let instance = self.instance(id)?;
                     let definition = self.definition(instance.definition())?;
                     let visible = ancestors_visible && instance.visible();
@@ -850,15 +976,24 @@ impl Assembly {
                         instance,
                         definition,
                         ancestor_colour,
+                        ancestor_definition_colour,
                     });
                     if let DefinitionState::Subassembly(children) = &definition.state {
                         let child_colour = ancestor_colour
                             .or_else(|| instance.metadata().and_then(|metadata| metadata.colour));
+                        let child_definition_colour =
+                            definition.metadata().colour.or(ancestor_definition_colour);
                         stack.push(Step::Exit);
                         for &child_id in children.iter().rev() {
                             let child = self.instance(child_id)?;
                             let child_world = world.compose(child.transform());
-                            stack.push(Step::Enter(child_id, child_world, visible, child_colour));
+                            stack.push(Step::Enter(
+                                child_id,
+                                child_world,
+                                visible,
+                                child_colour,
+                                child_definition_colour,
+                            ));
                         }
                     } else {
                         path.pop();
@@ -1040,11 +1175,15 @@ fn effective_metadata_for(
     instance: &Instance,
     definition: &Definition,
     ancestor_colour: Option<[f64; 3]>,
+    ancestor_definition_colour: Option<[f64; 3]>,
 ) -> Metadata {
     let mut metadata = match instance.metadata() {
         Some(override_metadata) => override_metadata.overlay(definition.metadata()),
         None => definition.metadata().clone(),
     };
+    if metadata.colour.is_none() {
+        metadata.colour = ancestor_definition_colour;
+    }
     if let Some(colour) = ancestor_colour {
         metadata.colour = Some(colour);
     }

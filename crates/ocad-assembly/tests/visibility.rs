@@ -237,6 +237,86 @@ fn ancestor_occurrence_colour_propagates_outermost_first() {
 }
 
 #[test]
+fn ancestor_definition_default_colour_fills_only_missing_leaf_colour() {
+    let mut assembly = Assembly::new("inherit-definition");
+    let part = assembly.add_part(Metadata::named("housing")).unwrap();
+    let inner = assembly
+        .add_subassembly(Metadata::named("inner").with_colour([0.0, 0.8, 0.0]))
+        .unwrap();
+    let outer = assembly
+        .add_subassembly(Metadata::named("outer").with_colour([0.0, 0.0, 0.8]))
+        .unwrap();
+    let child = assembly
+        .place(Parent::Definition(inner), part, Similarity3::identity())
+        .unwrap();
+    let inner_occ = assembly
+        .place(Parent::Definition(outer), inner, Similarity3::identity())
+        .unwrap();
+    let root = assembly
+        .place(Parent::Root, outer, Similarity3::identity())
+        .unwrap();
+    let path = [root, inner_occ, child];
+
+    let effective = assembly.effective_metadata(&path).unwrap();
+    assert_eq!(effective.colour, Some([0.0, 0.8, 0.0]));
+    let mut rows = Vec::new();
+    assembly
+        .visit_placed(|placed| {
+            if placed.id == child {
+                rows.push(placed.effective_metadata());
+            }
+        })
+        .unwrap();
+    assert_eq!(rows, vec![effective]);
+
+    assembly
+        .set_definition_metadata(
+            part,
+            Metadata::named("housing").with_colour([0.8, 0.0, 0.0]),
+        )
+        .unwrap();
+    assert_eq!(
+        assembly.effective_metadata(&path).unwrap().colour,
+        Some([0.8, 0.0, 0.0])
+    );
+
+    assembly
+        .set_instance_metadata(
+            child,
+            Some(Metadata::named("housing_1").with_colour([0.8, 0.8, 0.0])),
+        )
+        .unwrap();
+    assert_eq!(
+        assembly.effective_metadata(&path).unwrap().colour,
+        Some([0.8, 0.8, 0.0])
+    );
+
+    assembly
+        .set_instance_metadata(
+            root,
+            Some(Metadata::named("outer_1").with_colour([0.5, 0.0, 0.5])),
+        )
+        .unwrap();
+    assert_eq!(
+        assembly.effective_metadata(&path).unwrap().colour,
+        Some([0.5, 0.0, 0.5])
+    );
+
+    assembly.set_instance_metadata(root, None).unwrap();
+    assembly.set_instance_metadata(child, None).unwrap();
+    assembly
+        .set_definition_metadata(part, Metadata::named("housing"))
+        .unwrap();
+    assembly
+        .set_definition_metadata(inner, Metadata::named("inner"))
+        .unwrap();
+    assert_eq!(
+        assembly.effective_metadata(&path).unwrap().colour,
+        Some([0.0, 0.0, 0.8])
+    );
+}
+
+#[test]
 fn visible_world_bounds_skips_hidden_parts() {
     let mut assembly = Assembly::new("visible-bounds");
     let part = assembly.add_part(Metadata::named("box")).unwrap();
