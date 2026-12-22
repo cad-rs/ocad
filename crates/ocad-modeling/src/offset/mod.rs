@@ -14,7 +14,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use nalgebra::{Matrix3, Point3, Vector3, Vector4};
 use ocad_brep::{Body, Curve3, FaceGeometry, OffsetSurface, Surface};
 use ocad_build::BodyBuilder;
-use ocad_geom::{AnalyticSurface, BSplineCurve, Circle3, Curve2, Line3, SurfaceMap};
+use ocad_geom::{
+    AnalyticSurface, BSplineCurve, BSplineSurface, Circle3, Curve2, Line3, SurfaceMap,
+};
 use ocad_geomalgo::{OffsetAccuracy, OffsetNetError, offset_bspline};
 use ocad_math::Tolerances;
 use ocad_math::deterministic::{atan2, cos, sin};
@@ -851,6 +853,39 @@ fn validate_closed_result(body: &Body, tolerances: &Tolerances) -> Result<f64, O
     Ok(volume)
 }
 
+/// Builds the spline-face plan over the exact composition carrier with the
+/// working net's accuracy record.
+#[allow(clippy::too_many_arguments)]
+fn spline_face_plan(
+    face: FaceId,
+    source_geometry: FaceGeometry,
+    face_use_sense: Sense,
+    surface_distance: f64,
+    outward_displacement: f64,
+    spline: BSplineSurface,
+    bound: f64,
+    accuracy: OffsetAccuracy,
+) -> FacePlan {
+    let tolerance = source_geometry.tolerance.max(bound);
+    let offset_surface = Surface::Offset(Box::new(OffsetSurface {
+        basis: Surface::Spline(spline),
+        distance: surface_distance,
+    }));
+    FacePlan {
+        source_face: face,
+        source_geometry,
+        face_use_sense,
+        surface_distance,
+        outward_displacement,
+        offset_surface,
+        surface_map: SurfaceMap::Identity,
+        class: SheetClass::Regular,
+        tolerance,
+        bound,
+        accuracy,
+    }
+}
+
 fn plan_face(
     body: &Body,
     face: FaceId,
@@ -920,26 +955,38 @@ fn plan_face(
             tolerances,
         ),
         Surface::Spline(spline) => {
-            let net = offset_bspline(&spline, surface_distance, tolerances, options.certify)
-                .map_err(|error| map_net_error(error, face))?;
-            let tolerance = source_geometry.tolerance.max(net.bound);
-            let offset_surface = Surface::Offset(Box::new(OffsetSurface {
-                basis: Surface::Spline(spline),
-                distance: surface_distance,
-            }));
-            Ok(FacePlan {
-                source_face: face,
-                source_geometry,
-                face_use_sense,
-                surface_distance,
-                outward_displacement,
-                offset_surface,
-                surface_map: SurfaceMap::Identity,
-                class: SheetClass::Regular,
-                tolerance,
-                bound: net.bound,
-                accuracy: net.accuracy,
-            })
+            // The exact offset definition is the composition carrier; the
+            // working net only produces the accuracy record. A net that ran
+            // out of its refinement budget on an otherwise regular surface
+            // (regularity was checked before fitting) downgrades the record
+            // instead of rejecting the geometry — the reference keeps the
+            // offset surface as a carrier and defers approximation.
+            match offset_bspline(&spline, surface_distance, tolerances, options.certify) {
+                Ok(net) => Ok(spline_face_plan(
+                    face,
+                    source_geometry,
+                    face_use_sense,
+                    surface_distance,
+                    outward_displacement,
+                    spline,
+                    net.bound,
+                    net.accuracy,
+                )),
+                Err(OffsetNetError::NotCertified {
+                    measured: Some(bound),
+                    ..
+                }) if !options.certify => Ok(spline_face_plan(
+                    face,
+                    source_geometry,
+                    face_use_sense,
+                    surface_distance,
+                    outward_displacement,
+                    spline,
+                    bound,
+                    OffsetAccuracy::Uncertified,
+                )),
+                Err(error) => Err(map_net_error(error, face)),
+            }
         }
         _ => Err(OffsetError::UnsupportedGeometry {
             entity: EntityRef::Face(face),
@@ -1035,7 +1082,9 @@ fn map_net_error(error: OffsetNetError, face: FaceId) -> OffsetError {
             distance,
             max_safe,
         },
-        OffsetNetError::NotCertified { reason, max_safe } => OffsetError::NotCertified {
+        OffsetNetError::NotCertified {
+            reason, max_safe, ..
+        } => OffsetError::NotCertified {
             face,
             reason,
             max_safe,
@@ -3481,6 +3530,131 @@ mod tests {
         assert!(matches!(geometry.surface, Surface::Offset(_)));
         assert!(geometry.tolerance >= record.bound);
         assert_pcurve_edge_consistent(&result, &tolerances);
+    }
+
+    /// The ruled Bezier patch of the offset corpus (a quadratic-in-u,
+    /// linear-in-v pole grid): its offset working net cannot reach the
+    /// 1e-7 bound inside the refinement budget, and the offset surface
+    /// stays as the exact definition carrier with an uncertified record.
+    fn ruled_bezier_patch_face() -> (Body, FaceId) {
+        let row0 = [(0.0, 0.0, 0.0), (0.0, 5.0, 5.0), (2.0, 14.0, 3.0)];
+        let row1 = [(10.0, -5.0, -3.0), (13.0, 3.0, 0.0), (12.0, 10.0, 5.0)];
+        let mut controls = Vec::new();
+        for row in [row0, row1] {
+            for (x, y, z) in row {
+                controls.push(Vector4::new(x, y, z, 1.0));
+            }
+        }
+        let surface = BSplineSurface::try_new(
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+            controls,
+        )
+        .unwrap();
+        let point_at = |u: f64, v: f64| surface.point(u, v).unwrap();
+        let mut builder = BodyBuilder::new();
+        let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+        let vertices: Vec<VertexId> = corners
+            .iter()
+            .map(|&(u, v)| builder.add_vertex(point_at(u, v)))
+            .collect();
+        let sample_curve = |fixed_u: Option<f64>, fixed_v: Option<f64>| -> Curve3 {
+            let mut points = Vec::new();
+            for index in 0..=8 {
+                let t = index as f64 / 8.0;
+                let p = match (fixed_u, fixed_v) {
+                    (None, Some(v)) => point_at(t, v),
+                    (Some(u), None) => point_at(u, t),
+                    _ => panic!("single fixed coordinate required"),
+                };
+                points.push(Vector4::new(p.x, p.y, p.z, 1.0));
+            }
+            Curve3::Spline(ocad_geom::interpolate::interpolate_curve(&points, (0.0, 1.0)).unwrap())
+        };
+        let edges = [
+            (sample_curve(None, Some(0.0)), vertices[0], vertices[1]),
+            (sample_curve(Some(1.0), None), vertices[1], vertices[2]),
+            (sample_curve(None, Some(1.0)), vertices[3], vertices[2]),
+            (sample_curve(Some(0.0), None), vertices[0], vertices[3]),
+        ];
+        let mut edge_ids = Vec::new();
+        for (curve, start, end) in edges {
+            edge_ids.push(
+                builder
+                    .add_edge(curve, (0.0, 1.0), start, end, &tols())
+                    .unwrap(),
+            );
+        }
+        // The v=1 and u=0 iso geometries run against the traversal; their
+        // loop uses reverse them so the chain closes around the patch.
+        let loop_ = Loop {
+            uses: vec![
+                EdgeUse {
+                    edge: edge_ids[0],
+                    sense: Sense::Forward,
+                },
+                EdgeUse {
+                    edge: edge_ids[1],
+                    sense: Sense::Forward,
+                },
+                EdgeUse {
+                    edge: edge_ids[2],
+                    sense: Sense::Reversed,
+                },
+                EdgeUse {
+                    edge: edge_ids[3],
+                    sense: Sense::Reversed,
+                },
+            ],
+        };
+        builder
+            .add_face(Surface::Spline(surface), true, vec![loop_], &tols())
+            .unwrap();
+        (builder.build(), FaceId(0))
+    }
+
+    #[test]
+    fn ruled_bezier_offset_keeps_the_exact_carrier_when_the_net_budget_runs_out() {
+        let (body, face) = ruled_bezier_patch_face();
+        let before = format!("{:?}", body.face(face).unwrap().surface);
+        let tolerances = tols();
+        let (result, records) =
+            offset_face_with_records(&body, face, 1.0, &sharp(), &tolerances).unwrap();
+        assert_open_sheet(&result);
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        assert_eq!(record.source_face, face);
+        assert_eq!(record.accuracy, OffsetAccuracy::Uncertified);
+        assert!(
+            record.bound > tolerances.linear,
+            "measured bound {} must exceed the tolerance",
+            record.bound
+        );
+        let geometry = result.face(record.output_face).unwrap();
+        assert!(matches!(geometry.surface, Surface::Offset(_)));
+        assert!(geometry.tolerance >= record.bound);
+        assert_pcurve_edge_consistent(&result, &tolerances);
+        assert_eq!(format!("{:?}", body.face(face).unwrap().surface), before);
+    }
+
+    #[test]
+    fn ruled_bezier_offset_still_rejects_when_certification_is_demanded() {
+        let (body, face) = ruled_bezier_patch_face();
+        let options = OffsetOptions {
+            join: OffsetJoin::Sharp,
+            certify: true,
+        };
+        let error = offset_face(&body, face, 1.0, &options, &tols()).unwrap_err();
+        assert!(
+            matches!(error, OffsetError::NotCertified { .. }),
+            "{error:?}"
+        );
+        assert!(matches!(
+            body.face(face).unwrap().surface,
+            Surface::Spline(_)
+        ));
     }
 
     #[test]

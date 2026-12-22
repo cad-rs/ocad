@@ -171,6 +171,11 @@ pub enum OffsetNetError {
         reason: &'static str,
         /// Maximum safe distance when known.
         max_safe: Option<f64>,
+        /// Best measured approximation error from the last completed
+        /// refinement round, when a fit and scan ran. Callers that carry the
+        /// exact offset definition can downgrade to an uncertified record
+        /// with this bound instead of rejecting the (regular) geometry.
+        measured: Option<f64>,
     },
 }
 
@@ -1704,6 +1709,7 @@ fn fit_cubic_net(
             interpolate_1d(3, knots_u, &gu, &values).ok_or(OffsetNetError::NotCertified {
                 reason: "Greville interpolation is singular",
                 max_safe: None,
+                measured: None,
             })?;
         columns[iv].copy_from_slice(&solved);
     }
@@ -1714,6 +1720,7 @@ fn fit_cubic_net(
             interpolate_1d(3, knots_v, &gv, &values).ok_or(OffsetNetError::NotCertified {
                 reason: "Greville interpolation is singular",
                 max_safe: None,
+                measured: None,
             })?;
         for (iv, value) in solved.into_iter().enumerate() {
             controls[iv * n_u + iu] = Vector4::new(value.x, value.y, value.z, 1.0);
@@ -1723,6 +1730,7 @@ fn fit_cubic_net(
         OffsetNetError::NotCertified {
             reason: "fitted B-spline could not be constructed",
             max_safe: None,
+            measured: None,
         }
     })
 }
@@ -1842,6 +1850,7 @@ fn generic_offset_net(
             return Err(OffsetNetError::NotCertified {
                 reason: "span budget exhausted",
                 max_safe: None,
+                measured: None,
             });
         }
         let fitted = fit_cubic_net(surface, distance, &knots_u, &knots_v)?;
@@ -1863,6 +1872,7 @@ fn generic_offset_net(
                 return Err(OffsetNetError::NotCertified {
                     reason: "refinement budget exhausted",
                     max_safe: None,
+                    measured: Some(scan.measured),
                 });
             }
             let (su, sv) = report.worst_patch;
@@ -1872,6 +1882,7 @@ fn generic_offset_net(
                 return Err(OffsetNetError::NotCertified {
                     reason: "refinement stalled",
                     max_safe: None,
+                    measured: Some(scan.measured),
                 });
             }
         } else {
@@ -1887,6 +1898,7 @@ fn generic_offset_net(
                 return Err(OffsetNetError::NotCertified {
                     reason: "refinement budget exhausted",
                     max_safe: None,
+                    measured: Some(scan.measured),
                 });
             }
             let progressed_u = add_midpoint(&mut extras_u, &net_breaks_u, scan.span_u);
@@ -1895,6 +1907,7 @@ fn generic_offset_net(
                 return Err(OffsetNetError::NotCertified {
                     reason: "refinement stalled",
                     max_safe: None,
+                    measured: Some(scan.measured),
                 });
             }
         }
@@ -1902,6 +1915,7 @@ fn generic_offset_net(
     Err(OffsetNetError::NotCertified {
         reason: "refinement budget exhausted",
         max_safe: None,
+        measured: None,
     })
 }
 
@@ -2519,6 +2533,7 @@ fn certify_net(
     .ok_or(OffsetNetError::NotCertified {
         reason: "certificate refinement of the base failed",
         max_safe: None,
+        measured: None,
     })?;
     let net_refined = refine_homogeneous_surface(
         net.degree_u(),
@@ -2532,6 +2547,7 @@ fn certify_net(
     .ok_or(OffsetNetError::NotCertified {
         reason: "certificate refinement of the net failed",
         max_safe: None,
+        measured: None,
     })?;
     if base_refined.breaks_u.len() != net_refined.breaks_u.len()
         || base_refined.breaks_v.len() != net_refined.breaks_v.len()
@@ -2539,6 +2555,7 @@ fn certify_net(
         return Err(OffsetNetError::NotCertified {
             reason: "base and net breakpoints do not align",
             max_safe: None,
+            measured: None,
         });
     }
     let scale = base_refined
@@ -2557,6 +2574,7 @@ fn certify_net(
             return Err(OffsetNetError::NotCertified {
                 reason: "base and net breakpoints do not align",
                 max_safe: None,
+                measured: None,
             });
         }
     }
@@ -2569,6 +2587,7 @@ fn certify_net(
             return Err(OffsetNetError::NotCertified {
                 reason: "base and net breakpoints do not align",
                 max_safe: None,
+                measured: None,
             });
         }
     }
@@ -2583,11 +2602,13 @@ fn certify_net(
                 BasePatch::extract(&base_refined, su, sv).ok_or(OffsetNetError::NotCertified {
                     reason: "base Bezier patch extraction failed",
                     max_safe: None,
+                    measured: None,
                 })?;
             let net_patch =
                 BasePatch::extract(&net_refined, su, sv).ok_or(OffsetNetError::NotCertified {
                     reason: "net Bezier patch extraction failed",
                     max_safe: None,
+                    measured: None,
                 })?;
             let bound = patch_bound(&base_patch, &net_patch, distance, binomials, scale);
             match bound {
@@ -2957,10 +2978,18 @@ mod tests {
             max_spans: 8,
         };
         let error = offset_bspline_with_options(&surface, 0.1, &tolerance, &options).unwrap_err();
-        assert!(
-            matches!(error, OffsetNetError::NotCertified { .. }),
-            "{error:?}"
-        );
+        match error {
+            OffsetNetError::NotCertified {
+                measured: Some(bound),
+                ..
+            } => {
+                assert!(
+                    bound > tolerance.linear,
+                    "measured {bound} must exceed the tolerance"
+                );
+            }
+            other => panic!("expected a measured bound, got {other:?}"),
+        }
 
         let options = OffsetNetOptions {
             certify: true,
