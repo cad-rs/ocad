@@ -69,41 +69,26 @@ fn facet_of(keyword: &str) -> Facet {
     }
 }
 
-/// Parameter count of each complex-instance group the unit/context records
-/// can carry. Returns `None` for an unknown group so a record is skipped
-/// rather than sliced at the wrong offset.
-fn group_arity(group: &str) -> Option<usize> {
-    match group {
-        "length_unit"
-        | "plane_angle_unit"
-        | "solid_angle_unit"
-        | "measure_representation_item"
-        | "length_measure_with_unit"
-        | "plane_angle_measure_with_unit"
-        | "solid_angle_measure_with_unit"
-        | "area_measure_with_unit"
-        | "volume_measure_with_unit"
-        | "mass_measure_with_unit" => Some(0),
-        "named_unit"
-        | "geometric_representation_context"
-        | "global_unit_assigned_context"
-        | "global_uncertainty_assigned_context"
-        | "representation_item"
-        | "qualified_representation_item"
-        | "derived_unit"
-        | "cartesian_point" => Some(1),
-        "derived_unit_element" => Some(2),
-        "si_unit" | "conversion_based_unit" | "measure_with_unit" | "representation_context" => {
-            Some(2)
-        }
-        "representation" | "shape_representation" => Some(3),
-        "uncertainty_measure_with_unit" => Some(4),
-        _ => None,
-    }
+/// Parameter count of each complex-instance group, derived from the
+/// schema tables instead of a hand-maintained list: a group contributes
+/// its own (non-inherited) attribute count to the concatenated parameter
+/// list. Unit classes are integrated-resource definitions with identical
+/// layouts in both schema editions, so one table serves every file.
+fn group_arity(keyword: &str) -> Option<usize> {
+    use std::collections::BTreeMap;
+    use std::sync::OnceLock;
+    static ARITY: OnceLock<BTreeMap<&'static str, usize>> = OnceLock::new();
+    let arity = ARITY.get_or_init(|| {
+        let schema = crate::schema::ap214();
+        schema
+            .entities
+            .iter()
+            .map(|entity| (entity.name, entity.own_attributes.len()))
+            .collect()
+    });
+    arity.get(keyword).copied()
 }
 
-/// The parameter slice belonging to `wanted` in a simple entity (the whole
-/// list) or a complex entity (each group contributes its known arity).
 pub(crate) fn group_params<'a>(
     keyword: &str,
     params: &'a [Param],
@@ -337,6 +322,51 @@ pub(crate) fn extract(instances: &BTreeMap<u64, Entity>) -> ExtractedUnits {
 }
 
 #[cfg(test)]
+#[test]
+fn schema_derived_group_arity_matches_the_hand_values() {
+    // The old hand-maintained table, with two semantic corrections: a
+    // complex-instance group contributes only the attributes declared
+    // in that group (Part 21 writes inherited attributes in the
+    // declaring group), so shape_representation contributes 0 and
+    // uncertainty_measure_with_unit contributes 2 rather than the
+    // simple serialization counts the old table carried; representation
+    // keeps 3 because this edition declares `name` on representation.
+    let expected: &[(&str, usize)] = &[
+        ("length_unit", 0),
+        ("plane_angle_unit", 0),
+        ("solid_angle_unit", 0),
+        ("measure_representation_item", 0),
+        ("length_measure_with_unit", 0),
+        ("derived_unit", 1),
+        ("named_unit", 1),
+        ("representation_item", 1),
+        ("qualified_representation_item", 1),
+        ("cartesian_point", 1),
+        ("derived_unit_element", 2),
+        ("si_unit", 2),
+        ("conversion_based_unit", 2),
+        ("measure_with_unit", 2),
+        ("representation_context", 2),
+        ("global_unit_assigned_context", 1),
+        ("global_uncertainty_assigned_context", 1),
+        ("geometric_representation_context", 1),
+        ("representation", 3),
+        ("shape_representation", 0),
+        ("uncertainty_measure_with_unit", 2),
+    ];
+    for (keyword, arity) in expected {
+        assert_eq!(
+            group_arity(keyword),
+            Some(*arity),
+            "arity drift for {keyword}"
+        );
+    }
+    // Groups the old table did not know resolve now: the schema knows
+    // every own-attribute layout.
+    assert_eq!(group_arity("colour_rgb"), Some(3));
+    assert_eq!(group_arity("organization"), Some(3));
+}
+
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
