@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 
 use crate::geom::MappedFile;
 use crate::parser::Param;
-use crate::schema::{Schema, SchemaEntity, SelectIndex};
+use crate::schema::{Schema, SchemaEntity, SchemaType, SelectIndex};
 
 /// Result of evaluating one WHERE rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -291,6 +291,10 @@ enum Expr {
     AcyclicMappedRepresentation(Box<Expr>, Box<Expr>),
     ConstraintsShellModel(Box<Expr>),
     CurveWeightsPositive(Box<Expr>),
+    ValueRangeWr1(Box<Expr>),
+    ValueRangeWr2(Box<Expr>),
+    ValueRangeWr3(Box<Expr>),
+    CcDesignCorrelation(Box<Expr>),
     Member {
         base: Box<Expr>,
         name: String,
@@ -723,6 +727,30 @@ impl Parser {
                     let value = self.parse_expr()?;
                     self.eat_punct(')');
                     Some(Expr::CurveWeightsPositive(Box::new(value)))
+                }
+                "value_range_wr1" => {
+                    self.eat_punct('(');
+                    let value = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::ValueRangeWr1(Box::new(value)))
+                }
+                "value_range_wr2" => {
+                    self.eat_punct('(');
+                    let value = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::ValueRangeWr2(Box::new(value)))
+                }
+                "value_range_wr3" => {
+                    self.eat_punct('(');
+                    let value = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::ValueRangeWr3(Box::new(value)))
+                }
+                "cc_design_person_and_organization_correlation" => {
+                    self.eat_punct('(');
+                    let value = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::CcDesignCorrelation(Box::new(value)))
                 }
                 "msf_surface_check" => {
                     self.eat_punct('(');
@@ -1437,6 +1465,110 @@ impl Ctx<'_> {
                 },
                 _ => Value::Unknown,
             },
+            Expr::ValueRangeWr1(value) => {
+                let items = self.compound_items(value);
+                match items {
+                    Some(items) => {
+                        let is_measure =
+                            |id: u64| self.instance_is_subtype(id, "measure_representation_item");
+                        let is_value =
+                            |id: u64| self.instance_is_subtype(id, "value_representation_item");
+                        Value::Bool(
+                            items.len() == 2
+                                && (items.iter().all(|id| is_measure(*id))
+                                    || items.iter().all(|id| is_value(*id))),
+                        )
+                    }
+                    None => Value::Unknown,
+                }
+            }
+            Expr::ValueRangeWr2(value) => {
+                let items = self.compound_items(value);
+                match items {
+                    Some(items) => {
+                        let named = |label: &str| {
+                            items
+                                .iter()
+                                .filter(|id| {
+                                    matches!(self.ref_attr(**id, "name"), Value::Str(s) if s == label)
+                                })
+                                .count()
+                        };
+                        Value::Bool(named("upper limit") == 1 && named("lower limit") == 1)
+                    }
+                    None => Value::Unknown,
+                }
+            }
+            Expr::ValueRangeWr3(value) => {
+                let items = self.compound_items(value);
+                match items {
+                    Some(items) => {
+                        let measure: Vec<u64> = items
+                            .iter()
+                            .filter(|id| {
+                                self.instance_is_subtype(**id, "measure_representation_item")
+                            })
+                            .copied()
+                            .collect();
+                        let units_equal = |a: u64, b: u64| {
+                            matches!(
+                                (self.ref_attr(a, "unit_component"), self.ref_attr(b, "unit_component")),
+                                (Value::Ref(x), Value::Ref(y)) if x == y
+                            )
+                        };
+                        let paired = measure
+                            .iter()
+                            .filter(|a| measure.iter().any(|b| *b != **a && units_equal(**a, *b)))
+                            .count();
+                        Value::Bool(paired == 2)
+                    }
+                    None => Value::Unknown,
+                }
+            }
+            Expr::CcDesignCorrelation(value) => match self.eval(value) {
+                Value::Ref(id) => {
+                    let Value::Str(role) = self.ref_attr(
+                        match self.ref_attr(id, "role") {
+                            Value::Ref(role) => role,
+                            _ => return Value::Unknown,
+                        },
+                        "name",
+                    ) else {
+                        return Value::Unknown;
+                    };
+                    let allowed: &[&str] = match role.as_str() {
+                        "request_recipient" => &["change_request", "start_request"],
+                        "initiator" => &["change_request", "start_request", "start_work", "change"],
+                        "creator" => &["product_definition_formation", "product_definition"],
+                        "part_supplier" | "design_supplier" => &["product_definition_formation"],
+                        "design_owner" => &["product"],
+                        "configuration_manager" => &["configuration_item"],
+                        "contractor" => &["contract"],
+                        "classification_officer" => &["security_classification"],
+                        _ => {
+                            return Value::Bool(true);
+                        }
+                    };
+                    let Value::List(items) = self.ref_attr(id, "items") else {
+                        return Value::Unknown;
+                    };
+                    let mut valid = 0usize;
+                    for item in &items {
+                        let Value::Ref(item) = item else {
+                            return Value::Unknown;
+                        };
+                        let matches = allowed
+                            .iter()
+                            .filter(|name| self.instance_is_subtype(*item, name))
+                            .count();
+                        if matches == 1 {
+                            valid += 1;
+                        }
+                    }
+                    Value::Bool(valid == items.len())
+                }
+                _ => Value::Unknown,
+            },
             Expr::Member { base, name } => match self.eval(base) {
                 Value::Ref(id) => self.ref_attr(id, name),
                 Value::Vector(ratios, magnitude) => match name.as_str() {
@@ -1979,6 +2111,25 @@ impl Ctx<'_> {
         Some(out)
     }
 
+    /// Items of a `compound_item_definition` argument: the list itself, or
+    /// a single reference as a one-element list.
+    fn compound_items(&self, value: &Expr) -> Option<Vec<u64>> {
+        match self.eval(value) {
+            Value::List(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in &items {
+                    let Value::Ref(id) = item else {
+                        return None;
+                    };
+                    out.push(*id);
+                }
+                Some(out)
+            }
+            Value::Ref(id) => Some(vec![id]),
+            _ => None,
+        }
+    }
+
     /// Reads an optional direction attribute: `Ok(None)` when the attribute
     /// is absent, `Err` when it cannot be resolved.
     fn optional_direction(&self, id: u64, name: &str) -> Result<Option<Vec<f64>>, ()> {
@@ -2280,8 +2431,56 @@ impl Ctx<'_> {
                     return Value::List(self.entity_type_names(&entity.keyword));
                 }
             }
+            if let Value::List(items) = value {
+                let names = self.aggregate_member_names(&items);
+                if !names.is_empty() {
+                    return Value::List(names);
+                }
+            }
         }
         Value::Unknown
+    }
+
+    /// Named aggregate types of which a list value is a member: every named
+    /// aggregate whose element entity accepts all list elements.
+    fn aggregate_member_names(&self, items: &[Value]) -> Vec<Value> {
+        let mut out = Vec::new();
+        for ty in self.schema.types.iter() {
+            let SchemaType::Aggregate {
+                name: Some(name),
+                element,
+                ..
+            } = ty
+            else {
+                continue;
+            };
+            let Some(SchemaType::Entity(element_name)) = self.schema.type_at(*element) else {
+                continue;
+            };
+            let Some(element_entity) = self.schema.entity(element_name) else {
+                continue;
+            };
+            let all_match = !items.is_empty()
+                && items.iter().all(|item| match item {
+                    Value::Ref(id) => self
+                        .file
+                        .entities
+                        .get(id)
+                        .and_then(|entity| self.schema.entity(&entity.keyword))
+                        .is_some_and(|actual| self.schema.is_subtype(actual, element_entity)),
+                    _ => false,
+                });
+            if all_match {
+                out.push(Value::Str((*name).to_string()));
+                out.push(Value::Str(name.to_uppercase()));
+                out.push(Value::Str(format!(
+                    "{}.{}",
+                    self.schema.name.to_uppercase(),
+                    name.to_uppercase()
+                )));
+            }
+        }
+        out
     }
 
     fn self_type_names(&self) -> Vec<Value> {
@@ -2693,7 +2892,7 @@ fn values_equal(a: &Value, b: &Value) -> bool {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::schema::ap214;
+    use crate::schema::{ap214, ap242};
     use crate::test_support::parse_text;
 
     /// Test wrapper building the select index per call.
@@ -3194,6 +3393,97 @@ mod tests {
     }
 
     #[test]
+    fn qualifier_and_correlation_functions_follow_reference_bodies() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));\nENDSEC;\nDATA;\n\
+             #1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+             #2=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+             #27=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+             #3=MEASURE_REPRESENTATION_ITEM('upper limit',LENGTH_MEASURE(5.),#2);\n\
+             #4=MEASURE_REPRESENTATION_ITEM('lower limit',LENGTH_MEASURE(1.),#2);\n\
+             #5=VALUE_RANGE('range',(#3,#4));\n\
+             #6=VALUE_RANGE('one',(#3));\n\
+             #7=MEASURE_REPRESENTATION_ITEM('x',LENGTH_MEASURE(5.),#2);\n\
+             #8=MEASURE_REPRESENTATION_ITEM('y',LENGTH_MEASURE(1.),#27);\n\
+             #9=VALUE_RANGE('bad',(#7,#8));\n\
+             #12=PERSON_AND_ORGANIZATION_ROLE('creator');\n\
+             #16=PRODUCT_DEFINITION_FORMATION('a','v',#18);\n\
+             #17=PRODUCT_DEFINITION('','d',#16,#19);\n\
+             #18=PRODUCT('p','p','d',#19);\n\
+             #19=APPLICATION_CONTEXT('');\n\
+             #28=CC_DESIGN_PERSON_AND_ORGANIZATION_ASSIGNMENT(#1,#12,(#16,#17));\n\
+             #29=CC_DESIGN_PERSON_AND_ORGANIZATION_ASSIGNMENT(#1,#12,(#18));\n\
+             #30=PERSON_AND_ORGANIZATION_ROLE('weird');\n\
+             #31=CC_DESIGN_PERSON_AND_ORGANIZATION_ASSIGNMENT(#1,#30,(#16));\n\
+             ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        let schema = ap242();
+        let inverse = build_inverse(schema, &file);
+        let evaluate_on = |id: u64, expression: &str| {
+            let entity = schema
+                .entity(&file.entities.get(&id).unwrap().keyword)
+                .unwrap();
+            let params = &file.entities.get(&id).unwrap().params;
+            evaluate(
+                schema, &file, &inverse, id, entity, params, None, expression,
+            )
+        };
+        // The list value is a member of its named aggregate type.
+        assert_eq!(
+            evaluate_on(
+                5,
+                "'AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF.SET_REPRESENTATION_ITEM' in typeof(item_element)"
+            ),
+            Outcome::True
+        );
+        // Instance identity operators.
+        assert_eq!(evaluate_on(5, "#3 :=: #3"), Outcome::True);
+        assert_eq!(evaluate_on(5, "#3 :=: #4"), Outcome::False);
+        assert_eq!(evaluate_on(5, "#3 :<>: #4"), Outcome::True);
+        assert_eq!(evaluate_on(5, "#3 :<>: #3"), Outcome::False);
+        // value_range_wr1: two items of the same representation item kind.
+        assert_eq!(
+            evaluate_on(5, "value_range_wr1(item_element)"),
+            Outcome::True
+        );
+        assert_eq!(
+            evaluate_on(6, "value_range_wr1(item_element)"),
+            Outcome::False
+        );
+        // value_range_wr2: one upper and one lower limit by name.
+        assert_eq!(
+            evaluate_on(5, "value_range_wr2(item_element)"),
+            Outcome::True
+        );
+        assert_eq!(
+            evaluate_on(9, "value_range_wr2(item_element)"),
+            Outcome::False
+        );
+        // value_range_wr3: two measures over the same unit instance.
+        assert_eq!(
+            evaluate_on(5, "value_range_wr3(item_element)"),
+            Outcome::True
+        );
+        assert_eq!(
+            evaluate_on(9, "value_range_wr3(item_element)"),
+            Outcome::False
+        );
+        // cc_design correlation per role.
+        assert_eq!(
+            evaluate_on(28, "cc_design_person_and_organization_correlation(self)"),
+            Outcome::True
+        );
+        assert_eq!(
+            evaluate_on(29, "cc_design_person_and_organization_correlation(self)"),
+            Outcome::False
+        );
+        assert_eq!(
+            evaluate_on(31, "cc_design_person_and_organization_correlation(self)"),
+            Outcome::True
+        );
+    }
+
+    #[test]
     fn unit_and_calendar_where_functions_are_evaluated() {
         let file = parse_text(
             "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n\
@@ -3339,9 +3629,7 @@ mod tests {
         let params = &file.entities.get(&1).unwrap().params;
         let inverse = build_inverse(schema, &file);
         let evaluate_on = |expression: &str| {
-            evaluate(
-                schema, &file, &inverse, 1, entity, params, None, expression,
-            )
+            evaluate(schema, &file, &inverse, 1, entity, params, None, expression)
         };
         // Entity references compare by instance identity: #1 and #2 name
         // distinct instances even though they share shape and structure.
