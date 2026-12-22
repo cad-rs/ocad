@@ -16,36 +16,105 @@ use crate::session::{CarrierSurface, Session, real};
 // Extraction: face/edge/vertex sub-bodies off the flat arena
 // ---------------------------------------------------------------------------
 
-/// One body holding only `face` of `body` (with its full arena: the
-/// loop edge ids stay valid). No shell/solid wrap — the drawable is the
-/// face itself.
+/// One body holding only `face` of `body`, with its boundary vertices,
+/// edges, loops and pcurves remapped into the extracted arena. No
+/// shell/solid wrap — the drawable is the face itself.
 pub(crate) fn face_body(body: &Body, face: FaceId) -> Result<Body, String> {
     let topo = body.topo();
-    let mut b = ocad_build::BodyBuilder::new();
-    for k in 0..topo.len_vertices() {
-        let p = body.point(VertexId(k as u32)).map_err(|e| e.to_string())?;
-        b.add_vertex(p);
+    let geometry = body.face(face).map_err(|e| e.to_string())?.clone();
+    let outer_loops = topo.face_loops(face).unwrap_or(&[]);
+    let internal_loops = topo.face_internal_loops(face).unwrap_or(&[]);
+    let mut used_edges = std::collections::BTreeSet::new();
+    let mut used_vertices = std::collections::BTreeSet::new();
+    for loop_ in outer_loops.iter().chain(internal_loops.iter()) {
+        for use_ in &loop_.uses {
+            used_edges.insert(use_.edge);
+            if let Some(vertex) = topo.edge_start(use_.edge) {
+                used_vertices.insert(vertex);
+            }
+            if let Some(vertex) = topo.edge_end(use_.edge) {
+                used_vertices.insert(vertex);
+            }
+        }
     }
-    for k in 0..topo.len_edges() {
-        let edge = EdgeId(k as u32);
+    let mut builder = ocad_build::BodyBuilder::new();
+    let mut vertex_map = std::collections::BTreeMap::new();
+    for vertex in used_vertices {
+        let point = body.point(vertex).map_err(|e| e.to_string())?;
+        vertex_map.insert(vertex, builder.add_vertex(point));
+    }
+    let mut edge_map = std::collections::BTreeMap::new();
+    for edge in used_edges {
         let (Some(start), Some(end)) = (topo.edge_start(edge), topo.edge_end(edge)) else {
             return Err("edge without endpoints".to_string());
         };
         let geometry = body.edge(edge).map_err(|e| e.to_string())?.clone();
-        if geometry.degenerated {
-            b.add_degenerated_edge(start, &t())
-                .map_err(|e| e.to_string())?;
-            continue;
+        let mapped_start = vertex_map[&start];
+        let mapped_end = vertex_map[&end];
+        let mapped = if geometry.degenerated {
+            builder
+                .add_degenerated_edge(mapped_start, &t())
+                .map_err(|e| e.to_string())?
+        } else {
+            builder
+                .add_edge_unchecked(
+                    geometry.curve,
+                    geometry.range,
+                    mapped_start,
+                    mapped_end,
+                    geometry.tolerance,
+                )
+                .map_err(|e| e.to_string())?
+        };
+        edge_map.insert(edge, mapped);
+    }
+    let remap_loop = |loop_: &Loop| -> Loop {
+        Loop {
+            uses: loop_
+                .uses
+                .iter()
+                .filter_map(|use_| {
+                    edge_map.get(&use_.edge).map(|&edge| ocad_topo::EdgeUse {
+                        edge,
+                        sense: use_.sense,
+                    })
+                })
+                .collect(),
         }
-        // External-data convention: store the window as read.
-        b.add_edge_unchecked(geometry.curve, geometry.range, start, end, t().linear)
+    };
+    let mapped_outer: Vec<Loop> = outer_loops.iter().map(remap_loop).collect();
+    let mapped_internal: Vec<Loop> = internal_loops.iter().map(remap_loop).collect();
+    let face_tolerance = ocad_math::Tolerances {
+        linear: geometry.tolerance.max(t().linear),
+        angular: t().angular,
+    };
+    let built = builder.add_face_unchecked(
+        geometry.surface,
+        geometry.sense,
+        mapped_outer,
+        &face_tolerance,
+    );
+    for loop_ in mapped_internal {
+        builder
+            .add_internal_loop(built, loop_)
             .map_err(|e| e.to_string())?;
     }
-    let geometry = body.face(face).map_err(|e| e.to_string())?.clone();
-    let loops: Vec<Loop> = topo.face_loops(face).unwrap_or(&[]).to_vec();
-    b.add_face(geometry.surface, geometry.sense, loops, &t())
-        .map_err(|e| e.to_string())?;
-    Ok(b.build())
+    let _ = builder.set_face_outer(built, geometry.outer);
+    let _ = builder.set_face_window(built, geometry.window);
+    for pcurve in &geometry.pcurves {
+        if let Some(&edge) = edge_map.get(&pcurve.edge) {
+            builder
+                .add_face_pcurve_with_sense(
+                    built,
+                    edge,
+                    pcurve.curve.clone(),
+                    pcurve.range,
+                    pcurve.sense,
+                )
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(builder.build())
 }
 
 /// One body holding only `edge` of `body` (with its endpoint vertices
@@ -233,16 +302,60 @@ enum ExplodedKind {
 
 fn kind_exploded(body: &Body, kind: ExplodedKind) -> Result<Exploded, String> {
     let topo = body.topo();
+    let face_edges = || -> Vec<EdgeId> {
+        if topo.len_faces() == 0 {
+            return (0..topo.len_edges() as u32).map(EdgeId).collect();
+        }
+        let mut used = std::collections::BTreeSet::new();
+        for face_index in 0..topo.len_faces() as u32 {
+            let face = FaceId(face_index);
+            for loop_ in topo
+                .face_loops(face)
+                .unwrap_or(&[])
+                .iter()
+                .chain(topo.face_internal_loops(face).unwrap_or(&[]).iter())
+            {
+                for use_ in &loop_.uses {
+                    used.insert(use_.edge);
+                }
+            }
+        }
+        (0..topo.len_edges() as u32)
+            .map(EdgeId)
+            .filter(|edge| used.contains(edge))
+            .collect()
+    };
+    let face_vertices = || -> Vec<VertexId> {
+        let edges: Vec<EdgeId> = if topo.len_faces() > 0 {
+            face_edges()
+        } else if topo.len_edges() > 0 {
+            (0..topo.len_edges() as u32).map(EdgeId).collect()
+        } else {
+            Vec::new()
+        };
+        if edges.is_empty() {
+            return (0..topo.len_vertices() as u32).map(VertexId).collect();
+        }
+        let mut used = std::collections::BTreeSet::new();
+        for edge in edges {
+            if let Some(vertex) = topo.edge_start(edge) {
+                used.insert(vertex);
+            }
+            if let Some(vertex) = topo.edge_end(edge) {
+                used.insert(vertex);
+            }
+        }
+        (0..topo.len_vertices() as u32)
+            .map(VertexId)
+            .filter(|vertex| used.contains(vertex))
+            .collect()
+    };
     match kind {
         ExplodedKind::Faces => Ok(Exploded::Faces(
             (0..topo.len_faces() as u32).map(FaceId).collect(),
         )),
-        ExplodedKind::Edges => Ok(Exploded::Edges(
-            (0..topo.len_edges() as u32).map(EdgeId).collect(),
-        )),
-        ExplodedKind::Vertices => Ok(Exploded::Vertices(
-            (0..topo.len_vertices() as u32).map(VertexId).collect(),
-        )),
+        ExplodedKind::Edges => Ok(Exploded::Edges(face_edges())),
+        ExplodedKind::Vertices => Ok(Exploded::Vertices(face_vertices())),
         ExplodedKind::Shells => Ok(Exploded::Shells(
             (0..topo.len_shells() as u32)
                 .map(ocad_topo::ShellId)
@@ -965,6 +1078,155 @@ pub fn brestore(session: &mut Session, args: &[String]) -> Result<String, String
     crate::restore::restore(session, args)
 }
 
+/// `settolerance shape [v|e|w|f|a] mode value`: limits the shape's entity
+/// tolerances as the reference tolerance pass does.
+pub fn settolerance(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.len() < 2 {
+        return Err(
+            "myshape val   : forces tolerances at <val>\n             myshape < max : sets maximum tolerance to <max>\n             myshape > min : sets minimum tolerance to <min>\n             myshape min max : bounds tolerances between <min> and <max>\n             myshape mode=v-e-f other args : idem but only on vertex-edge-face\n"
+                .to_string(),
+        );
+    }
+    let name = &args[0];
+    let Some(mut shape) = session.shape(name) else {
+        return Ok(format!("Shape unknown : {name}\n"));
+    };
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum LimitKind {
+        Vertex,
+        Edge,
+        Wire,
+        Face,
+        All,
+    }
+    let mut kind = LimitKind::All;
+    let mut premarg = 1usize;
+    match args[1].as_str() {
+        "v" => {
+            kind = LimitKind::Vertex;
+            premarg = 2;
+        }
+        "e" => {
+            kind = LimitKind::Edge;
+            premarg = 2;
+        }
+        "w" => {
+            kind = LimitKind::Wire;
+            premarg = 2;
+        }
+        "f" => {
+            kind = LimitKind::Face;
+            premarg = 2;
+        }
+        "a" => {
+            kind = LimitKind::All;
+            premarg = 2;
+        }
+        _ => {}
+    }
+    let mut read = |index: usize| -> Result<f64, String> {
+        let text = args.get(index).ok_or("Syntax error")?;
+        real(session, text)
+    };
+    let mode = args.get(premarg).map(String::as_str).unwrap_or("");
+    let (tmin, tmax);
+    match mode {
+        "=" => {
+            tmin = read(args.len() - 1)?;
+            tmax = tmin;
+        }
+        "<" => {
+            tmin = 0.0;
+            tmax = read(args.len() - 1)?;
+        }
+        ">" => {
+            tmin = read(args.len() - 1)?;
+            tmax = 0.0;
+        }
+        _ => {
+            tmin = read(premarg)?;
+            tmax = read(args.len() - 1)?;
+        }
+    }
+    let fmt = crate::props::occt_double_17;
+    let message = if args.len() == premarg + 1 || tmin == tmax {
+        format!("Setting Tolerance to {}\n", fmt(tmin))
+    } else if tmax < tmin {
+        format!("Minimum Tolerance to {}\n", fmt(tmin))
+    } else if tmin <= 0.0 {
+        format!("Maximum Tolerance to {}\n", fmt(tmax))
+    } else {
+        format!(
+            "Tolerance Limited between {} and {}\n",
+            fmt(tmin),
+            fmt(tmax)
+        )
+    };
+    if tmin >= 0.0 {
+        let iamax = tmax >= tmin;
+        let adjust = |prec: f64| -> f64 {
+            if iamax && prec > tmax {
+                tmax
+            } else if prec < tmin {
+                tmin
+            } else {
+                prec
+            }
+        };
+        let limit_vertices = |body: &mut Body| {
+            for index in 0..body.topo().len_vertices() as u32 {
+                let vertex = VertexId(index);
+                if let Ok(prec) = body.vertex_tolerance(vertex) {
+                    let updated = adjust(prec);
+                    if updated != prec {
+                        let _ = body.set_vertex_tolerance(vertex, updated);
+                    }
+                }
+            }
+        };
+        let limit_edges = |body: &mut Body| {
+            for index in 0..body.topo().len_edges() as u32 {
+                let edge = EdgeId(index);
+                if let Ok(geometry) = body.edge(edge) {
+                    let prec = geometry.tolerance;
+                    let updated = adjust(prec);
+                    if updated != prec {
+                        let _ = body.set_edge_tolerance(edge, updated);
+                    }
+                }
+            }
+        };
+        let limit_faces = |body: &mut Body| {
+            for index in 0..body.topo().len_faces() as u32 {
+                let face = FaceId(index);
+                if let Ok(geometry) = body.face(face) {
+                    let prec = geometry.tolerance;
+                    let updated = adjust(prec);
+                    if updated != prec {
+                        let _ = body.set_face_tolerance(face, updated);
+                    }
+                }
+            }
+        };
+        match kind {
+            LimitKind::Vertex => limit_vertices(&mut shape),
+            LimitKind::Edge => limit_edges(&mut shape),
+            LimitKind::Wire => {
+                limit_edges(&mut shape);
+                limit_vertices(&mut shape);
+            }
+            LimitKind::Face => limit_faces(&mut shape),
+            LimitKind::All => {
+                limit_vertices(&mut shape);
+                limit_edges(&mut shape);
+                limit_faces(&mut shape);
+            }
+        }
+    }
+    session.set_shape(name, shape);
+    Ok(message)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -1368,5 +1630,37 @@ mod tests {
             assert!(s.curve2d(&format!("{name}_1")).is_some());
         }
         assert!(checked, "no cylinder side face among the exploded faces");
+    }
+    #[test]
+    fn settolerance_limits_vertices_edges_and_faces() {
+        let mut s = Session::new();
+        crate::commands::box_cmd(&mut s, &["b".into(), "2".into(), "3".into(), "4".into()])
+            .unwrap();
+        let message = settolerance(&mut s, &["b".into(), "0.01".into()]).unwrap();
+        assert!(message.starts_with("Setting Tolerance to"), "{message}");
+        let body = s.shape("b").unwrap();
+        for index in 0..body.topo().len_vertices() as u32 {
+            let tolerance = body.vertex_tolerance(VertexId(index)).unwrap();
+            assert!((tolerance - 0.01).abs() < 1.0e-12);
+        }
+        for index in 0..body.topo().len_edges() as u32 {
+            let tolerance = body.edge(EdgeId(index)).unwrap().tolerance;
+            assert!((tolerance - 0.01).abs() < 1.0e-12);
+        }
+        for index in 0..body.topo().len_faces() as u32 {
+            let tolerance = body.face(FaceId(index)).unwrap().tolerance;
+            assert!((tolerance - 0.01).abs() < 1.0e-12);
+        }
+        let message = settolerance(&mut s, &["b".into(), "e".into(), "1e-5".into()]).unwrap();
+        assert!(message.starts_with("Setting Tolerance to"), "{message}");
+        let body = s.shape("b").unwrap();
+        for index in 0..body.topo().len_edges() as u32 {
+            let tolerance = body.edge(EdgeId(index)).unwrap().tolerance;
+            assert!((tolerance - 1.0e-5).abs() < 1.0e-12);
+        }
+        let vertex_tolerance = body.vertex_tolerance(VertexId(0)).unwrap();
+        assert!((vertex_tolerance - 0.01).abs() < 1.0e-12);
+        let face_tolerance = body.face(FaceId(0)).unwrap().tolerance;
+        assert!((face_tolerance - 0.01).abs() < 1.0e-12);
     }
 }

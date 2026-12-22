@@ -276,6 +276,15 @@ pub struct Session {
     pub wire_shapes: HashSet<String>,
     /// Reference compound occurrence length for a lower-dimensional result.
     pub shape_length_override: HashMap<String, f64>,
+    /// Offset command state machine (`offsetparameter`/`offsetload`/...).
+    pub(crate) offset: crate::offset::OffsetState,
+    /// Whether operation handlers prepare history for `savehistory`
+    /// (the reference's `setfillhistory` switch).
+    pub history_needed: bool,
+    /// The last prepared operation history.
+    pub(crate) history: Option<crate::history::OperationHistory>,
+    /// Named histories stored by `savehistory`.
+    pub(crate) histories: HashMap<String, crate::history::OperationHistory>,
 }
 
 impl Session {
@@ -309,6 +318,10 @@ impl Session {
             shape_children: HashMap::new(),
             wire_shapes: HashSet::new(),
             shape_length_override: HashMap::new(),
+            offset: crate::offset::OffsetState::default(),
+            history_needed: true,
+            history: None,
+            histories: HashMap::new(),
         }
     }
 

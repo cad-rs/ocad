@@ -18,8 +18,11 @@ use crate::curves;
 use crate::extrema;
 use crate::fillet2d;
 use crate::harness;
+use crate::history;
 use crate::intersect;
 use crate::law;
+use crate::loft;
+use crate::offset;
 use crate::orientation;
 use crate::pipe;
 use crate::polecurves;
@@ -1161,6 +1164,116 @@ impl Registry {
                     name: "brestore",
                     bind: None,
                     handler: shapes::brestore,
+                },
+                Command {
+                    name: "offsetparameter",
+                    bind: None,
+                    handler: offset::offsetparameter,
+                },
+                Command {
+                    name: "offsetload",
+                    bind: None,
+                    handler: offset::offsetload,
+                },
+                Command {
+                    name: "offsetonface",
+                    bind: None,
+                    handler: offset::offsetonface,
+                },
+                Command {
+                    name: "offsetperform",
+                    bind: Some(Bind::Arg),
+                    handler: offset::offsetperform,
+                },
+                Command {
+                    name: "offsetshape",
+                    bind: Some(Bind::Arg),
+                    handler: offset::offsetshape,
+                },
+                Command {
+                    name: "offsetcompshape",
+                    bind: Some(Bind::Arg),
+                    handler: offset::offsetcompshape,
+                },
+                Command {
+                    name: "thickshell",
+                    bind: Some(Bind::Arg),
+                    handler: offset::thickshell,
+                },
+                Command {
+                    name: "mkoffsetshape",
+                    bind: Some(Bind::Arg),
+                    handler: offset::mkoffsetshape,
+                },
+                Command {
+                    name: "offsetshapesimple",
+                    bind: Some(Bind::Arg),
+                    handler: offset::offsetshapesimple,
+                },
+                Command {
+                    name: "unifysamedom",
+                    bind: Some(Bind::Arg),
+                    handler: offset::unifysamedom,
+                },
+                Command {
+                    name: "beziersurf",
+                    bind: Some(Bind::Arg),
+                    handler: surfaces::beziersurf,
+                },
+                Command {
+                    name: "bsplinesurf",
+                    bind: Some(Bind::Arg),
+                    handler: surfaces::bsplinesurf,
+                },
+                Command {
+                    name: "upbsplinesurf",
+                    bind: Some(Bind::Arg),
+                    handler: surfaces::upbsplinesurf,
+                },
+                Command {
+                    name: "vpbsplinesurf",
+                    bind: Some(Bind::Arg),
+                    handler: surfaces::vpbsplinesurf,
+                },
+                Command {
+                    name: "uvpbsplinesurf",
+                    bind: Some(Bind::Arg),
+                    handler: surfaces::uvpbsplinesurf,
+                },
+                Command {
+                    name: "settolerance",
+                    bind: None,
+                    handler: shapes::settolerance,
+                },
+                Command {
+                    name: "thrusections",
+                    bind: Some(Bind::Arg),
+                    handler: loft::thrusections,
+                },
+                Command {
+                    name: "setfillhistory",
+                    bind: None,
+                    handler: history::setfillhistory,
+                },
+                Command {
+                    name: "savehistory",
+                    bind: None,
+                    handler: history::savehistory,
+                },
+                Command {
+                    name: "modified",
+                    bind: Some(Bind::Arg),
+                    handler: history::modified,
+                },
+                Command {
+                    name: "generated",
+                    bind: Some(Bind::Arg),
+                    handler: history::generated,
+                },
+                Command {
+                    name: "isdeleted",
+                    bind: None,
+                    handler: history::isdeleted,
                 },
             ]
             .into_iter()

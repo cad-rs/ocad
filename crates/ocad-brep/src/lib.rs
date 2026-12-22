@@ -1335,6 +1335,26 @@ impl Body {
         Ok(())
     }
 
+    /// Replaces the tolerance of `edge`.
+    pub fn set_edge_tolerance(&mut self, edge: EdgeId, tolerance: f64) -> Result<(), BodyError> {
+        let entry = self
+            .edges
+            .get_mut(edge.0 as usize)
+            .ok_or(BodyError::Missing)?;
+        entry.tolerance = tolerance;
+        Ok(())
+    }
+
+    /// Replaces the tolerance of `face`.
+    pub fn set_face_tolerance(&mut self, face: FaceId, tolerance: f64) -> Result<(), BodyError> {
+        let entry = self
+            .faces
+            .get_mut(face.0 as usize)
+            .ok_or(BodyError::Missing)?;
+        entry.tolerance = tolerance;
+        Ok(())
+    }
+
     /// Appends one vertex carrying `point`, toleranced with the default
     /// [`DEFAULT_VERTEX_TOLERANCE`].
     pub fn add_vertex(&mut self, point: Point3<f64>) -> VertexId {

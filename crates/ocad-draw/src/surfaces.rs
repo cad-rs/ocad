@@ -10,7 +10,7 @@
 //!     form builds the natural-restriction face at the confusion
 //!     tolerance; ocad answers a one-face body.
 
-use nalgebra::Point3;
+use nalgebra::{Point3, Vector4};
 
 use crate::bodies::t;
 use crate::session::Var;
@@ -18,6 +18,7 @@ use crate::session::{CarrierSurface, Session};
 use ocad_brep::Curve3;
 use ocad_brep::{Body, RevolutionSurface, Surface};
 use ocad_build::BodyBuilder;
+use ocad_geom::BSplineSurface;
 
 /// `revsurf name curve x y z dx dy dz` (the `algosurface` revolution arm).
 pub fn revsurf(session: &mut Session, args: &[String]) -> Result<String, String> {
@@ -900,6 +901,198 @@ fn iso(session: &mut Session, args: &[String], dir: IsoDir) -> Result<String, St
     Ok(String::new())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PoleSurfaceKind {
+    Bezier,
+    BSpline,
+    UPeriodicBSpline,
+    VPeriodicBSpline,
+    UVPeriodicBSpline,
+}
+
+fn pole_surface(
+    session: &mut Session,
+    args: &[String],
+    kind: PoleSurfaceKind,
+) -> Result<String, String> {
+    if args.len() < 3 {
+        return Err("Syntax error".to_string());
+    }
+    let name = args[0].clone();
+    if kind == PoleSurfaceKind::Bezier {
+        let nup = crate::session::real(session, &args[1])? as i32;
+        let nvp = crate::session::real(session, &args[2])? as i32;
+        if nup <= 0 || nvp <= 0 {
+            return Err("Syntax error".to_string());
+        }
+        let (nup, nvp) = (nup as usize, nvp as usize);
+        let per_pole = (args.len().saturating_sub(3)) / (nup * nvp);
+        if !(3..=4).contains(&per_pole) {
+            return Err("Syntax error".to_string());
+        }
+        let has_weight = per_pole == 4;
+        if args.len() < 3 + nup * nvp * per_pole {
+            return Err("Syntax error".to_string());
+        }
+        let mut controls = Vec::with_capacity(nup * nvp);
+        let mut k = 3usize;
+        for _j in 0..nvp {
+            for _i in 0..nup {
+                let x = crate::session::real(session, &args[k])?;
+                let y = crate::session::real(session, &args[k + 1])?;
+                let z = crate::session::real(session, &args[k + 2])?;
+                k += 3;
+                let w = if has_weight {
+                    let value = crate::session::real(session, &args[k])?;
+                    k += 1;
+                    value
+                } else {
+                    1.0
+                };
+                controls.push(Vector4::new(x, y, z, w));
+            }
+        }
+        let degree_u = nup - 1;
+        let degree_v = nvp - 1;
+        let mut flat_u = vec![0.0; degree_u + 1];
+        flat_u.extend(std::iter::repeat_n(1.0, degree_u + 1));
+        let mut flat_v = vec![0.0; degree_v + 1];
+        flat_v.extend(std::iter::repeat_n(1.0, degree_v + 1));
+        let surface = BSplineSurface::try_new(degree_u, degree_v, flat_u, flat_v, controls)
+            .map_err(|e| format!("Standard_ConstructionError: Bezier surface: {e:?}"))?;
+        session.set_surface(
+            &name,
+            CarrierSurface {
+                surface: Surface::Spline(surface),
+                window: None,
+                face_window: false,
+            },
+        );
+        return Ok(String::new());
+    }
+
+    let u_periodic = matches!(
+        kind,
+        PoleSurfaceKind::UPeriodicBSpline | PoleSurfaceKind::UVPeriodicBSpline
+    );
+    let v_periodic = matches!(
+        kind,
+        PoleSurfaceKind::VPeriodicBSpline | PoleSurfaceKind::UVPeriodicBSpline
+    );
+    let udeg = crate::session::real(session, &args[1])? as i32;
+    let nbuk = crate::session::real(session, &args[2])? as i32;
+    if nbuk < 1 || args.len() < 3 + 2 * nbuk as usize {
+        return Err("Syntax error".to_string());
+    }
+    let nbuk = nbuk as usize;
+    let mut uk = Vec::with_capacity(nbuk);
+    let mut umult = Vec::with_capacity(nbuk);
+    let mut sigma_u = 0i32;
+    let mut k = 3usize;
+    for _ in 0..nbuk {
+        uk.push(crate::session::real(session, &args[k])?);
+        let m = crate::session::real(session, &args[k + 1])? as i32;
+        umult.push(m);
+        sigma_u += m;
+        k += 2;
+    }
+    if k + 1 >= args.len() {
+        return Err("Syntax error".to_string());
+    }
+    let vdeg = crate::session::real(session, &args[k])? as i32;
+    let nbvk = crate::session::real(session, &args[k + 1])? as i32;
+    if nbvk < 1 || args.len() < k + 2 + 2 * nbvk as usize {
+        return Err("Syntax error".to_string());
+    }
+    let nbvk = nbvk as usize;
+    let mut vk = Vec::with_capacity(nbvk);
+    let mut vmult = Vec::with_capacity(nbvk);
+    let mut sigma_v = 0i32;
+    k += 2;
+    for _ in 0..nbvk {
+        vk.push(crate::session::real(session, &args[k])?);
+        let m = crate::session::real(session, &args[k + 1])? as i32;
+        vmult.push(m);
+        sigma_v += m;
+        k += 2;
+    }
+    let nup = if u_periodic {
+        sigma_u - umult[nbuk - 1]
+    } else {
+        sigma_u - udeg - 1
+    };
+    let nvp = if v_periodic {
+        sigma_v - vmult[nbvk - 1]
+    } else {
+        sigma_v - vdeg - 1
+    };
+    if nup < 1 || nvp < 1 || udeg < 0 || vdeg < 0 {
+        return Err("Syntax error".to_string());
+    }
+    let (nup, nvp) = (nup as usize, nvp as usize);
+    if args.len() < k + 4 * nup * nvp {
+        return Err("Syntax error".to_string());
+    }
+    let mut controls = Vec::with_capacity(nup * nvp);
+    for _j in 0..nvp {
+        for _i in 0..nup {
+            let x = crate::session::real(session, &args[k])?;
+            let y = crate::session::real(session, &args[k + 1])?;
+            let z = crate::session::real(session, &args[k + 2])?;
+            let w = crate::session::real(session, &args[k + 3])?;
+            k += 4;
+            controls.push(Vector4::new(x, y, z, w));
+        }
+    }
+    let expand_knots = |distinct: &[f64], multiplicities: &[i32]| -> Vec<f64> {
+        let mut flat = Vec::new();
+        for (&knot, &multiplicity) in distinct.iter().zip(multiplicities) {
+            for _ in 0..multiplicity.max(0) {
+                flat.push(knot);
+            }
+        }
+        flat
+    };
+    let flat_u = expand_knots(&uk, &umult);
+    let flat_v = expand_knots(&vk, &vmult);
+    let surface = BSplineSurface::try_new(udeg as usize, vdeg as usize, flat_u, flat_v, controls)
+        .map_err(|e| format!("Standard_ConstructionError: BSpline surface: {e:?}"))?;
+    session.set_surface(
+        &name,
+        CarrierSurface {
+            surface: Surface::Spline(surface),
+            window: None,
+            face_window: false,
+        },
+    );
+    Ok(String::new())
+}
+
+/// `beziersurf name nbupoles nbvpoles pole [weight] ...`.
+pub fn beziersurf(session: &mut Session, args: &[String]) -> Result<String, String> {
+    pole_surface(session, args, PoleSurfaceKind::Bezier)
+}
+
+/// `bsplinesurf name udeg nbu (knot mult)... vdeg nbv (knot mult)... poles...`.
+pub fn bsplinesurf(session: &mut Session, args: &[String]) -> Result<String, String> {
+    pole_surface(session, args, PoleSurfaceKind::BSpline)
+}
+
+/// U-periodic B-spline surface constructor.
+pub fn upbsplinesurf(session: &mut Session, args: &[String]) -> Result<String, String> {
+    pole_surface(session, args, PoleSurfaceKind::UPeriodicBSpline)
+}
+
+/// V-periodic B-spline surface constructor.
+pub fn vpbsplinesurf(session: &mut Session, args: &[String]) -> Result<String, String> {
+    pole_surface(session, args, PoleSurfaceKind::VPeriodicBSpline)
+}
+
+/// Doubly periodic B-spline surface constructor.
+pub fn uvpbsplinesurf(session: &mut Session, args: &[String]) -> Result<String, String> {
+    pole_surface(session, args, PoleSurfaceKind::UVPeriodicBSpline)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -1076,5 +1269,51 @@ mod tests {
         };
         assert!((p.origin().x + 3522.43).abs() < 1.0e-9);
         assert!((p.normal().x - 1.0).abs() < 1.0e-12);
+    }
+    #[test]
+    fn beziersurf_builds_a_clamped_bezier_surface_from_the_pole_grid() {
+        let mut s = Session::new();
+        beziersurf(
+            &mut s,
+            &[
+                "c".into(),
+                "3".into(),
+                "2".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "5".into(),
+                "5".into(),
+                "2".into(),
+                "14".into(),
+                "3".into(),
+                "10".into(),
+                "-5".into(),
+                "-3".into(),
+                "13".into(),
+                "3".into(),
+                "0".into(),
+                "12".into(),
+                "10".into(),
+                "5".into(),
+            ],
+        )
+        .unwrap();
+        let carrier = s.surface("c").unwrap();
+        let Surface::Spline(surface) = carrier.surface else {
+            panic!("expected a spline surface");
+        };
+        assert_eq!(surface.degree_u(), 2);
+        assert_eq!(surface.degree_v(), 1);
+        assert_eq!(surface.controls().len(), 6);
+        let p00 = surface.point(0.0, 0.0).unwrap();
+        let p10 = surface.point(1.0, 0.0).unwrap();
+        let p01 = surface.point(0.0, 1.0).unwrap();
+        let p11 = surface.point(1.0, 1.0).unwrap();
+        assert!((p00 - Point3::new(0.0, 0.0, 0.0)).norm() < 1.0e-9);
+        assert!((p10 - Point3::new(2.0, 14.0, 3.0)).norm() < 1.0e-9);
+        assert!((p01 - Point3::new(10.0, -5.0, -3.0)).norm() < 1.0e-9);
+        assert!((p11 - Point3::new(12.0, 10.0, 5.0)).norm() < 1.0e-9);
     }
 }

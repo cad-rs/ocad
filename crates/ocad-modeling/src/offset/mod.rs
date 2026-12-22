@@ -382,17 +382,28 @@ pub fn offset_per_face(
     options: &OffsetOptions,
     tolerances: &Tolerances,
 ) -> Result<Body, OffsetError> {
+    offset_per_face_with_records(body, displacements, options, tolerances).map(|(body, _)| body)
+}
+
+/// Per-face offset with the source-face and generated-entity records of the
+/// result faces.
+pub fn offset_per_face_with_records(
+    body: &Body,
+    displacements: &BTreeMap<FaceId, f64>,
+    options: &OffsetOptions,
+    tolerances: &Tolerances,
+) -> Result<(Body, Vec<OffsetSheetRecord>), OffsetError> {
     let entries: Vec<(FaceId, f64)> = (0..body.topo().len_faces() as u32)
         .map(FaceId)
         .map(|face| (face, displacements.get(&face).copied().unwrap_or(0.0)))
         .collect();
     let make_solid = body.topo().len_solids() != 0;
     if make_solid
-        && let Some((result, _)) = solid::offset_solid_direct(body, &entries, options, tolerances)?
+        && let Some(result) = solid::offset_solid_direct(body, &entries, options, tolerances)?
     {
         return Ok(result);
     }
-    offset_faces_impl(body, &entries, options, tolerances, make_solid).map(|(body, _)| body)
+    offset_faces_impl(body, &entries, options, tolerances, make_solid)
 }
 
 /// Returns the largest safe offset distance magnitude over the body's faces.
@@ -2324,18 +2335,50 @@ fn build_planar_sharp_sheet(
                 let vertex = traversal_start_vertex(body, current)?;
                 let prev_line = carrier_line(face, previous.edge)?;
                 let cur_line = carrier_line(face, current.edge)?;
-                let point = intersect_lines_in_plane(
+                let point = match intersect_lines_in_plane(
                     &prev_line,
                     &cur_line,
                     face.output_plane.origin(),
                     face.output_plane.normal(),
                     face_tol,
                     tolerances.angular,
-                )
-                .ok_or(OffsetError::UnresolvedVertex {
-                    vertex,
-                    faces: vec![face.source_face],
-                })?;
+                ) {
+                    Some(point) => point,
+                    None => {
+                        let da = prev_line.derivative();
+                        let db = cur_line.derivative();
+                        let parallel = da.cross(&db).norm() <= tolerances.angular;
+                        let collinear = parallel
+                            && point_to_line_distance(prev_line.origin(), &cur_line) <= face_tol;
+                        if !collinear {
+                            return Err(OffsetError::UnresolvedVertex {
+                                vertex,
+                                faces: vec![face.source_face],
+                            });
+                        }
+                        let source_point =
+                            body.point(vertex)
+                                .map_err(|_| OffsetError::MissingGeometry {
+                                    entity: EntityRef::Vertex(vertex),
+                                })?;
+                        let target = source_point + face.offset_vector;
+                        let direction = prev_line.derivative();
+                        let along = (target - prev_line.origin()).dot(&direction);
+                        let projected = prev_line.point(along);
+                        if plane_projection_distance(
+                            projected,
+                            face.output_plane.origin(),
+                            face.output_plane.normal(),
+                        ) > face_tol
+                        {
+                            return Err(OffsetError::UnresolvedVertex {
+                                vertex,
+                                faces: vec![face.source_face],
+                            });
+                        }
+                        projected
+                    }
+                };
                 candidate_map
                     .entry(vertex)
                     .or_default()
@@ -3032,6 +3075,10 @@ fn point_to_line_distance(point: Point3<f64>, line: &Line3) -> f64 {
     let direction = line.derivative();
     let along = delta.dot(&direction);
     (delta - direction * along).norm()
+}
+
+fn plane_projection_distance(point: Point3<f64>, origin: Point3<f64>, normal: Vector3<f64>) -> f64 {
+    ((point - origin).dot(&normal)).abs()
 }
 
 // ---------------------------------------------------------------------------
