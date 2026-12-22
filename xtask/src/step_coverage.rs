@@ -1545,6 +1545,7 @@ fn take_value(args: &[String], i: &mut usize, name: &str) -> Result<String, Stri
 
 /// Abstract supertypes: OCCT keeps a reader for internal dispatch but
 /// files always carry a concrete subtype.
+#[allow(dead_code)]
 const OCCT_ABSTRACT_SUPERTYPES: &[&str] = &[
     "conic",
     "curve",
@@ -1575,6 +1576,7 @@ const OCCT_ABSTRACT_SUPERTYPES: &[&str] = &[
 
 /// OCCT data-only records: OCCT reads them as model data but never
 /// translates them to shapes; the reader ignores them the same way.
+#[allow(dead_code)]
 const OCCT_DATA_ONLY: &[&str] = &[
     "subedge",
     "subface",
