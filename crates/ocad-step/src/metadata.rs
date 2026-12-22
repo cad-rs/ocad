@@ -1357,7 +1357,7 @@ pub(crate) fn extract_metadata_with_context(
     for (&id, entity) in instances {
         let groups: Vec<&str> = entity.keyword.split('&').collect();
         let simple = groups.len() == 1;
-        let keyword = entity.keyword.as_str();
+        let keyword = entity.keyword.as_ref();
         let params = &entity.params;
         if simple && carries_item_name(&groups) {
             let name = text_or_empty(params.first());

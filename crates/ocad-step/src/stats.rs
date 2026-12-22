@@ -60,7 +60,7 @@ impl CountingSink {
 impl EntitySink for CountingSink {
     fn entity(&mut self, entity: Entity) -> Result<(), StepError> {
         // Keywords arrive lowercased from the lexer; keep them as-is.
-        *self.counts.entry(entity.keyword).or_insert(0) += 1;
+        *self.counts.entry(entity.keyword.to_string()).or_insert(0) += 1;
         self.total += 1;
         Ok(())
     }

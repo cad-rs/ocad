@@ -927,7 +927,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(back.pmi.dimensions[0].nominal_mm, Some(75.0));
         assert_eq!(back.header, file.header);
         assert_eq!(
-            back.entities.get(&20).map(|entity| entity.keyword.as_str()),
+            back.entities.get(&20).map(|entity| entity.keyword.as_ref()),
             Some("future_record")
         );
         assert!(!back.entities.contains_key(&7));

@@ -1980,7 +1980,7 @@ impl AssemblyFacts {
             // AP203 writers emit the leaf spelling; its serialization
             // matches the with-transformation layout (the leaf adds no
             // attributes), and the tables carry only the latter.
-            let layout = match entity.keyword.as_str() {
+            let layout = match entity.keyword.as_ref() {
                 "shape_representation_relationship_with_transformation" => {
                     "representation_relationship_with_transformation"
                 }

@@ -939,7 +939,7 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> FeaModel {
             || simple_keyword(entity, "state")
             || simple_keyword(entity, "calculated_state")
         {
-            let kind = match entity.keyword.as_str() {
+            let kind = match entity.keyword.as_ref() {
                 "specified_state" => FeaStateKind::Specified,
                 "state" => FeaStateKind::State,
                 _ => FeaStateKind::Calculated,

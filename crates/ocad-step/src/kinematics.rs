@@ -1702,7 +1702,7 @@ fn extract_model(
     for entity in instances.values() {
         let id = entity.id;
         let params = &entity.params;
-        let keyword = entity.keyword.as_str();
+        let keyword = entity.keyword.as_ref();
         if let Some(groups) = complex_groups.get(&id) {
             extract_complex_entity(entity, groups, units, &mut out);
             continue;

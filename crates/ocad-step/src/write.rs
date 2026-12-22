@@ -4104,7 +4104,7 @@ mod tests {
                 parsed
                     .entities
                     .get(id)
-                    .map(|entity| entity.keyword.as_str()),
+                    .map(|entity| entity.keyword.as_ref()),
                 Some("vertex_point")
             );
         }
@@ -4113,7 +4113,7 @@ mod tests {
                 parsed
                     .entities
                     .get(id)
-                    .map(|entity| entity.keyword.as_str()),
+                    .map(|entity| entity.keyword.as_ref()),
                 Some("edge_curve")
             );
         }
@@ -4122,7 +4122,7 @@ mod tests {
                 parsed
                     .entities
                     .get(id)
-                    .map(|entity| entity.keyword.as_str()),
+                    .map(|entity| entity.keyword.as_ref()),
                 Some("advanced_face")
             );
         }
@@ -4131,7 +4131,7 @@ mod tests {
                 parsed
                     .entities
                     .get(id)
-                    .map(|entity| entity.keyword.as_str()),
+                    .map(|entity| entity.keyword.as_ref()),
                 Some("manifold_solid_brep")
             );
         }

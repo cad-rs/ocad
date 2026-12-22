@@ -148,7 +148,7 @@ struct StructurePass {
     complex_groups: BTreeMap<u64, Vec<(String, Vec<Param>)>>,
     frames: Vec<CompactFrame>,
     body_items: BTreeSet<u64>,
-    brep_item_keywords: BTreeMap<u64, String>,
+    brep_item_keywords: BTreeMap<u64, std::borrow::Cow<'static, str>>,
     face_items: Vec<u64>,
     facts: AssemblyFacts,
 }
@@ -788,7 +788,7 @@ fn coordinate_values(params: &[Param]) -> Option<Vec<f64>> {
 }
 
 fn parse_point_leaf(entity: &Entity, units: FileUnits) -> Option<MappedPoint> {
-    let keyword = entity.keyword.as_str();
+    let keyword = entity.keyword.as_ref();
     if keyword == "cartesian_point" {
         let values = coordinate_values(&entity.params)?;
         return match values.as_slice() {

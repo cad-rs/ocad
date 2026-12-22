@@ -2102,7 +2102,7 @@ impl GeometryMapper {
     fn note_skip(&mut self, id: u64, reason: &'static str) {
         self.failed.insert(id);
         if let Some(entity) = self.instances.get(&id) {
-            let keyword = entity.keyword.clone();
+            let keyword = entity.keyword.to_string();
             *self.file.unsupported.entry(keyword).or_insert(0) += 1;
         }
         *self.file.skip_reasons.entry(reason).or_insert(0) += 1;
@@ -5992,7 +5992,11 @@ impl EntitySink for GeometryMapper {
     fn entity(&mut self, entity: Entity) -> Result<(), StepError> {
         // Phase 1 only: buffer the instance and count it. Resolution happens
         // in `finalize`, so forward references are free during streaming.
-        *self.file.counts.entry(entity.keyword.clone()).or_insert(0) += 1;
+        *self
+            .file
+            .counts
+            .entry(entity.keyword.to_string())
+            .or_insert(0) += 1;
         self.instances.insert(entity.id, entity);
         Ok(())
     }

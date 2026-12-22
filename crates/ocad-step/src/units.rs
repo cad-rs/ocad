@@ -379,7 +379,7 @@ mod tests {
             id,
             Entity {
                 id,
-                keyword: keyword.into(),
+                keyword: std::borrow::Cow::Owned(keyword.to_string()),
                 params,
             },
         )

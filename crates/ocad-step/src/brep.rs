@@ -10533,7 +10533,7 @@ ENDSEC;\nEND-ISO-10303-21;\n",
         assert_eq!(
             back.entities
                 .get(&of_shape)
-                .map(|entity| entity.keyword.as_str()),
+                .map(|entity| entity.keyword.as_ref()),
             Some("product_definition_shape")
         );
     }
@@ -10605,7 +10605,7 @@ ENDSEC;\nEND-ISO-10303-21;\n",
         assert_eq!(
             back.entities
                 .get(&definition)
-                .map(|entity| entity.keyword.as_str()),
+                .map(|entity| entity.keyword.as_ref()),
             Some("product_definition")
         );
     }
@@ -10856,7 +10856,7 @@ ENDSEC;\nEND-ISO-10303-21;\n",
             .filter_map(|record| {
                 back.entities
                     .get(&record.item)
-                    .map(|entity| entity.keyword.as_str())
+                    .map(|entity| entity.keyword.as_ref())
             })
             .collect();
         assert!(
@@ -10873,7 +10873,7 @@ ENDSEC;\nEND-ISO-10303-21;\n",
         assert_eq!(
             back.entities
                 .get(&styled_target)
-                .map(|entity| entity.keyword.as_str()),
+                .map(|entity| entity.keyword.as_ref()),
             Some("advanced_face")
         );
         let unknown = back.entities.get(&99).expect("unknown raw record kept");

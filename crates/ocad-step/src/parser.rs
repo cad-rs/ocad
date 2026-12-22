@@ -47,7 +47,8 @@ pub struct Entity {
     /// `#id`.
     pub id: u64,
     /// Lowercased keyword; complex instances join their groups with `&`.
-    pub keyword: String,
+    /// Borrowed from the lexer intern table for simple instances.
+    pub keyword: std::borrow::Cow<'static, str>,
     /// Parameter list; complex instances concatenate their groups.
     pub params: Vec<Param>,
 }
@@ -184,7 +185,7 @@ impl Driver {
                         Some(k) => k,
                         None => return Ok(()),
                     };
-                    match keyword.as_str() {
+                    match keyword {
                         "data" => {
                             self.take_statement_end()?;
                             self.section = Section::Data;
@@ -203,7 +204,7 @@ impl Driver {
                     // `#id = KEYWORD(params);` or the complex-instance form.
                     match self.pending.front() {
                         None => return Ok(()),
-                        Some(Token::Keyword(k)) if k == "endsec" => {
+                        Some(Token::Keyword(k)) if *k == "endsec" => {
                             self.pending.pop_front();
                             self.take_statement_end()?;
                             self.section = Section::AfterData;
@@ -287,8 +288,8 @@ impl Driver {
                     if !keyword.is_empty() {
                         keyword.push('&');
                     }
-                    keyword.push_str(&group);
-                    groups.push((group, group_params.clone()));
+                    keyword.push_str(group);
+                    groups.push((group.to_string(), group_params.clone()));
                     params.extend(group_params);
                     match self.pending.front() {
                         Some(Token::ListClose) => {
@@ -302,14 +303,14 @@ impl Driver {
                 Ok((
                     Entity {
                         id,
-                        keyword,
+                        keyword: std::borrow::Cow::Owned(keyword),
                         params,
                     },
                     Some(groups),
                 ))
             }
             Some(Token::Keyword(k)) => {
-                let keyword = k.clone();
+                let keyword = std::borrow::Cow::Borrowed(*k);
                 self.pending.pop_front();
                 let params = self.take_params()?;
                 Ok((
@@ -328,10 +329,10 @@ impl Driver {
         }
     }
 
-    fn take_keyword_opt(&mut self) -> Option<String> {
+    fn take_keyword_opt(&mut self) -> Option<&'static str> {
         match self.pending.front() {
             Some(Token::Keyword(k)) => {
-                let k = k.clone();
+                let k = *k;
                 self.pending.pop_front();
                 Some(k)
             }
@@ -339,7 +340,7 @@ impl Driver {
         }
     }
 
-    fn take_keyword(&mut self) -> Result<String, StepError> {
+    fn take_keyword(&mut self) -> Result<&'static str, StepError> {
         self.take_keyword_opt()
             .ok_or(StepError::UnexpectedEnd(self.lexer.offset()))
     }
@@ -428,7 +429,7 @@ impl Driver {
             Some(Token::Real(v)) => Ok(Param::Real(v)),
             Some(Token::Str(s)) => Ok(Param::Str(s)),
             Some(Token::Binary(s)) => Ok(Param::Binary(s)),
-            Some(Token::Enumeration(e)) => Ok(Param::Enumeration(e)),
+            Some(Token::Enumeration(e)) => Ok(Param::Enumeration(e.into())),
             Some(Token::Dollar) => Ok(Param::Unset),
             Some(Token::Asterisk) => Ok(Param::Derived),
             Some(Token::ListOpen) => Ok(Param::List(self.take_list_body()?)),
@@ -452,7 +453,7 @@ impl Driver {
                         ));
                     }
                 }
-                Ok(Param::Typed(k, Box::new(inner)))
+                Ok(Param::Typed(k.to_string(), Box::new(inner)))
             }
             Some(_) => Err(StepError::UnexpectedToken(
                 self.lexer.offset(),

@@ -1273,7 +1273,7 @@ fn resolve_zone_chain(
         });
     let mut zone_definition = None;
     for entity in entities.values() {
-        match entity.keyword.as_str() {
+        match entity.keyword.as_ref() {
             "projected_zone_definition" => {
                 if entity.params.first().and_then(reference) != Some(zone_id) {
                     continue;
@@ -1406,7 +1406,7 @@ fn plane_frame(
     plane_id: u64,
 ) -> Option<PmiFrame> {
     let entity = entities.get(&plane_id)?;
-    let placement = match entity.keyword.as_str() {
+    let placement = match entity.keyword.as_ref() {
         "plane" => entity.params.get(1).and_then(reference)?,
         "planar_box" => entity.params.get(3).and_then(reference)?,
         _ => return None,
@@ -1455,7 +1455,7 @@ fn expand_value_range_items(instances: &BTreeMap<u64, Entity>, items: Vec<u64>) 
 fn parse_shape_aspect(entity: &Entity) -> Option<PmiShapeAspect> {
     let simple = !entity.keyword.contains('&');
     let (kind, params) = if simple {
-        let kind = match entity.keyword.as_str() {
+        let kind = match entity.keyword.as_ref() {
             "shape_aspect" => ShapeAspectKind::ShapeAspect,
             "composite_shape_aspect" => ShapeAspectKind::Composite,
             "composite_group_shape_aspect" => ShapeAspectKind::CompositeGroup,

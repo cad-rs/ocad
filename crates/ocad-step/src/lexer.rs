@@ -14,16 +14,19 @@ use crate::error::StepError;
 pub enum Token {
     /// `#123` — entity instance reference.
     EntityId(u64),
-    /// A keyword, lowercased (keywords are case-insensitive).
-    Keyword(String),
+    /// A keyword, lowercased (keywords are case-insensitive), interned to
+    /// a leaked static string: the vocabulary is bounded, so tokens never
+    /// allocate after the first occurrence of a spelling.
+    Keyword(&'static str),
     /// An integer literal.
     Int(i64),
     /// A real literal (decoded with `str::parse`, deterministic).
     Real(f64),
     /// A string literal with escapes decoded.
     Str(String),
-    /// An enumeration without the dots, lowercased (`.T.` -> `t`).
-    Enumeration(String),
+    /// An enumeration without the dots, lowercased (`.T.` -> `t`),
+    /// interned like keywords.
+    Enumeration(&'static str),
     /// A binary literal's inner hex text.
     Binary(String),
     /// `=` between `#id` and the keyword.
@@ -49,6 +52,23 @@ pub struct Lexer {
     pos: usize,
     eof: bool,
     base: u64,
+}
+
+/// Interns a lowercased keyword or enumeration spelling to a leaked static
+/// string. The vocabulary of STEP keywords is bounded, so the table stops
+/// growing after the first occurrences; tokens therefore never allocate.
+pub(crate) fn intern_keyword(text: &str) -> &'static str {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static TABLE: OnceLock<Mutex<HashMap<&'static str, &'static str>>> = OnceLock::new();
+    let table = TABLE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut table = table.lock().expect("intern table poisoned");
+    if let Some(interned) = table.get(text) {
+        return interned;
+    }
+    let leaked: &'static str = Box::leak(text.to_string().into_boxed_str());
+    table.insert(leaked, leaked);
+    leaked
 }
 
 impl Lexer {
@@ -295,7 +315,9 @@ impl Lexer {
         let text = std::str::from_utf8(&self.buf[start..end])
             .map_err(|_| StepError::UnexpectedByte(self.buf[start], self.offset()))?;
         self.pos = end;
-        Ok(Some(Token::Keyword(text.to_ascii_lowercase())))
+        Ok(Some(Token::Keyword(intern_keyword(
+            &text.to_ascii_lowercase(),
+        ))))
     }
 
     fn lex_enumeration(&mut self) -> Result<Option<Token>, StepError> {
@@ -318,7 +340,9 @@ impl Lexer {
         let text = std::str::from_utf8(&self.buf[start..end])
             .map_err(|_| StepError::UnexpectedByte(b'.', self.offset()))?;
         self.pos = end + 1;
-        Ok(Some(Token::Enumeration(text.to_ascii_lowercase())))
+        Ok(Some(Token::Enumeration(intern_keyword(
+            &text.to_ascii_lowercase(),
+        ))))
     }
 
     fn lex_binary(&mut self) -> Result<Option<Token>, StepError> {
@@ -959,7 +983,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 ListClose,
                 StatementEnd,
             ] => {
-                assert_eq!(k, "product");
+                assert_eq!(*k, "product");
                 assert_eq!(p, "I:\\isr\\design"); // \\ decodes to one backslash
                 assert_eq!(form, "x\\A2y"); // malformed \A falls back to literal
                 assert_eq!(end, "y\\"); // trailing unknown escape stays literal

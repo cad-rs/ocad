@@ -1341,7 +1341,7 @@ fn parse_complex_triangulated_surface_set(
 fn parse_callout(entity: &Entity) -> Option<CalloutRecord> {
     let simple = !entity.keyword.contains('&');
     if simple {
-        let kind = match entity.keyword.as_str() {
+        let kind = match entity.keyword.as_ref() {
             "draughting_callout" => CalloutKind::Draughting,
             "leader_directed_callout" => CalloutKind::LeaderDirected,
             "dimension_curve_directed_callout" => CalloutKind::DimensionCurveDirected,
@@ -1486,7 +1486,7 @@ fn parse_text_record(
 }
 
 fn parse_symbol(entity: &Entity) -> Option<AnnotationSymbolRecord> {
-    let (kind, name, definition, target) = match entity.keyword.as_str() {
+    let (kind, name, definition, target) = match entity.keyword.as_ref() {
         "defined_symbol" => (
             SymbolKind::Defined,
             string_param(entity.params.first()),
@@ -1535,7 +1535,7 @@ fn parse_symbol(entity: &Entity) -> Option<AnnotationSymbolRecord> {
 }
 
 fn parse_leader(entity: &Entity) -> Option<LeaderLineRecord> {
-    let (kind, points_index, target_index) = match entity.keyword.as_str() {
+    let (kind, points_index, target_index) = match entity.keyword.as_ref() {
         "annotation_to_model_leader_line" => (LeaderKind::AnnotationToModel, 1, None),
         "auxiliary_leader_line" => (LeaderKind::Auxiliary, 1, Some(2)),
         _ => return None,
@@ -1552,7 +1552,7 @@ fn parse_leader(entity: &Entity) -> Option<LeaderLineRecord> {
 }
 
 fn parse_association(entity: &Entity) -> Option<AnnotationAssociationRecord> {
-    match entity.keyword.as_str() {
+    match entity.keyword.as_ref() {
         "annotation_occurrence_associativity" => Some(AnnotationAssociationRecord {
             entity_id: entity.id,
             kind: AssociationKind::OccurrenceAssociativity,
@@ -1769,7 +1769,7 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> AnnotationModel {
 
 fn simple_occurrence_kind(entity: &Entity) -> Option<OccurrenceKind> {
     if !entity.keyword.contains('&') {
-        return match entity.keyword.as_str() {
+        return match entity.keyword.as_ref() {
             "annotation_occurrence" | "draughting_annotation_occurrence" => {
                 Some(OccurrenceKind::Annotation)
             }
