@@ -6506,12 +6506,15 @@ fn clip_halfspace_behind(
 
 fn map_shell_tool_error(error: OffsetError, thickness: f64) -> OffsetError {
     match error {
+        // A tool that folded or left no material means the wall genuinely
+        // has no cavity at this thickness; a construction failure keeps its
+        // own diagnosis instead of being masked as a missing cavity.
         OffsetError::Collapsed { .. }
         | OffsetError::Folded { .. }
         | OffsetError::NoMaterial { .. }
         | OffsetError::NoCavity { .. }
         | OffsetError::SelfIntersects { .. }
-        | OffsetError::InvalidResult { .. } => OffsetError::NoCavity { thickness },
+        | OffsetError::WallsTouch { .. } => OffsetError::NoCavity { thickness },
         other => other,
     }
 }

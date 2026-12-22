@@ -377,8 +377,22 @@ pub fn surface_to_uv_seeded(
             Ok((u, v))
         }
         Surface::Offset(_) => {
-            let canonical = canonical_offset(surface).ok_or(DomainError::Unsupported)?;
-            surface_to_uv_seeded(&canonical, p, seed)
+            if let Some(canonical) = canonical_offset(surface) {
+                return surface_to_uv_seeded(&canonical, p, seed);
+            }
+            // A non-canonical basis (a spline, for example) keeps the offset
+            // as a composition carrier; the projection runs the generic
+            // Gauss-Newton foot over the carrier's own parameterization.
+            let bounds = surface.uv_bounds();
+            if ![bounds.0, bounds.1, bounds.2, bounds.3]
+                .iter()
+                .all(|value| value.is_finite())
+                || bounds.1 <= bounds.0
+                || bounds.3 <= bounds.2
+            {
+                return Err(DomainError::Unsupported);
+            }
+            project_surface_uv(surface, p, bounds, seed)
         }
         Surface::Revolution(s) => {
             // The meridian foot: the basis point carrying the point's
@@ -689,6 +703,80 @@ pub fn surface_param_spans(surface: &Surface) -> (f64, f64) {
     }
 }
 
+/// Closest parameter pair of `point` on `surface` inside a finite uv box,
+/// refined by Gauss-Newton on the two first partials. A previous parameter
+/// pair seeds the refinement; otherwise a coarse box scan finds the basin.
+pub(crate) fn project_surface_uv(
+    surface: &Surface,
+    point: nalgebra::Point3<f64>,
+    bounds: (f64, f64, f64, f64),
+    seed: Option<(f64, f64)>,
+) -> Result<(f64, f64), DomainError> {
+    let (u0, u1, v0, v1) = bounds;
+    let refine = |mut u: f64, mut v: f64| -> (f64, f64, f64) {
+        for _ in 0..32 {
+            let Ok((q, du, dv)) = surface.point_and_derivatives(u, v) else {
+                break;
+            };
+            let r = point - q;
+            let a = du.dot(&du);
+            let b = du.dot(&dv);
+            let c = dv.dot(&dv);
+            let det = a * c - b * b;
+            if det.abs() <= 1.0e-30 * (a * c).max(1.0) {
+                break;
+            }
+            let rhs_u = du.dot(&r);
+            let rhs_v = dv.dot(&r);
+            let step_u = (c * rhs_u - b * rhs_v) / det;
+            let step_v = (a * rhs_v - b * rhs_u) / det;
+            if !step_u.is_finite() || !step_v.is_finite() {
+                break;
+            }
+            let next_u = (u + step_u).clamp(u0, u1);
+            let next_v = (v + step_v).clamp(v0, v1);
+            let moved = (next_u - u).abs() + (next_v - v).abs();
+            u = next_u;
+            v = next_v;
+            if moved <= 1.0e-13 * (1.0 + u.abs() + v.abs()) {
+                break;
+            }
+        }
+        let distance = surface
+            .point(u, v)
+            .map(|q| (point - q).norm())
+            .unwrap_or(f64::INFINITY);
+        (u, v, distance)
+    };
+    let tolerance = 1.0e-7 * (1.0 + point.coords.norm());
+    if let Some((seed_u, seed_v)) = seed {
+        let (u, v, distance) = refine(seed_u.clamp(u0, u1), seed_v.clamp(v0, v1));
+        if distance <= tolerance {
+            return Ok((u, v));
+        }
+    }
+    const GRID: usize = 8;
+    let mut best = (0.5 * (u0 + u1), 0.5 * (v0 + v1), f64::INFINITY);
+    for i in 0..=GRID {
+        let u = u0 + (u1 - u0) * (i as f64) / (GRID as f64);
+        for j in 0..=GRID {
+            let v = v0 + (v1 - v0) * (j as f64) / (GRID as f64);
+            if let Ok(q) = surface.point(u, v) {
+                let distance = (point - q).norm_squared();
+                if distance < best.2 {
+                    best = (u, v, distance);
+                }
+            }
+        }
+    }
+    let (u, v, distance) = refine(best.0, best.1);
+    if distance <= tolerance {
+        Ok((u, v))
+    } else {
+        Err(DomainError::Unsupported)
+    }
+}
+
 /// Maps a (u, v) back to a world point for the supported surfaces.
 pub fn uv_to_surface_point(surface: &Surface, u: f64, v: f64) -> Result<Point3<f64>, DomainError> {
     match surface {
@@ -700,9 +788,13 @@ pub fn uv_to_surface_point(surface: &Surface, u: f64, v: f64) -> Result<Point3<f
         Surface::Extrusion(s) => s.point(u, v).map_err(|_| DomainError::Missing),
         Surface::Revolution(s) => s.point(u, v).map_err(|_| DomainError::Missing),
         Surface::Spline(s) => s.point(u, v).map_err(|_| DomainError::Missing),
-        Surface::Offset(_) => {
-            let canonical = canonical_offset(surface).ok_or(DomainError::Unsupported)?;
-            uv_to_surface_point(&canonical, u, v)
+        Surface::Offset(s) => {
+            if let Some(canonical) = canonical_offset(surface) {
+                return uv_to_surface_point(&canonical, u, v);
+            }
+            // Non-canonical basis: the carrier evaluates in its own (basis)
+            // parameterization, which is what pcurves on the offset face use.
+            s.point(u, v).map_err(|_| DomainError::Missing)
         }
     }
 }
@@ -4213,5 +4305,65 @@ mod tests {
         );
         let oriented = orient_face_loops(&h_body, h_face, &[true]).unwrap();
         assert_eq!(oriented[0].uses[0].sense, Sense::Reversed);
+    }
+    /// A non-canonical offset carrier (spline basis) projects through the
+    /// generic Gauss-Newton foot on the carrier's own parameterization, and
+    /// an analytic-basis offset still routes through its canonical form.
+    #[test]
+    fn offset_carrier_projection_covers_spline_and_analytic_bases() {
+        // Spline basis: the corpus ruled Bezier patch offset by +1.
+        let row0 = [(0.0, 0.0, 0.0), (0.0, 5.0, 5.0), (2.0, 14.0, 3.0)];
+        let row1 = [(10.0, -5.0, -3.0), (13.0, 3.0, 0.0), (12.0, 10.0, 5.0)];
+        let mut controls = Vec::new();
+        for row in [row0, row1] {
+            for (x, y, z) in row {
+                controls.push(nalgebra::Vector4::new(x, y, z, 1.0));
+            }
+        }
+        let spline = ocad_geom::BSplineSurface::try_new(
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+            controls,
+        )
+        .unwrap();
+        let carrier = Surface::Offset(Box::new(ocad_brep::OffsetSurface {
+            basis: Surface::Spline(spline.clone()),
+            distance: 1.0,
+        }));
+        let (u0, v0) = (0.3, 0.7);
+        let on_carrier = carrier.point(u0, v0).unwrap();
+        let (u, v) = surface_to_uv(&carrier, on_carrier).unwrap();
+        assert!(
+            (u - u0).abs() < 1.0e-5 && (v - v0).abs() < 1.0e-5,
+            "({u}, {v})"
+        );
+        let back = uv_to_surface_point(&carrier, u, v).unwrap();
+        assert!((back - on_carrier).norm() < 1.0e-6);
+        // A point clearly off the carrier keeps a typed failure.
+        let off = on_carrier + nalgebra::Vector3::new(0.0, 0.0, 50.0);
+        assert!(surface_to_uv(&carrier, off).is_err());
+
+        // Analytic basis: the cylinder offset keeps its canonical route.
+        let cylinder = ocad_geom::Cylinder::try_new(
+            nalgebra::Point3::origin(),
+            nalgebra::Vector3::new(0.0, 0.0, 1.0),
+            nalgebra::Vector3::new(1.0, 0.0, 0.0),
+            nalgebra::Vector3::new(0.0, 1.0, 0.0),
+            2.0,
+        )
+        .unwrap();
+        let offset_cyl = Surface::Offset(Box::new(ocad_brep::OffsetSurface {
+            basis: Surface::Cylinder(cylinder),
+            distance: 1.0,
+        }));
+        let (cu, cv) = (1.2, 3.0);
+        let point = offset_cyl.point(cu, cv).unwrap();
+        let (u, v) = surface_to_uv(&offset_cyl, point).unwrap();
+        assert!(
+            (u - cu).abs() < 1.0e-6 && (v - cv).abs() < 1.0e-6,
+            "({u}, {v})"
+        );
     }
 }

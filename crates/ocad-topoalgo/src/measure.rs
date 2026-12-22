@@ -16,8 +16,17 @@ use ocad_topo::{EdgeUse, FaceUse, SolidId};
 
 use crate::domain::{
     DomainError, loop_uv_signed_area, loop_uv_signed_area_sampled, planar_loop_area_along,
-    surface_to_uv, surface_to_uv_seeded,
+    project_surface_uv, surface_to_uv, surface_to_uv_seeded,
 };
+
+impl From<DomainError> for MeasureError {
+    fn from(error: DomainError) -> Self {
+        match error {
+            DomainError::Unsupported => MeasureError::Unsupported,
+            DomainError::Missing => MeasureError::Missing,
+        }
+    }
+}
 
 /// Measurement failures, all typed.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -1801,80 +1810,6 @@ where
         }
     }
     Ok(integral)
-}
-
-/// Closest parameter pair of `point` on `surface` inside a finite uv box,
-/// refined by Gauss-Newton on the two first partials. A previous parameter
-/// pair seeds the refinement; otherwise a coarse box scan finds the basin.
-fn project_surface_uv(
-    surface: &Surface,
-    point: nalgebra::Point3<f64>,
-    bounds: (f64, f64, f64, f64),
-    seed: Option<(f64, f64)>,
-) -> Result<(f64, f64), MeasureError> {
-    let (u0, u1, v0, v1) = bounds;
-    let refine = |mut u: f64, mut v: f64| -> (f64, f64, f64) {
-        for _ in 0..32 {
-            let Ok((q, du, dv)) = surface.point_and_derivatives(u, v) else {
-                break;
-            };
-            let r = point - q;
-            let a = du.dot(&du);
-            let b = du.dot(&dv);
-            let c = dv.dot(&dv);
-            let det = a * c - b * b;
-            if det.abs() <= 1.0e-30 * (a * c).max(1.0) {
-                break;
-            }
-            let rhs_u = du.dot(&r);
-            let rhs_v = dv.dot(&r);
-            let step_u = (c * rhs_u - b * rhs_v) / det;
-            let step_v = (a * rhs_v - b * rhs_u) / det;
-            if !step_u.is_finite() || !step_v.is_finite() {
-                break;
-            }
-            let next_u = (u + step_u).clamp(u0, u1);
-            let next_v = (v + step_v).clamp(v0, v1);
-            let moved = (next_u - u).abs() + (next_v - v).abs();
-            u = next_u;
-            v = next_v;
-            if moved <= 1.0e-13 * (1.0 + u.abs() + v.abs()) {
-                break;
-            }
-        }
-        let distance = surface
-            .point(u, v)
-            .map(|q| (point - q).norm())
-            .unwrap_or(f64::INFINITY);
-        (u, v, distance)
-    };
-    let tolerance = 1.0e-7 * (1.0 + point.coords.norm());
-    if let Some((seed_u, seed_v)) = seed {
-        let (u, v, distance) = refine(seed_u.clamp(u0, u1), seed_v.clamp(v0, v1));
-        if distance <= tolerance {
-            return Ok((u, v));
-        }
-    }
-    const GRID: usize = 8;
-    let mut best = (0.5 * (u0 + u1), 0.5 * (v0 + v1), f64::INFINITY);
-    for i in 0..=GRID {
-        let u = u0 + (u1 - u0) * (i as f64) / (GRID as f64);
-        for j in 0..=GRID {
-            let v = v0 + (v1 - v0) * (j as f64) / (GRID as f64);
-            if let Ok(q) = surface.point(u, v) {
-                let distance = (point - q).norm_squared();
-                if distance < best.2 {
-                    best = (u, v, distance);
-                }
-            }
-        }
-    }
-    let (u, v, distance) = refine(best.0, best.1);
-    if distance <= tolerance {
-        Ok((u, v))
-    } else {
-        Err(MeasureError::Unsupported)
-    }
 }
 
 /// Area of a face's natural bounds: the double integral of |Du x Dv| over

@@ -853,6 +853,83 @@ fn validate_closed_result(body: &Body, tolerances: &Tolerances) -> Result<f64, O
     Ok(volume)
 }
 
+/// Builds the plan for a swept carrier (an extrusion wall, for example):
+/// its offset keeps the exact composition definition, with the fold gate
+/// sampled over the profile curvature.
+#[allow(clippy::too_many_arguments)]
+fn plan_swept_carrier(
+    face: FaceId,
+    source_geometry: FaceGeometry,
+    face_use_sense: Sense,
+    surface_distance: f64,
+    outward_displacement: f64,
+    carrier: Surface,
+    tolerances: &Tolerances,
+) -> Result<FacePlan, OffsetError> {
+    let min_radius = swept_min_curvature_radius(&carrier, tolerances);
+    if let Some(radius) = min_radius
+        && surface_distance.abs() >= radius - tolerances.linear
+    {
+        return Err(OffsetError::Folded {
+            entity: Some(EntityRef::Face(face)),
+            distance: surface_distance,
+            max_safe: radius,
+        });
+    }
+    Ok(FacePlan {
+        source_face: face,
+        tolerance: source_geometry.tolerance,
+        source_geometry,
+        face_use_sense,
+        surface_distance,
+        outward_displacement,
+        offset_surface: Surface::Offset(Box::new(OffsetSurface {
+            basis: carrier,
+            distance: surface_distance,
+        })),
+        surface_map: SurfaceMap::Identity,
+        class: SheetClass::Regular,
+        bound: 0.0,
+        accuracy: OffsetAccuracy::Exact,
+    })
+}
+
+/// The smallest profile curvature radius of a swept carrier, sampled
+/// deterministically over the profile parameter (an estimate for the fold
+/// gate; `None` when the profile stays straight or cannot be evaluated).
+fn swept_min_curvature_radius(carrier: &Surface, tolerances: &Tolerances) -> Option<f64> {
+    let Surface::Extrusion(swept) = carrier else {
+        return None;
+    };
+    let dir = swept.dir.try_normalize(1.0e-12)?;
+    let (lo, hi) = swept.basis.domain();
+    if !(lo.is_finite() && hi.is_finite() && hi > lo) {
+        return None;
+    }
+    let samples = 65usize;
+    let mut min_radius = f64::INFINITY;
+    for index in 0..samples {
+        let t = lo + (hi - lo) * (index as f64 / (samples - 1) as f64);
+        let derivative = swept.basis.derivative(t).ok()?;
+        let second = swept.basis.second_derivative(t).ok()?;
+        let d_perp = derivative - dir * derivative.dot(&dir);
+        let dd_perp = second - dir * second.dot(&dir);
+        let speed = d_perp.norm();
+        if speed <= tolerances.linear {
+            // A ruling-parallel profile segment carries no profile curvature.
+            continue;
+        }
+        let curvature = d_perp.cross(&dd_perp).norm() / (speed * speed * speed);
+        if !curvature.is_finite() {
+            continue;
+        }
+        if curvature > tolerances.angular {
+            min_radius = min_radius.min(1.0 / curvature);
+        }
+    }
+    min_radius.is_finite().then_some(min_radius)
+}
+
 /// Builds the spline-face plan over the exact composition carrier with the
 /// working net's accuracy record.
 #[allow(clippy::too_many_arguments)]
@@ -954,6 +1031,18 @@ fn plan_face(
             &AnalyticSurface::Torus(surface),
             tolerances,
         ),
+        Surface::Extrusion(surface) => {
+            let carrier = Surface::Extrusion(surface);
+            plan_swept_carrier(
+                face,
+                source_geometry,
+                face_use_sense,
+                surface_distance,
+                outward_displacement,
+                carrier,
+                tolerances,
+            )
+        }
         Surface::Spline(spline) => {
             // The exact offset definition is the composition carrier; the
             // working net only produces the accuracy record. A net that ran
@@ -1376,6 +1465,48 @@ fn base_surface_normal(
                 }
             })?;
             let (du, dv) = spline
+                .derivatives(u, v)
+                .map_err(|_| OffsetError::MissingGeometry {
+                    entity: EntityRef::Face(FaceId(0)),
+                })?;
+            let cross = du.cross(&dv);
+            let length = cross.norm();
+            if length <= 0.0 || !length.is_finite() {
+                return Err(OffsetError::MissingGeometry {
+                    entity: EntityRef::Face(FaceId(0)),
+                });
+            }
+            Ok(cross / length)
+        }
+        Surface::Offset(_) => {
+            // The composition carrier evaluates its normal through the
+            // basis (the offset direction rides along).
+            let (u, v) = ocad_topoalgo::surface_to_uv(surface, point).map_err(|_| {
+                OffsetError::MissingGeometry {
+                    entity: EntityRef::Face(FaceId(0)),
+                }
+            })?;
+            let (du, dv) = surface
+                .derivatives(u, v)
+                .map_err(|_| OffsetError::MissingGeometry {
+                    entity: EntityRef::Face(FaceId(0)),
+                })?;
+            let cross = du.cross(&dv);
+            let length = cross.norm();
+            if length <= 0.0 || !length.is_finite() {
+                return Err(OffsetError::MissingGeometry {
+                    entity: EntityRef::Face(FaceId(0)),
+                });
+            }
+            Ok(cross / length)
+        }
+        Surface::Extrusion(_) => {
+            let (u, v) = ocad_topoalgo::surface_to_uv(surface, point).map_err(|_| {
+                OffsetError::MissingGeometry {
+                    entity: EntityRef::Face(FaceId(0)),
+                }
+            })?;
+            let (du, dv) = surface
                 .derivatives(u, v)
                 .map_err(|_| OffsetError::MissingGeometry {
                     entity: EntityRef::Face(FaceId(0)),
@@ -2589,8 +2720,10 @@ fn build_planar_sharp_sheet(
                 let delta = end_point - start_point;
                 let length = delta.norm();
                 if length <= edge_tolerance {
-                    return Err(OffsetError::InvalidResult {
-                        reason: "offset edge collapsed",
+                    // The adjacent offset rails crossed: the walls touch.
+                    return Err(OffsetError::WallsTouch {
+                        face: Some(face.source_face),
+                        edge: Some(edge),
                     });
                 }
                 let line = Line3::try_new(start_point, delta / length).map_err(|_| {
@@ -2848,8 +2981,10 @@ fn build_planar_sharp_sheet(
         let delta = end_point - start_point;
         let length = delta.norm();
         if length <= edge_tolerance {
-            return Err(OffsetError::InvalidResult {
-                reason: "offset edge collapsed",
+            // The adjacent offset rails crossed: the walls touch.
+            return Err(OffsetError::WallsTouch {
+                face: Some(face.source_face),
+                edge: Some(edge),
             });
         }
         let direction = delta / length;

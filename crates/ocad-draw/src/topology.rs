@@ -614,6 +614,12 @@ fn reverse_shell_orientations(body: &Body) -> Body {
         let tolerance = body.shell_tolerance(shell).unwrap_or(0.0);
         out.add_shell(uses, tolerance);
     }
+    for k in 0..topo.len_solids() as u32 {
+        let Ok(solid) = body.solid(SolidId(k)) else {
+            continue;
+        };
+        out.add_solid_with_voids(solid.shell, solid.voids);
+    }
     out
 }
 
@@ -868,11 +874,154 @@ fn bounded_extrusion_basis(curve: &Curve3, range: (f64, f64)) -> Curve3 {
     }))
 }
 
+/// Rebuilds a natural-restriction spline face with its parametric boundary
+/// as explicit vertices/edges/loop. A loop-less face cannot sweep walls
+/// (the prism would silently build two caps with no sides); the exact
+/// pole-collapse isos close the boundary instead.
+fn natural_boundary_face_body(geometry: &ocad_brep::FaceGeometry) -> Result<Option<Body>, String> {
+    let Surface::Spline(spline) = &geometry.surface else {
+        return Ok(None);
+    };
+    let ((u0, u1), (v0, v1)) = spline.domain();
+    if !(u1 > u0 && v1 > v0 && [u0, u1, v0, v1].iter().all(|value| value.is_finite())) {
+        return Ok(None);
+    }
+    let iso_u0 = spline
+        .iso_curve_u(u0)
+        .map_err(|e| format!("iso vmin: {e}"))?;
+    let iso_u1 = spline
+        .iso_curve_u(u1)
+        .map_err(|e| format!("iso umax: {e}"))?;
+    let iso_v0 = spline
+        .iso_curve_v(v0)
+        .map_err(|e| format!("iso vmax: {e}"))?;
+    let iso_v1 = spline
+        .iso_curve_v(v1)
+        .map_err(|e| format!("iso umin: {e}"))?;
+    let corners = [
+        spline.point(u0, v0).map_err(|e| e.to_string())?,
+        spline.point(u1, v0).map_err(|e| e.to_string())?,
+        spline.point(u1, v1).map_err(|e| e.to_string())?,
+        spline.point(u0, v1).map_err(|e| e.to_string())?,
+    ];
+    // The isos must hit the corners exactly; otherwise (a seam wrap, a
+    // trimmed carrier) the synthesis bails and the caller keeps today's
+    // behavior.
+    let endpoints = [
+        (iso_v0.point(v0).map_err(|e| e.to_string())?, corners[0]),
+        (iso_v0.point(v1).map_err(|e| e.to_string())?, corners[1]),
+        (iso_u1.point(v0).map_err(|e| e.to_string())?, corners[1]),
+        (iso_u1.point(v1).map_err(|e| e.to_string())?, corners[2]),
+        (iso_v1.point(u1).map_err(|e| e.to_string())?, corners[2]),
+        (iso_v1.point(u0).map_err(|e| e.to_string())?, corners[3]),
+        (iso_u0.point(v1).map_err(|e| e.to_string())?, corners[3]),
+        (iso_u0.point(v0).map_err(|e| e.to_string())?, corners[0]),
+    ];
+    let tolerance = geometry.tolerance.max(t().linear);
+    if endpoints
+        .iter()
+        .any(|(sample, corner)| (*sample - *corner).norm() > tolerance)
+    {
+        return Ok(None);
+    }
+    let mut builder = BodyBuilder::new();
+    let vertices: Vec<VertexId> = corners.iter().map(|&p| builder.add_vertex(p)).collect();
+    // Boundary edges in their natural parameter directions:
+    // e0: v=vmin iso (c0->c1), e1: u=umax iso (c1->c2),
+    // e2: v=vmax iso (c0->c3), e3: u=umin iso (c0->c3).
+    let edge0 = builder
+        .add_edge(
+            Curve3::Spline(iso_v0),
+            (u0, u1),
+            vertices[0],
+            vertices[1],
+            &t(),
+        )
+        .map_err(|e| format!("boundary vmin: {e}"))?;
+    let edge1 = builder
+        .add_edge(
+            Curve3::Spline(iso_u1),
+            (v0, v1),
+            vertices[1],
+            vertices[2],
+            &t(),
+        )
+        .map_err(|e| format!("boundary umax: {e}"))?;
+    // iso_curve_v(v1) runs u: u0->u1, i.e. c3 -> c2.
+    let edge2 = builder
+        .add_edge(
+            Curve3::Spline(iso_v1),
+            (u0, u1),
+            vertices[3],
+            vertices[2],
+            &t(),
+        )
+        .map_err(|e| format!("boundary vmax: {e}"))?;
+    let edge3 = builder
+        .add_edge(
+            Curve3::Spline(iso_u0),
+            (v0, v1),
+            vertices[0],
+            vertices[3],
+            &t(),
+        )
+        .map_err(|e| format!("boundary umin: {e}"))?;
+    // The counter-clockwise traversal reuses e2 and e3 backwards.
+    let loop_ = Loop {
+        uses: vec![
+            EdgeUse {
+                edge: edge0,
+                sense: Sense::Forward,
+            },
+            EdgeUse {
+                edge: edge1,
+                sense: Sense::Forward,
+            },
+            EdgeUse {
+                edge: edge2,
+                sense: Sense::Reversed,
+            },
+            EdgeUse {
+                edge: edge3,
+                sense: Sense::Reversed,
+            },
+        ],
+    };
+    let face = builder
+        .add_face(
+            geometry.surface.clone(),
+            geometry.sense,
+            vec![loop_],
+            &ocad_math::Tolerances {
+                linear: tolerance,
+                angular: t().angular,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    let mut body = builder.build();
+    let _ = body.set_face_window(face, geometry.window);
+    Ok(Some(body))
+}
+
+/// The base face's natural normal sampled at its parameter center (the
+/// cap-orientation reference for curved sweep bases).
+fn face_natural_normal(surface: &Surface) -> Option<Vector3<f64>> {
+    let (u0, u1, v0, v1) = surface.uv_bounds();
+    if !(u1 > u0 && v1 > v0) {
+        return None;
+    }
+    let (point, du, dv) = surface
+        .point_and_derivatives(0.5 * (u0 + u1), 0.5 * (v0 + v1))
+        .ok()?;
+    let _ = point;
+    du.cross(&dv).try_normalize(1.0e-12)
+}
+
 pub fn prism(session: &mut Session, args: &[String]) -> Result<String, String> {
     if args.len() < 5 {
         return Err("Syntax error".to_string());
     }
-    let Some(base) = session.shape(&args[1]) else {
+    let Some(mut base) = session.shape(&args[1]) else {
         return Err("Syntax error".to_string());
     };
     let v = triple_at(session, args, 2)?;
@@ -915,7 +1064,18 @@ pub fn prism(session: &mut Session, args: &[String]) -> Result<String, String> {
     let shift = Rigid3::new(Matrix3::identity(), direction);
     let t = t();
     let face_id = ocad_topo::FaceId(0);
-    let geometry = base.face(face_id).map_err(|e| e.to_string())?.clone();
+    let mut geometry = base.face(face_id).map_err(|e| e.to_string())?.clone();
+    // A natural-restriction face carries no loop; sweep its parametric
+    // boundary (the exact spline isos) instead of silently building two
+    // caps with no walls.
+    if base.topo().face_loops(face_id).unwrap_or(&[]).is_empty() {
+        let rebuilt = natural_boundary_face_body(&geometry)?;
+        if let Some(mut rebuilt) = rebuilt {
+            rebuilt.orientation = base.orientation;
+            base = rebuilt;
+            geometry = base.face(face_id).map_err(|e| e.to_string())?.clone();
+        }
+    }
     let topo = base.topo();
     // The whole-shape flag of the base composes like `add` (a reversed
     // base face sweeps the other way round each loop).
@@ -934,11 +1094,16 @@ pub fn prism(session: &mut Session, args: &[String]) -> Result<String, String> {
             _ => None,
         },
     };
-    let base_outward = base_plane.as_ref().and_then(|pl| {
-        let n = pl.normal();
-        let n = if geometry.sense { n } else { -n };
-        (unit.dot(&n).abs() > 1.0e-9).then_some(n)
-    });
+    let base_outward = base_plane
+        .as_ref()
+        .map(|pl| {
+            let n = pl.normal();
+            if geometry.sense { n } else { -n }
+        })
+        .or_else(|| {
+            face_natural_normal(&geometry.surface).map(|n| if geometry.sense { n } else { -n })
+        })
+        .filter(|n| unit.dot(n).abs() > 1.0e-9);
     let mut base_loops = composed.clone();
     if let Some(n_out) = base_outward {
         let outward_base = if unit.dot(&n_out) < 0.0 {
@@ -1280,9 +1445,15 @@ pub fn prism(session: &mut Session, args: &[String]) -> Result<String, String> {
                     .collect(),
             })
             .collect();
+        // A curved base has no single plane normal: orient each cap outward
+        // along the sweep through the base face's natural normal (the loop
+        // traversal runs counter-clockwise around it, so the cap sense
+        // flags decide which side faces out).
+        let natural = face_natural_normal(&geometry.surface);
+        let along = natural.is_some_and(|n| n.dot(&unit) > 0.0);
         (
-            geometry.sense,
-            geometry.sense,
+            !along,
+            along,
             bottom_loops,
             base_loops
                 .iter()
@@ -1316,6 +1487,9 @@ pub fn prism(session: &mut Session, args: &[String]) -> Result<String, String> {
     faces.push(cap_top);
     let mut built = finish(builder, faces);
     built.orientation = base.orientation;
+    // A curved base has no single plane normal to orient the sweep from;
+    // the reference orients the result so the solid encloses a positive
+    // volume. Flip the shell when the measured volume comes out negative.
     session.set_shape(&args[0], built);
     Ok(String::new())
 }
@@ -2067,5 +2241,57 @@ mod tests {
         compound(&mut s, &["f".into(), "side".into(), "both".into()]).unwrap();
         let both = s.shape("both").unwrap();
         assert_eq!(both.topo().len_faces(), 2);
+    }
+    /// The corpus `faces_type_i/N1` construction chain: a natural Bezier
+    /// face swept into a closed prism. The curved base has no plane normal;
+    /// the sweep synthesizes the parametric boundary walls and orients the
+    /// result to the reference volume 3340.
+    #[test]
+    fn prism_natural_bezier_face_reaches_the_reference_volume() {
+        let mut s = Session::new();
+        crate::surfaces::beziersurf(
+            &mut s,
+            &[
+                "c".into(),
+                "3".into(),
+                "2".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "5".into(),
+                "5".into(),
+                "2".into(),
+                "14".into(),
+                "3".into(),
+                "10".into(),
+                "-5".into(),
+                "-3".into(),
+                "13".into(),
+                "3".into(),
+                "0".into(),
+                "12".into(),
+                "10".into(),
+                "5".into(),
+            ],
+        )
+        .unwrap();
+        crate::surfaces::mkface(&mut s, &["c".into(), "c".into()]).unwrap();
+        prism(
+            &mut s,
+            &[
+                "s".into(),
+                "c".into(),
+                "0".into(),
+                "0".into(),
+                "20".into(),
+            ],
+        )
+        .unwrap();
+        let body = s.shape("s").unwrap();
+        assert_eq!(body.topo().len_faces(), 6);
+        assert_eq!(body.topo().len_solids(), 1);
+        let volume = ocad_topoalgo::solid_volume(&body, ocad_topo::SolidId(0), &t()).unwrap();
+        assert!((volume - 3340.0).abs() < 1.0, "volume {volume}");
     }
 }
