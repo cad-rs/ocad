@@ -296,3 +296,69 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+    use crate::restore;
+    use ocad_topo::{EdgeId, FaceId};
+
+    fn args(words: &[&str]) -> Vec<String> {
+        words.iter().map(|word| (*word).to_string()).collect()
+    }
+
+    fn t() -> ocad_math::Tolerances {
+        crate::bodies::t()
+    }
+
+    // Diagnostic probe (not a regression test): replays the failing A6
+    // nine-pick chamf in-process through the harness command.
+    #[test]
+    fn probe_dhdd_straight_edge_boolean() {
+        let Ok(data_dir) = std::env::var("OCCT_DATA_DIR") else {
+            panic!("set OCCT_DATA_DIR");
+        };
+        let mut session = Session::new();
+        restore::restore(
+            &mut session,
+            &args(&[
+                &format!("{data_dir}/brep/CCH_001_dhdd.rle"),
+                "b",
+            ]),
+        )
+        .unwrap();
+        crate::commands::copy(&mut session, &args(&["b", "Ed"])).unwrap();
+        crate::shapes::explode(&mut session, &args(&["Ed", "E"])).unwrap();
+        crate::commands::copy(&mut session, &args(&["b", "sh"])).unwrap();
+        crate::shapes::explode(&mut session, &args(&["sh", "F"])).unwrap();
+        let outcome = chamf(
+            &mut session,
+            &args(&[
+                "result",
+                "b",
+                "Ed_1", "sh_2", "A", "0.2", "30",
+                "Ed_2", "sh_4", "A", "0.2", "30",
+                "Ed_3", "sh_5", "A", "0.2", "30",
+                "Ed_4", "sh_2", "A", "0.2", "30",
+                "Ed_5", "sh_2", "A", "0.2", "30",
+                "Ed_6", "sh_2", "A", "0.2", "30",
+                "Ed_7", "sh_4", "A", "0.2", "30",
+                "Ed_8", "sh_5", "A", "0.2", "30",
+                "Ed_9", "sh_4", "A", "0.2", "30",
+            ]),
+        );
+        match outcome {
+            Ok(text) => println!("chamf ok: {text}"),
+            Err(error) => println!("chamf ERR: {error}"),
+        }
+        let result = session.shape("result");
+        if let Some(body) = result {
+            println!(
+                "result: faces {} edges {} solids {}",
+                body.topo().len_faces(),
+                body.topo().len_edges(),
+                body.topo().len_solids()
+            );
+        }
+    }
+}

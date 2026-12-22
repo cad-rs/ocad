@@ -1453,7 +1453,30 @@ pub fn chamfer_edges(
             ));
         };
         if let Some(entry) = plan.entries.get(&edge) {
-            remapped_entries.insert(mapped, *entry);
+            // Forward the per-edge reference face by geometry: the curved
+            // stage rebuilt the body, so the recorded face id need not be
+            // adjacent to the remapped edge any more; the reference side is
+            // whatever face next to the remapped edge carries the same
+            // surface as the original pick (at most two candidates).
+            let forwarded = entry.face.and_then(|face| {
+                let reference_surface = target.face(face).ok()?.surface.clone();
+                straight_edge_adjacent_faces(&after_curved, mapped)
+                    .into_iter()
+                    .find(|&candidate| {
+                        after_curved
+                            .face(candidate)
+                            .is_ok_and(|face_geometry| {
+                                face_geometry.surface == reference_surface
+                            })
+                    })
+            });
+            remapped_entries.insert(
+                mapped,
+                ChamferPlanEntry {
+                    spec: entry.spec,
+                    face: forwarded,
+                },
+            );
         }
         remapped.push(mapped);
     }
@@ -34650,6 +34673,26 @@ fn build_planar_chamfer_cutter(
     Ok(Some(builder.build()))
 }
 
+/// The faces whose loops use `edge`, sorted.
+fn straight_edge_adjacent_faces(body: &Body, edge: EdgeId) -> Vec<FaceId> {
+    let topo = body.topo();
+    let mut adjacent = Vec::new();
+    for i in 0..topo.len_faces() as u32 {
+        let face = FaceId(i);
+        if let Some(loops) = topo.face_loops(face) {
+            if loops
+                .iter()
+                .any(|loop_| loop_.uses.iter().any(|edge_use| edge_use.edge == edge))
+            {
+                adjacent.push(face);
+            }
+        }
+    }
+    adjacent.sort();
+    adjacent.dedup();
+    adjacent
+}
+
 fn try_blend_planar_chamfer_plan(
     body: &Body,
     edges: &[EdgeId],
@@ -34677,6 +34720,12 @@ fn try_blend_planar_chamfer_plan(
         };
         let geometry = body.edge(edge).map_err(|_| BlendError::Missing)?;
         if geometry.degenerated || !matches!(geometry.curve, Curve3::Line(_)) {
+            chamfer_debug(|| {
+                format!(
+                    "PLANAR-CHAMF edge {edge:?}: degenerated={} not-a-line",
+                    geometry.degenerated
+                )
+            });
             return Ok(None);
         }
         let start_v = body.topo().edge_start(edge).ok_or(BlendError::Missing)?;
@@ -34760,7 +34809,14 @@ fn try_blend_planar_chamfer_plan(
         let reference_side = match face_ref {
             Some(face) if face == adjacent[1] => 1,
             Some(face) if face == adjacent[0] => 0,
-            Some(_) => return Ok(None),
+            Some(face) => {
+                chamfer_debug(|| {
+                    format!(
+                        "PLANAR-CHAMF edge {edge:?}: reference face {face:?} not adjacent (adjacent {adjacent:?})"
+                    )
+                });
+                return Ok(None);
+            }
             None => 0,
         };
         let (d0, d1) = match chamfer_spec {
@@ -34804,7 +34860,13 @@ fn try_blend_planar_chamfer_plan(
             crate::boolean::BoolOp::Fuse
         };
         let mut cut: Option<Body> = None;
-        for cutter in cutters.into_iter().flatten() {
+        for (cutter_index, cutter) in cutters.into_iter().enumerate() {
+            let Some(cutter) = cutter else {
+                chamfer_debug(|| {
+                    format!("PLANAR-CHAMF edge {edge:?}: cutter {cutter_index} declined to build")
+                });
+                continue;
+            };
             let result = match crate::builder::boolean_with_builder(operation, &current, &cutter, t)
             {
                 Ok(result) => result,
@@ -34816,9 +34878,11 @@ fn try_blend_planar_chamfer_plan(
                 }
             };
             if result.topo().len_solids() != 1 || result.topo().len_faces() < 3 {
+                let tool_volume = ocad_topoalgo::solid_volume(&cutter, SolidId(0), t);
+                let body_volume = ocad_topoalgo::solid_volume(&current, SolidId(0), t);
                 chamfer_debug(|| {
                     format!(
-                        "PLANAR-CHAMF edge {edge:?}: cut shape solids {} faces {}",
+                        "PLANAR-CHAMF edge {edge:?}: cutter {cutter_index} convex={convex} op={operation:?} cut shape solids {} faces {} tool_volume={tool_volume:?} body_volume={body_volume:?}",
                         result.topo().len_solids(),
                         result.topo().len_faces()
                     )
