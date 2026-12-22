@@ -2159,9 +2159,79 @@ fn blend_planar_or_edge_cut(
             if let Ok(Some(result)) = try_blend_planar_chamfer_plan(body, edges, spec, plan, t) {
                 return Ok(result);
             }
+            log_unclaimed_edge_fingerprints(body, edges);
             Err(error)
         }
     }
+}
+
+/// One line per selected edge at the final no-claimant point, with the
+/// facts every handler gates on: the curve shape, its closure, the
+/// adjacent face surfaces and the rim vertex degree. Decline diagnosis
+/// only (`OCAD_CHAMF_DEBUG`).
+fn log_unclaimed_edge_fingerprints(body: &Body, edges: &[EdgeId]) {
+    chamfer_debug(|| {
+        let mut lines = Vec::new();
+        for &edge in edges {
+            let mut text = format!("UNCLAIMED edge {edge:?}");
+            if let Ok(geometry) = body.edge(edge) {
+                match blend_bare_curve(&geometry.curve) {
+                    Curve3::Line(_) => text.push_str(" line"),
+                    Curve3::Circle(circle) => {
+                        text.push_str(&format!(" circle r={:.6}", circle.radius()))
+                    }
+                    _ => text.push_str(" other-curve"),
+                }
+                let full = ((geometry.range.1 - geometry.range.0)
+                    - std::f64::consts::TAU)
+                    .abs()
+                    <= 1.0e-6;
+                text.push_str(&format!(
+                    " full={full} degenerated={}",
+                    geometry.degenerated
+                ));
+                let mut faces = Vec::new();
+                for i in 0..body.topo().len_faces() {
+                    let face = FaceId(i as u32);
+                    let uses = body
+                        .topo()
+                        .face_loops(face)
+                        .map(|loops| {
+                            loops
+                                .iter()
+                                .flat_map(|loop_| loop_.uses.iter())
+                                .filter(|use_| use_.edge == edge)
+                                .count()
+                        })
+                        .unwrap_or(0);
+                    if uses > 0 && let Ok(face_geometry) = body.face(face) {
+                        let kind = match &face_geometry.surface {
+                            Surface::Plane(_) => "plane",
+                            Surface::Cylinder(_) => "cylinder",
+                            Surface::Cone(_) => "cone",
+                            Surface::Torus(_) => "torus",
+                            Surface::Sphere(_) => "sphere",
+                            _ => "other",
+                        };
+                        faces.push(format!("{face:?}={kind}(x{uses})"));
+                    }
+                }
+                text.push_str(&format!(" faces=[{}]", faces.join(" ")));
+                if let Some(start) = body.topo().edge_start(edge) {
+                    let degree = body
+                        .topo()
+                        .vertex_edges(start)
+                        .map(|edges| edges.len())
+                        .unwrap_or(0);
+                    text.push_str(&format!(" vertex_degree={degree}"));
+                }
+            } else {
+                text.push_str(" missing");
+            }
+            lines.push(text);
+        }
+        lines.join("\n")
+    });
 }
 
 #[derive(Debug, Clone)]
