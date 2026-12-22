@@ -4013,6 +4013,113 @@ mod solid_tests {
     }
 
     #[test]
+    fn reference_draw_primitive_offset_volumes() {
+        let cases: Vec<(Body, Vec<f64>, Vec<f64>)> = vec![
+            (
+                cylinder_solid(5.0, 15.0).unwrap(),
+                vec![1922.65, 653.451],
+                vec![1.0, -1.0],
+            ),
+            (
+                ocad_build::prim::cone_solid(10.0, 5.0, 20.0).unwrap(),
+                vec![5204.02, 2462.04],
+                vec![1.0, -1.0],
+            ),
+            (
+                ocad_build::prim::cone_solid(5.0, 0.0, 12.0).unwrap(),
+                vec![690.208, 107.757],
+                vec![1.0, -1.0],
+            ),
+            (
+                sphere_solid(15.0).unwrap(),
+                vec![17157.3, 11494.0],
+                vec![1.0, -1.0],
+            ),
+            (
+                torus_solid(20.0, 5.0).unwrap(),
+                vec![14212.2, 6316.55],
+                vec![1.0, -1.0],
+            ),
+            (
+                box_solid([0.0, 0.0, 0.0], 10.0, 10.0, 10.0).unwrap(),
+                vec![1728.0, 512.0],
+                vec![1.0, -1.0],
+            ),
+        ];
+        for (body, expected, distances) in cases {
+            for (value, distance) in expected.into_iter().zip(distances) {
+                let result = offset_solid(&body, distance, &opts(), &tols()).unwrap();
+                let measured = volume(&result);
+                let tolerance = (value * 2.0e-5).max(0.02);
+                assert!(
+                    (measured - value).abs() <= tolerance,
+                    "distance={distance} volume={measured} expected={value}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reference_thick_solid_baselines() {
+        let box_body = box_solid([0.0, 0.0, 0.0], 20.0, 20.0, 20.0).unwrap();
+        let open = top_face(&box_body);
+        let mut options = shell_options();
+        options.join = OffsetJoin::Round;
+        let hollow = shell(&box_body, &[open], 1.0, &options, &tols()).unwrap();
+        let measured = volume(&hollow);
+        assert!(
+            (measured - 1844.0).abs() < 1.0e-4,
+            "hollow box volume={measured}"
+        );
+        let cylinder = cylinder_solid(5.0, 15.0).unwrap();
+        let cylinder_top = top_face(&cylinder);
+        let cylinder_bottom = bottom_face(&cylinder);
+        for (outward, open_faces, expected) in [
+            (true, vec![cylinder_top], 631.46),
+            (false, vec![cylinder_top], 474.38),
+            (true, vec![cylinder_top, cylinder_bottom], 518.363),
+            (false, vec![cylinder_top, cylinder_bottom], 424.115),
+        ] {
+            let mut options = shell_options();
+            options.outward = outward;
+            let result = shell(&cylinder, &open_faces, 1.0, &options, &tols()).unwrap();
+            let measured = volume(&result);
+            assert!(
+                (measured - expected).abs() <= 0.02,
+                "outward={outward} open={open_faces:?} volume={measured} expected={expected}"
+            );
+        }
+        let cone = ocad_build::prim::cone_solid(10.0, 5.0, 20.0).unwrap();
+        let cone_top = top_face(&cone);
+        let cone_bottom = bottom_face(&cone);
+        for (outward, open_faces, expected) in [
+            (true, vec![cone_bottom], 1147.83),
+            (false, vec![cone_bottom], 957.403),
+            (true, vec![cone_top, cone_bottom], 1038.24),
+            (false, vec![cone_top, cone_bottom], 904.725),
+        ] {
+            let mut options = shell_options();
+            options.outward = outward;
+            let result = shell(&cone, &open_faces, 1.0, &options, &tols()).unwrap();
+            let measured = volume(&result);
+            assert!(
+                (measured - expected).abs() <= 0.15,
+                "outward={outward} open={open_faces:?} volume={measured} expected={expected}"
+            );
+        }
+        let small_box = box_solid([0.0, 0.0, 0.0], 10.0, 10.0, 10.0).unwrap();
+        let face = top_face(&small_box);
+        let sheet = single_face_sheet(&small_box, face);
+        let thickened = thicken(&sheet, &[], 2.0, ThickenSide::Along, &opts(), &tols()).unwrap();
+        let measured = volume(&thickened);
+        assert!(
+            (measured - 200.0).abs() < 1.0e-5,
+            "face thicken volume={measured}"
+        );
+        assert!(measured > 100.0 * 2.0 * 0.5);
+    }
+
+    #[test]
     fn round_offset_sphere_torus_and_cone_are_consistent() {
         let sphere = sphere_solid(2.0).unwrap();
         let round_sphere = offset_solid(&sphere, 0.5, &round(), &tols()).unwrap();
