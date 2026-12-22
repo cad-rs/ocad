@@ -559,6 +559,15 @@ pub enum SliceError {
   - 验证（本片）：`cargo test -p ocad-modeling --lib` 136 passed、`-p ocad-topoalgo --lib` 102 passed、`-p ocad-draw --lib` 259 passed；`cargo clippy -p ocad-modeling --lib --tests -- -D warnings -A missing_docs` 与 `cargo fmt --all -- --check` 通过。
   - 精确剩余阻塞（已定位到方程层）：N1 三面角 Newton 起点残差 1.546 不收敛——斜接角点落在源面参数域**之外**（偏移面在原边界外仍需求值），当前 `BSplineSurface` 求值在 knot 域外被夹断。参考对应行为：OCCT/SolidCore 偏移面在裁剪边界外按定义延拓求值（表面延拓）。下一步：偏移组合载体按定义在 knot 域外延拓求值（Bezier/B 样条 de Boor 自然外推），或按参考重建延拓面；这是顶点网络收敛的最后一块。
   - 本片已落地延拓求值第一版：`ocad-geom` 新增 `BSplineCurve::point_and_derivative_extended` 与 `BSplineSurface::point_and_derivatives_extended`（夹紧端 span 的 de Boor 求值即端多项式精确延拓，跳过域检查与周期回绕）；`ocad-brep` 新增 `Surface::point_and_derivatives_extended`（Spline/Offset/Extrusion 走延拓，解析类回退原求值；Offset 的法向 = 延拓基底 du×dv 归一后沿距离平移）；mitre Newton 残差走延拓求值并把 uv 夹紧带放宽为各有限轴 ±25% 跨度。角点 Newton 仍在调试（残差不再卡在域检查，收敛路径尚未贯通），机制/延拓/投影/夹紧/阻尼全部就位，下一片完成收敛调试即可打通 N1/N2。
+- **OS-E 顶点解析：OCCT Inter3d/Inter2d 端口规划（2026-12-22）**：前期自设计的 9×9 Newton 斜接系统已删除（规则 6 违规——自设计而非从参考搬来）。正确入口是 OCCT `BRepOffset_Tool::Inter3d`/`Inter2d` 的排列求交路线。
+  - 参考算法形状（OCCT `BRepOffset_Tool::Inter3d` L2876+）：对所有偏移面做两两求交（SSI），交线存入 `BRepAlgo_AsDes` 影像表；`Inter2d` 从交线网络中提取顶点（交线-交线求交）。同方向拉伸面对简化为母线曲线在垂直平面上的 2D 交。
+  - 本仓已有能力：`intersect_analytic`（解析面间精确求交，`surface_surface.rs`）；`canonical_offset`（载体→解析面归约，domain.rs）；`surface_to_uv`/`point_and_derivatives_extended`（偏移载体投影与延拓求值，本轮新增）；SplitEngine 布尔（面面求交基础设施）。
+  - 分步端口计划：
+    1. 同方向 Extrusion 载体对：母线曲线垂直平面投影 → 2D 曲线-曲线求交 → 斜接边 = 过交点平行 dir 的直线。N1 的 wall u0-iso（线性基底）归约为解析 Plane，可与 `intersect_analytic` 交叉；wall v0-iso（二次基底）需 2D profile-curve 求交。
+    2. Extrusion ∩ Offset(Spline)：Plane（或柱面）∩ 一般偏移载体 → Newton 投影求交（复用 `surface_to_uv` + `point_and_derivatives_extended`）。
+    3. 顶点：从交线网络中提取（OCCT `Inter2d` 的交线-交线求交）。
+    4. 接入 `build_generic_sheet`：替换 UnresolvedVertex/UnsupportedGeometry 为求交结果。
+  - 插入位置（上方新增段后）。
 - **验证**：`cargo test -p ocad-geom`（99 passed）、`cargo test -p ocad-brep`（11 passed）、`cargo test -p ocad-geomalgo`（104 passed，含 7 项 OS-B 新测）、`cargo test -p ocad-modeling` 中 `offset::`（38 passed，含 OS-D/OS-G1/OS-E 跨接、向内圆角偏移、void 偏移、圆柱/圆锥开放抽壳、闭合腔与开口 Round 抽壳/单面 thicken Round、Round 来源记录、多面片体折痕/闭合片体空心加厚与 OCCT DRAW/gtest 黄金体积（含局部角度楔形）新测）与 `slice::`（8 passed，含非平面片体扫掠）；相关 crate `cargo clippy --all-targets -- -D warnings -A missing_docs` 与 `rustfmt --check` 通过；`cargo xtask ci` 仍被并行会话 `crates/ocad-step/src/assembly_stream.rs` 等未格式化/`manual_contains` 阻塞，结果与细节见 `temp/offset-shell/handoff.md` 进度记录。
 
 ---
