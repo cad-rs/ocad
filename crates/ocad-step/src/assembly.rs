@@ -295,7 +295,7 @@ impl MappedFile {
         occurrence
             .placement
             .as_ref()
-            .and_then(|p| Similarity3::from_placement_ids(p, self))
+            .and_then(|p| placement_similarity(p, self))
     }
 
     /// Items of the shape representation attached to a definition, if any.
@@ -397,6 +397,20 @@ impl MappedFile {
     /// missing entities are skipped, matching body construction.
     pub fn definition_bounds(&self, definition: u64) -> Option<(Point3<f64>, Point3<f64>)> {
         self.definition_bounds_guarded(definition, &mut BTreeSet::new())
+    }
+
+    /// Bounds of one definition's own shape representation, without folding
+    /// in occurrences of child definitions. `None` when the definition has no
+    /// shape representation or no bounded items.
+    pub fn definition_own_bounds(&self, definition: u64) -> Option<(Point3<f64>, Point3<f64>)> {
+        let product = self.product_of_definition(definition)?;
+        product.shape_rep?;
+        let mut bounds: Option<(Point3<f64>, Point3<f64>)> = None;
+        let mut stack = BTreeSet::new();
+        for item in self.connected_definition_items(definition) {
+            self.accumulate_item_bounds_guarded(item, &mut stack, &mut bounds);
+        }
+        bounds
     }
 
     /// Full instantiated bounds of the assembly: the root definition's
@@ -2212,69 +2226,17 @@ pub(crate) fn operator_attributes(
     })
 }
 
-/// A proper similarity transform: `p' = translation + scale * R * p`
-/// with a right-handed orthonormal rotation and a positive uniform scale.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Similarity3 {
-    /// Rotation matrix (proper orthonormal).
-    pub rotation: Matrix3<f64>,
-    /// Positive uniform scale factor.
-    pub scale: f64,
-    /// Translation vector.
-    pub translation: Vector3<f64>,
-}
+pub use ocad_math::Similarity3;
 
-impl Similarity3 {
-    /// The identity similarity (zero translation, identity rotation, scale 1).
-    pub fn identity() -> Self {
-        Self {
-            rotation: Matrix3::identity(),
-            scale: 1.0,
-            translation: Vector3::zeros(),
-        }
+/// Resolves an occurrence placement into its similarity transform.
+fn placement_similarity(placement: &InstancePlacement, file: &MappedFile) -> Option<Similarity3> {
+    if let Some(transform) = placement.operator {
+        return Some(transform);
     }
-
-    /// Resolves an occurrence placement into its similarity transform.
-    pub fn from_placement_ids(placement: &InstancePlacement, file: &MappedFile) -> Option<Self> {
-        if let Some(transform) = placement.operator {
-            return Some(transform);
-        }
-        let item1 = file.model.frame(placement.item1)?;
-        let item2 = file.model.frame(placement.item2)?;
-        let rigid = Rigid3::from_placements(item1, item2);
-        Some(Self {
-            rotation: rigid.rotation,
-            scale: 1.0,
-            translation: rigid.translation,
-        })
-    }
-
-    /// Applies the similarity to a point.
-    pub(crate) fn point(self, point: Point3<f64>) -> Point3<f64> {
-        Point3::from(self.translation + self.rotation * (point.coords * self.scale))
-    }
-
-    /// Rotates a direction or vector (length preserved).
-    pub(crate) fn direction(self, direction: Vector3<f64>) -> Vector3<f64> {
-        self.rotation * direction
-    }
-
-    /// The rigid part (rotation and translation), discarding the scale.
-    pub(crate) fn rigid_part(self) -> Rigid3 {
-        Rigid3 {
-            rotation: self.rotation,
-            translation: self.translation,
-        }
-    }
-
-    /// Composes `self` after `inner` (`p' = self(inner(p))`).
-    pub(crate) fn compose(self, inner: Self) -> Self {
-        Self {
-            rotation: self.rotation * inner.rotation,
-            scale: self.scale * inner.scale,
-            translation: self.translation + self.rotation * (inner.translation * self.scale),
-        }
-    }
+    let item1 = file.model.frame(placement.item1)?;
+    let item2 = file.model.frame(placement.item2)?;
+    let rigid = Rigid3::from_placements(item1, item2);
+    Some(Similarity3::new(rigid.rotation, rigid.translation, 1.0))
 }
 
 /// The unit `[X, Y, Z]` axes of a `CARTESIAN_TRANSFORMATION_OPERATOR_3D`,
@@ -2879,7 +2841,8 @@ transformation&shape_representation_relationship"
         let transform = file.occurrence_transform(occurrence).expect("frames exist");
         assert!((transform.scale - 1.0).abs() < 1e-12);
         assert!(
-            (transform.point(Point3::new(1.0, 1.0, 1.0)) - Point3::new(11.0, 1.0, 1.0)).norm()
+            (transform.apply_point(Point3::new(1.0, 1.0, 1.0)) - Point3::new(11.0, 1.0, 1.0))
+                .norm()
                 < 1e-12
         );
         let (wmin, wmax) = file.instantiated_bounds().expect("root bounds");
@@ -2974,7 +2937,8 @@ transformation&shape_representation_relationship"
                 .expect("frames resolve");
             assert!((transform.scale - 1.0).abs() < 1e-12, "{keyword}");
             assert!(
-                (transform.point(Point3::new(0.0, 0.0, 0.0)) - Point3::new(10.0, 0.0, 0.0)).norm()
+                (transform.apply_point(Point3::new(0.0, 0.0, 0.0)) - Point3::new(10.0, 0.0, 0.0))
+                    .norm()
                     < 1e-12,
                 "{keyword}"
             );
@@ -3466,7 +3430,8 @@ transformation&shape_representation_relationship"
         assert!((transform.rotation - Matrix3::identity()).norm() < 1e-12);
         assert!((transform.translation - Vector3::new(10.0, 0.0, 0.0)).norm() < 1e-12);
         assert!(
-            (transform.point(Point3::new(1.0, 0.0, 0.0)) - Point3::new(12.0, 0.0, 0.0)).norm()
+            (transform.apply_point(Point3::new(1.0, 0.0, 0.0)) - Point3::new(12.0, 0.0, 0.0))
+                .norm()
                 < 1e-12
         );
         let (wmin, wmax) = file.instantiated_bounds().expect("bounds");

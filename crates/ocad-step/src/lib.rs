@@ -15,6 +15,8 @@ mod access;
 pub mod annotation;
 pub mod annotation_write;
 pub mod assembly;
+pub mod assembly_build;
+pub mod assembly_stream;
 pub mod assembly_tree;
 pub mod brep;
 pub mod csg_write;
@@ -68,6 +70,10 @@ pub use annotation::{
 pub use annotation_write::{write_annotation_step, write_annotation_step_with_external};
 pub use assembly::{
     AssemblyModel, InstancePlacement, OccurrenceRecord, ProductRecord, Rigid3, Similarity3,
+};
+pub use assembly_build::{AssemblyBuildOptions, StepAssembly, build_step_assembly};
+pub use assembly_stream::{
+    StepAssemblyStreamError, StepChunkSource, StepGeometryIndex, read_step_assembly_stream,
 };
 pub use assembly_tree::assembly_product_tree;
 pub use brep::{

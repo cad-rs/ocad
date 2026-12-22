@@ -305,6 +305,14 @@ version = "0.1.0"
 [[package]]
 name = "ocad-assembly"
 version = "0.1.0"
+dependencies = [
+ "nalgebra",
+ "ocad-brep",
+ "ocad-build",
+ "ocad-math",
+ "ocad-topoalgo",
+ "thiserror",
+]
 
 [[package]]
 name = "ocad-brep"
@@ -414,10 +422,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ocad-mesh"
-version = "0.1.0"
-
-[[package]]
 name = "ocad-modeling"
 version = "0.1.0"
 dependencies = [
@@ -442,6 +446,7 @@ name = "ocad-step"
 version = "0.1.0"
 dependencies = [
  "nalgebra",
+ "ocad-assembly",
  "ocad-brep",
  "ocad-build",
  "ocad-geom",
@@ -716,6 +721,7 @@ dependencies = [
  "flate2",
  "libc",
  "nalgebra",
+ "ocad-assembly",
  "ocad-brep",
  "ocad-build",
  "ocad-draw",

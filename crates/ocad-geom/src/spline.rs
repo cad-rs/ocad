@@ -1460,8 +1460,7 @@ impl BSplineSurface {
     }
 
     /// Control-point grid in `(x, y, z, weight)` form (positions not
-    /// pre-scaled), row-major `index = j * n_u + i` (M-04: raw data is
-    /// directly readable).
+    /// pre-scaled), row-major `index = j * n_u + i`.
     pub fn controls(&self) -> &[Vector4<f64>] {
         &self.controls
     }

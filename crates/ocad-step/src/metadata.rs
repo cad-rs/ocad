@@ -13,8 +13,9 @@
 //! RGB table). Present presentation records (`PRESENTED_ITEM_REPRESENTATION`,
 //! `APPLIED_PRESENTED_ITEM`, `PRESENTATION_VIEW`, and
 //! `SURFACE_TEXTURE_REPRESENTATION`) are kept alongside the layers. Layers come
-//! from `PRESENTATION_LAYER_ASSIGNMENT` and `INVISIBILITY` marks a layer
-//! hidden.
+//! from `PRESENTATION_LAYER_ASSIGNMENT`; an `INVISIBILITY` record listing a
+//! layer hides the layer and its assigned items, while one listing a styled
+//! item hides that item's target.
 //! Products, occurrences, and placements are extracted separately in
 //! [`crate::assembly`]; this module stores per-item names for shape and
 //! topology entities (the reference reader names product and occurrence
@@ -24,11 +25,12 @@
 //! leaves the styled item without that style, matching the reference reader's
 //! tolerant metadata pass.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::access::{
     enum_at, list_references, number_param, reference_at, reference_param, string_at, text_or_empty,
 };
+use crate::assembly::AssemblyModel;
 use crate::geom::MappedFile;
 use crate::parser::{Entity, Param};
 
@@ -255,12 +257,21 @@ pub struct StyledItemRecord {
     /// First resolved surface fill colour entity id (or direct fill fallback
     /// / rendering colour), if any.
     pub colour: Option<u64>,
+    /// Whether this styled item is visible (`INVISIBILITY` listing it hides
+    /// the styled item).
+    pub visible: bool,
     /// Whether this record is an `OVER_RIDING_STYLED_ITEM` or
     /// `CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM`.
     pub over_riding: bool,
     /// Style assignment or styled item overridden by this record, when
     /// present.
     pub over_riding_item: Option<u64>,
+    /// Style-context entity references from a
+    /// `CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM`, in written order.
+    pub style_context: Vec<u64>,
+    /// Assembly occurrence resolved from the style context (a direct context
+    /// or a `PRESENTATION_STYLE_BY_CONTEXT` assignment), when any.
+    pub context_occurrence: Option<u64>,
     /// Resolved surface styles in written order.
     pub surface_styles: Vec<SurfaceStyleRecord>,
     /// Resolved curve styles in written order.
@@ -385,6 +396,10 @@ pub struct MetadataModel {
     pub styled_items: Vec<StyledItemRecord>,
     /// Resolved target item -> colour entity id.
     pub item_colours: BTreeMap<u64, u64>,
+    /// Resolved target item -> colour entity id for non-contextual styles.
+    pub plain_item_colours: BTreeMap<u64, u64>,
+    /// Items hidden by an invisible styled item or a hidden layer.
+    pub hidden_items: BTreeSet<u64>,
     /// Layer assignments in entity-id order.
     pub layers: Vec<LayerRecord>,
     /// Curve style fonts in entity-id order.
@@ -549,6 +564,20 @@ impl MappedFile {
         self.metadata.colours.get(colour)
     }
 
+    /// Resolved RGB colour of a non-contextual styled item target.
+    pub fn plain_colour_of(&self, item: u64) -> Option<&ColourRgb> {
+        let colour = self.metadata.plain_item_colours.get(&item)?;
+        self.metadata.colours.get(colour)
+    }
+
+    /// Whether presentation records leave `item` visible.
+    ///
+    /// An item is hidden when an invisible styled item targets it or a hidden
+    /// layer contains it. Items without style or layer records are visible.
+    pub fn item_visible(&self, item: u64) -> bool {
+        !self.metadata.hidden_items.contains(&item)
+    }
+
     /// Resolved style colour entity by id.
     pub fn style_colour(&self, id: u64) -> Option<&StyleColour> {
         self.metadata.style_colours.get(&id)
@@ -656,7 +685,142 @@ struct CurveStyleRaw {
     colour: Option<u64>,
 }
 
-type RawStyledItem = (u64, String, u64, Vec<u64>, bool, Option<u64>);
+struct RawStyledItem {
+    id: u64,
+    name: String,
+    item: u64,
+    styles: Vec<u64>,
+    over_riding: bool,
+    over_riding_item: Option<u64>,
+    style_context: Vec<u64>,
+}
+
+/// Resolves presentation style-context references to assembly occurrences.
+struct StyleContextResolver<'a> {
+    occurrences: BTreeSet<u64>,
+    pds_definition: &'a BTreeMap<u64, u64>,
+    cdsr_pds: BTreeMap<u64, u64>,
+    pds_by_relationship: BTreeMap<u64, u64>,
+    pds_by_representation: BTreeMap<u64, u64>,
+}
+
+impl<'a> StyleContextResolver<'a> {
+    fn new(
+        instances: &BTreeMap<u64, Entity>,
+        complex_groups: &BTreeMap<u64, Vec<(String, Vec<Param>)>>,
+        assembly: &'a AssemblyModel,
+    ) -> Self {
+        let occurrences = assembly
+            .occurrences
+            .iter()
+            .map(|occurrence| occurrence.id)
+            .collect();
+        let mut cdsr_pds = BTreeMap::new();
+        let mut pds_by_relationship = BTreeMap::new();
+        let mut pds_by_representation = BTreeMap::new();
+        let record_cdsr = |id: u64,
+                           params: &[Param],
+                           cdsr_pds: &mut BTreeMap<u64, u64>,
+                           pds_by_relationship: &mut BTreeMap<u64, u64>| {
+            if let (Some(relationship), Some(pds)) =
+                (reference_at(params, 0), reference_at(params, 1))
+            {
+                cdsr_pds.insert(id, pds);
+                pds_by_relationship.insert(relationship, pds);
+            }
+        };
+        for (&id, entity) in instances {
+            if entity.keyword.contains('&') {
+                continue;
+            }
+            match entity.keyword.as_str() {
+                "context_dependent_shape_representation" => {
+                    record_cdsr(id, &entity.params, &mut cdsr_pds, &mut pds_by_relationship);
+                }
+                "shape_definition_representation" => {
+                    if let (Some(pds), Some(representation)) = (
+                        reference_at(&entity.params, 0),
+                        reference_at(&entity.params, 1),
+                    ) {
+                        pds_by_representation.insert(representation, pds);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (&id, groups) in complex_groups {
+            if let Some((_, params)) = groups
+                .iter()
+                .find(|(name, _)| name == "context_dependent_shape_representation")
+            {
+                let refs: Vec<u64> = params
+                    .iter()
+                    .filter_map(|param| match param {
+                        Param::Reference(reference) => Some(*reference),
+                        _ => None,
+                    })
+                    .collect();
+                if let (Some(&relationship), Some(&pds)) = (refs.first(), refs.get(1)) {
+                    cdsr_pds.insert(id, pds);
+                    pds_by_relationship.insert(relationship, pds);
+                }
+            }
+            if let Some((_, params)) = groups
+                .iter()
+                .find(|(name, _)| name == "shape_definition_representation")
+            {
+                let refs: Vec<u64> = params
+                    .iter()
+                    .filter_map(|param| match param {
+                        Param::Reference(reference) => Some(*reference),
+                        _ => None,
+                    })
+                    .collect();
+                if let (Some(&pds), Some(&representation)) = (refs.first(), refs.get(1)) {
+                    pds_by_representation.insert(representation, pds);
+                }
+            }
+        }
+        Self {
+            occurrences,
+            pds_definition: &assembly.product_definition_shapes,
+            cdsr_pds,
+            pds_by_relationship,
+            pds_by_representation,
+        }
+    }
+
+    fn occurrence_of(&self, id: u64, depth: usize) -> Option<u64> {
+        if depth > 6 {
+            return None;
+        }
+        if self.occurrences.contains(&id) {
+            return Some(id);
+        }
+        if let Some(&definition) = self.pds_definition.get(&id) {
+            return self.occurrence_of(definition, depth + 1);
+        }
+        if let Some(&pds) = self.cdsr_pds.get(&id) {
+            return self.occurrence_of(pds, depth + 1);
+        }
+        if let Some(&pds) = self.pds_by_relationship.get(&id) {
+            return self.occurrence_of(pds, depth + 1);
+        }
+        if let Some(&pds) = self.pds_by_representation.get(&id) {
+            return self.occurrence_of(pds, depth + 1);
+        }
+        None
+    }
+}
+
+fn item_is_face(instances: &BTreeMap<u64, Entity>, item: u64) -> bool {
+    instances.get(&item).is_some_and(|entity| {
+        entity
+            .keyword
+            .split('&')
+            .any(|group| matches!(group, "advanced_face" | "face_surface" | "oriented_face"))
+    })
+}
 
 struct PointStyleRaw {
     id: u64,
@@ -982,6 +1146,7 @@ fn group_kind(keyword: &str) -> Option<GroupKind> {
 pub(crate) fn extract_metadata(
     instances: &BTreeMap<u64, Entity>,
     complex_groups: &BTreeMap<u64, Vec<(String, Vec<Param>)>>,
+    assembly: &AssemblyModel,
 ) -> MetadataModel {
     let mut metadata = MetadataModel::default();
 
@@ -1003,8 +1168,11 @@ pub(crate) fn extract_metadata(
     let mut text_font_colours: BTreeMap<u64, u64> = BTreeMap::new();
     let mut presentation_style_assignments: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     let mut style_assignments: Vec<PresentationStyleAssignmentRecord> = Vec::new();
+    let mut colour_assignments: Vec<(bool, u64, u64, u64)> = Vec::new();
+    let mut plain_colour_assignments: Vec<(bool, u64, u64, u64)> = Vec::new();
+    let mut occurrence_colour_assignments: Vec<(bool, u64, u64, u64)> = Vec::new();
     let mut raw_styled_items: Vec<RawStyledItem> = Vec::new();
-    let mut invisible: Vec<u64> = Vec::new();
+    let mut invisible: BTreeSet<u64> = BTreeSet::new();
 
     for (&id, entity) in instances {
         let groups: Vec<&str> = entity.keyword.split('&').collect();
@@ -1282,7 +1450,20 @@ pub(crate) fn extract_metadata(
                     } else {
                         None
                     };
-                    raw_styled_items.push((id, name, item, styles, over_riding, over_riding_item));
+                    let style_context = if keyword == "context_dependent_over_riding_styled_item" {
+                        list_references(params.get(4))
+                    } else {
+                        Vec::new()
+                    };
+                    raw_styled_items.push(RawStyledItem {
+                        id,
+                        name,
+                        item,
+                        styles,
+                        over_riding,
+                        over_riding_item,
+                        style_context,
+                    });
                 }
             }
             "presentation_layer_assignment" => {
@@ -1322,15 +1503,17 @@ pub(crate) fn extract_metadata(
 
     for (&id, groups) in complex_groups {
         let Some((group_name, params)) = groups.iter().find(|(name, _)| {
-            name.starts_with("styled_item") || name.starts_with("over_riding_styled_item")
+            name.starts_with("styled_item")
+                || name.starts_with("over_riding_styled_item")
+                || name.starts_with("context_dependent_over_riding_styled_item")
         }) else {
             continue;
         };
-        let mut styles = Vec::new();
+        let mut lists: Vec<&Param> = Vec::new();
         let mut refs = Vec::new();
         for param in params {
             match param {
-                Param::List(_) => styles = list_references(Some(param)),
+                Param::List(_) => lists.push(param),
                 Param::Reference(item) => refs.push(*item),
                 _ => {}
             }
@@ -1338,15 +1521,40 @@ pub(crate) fn extract_metadata(
         let Some(item) = refs.first().copied() else {
             continue;
         };
+        let styles = lists
+            .first()
+            .map(|param| list_references(Some(param)))
+            .unwrap_or_default();
+        let style_context = if group_name.starts_with("context_dependent_over_riding_styled_item") {
+            lists
+                .get(1)
+                .map(|param| list_references(Some(param)))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let name = groups
             .iter()
             .find(|(group, _)| group == "representation_item")
             .and_then(|(_, params)| text_or_empty(params.first()).into())
             .unwrap_or_default();
         let over_riding = group_name != "styled_item";
-        raw_styled_items.push((id, name, item, styles, over_riding, refs.get(1).copied()));
+        raw_styled_items.push(RawStyledItem {
+            id,
+            name,
+            item,
+            styles,
+            over_riding,
+            over_riding_item: refs.get(1).copied(),
+            style_context,
+        });
     }
-    raw_styled_items.sort_by_key(|entry| entry.0);
+    raw_styled_items.sort_by_key(|entry| entry.id);
+    let context_resolver = StyleContextResolver::new(instances, complex_groups, assembly);
+    let assignment_contexts: BTreeMap<u64, u64> = style_assignments
+        .iter()
+        .filter_map(|assignment| assignment.context.map(|context| (assignment.id, context)))
+        .collect();
 
     for layer in &mut metadata.layers {
         if invisible.contains(&layer.id) {
@@ -1374,7 +1582,16 @@ pub(crate) fn extract_metadata(
         .keys()
         .filter_map(|id| surface_tables.resolve(*id))
         .collect();
-    for (id, name, item, styles, over_riding, over_riding_item) in raw_styled_items {
+    for entry in raw_styled_items {
+        let RawStyledItem {
+            id,
+            name,
+            item,
+            styles,
+            over_riding,
+            over_riding_item,
+            style_context,
+        } = entry;
         let mut colour = None;
         let mut surface_styles = Vec::new();
         let mut curve_styles = Vec::new();
@@ -1430,8 +1647,41 @@ pub(crate) fn extract_metadata(
                 }
             }
         }
+        let assignment_context = styles
+            .iter()
+            .filter_map(|style_id| assignment_contexts.get(style_id).copied())
+            .next_back();
+        let contextual = assignment_context.is_some() || !style_context.is_empty();
+        let face_item = item_is_face(instances, item);
+        let context_occurrence = if face_item {
+            None
+        } else if let Some(context) = assignment_context {
+            context_resolver.occurrence_of(context, 0)
+        } else {
+            style_context
+                .iter()
+                .rev()
+                .find_map(|&context| context_resolver.occurrence_of(context, 0))
+        };
         if let Some(colour) = colour {
-            metadata.item_colours.insert(item, colour);
+            colour_assignments.push((over_riding, id, item, colour));
+            if contextual {
+                if let Some(occurrence) = context_occurrence {
+                    occurrence_colour_assignments.push((over_riding, id, occurrence, colour));
+                }
+            } else {
+                plain_colour_assignments.push((over_riding, id, item, colour));
+            }
+        }
+        let visible = !invisible.contains(&id);
+        if !visible {
+            if contextual {
+                if let Some(occurrence) = context_occurrence {
+                    metadata.hidden_items.insert(occurrence);
+                }
+            } else {
+                metadata.hidden_items.insert(item);
+            }
         }
         metadata.styled_items.push(StyledItemRecord {
             id,
@@ -1439,13 +1689,37 @@ pub(crate) fn extract_metadata(
             item,
             styles,
             colour,
+            visible,
             over_riding,
             over_riding_item,
+            style_context,
+            context_occurrence,
             surface_styles,
             curve_styles,
             point_styles,
             text_styles,
         });
+    }
+    for assignments in [
+        &mut colour_assignments,
+        &mut plain_colour_assignments,
+        &mut occurrence_colour_assignments,
+    ] {
+        assignments.sort_by_key(|(overriding, id, ..)| (*overriding, *id));
+    }
+    for (_, _, target, colour) in colour_assignments {
+        metadata.item_colours.insert(target, colour);
+    }
+    for (_, _, target, colour) in plain_colour_assignments {
+        metadata.plain_item_colours.insert(target, colour);
+    }
+    for (_, _, target, colour) in occurrence_colour_assignments {
+        metadata.item_colours.insert(target, colour);
+    }
+    for layer in &metadata.layers {
+        if !layer.visible {
+            metadata.hidden_items.extend(layer.items.iter().copied());
+        }
     }
     metadata.style_assignments = style_assignments;
     metadata.surface_styles = resolved_surface_styles;
@@ -1534,6 +1808,39 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         );
         assert_eq!(file.style_colour(8).unwrap().name, "steel");
         assert_eq!(file.styles_of(6).len(), 2);
+    }
+
+    #[test]
+    fn invisibility_hides_styled_item_targets_and_hidden_layers() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=PLANE('base',#4);\n\
+#6=ADVANCED_FACE('hidden styled',(),#5,.T.);\n\
+#7=ADVANCED_FACE('hidden layer',(),#5,.T.);\n\
+#8=ADVANCED_FACE('plain',(),#5,.T.);\n\
+#9=STYLED_ITEM('hide',(),#6);\n\
+#10=INVISIBILITY((#9));\n\
+#11=STYLED_ITEM('shown',(),#7);\n\
+#12=PRESENTATION_LAYER_ASSIGNMENT('H','hidden',(#7));\n\
+#13=INVISIBILITY((#12));\n\
+#14=PRESENTATION_LAYER_ASSIGNMENT('V','visible',(#8));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        assert!(!file.item_visible(6));
+        assert!(!file.item_visible(7));
+        assert!(file.item_visible(8));
+        assert!(file.metadata().hidden_items.contains(&6));
+        assert!(file.metadata().hidden_items.contains(&7));
+        assert!(!file.metadata().hidden_items.contains(&8));
+        let styled = &file.metadata().styled_items;
+        assert_eq!(styled.len(), 2);
+        assert_eq!(styled[0].id, 9);
+        assert!(!styled[0].visible);
+        assert_eq!(styled[1].id, 11);
+        assert!(styled[1].visible);
     }
 
     #[test]

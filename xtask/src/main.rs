@@ -10,6 +10,8 @@
 //! - `bool-corpus`: fetch, catalog and diff the external boolean corpus snapshots.
 //! - `step-corpus`: fetch, catalog and diff the STEP import/tessellation corpus snapshots; mesh scores tessellated parts.
 //! - `step-bench`: generate a synthetic large STEP file and measure parse/write throughput and peak RSS.
+//! - `assembly-bench`: generate a synthetic large assembly and measure structure, traversal, BVH and query costs.
+//! - `step-assembly-bench`: generate a synthetic large STEP assembly and measure streaming structure, selective geometry, BVH and RSS.
 //! - `conformance`: fetch, catalog and diff the kernel-neutral conformance suite snapshots.
 //! - `bench-corpus`: fetch, catalog and diff the shared B-rep benchmark case snapshots.
 //! - `bool-bench`: fetch, catalog and diff the boolean benchmark datasets and baseline.
@@ -27,8 +29,10 @@
 
 mod align_nbshapes;
 mod align_props;
+mod assembly_bench;
 mod audit_step;
 mod bench_corpus;
+mod bench_support;
 mod bool_bench;
 mod bool_corpus;
 mod conformance;
@@ -50,6 +54,7 @@ mod probe_nurbs;
 mod ref_topology;
 mod ssi_corpus;
 mod ssi_score;
+mod step_assembly_bench;
 mod step_bench;
 mod step_check;
 mod step_corpus;
@@ -82,7 +87,7 @@ const KERNEL: [&str; 14] = [
 ];
 
 /// Crates above the kernel.
-const ABOVE: [&str; 4] = ["ocad", "ocad-agent", "ocad-render", "ocad-mesh"];
+const ABOVE: [&str; 3] = ["ocad", "ocad-agent", "ocad-render"];
 
 /// Private crates: never published, never a dependency of a published crate.
 const PRIVATE: [&str; 3] = ["ocad-draw", "ocad-host", "ocad-adapt"];
@@ -178,13 +183,6 @@ fn check_layers(graph: &BTreeMap<String, Vec<String>>) -> Vec<String> {
                     crate_name,
                     dep,
                     "the agent layer depends only on the facade crate ocad (rule 3)",
-                );
-            }
-            if crate_name == "ocad-mesh" && !is_kernel(dep) {
-                report(
-                    crate_name,
-                    dep,
-                    "ocad-mesh may depend only on kernel crates (chapter 6)",
                 );
             }
             if crate_name == "ocad" && !is_kernel(dep) {
@@ -326,6 +324,14 @@ fn main() -> ExitCode {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             step_bench::run(&rest)
         }
+        Some("assembly-bench") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            assembly_bench::run(&rest)
+        }
+        Some("step-assembly-bench") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            step_assembly_bench::run(&rest)
+        }
         Some("step-heal") => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             step_heal::run(&rest)
@@ -372,7 +378,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: cargo xtask <layers|ci|audit-step|align-props|gen-ref-topology|align-nbshapes|gen-pf-tests|gen-builder-tests|ssi-corpus|bool-corpus|step-corpus|step-heal|step-inspect|conformance|bench-corpus|bool-bench|fixture-corpus|mfcad-corpus|mesh-corpus|hlr-cases|hlr-draw|draw-corpus>  (ocad-draw runs standalone: cargo run -p ocad-draw -- <geometry|boolean|run|list-commands>)"
+                "usage: cargo xtask <layers|ci|audit-step|align-props|gen-ref-topology|align-nbshapes|gen-pf-tests|gen-builder-tests|ssi-corpus|bool-corpus|step-corpus|step-heal|step-inspect|step-bench|assembly-bench|step-assembly-bench|conformance|bench-corpus|bool-bench|fixture-corpus|mfcad-corpus|mesh-corpus|hlr-cases|hlr-draw|draw-corpus>  (ocad-draw runs standalone: cargo run -p ocad-draw -- <geometry|boolean|run|list-commands>)"
             );
             return ExitCode::from(2);
         }

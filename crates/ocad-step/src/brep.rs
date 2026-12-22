@@ -7452,6 +7452,10 @@ impl MappedFile {
             match transform {
                 Some(similarity) => {
                     let rigid = similarity.rigid_part();
+                    let rigid = crate::assembly::Rigid3 {
+                        rotation: rigid.rotation,
+                        translation: rigid.translation,
+                    };
                     out.push(replica_body(&body, &rigid, similarity.scale)?);
                 }
                 None => out.push(body),
@@ -7475,7 +7479,7 @@ fn compose_similarity(
         (None, None) => None,
         (Some(o), None) => Some(o),
         (None, Some(i)) => Some(i),
-        (Some(o), Some(i)) => Some(o.compose(i)),
+        (Some(o), Some(i)) => Some(o.compose(&i)),
     }
 }
 

@@ -1,4 +1,4 @@
-//! STEP data-model audit (WP0.11, the 4.12 acceptance method): read a batch
+//! STEP data-model audit (WP0.11): read a batch
 //! of STEP files with the ocad-step pipeline and, when an OCCT build is
 //! available, cross-check the topological counts against DRAWEXE
 //! (`stepread` + `nbshapes`) as the independent comparison program.

@@ -1,0 +1,1118 @@
+//! Builds an [`ocad_assembly::Assembly`] from a file's STEP product facts.
+//!
+//! The STEP reader keeps products, occurrences and placements as flat
+//! records; this module folds them into the kernel assembly model: one
+//! definition per product definition, shared occurrences as sub-assembly
+//! children, and a root occurrence for every top-level product. Local B-rep
+//! geometry is optional: the default conversion builds the structure,
+//! metadata and record-based local bounds only, and callers fill geometry
+//! later with [`StepAssembly::load_geometry`] or
+//! [`StepAssembly::load_definition_geometry`] (L-04).
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use ocad_assembly::{Assembly, AssemblyError, Bounds, DefinitionId, InstanceId, Metadata, Parent};
+use ocad_brep::Body;
+use ocad_math::{Similarity3, Tolerances};
+
+use crate::brep::BrepError;
+use crate::geom::MappedFile;
+use crate::units::FileUnits;
+
+/// How a STEP file's assembly facts are converted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AssemblyBuildOptions {
+    /// Build local B-rep bodies for every part definition during the
+    /// conversion. The default leaves geometry slots empty so the structure
+    /// can be used before geometry is loaded (L-04).
+    pub load_geometry: bool,
+}
+
+impl AssemblyBuildOptions {
+    /// Structure, metadata and bounds only; geometry stays deferred.
+    pub const fn structure_only() -> Self {
+        Self {
+            load_geometry: false,
+        }
+    }
+
+    /// Builds local bodies for every part definition during conversion.
+    pub const fn with_geometry() -> Self {
+        Self {
+            load_geometry: true,
+        }
+    }
+}
+
+/// A converted STEP assembly together with the STEP-to-kernel id maps.
+#[derive(Debug, Clone)]
+pub struct StepAssembly {
+    assembly: Assembly,
+    definitions: BTreeMap<u64, DefinitionId>,
+    parts: BTreeMap<u64, DefinitionId>,
+    occurrences: BTreeMap<u64, InstanceId>,
+    roots: BTreeMap<u64, InstanceId>,
+    layout: StepAssemblyLayout,
+}
+
+/// Product-structure layout facts the streaming geometry loader needs after
+/// the structure-only mapping file has been dropped.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StepAssemblyLayout {
+    pub(crate) shape_reps: BTreeMap<u64, u64>,
+    pub(crate) rep_items: BTreeMap<u64, Vec<u64>>,
+    pub(crate) rep_links: Vec<(u64, u64)>,
+    pub(crate) mapped_reps: BTreeMap<u64, Option<u64>>,
+    pub(crate) units: FileUnits,
+    pub(crate) uncertainty_mm: Option<f64>,
+}
+
+impl StepAssemblyLayout {
+    /// Representation ids reachable from `root` through plain representation
+    /// links and mapped-item targets, in deterministic id order.
+    pub(crate) fn connected_representations(&self, root: u64) -> Vec<u64> {
+        let mut reps = BTreeSet::new();
+        let mut queue = VecDeque::from([root]);
+        while let Some(rep) = queue.pop_front() {
+            if !reps.insert(rep) {
+                continue;
+            }
+            if let Some(items) = self.rep_items.get(&rep) {
+                for item in items {
+                    if let Some(&Some(mapped)) = self.mapped_reps.get(item)
+                        && !reps.contains(&mapped)
+                    {
+                        queue.push_back(mapped);
+                    }
+                }
+            }
+            for &(a, b) in &self.rep_links {
+                let next = if a == rep {
+                    Some(b)
+                } else if b == rep {
+                    Some(a)
+                } else {
+                    None
+                };
+                if let Some(next) = next
+                    && !reps.contains(&next)
+                {
+                    queue.push_back(next);
+                }
+            }
+        }
+        reps.into_iter().collect()
+    }
+}
+
+impl StepAssembly {
+    /// The converted assembly.
+    pub fn assembly(&self) -> &Assembly {
+        &self.assembly
+    }
+
+    /// Consumes the wrapper and returns the assembly.
+    pub fn into_assembly(self) -> Assembly {
+        self.assembly
+    }
+
+    /// Kernel definition id for a STEP `PRODUCT_DEFINITION` entity.
+    pub fn definition_id(&self, step_definition: u64) -> Option<DefinitionId> {
+        self.definitions.get(&step_definition).copied()
+    }
+
+    /// Kernel part definition carrying a STEP definition's local geometry,
+    /// when the definition has own geometry. For a plain part this equals
+    /// [`Self::definition_id`]; for a sub-assembly with own bodies it is the
+    /// synthetic origin-part definition created for those bodies.
+    pub fn part_id(&self, step_definition: u64) -> Option<DefinitionId> {
+        self.parts.get(&step_definition).copied()
+    }
+
+    /// Kernel occurrence id for a STEP `NEXT_ASSEMBLY_USAGE_OCCURRENCE`.
+    pub fn occurrence_id(&self, step_occurrence: u64) -> Option<InstanceId> {
+        self.occurrences.get(&step_occurrence).copied()
+    }
+
+    /// Kernel root occurrence placed for a top-level STEP definition.
+    pub fn root_instance(&self, step_definition: u64) -> Option<InstanceId> {
+        self.roots.get(&step_definition).copied()
+    }
+
+    /// STEP shape representation id attached to a product definition, when
+    /// the definition carries one.
+    pub fn shape_representation(&self, step_definition: u64) -> Option<u64> {
+        self.layout.shape_reps.get(&step_definition).copied()
+    }
+
+    /// Loads local geometry for every geometry-bearing part definition that
+    /// can be built from `file`. Returns the number of definitions loaded.
+    pub fn load_geometry(&mut self, file: &MappedFile, t: &Tolerances) -> Result<usize, BrepError> {
+        let mut loaded = 0;
+        let step_definitions: Vec<u64> = self.parts.keys().copied().collect();
+        for step_definition in step_definitions {
+            loaded += self.load_definition_geometry(file, step_definition, t)?;
+        }
+        Ok(loaded)
+    }
+
+    /// Loads local geometry for one STEP definition. Returns the number of
+    /// bodies attached (zero when the definition has no own geometry).
+    pub fn load_definition_geometry(
+        &mut self,
+        file: &MappedFile,
+        step_definition: u64,
+        t: &Tolerances,
+    ) -> Result<usize, BrepError> {
+        let Some(&part_id) = self.parts.get(&step_definition) else {
+            return Ok(0);
+        };
+        let bodies = file.definition_bodies(step_definition, t)?;
+        let count = bodies.len();
+        let bounds = file
+            .definition_own_bounds(step_definition)
+            .map(|(min, max)| Bounds::new(min, max))
+            .filter(Bounds::is_valid);
+        attach_geometry(&mut self.assembly, part_id, Some(bodies), bounds)?;
+        Ok(count)
+    }
+
+    pub(crate) fn layout(&self) -> &StepAssemblyLayout {
+        &self.layout
+    }
+
+    pub(crate) fn part_definitions(&self) -> Vec<u64> {
+        self.parts.keys().copied().collect()
+    }
+
+    pub(crate) fn attach_stream_bodies(
+        &mut self,
+        step_definition: u64,
+        bodies: Vec<Body>,
+    ) -> Result<usize, BrepError> {
+        let Some(&part_id) = self.parts.get(&step_definition) else {
+            return Ok(0);
+        };
+        let count = bodies.len();
+        if count == 0 {
+            return Ok(0);
+        }
+        self.assembly
+            .set_part_bodies(part_id, bodies)
+            .map_err(assembly_rejected)?;
+        match self.assembly.set_part_bounds_from_bodies(part_id) {
+            Ok(_) | Err(AssemblyError::BoundsUnavailable(_)) => Ok(count),
+            Err(error) => Err(assembly_rejected(error)),
+        }
+    }
+}
+
+/// Converts a STEP file's products and occurrences into an
+/// [`ocad_assembly::Assembly`].
+///
+/// A product definition with child occurrences becomes a sub-assembly
+/// definition. A product with both child occurrences and own geometry gets a
+/// synthetic part definition for its own bodies placed at the identity
+/// transform under that sub-assembly. Top-level products (not used as a
+/// child occurrence) are placed as root occurrences at identity.
+pub fn build_step_assembly(
+    file: &MappedFile,
+    t: &Tolerances,
+    options: &AssemblyBuildOptions,
+) -> Result<StepAssembly, BrepError> {
+    build_step_assembly_filtered(file, t, options, None, true)
+}
+
+/// Converts the product structure of a filtered mapping file. `body_items`
+/// carries the STEP ids of body-producing items when the filtered file kept
+/// no geometry records; `record_bounds` controls the record-based local
+/// bounds pass. Both are internal to the streaming structure reader.
+pub(crate) fn build_step_assembly_filtered(
+    file: &MappedFile,
+    t: &Tolerances,
+    options: &AssemblyBuildOptions,
+    body_items: Option<&BTreeSet<u64>>,
+    record_bounds: bool,
+) -> Result<StepAssembly, BrepError> {
+    let mut definition_set: BTreeSet<u64> = file.assembly.product_definitions.clone();
+    let mut occurrences_by_parent: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for product in &file.assembly.products {
+        definition_set.insert(product.definition);
+    }
+    for occurrence in &file.assembly.occurrences {
+        definition_set.insert(occurrence.parent_definition);
+        definition_set.insert(occurrence.child_definition);
+        occurrences_by_parent
+            .entry(occurrence.parent_definition)
+            .or_default()
+            .push(occurrence.id);
+    }
+
+    let mut loaded_bodies: BTreeMap<u64, Vec<Body>> = BTreeMap::new();
+    if options.load_geometry {
+        for &definition in &definition_set {
+            loaded_bodies.insert(definition, file.definition_bodies(definition, t)?);
+        }
+    }
+
+    let assembly_name = file
+        .assembly_root()
+        .and_then(|root| file.product_of_definition(root))
+        .map(|product| product.name.clone())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "step".to_string());
+    let mut assembly = Assembly::new(assembly_name);
+    let mut definitions = BTreeMap::new();
+    let mut parts = BTreeMap::new();
+
+    for &definition in &definition_set {
+        let metadata = definition_metadata(file, definition);
+        let has_children = occurrences_by_parent
+            .get(&definition)
+            .is_some_and(|children| !children.is_empty());
+        let bodies = loaded_bodies.remove(&definition);
+        let has_own_geometry = match &bodies {
+            Some(bodies) => !bodies.is_empty(),
+            None => definition_has_body_items(file, definition, body_items),
+        };
+        let bounds = (record_bounds && has_own_geometry)
+            .then(|| file.definition_own_bounds(definition))
+            .flatten()
+            .map(|(min, max)| Bounds::new(min, max))
+            .filter(Bounds::is_valid);
+        if has_children {
+            let subassembly = assembly
+                .add_subassembly(metadata.clone())
+                .map_err(assembly_rejected)?;
+            definitions.insert(definition, subassembly);
+            if has_own_geometry {
+                let own_part = assembly.add_part(metadata).map_err(assembly_rejected)?;
+                parts.insert(definition, own_part);
+                attach_geometry(&mut assembly, own_part, bodies, bounds)?;
+                assembly
+                    .place(
+                        Parent::Definition(subassembly),
+                        own_part,
+                        Similarity3::identity(),
+                    )
+                    .map_err(assembly_rejected)?;
+            }
+        } else {
+            let part = assembly.add_part(metadata).map_err(assembly_rejected)?;
+            definitions.insert(definition, part);
+            if has_own_geometry {
+                parts.insert(definition, part);
+                attach_geometry(&mut assembly, part, bodies, bounds)?;
+            }
+        }
+    }
+
+    let mut occurrences = BTreeMap::new();
+    for occurrence in &file.assembly.occurrences {
+        if let Some(&reason) = file.assembly.rejected_occurrences.get(&occurrence.id) {
+            return Err(BrepError::Rejected {
+                entity: "assembly placement",
+                reason: reason.to_string(),
+            });
+        }
+        let parent = *definitions
+            .get(&occurrence.parent_definition)
+            .ok_or_else(|| occurrence_rejected(occurrence.id, "unknown parent definition"))?;
+        let child = *definitions
+            .get(&occurrence.child_definition)
+            .ok_or_else(|| occurrence_rejected(occurrence.id, "unknown child definition"))?;
+        let similarity = match &occurrence.placement {
+            None => Similarity3::identity(),
+            Some(_) => file.occurrence_transform(occurrence).ok_or_else(|| {
+                occurrence_rejected(occurrence.id, "placement transform is unresolved")
+            })?,
+        };
+        let metadata = occurrence_metadata(file, occurrence);
+        let instance = match metadata {
+            Some(metadata) => assembly.place_with_metadata(
+                Parent::Definition(parent),
+                child,
+                similarity,
+                metadata,
+            ),
+            None => assembly.place(Parent::Definition(parent), child, similarity),
+        }
+        .map_err(assembly_rejected)?;
+        if !occurrence_visible(file, occurrence) {
+            assembly
+                .set_instance_visible(instance, false)
+                .map_err(assembly_rejected)?;
+        }
+        occurrences.insert(occurrence.id, instance);
+    }
+
+    let child_definitions: BTreeSet<u64> = file
+        .assembly
+        .occurrences
+        .iter()
+        .map(|occurrence| occurrence.child_definition)
+        .collect();
+    let mut root_definitions: BTreeSet<u64> = file
+        .assembly
+        .occurrences
+        .iter()
+        .map(|occurrence| occurrence.parent_definition)
+        .chain(
+            file.assembly
+                .products
+                .iter()
+                .map(|product| product.definition),
+        )
+        .collect();
+    root_definitions.retain(|definition| !child_definitions.contains(definition));
+    let mut roots = BTreeMap::new();
+    for definition in root_definitions {
+        let Some(&structural) = definitions.get(&definition) else {
+            continue;
+        };
+        let instance = assembly
+            .place(Parent::Root, structural, Similarity3::identity())
+            .map_err(assembly_rejected)?;
+        if !definition_visible(file, definition) {
+            assembly
+                .set_instance_visible(instance, false)
+                .map_err(assembly_rejected)?;
+        }
+        roots.insert(definition, instance);
+    }
+
+    let shape_reps: BTreeMap<u64, u64> = file
+        .assembly
+        .products
+        .iter()
+        .filter_map(|product| product.shape_rep.map(|rep| (product.definition, rep)))
+        .collect();
+    let mapped_reps: BTreeMap<u64, Option<u64>> = file
+        .mappings
+        .mapped_items
+        .iter()
+        .map(|mapped| (mapped.entity_id, mapped.mapped_representation))
+        .collect();
+    let layout = StepAssemblyLayout {
+        shape_reps,
+        rep_items: file.assembly.rep_items.clone(),
+        rep_links: file.assembly.rep_links.clone(),
+        mapped_reps,
+        units: file.units,
+        uncertainty_mm: file.uncertainty_mm,
+    };
+    Ok(StepAssembly {
+        assembly,
+        definitions,
+        parts,
+        occurrences,
+        roots,
+        layout,
+    })
+}
+
+fn attach_geometry(
+    assembly: &mut Assembly,
+    part_id: DefinitionId,
+    bodies: Option<Vec<Body>>,
+    bounds: Option<Bounds>,
+) -> Result<(), BrepError> {
+    if let Some(bodies) = bodies.filter(|bodies| !bodies.is_empty()) {
+        assembly
+            .set_part_bodies(part_id, bodies)
+            .map_err(assembly_rejected)?;
+    }
+    if let Some(bounds) = bounds {
+        assembly
+            .set_part_bounds(part_id, bounds)
+            .map_err(assembly_rejected)?;
+    }
+    Ok(())
+}
+
+fn assembly_rejected(error: AssemblyError) -> BrepError {
+    BrepError::Rejected {
+        entity: "assembly structure",
+        reason: error.to_string(),
+    }
+}
+
+fn occurrence_rejected(id: u64, reason: &str) -> BrepError {
+    BrepError::Rejected {
+        entity: "assembly placement",
+        reason: format!("occurrence {id}: {reason}"),
+    }
+}
+
+fn definition_metadata(file: &MappedFile, definition: u64) -> Metadata {
+    let product = file.product_of_definition(definition);
+    let name = product
+        .map(|product| product.name.clone())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| format!("definition_{definition}"));
+    let mut metadata = Metadata::named(name);
+    if let Some(product) = product {
+        if !product.identifier.is_empty() {
+            metadata = metadata.with_number(product.identifier.clone());
+        }
+        if !product.description.is_empty() {
+            metadata = metadata.with_description(product.description.clone());
+        }
+    }
+    if let Some(colour) = definition_colour(file, definition) {
+        metadata = metadata.with_colour(colour);
+    }
+    metadata
+}
+
+fn definition_visible(file: &MappedFile, definition: u64) -> bool {
+    let mut targets = Vec::new();
+    if let Some(product) = file.product_of_definition(definition) {
+        targets.push(product.definition);
+        targets.push(product.id);
+        if let Some(rep) = product.shape_rep {
+            targets.push(rep);
+        }
+    }
+    if let Some(items) = file.definition_shape_items(definition) {
+        targets.extend_from_slice(items);
+    }
+    targets.into_iter().all(|id| file.item_visible(id))
+}
+
+fn occurrence_visible(file: &MappedFile, occurrence: &crate::assembly::OccurrenceRecord) -> bool {
+    if !file.item_visible(occurrence.id) {
+        return false;
+    }
+    if let Some(placement) = &occurrence.placement
+        && !file.item_visible(placement.child_rep)
+    {
+        return false;
+    }
+    definition_visible(file, occurrence.child_definition)
+}
+
+fn occurrence_metadata(
+    file: &MappedFile,
+    occurrence: &crate::assembly::OccurrenceRecord,
+) -> Option<Metadata> {
+    let colour = file
+        .colour_of(occurrence.id)
+        .map(|colour| [colour.red, colour.green, colour.blue]);
+    if occurrence.name.is_empty() && colour.is_none() {
+        return None;
+    }
+    let mut metadata = Metadata::named(occurrence.name.clone());
+    if let Some(colour) = colour {
+        metadata = metadata.with_colour(colour);
+    }
+    Some(metadata)
+}
+
+fn definition_colour(file: &MappedFile, definition: u64) -> Option<[f64; 3]> {
+    let mut candidates = Vec::new();
+    if let Some(product) = file.product_of_definition(definition) {
+        candidates.push(product.definition);
+        candidates.push(product.id);
+        if let Some(rep) = product.shape_rep {
+            candidates.push(rep);
+        }
+    }
+    candidates.extend(file.connected_definition_items(definition));
+    for id in candidates {
+        if let Some(colour) = file.plain_colour_of(id) {
+            return Some([colour.red, colour.green, colour.blue]);
+        }
+    }
+    None
+}
+
+/// Whether a definition's shape representation carries an item that builds a
+/// body, without building any geometry. Mirrors the item families accepted
+/// by [`MappedFile::definition_bodies`].
+fn definition_has_body_items(
+    file: &MappedFile,
+    definition: u64,
+    body_items: Option<&BTreeSet<u64>>,
+) -> bool {
+    if file
+        .product_of_definition(definition)
+        .and_then(|product| product.shape_rep)
+        .is_none()
+    {
+        return false;
+    }
+    let mut stack = Vec::new();
+    file.connected_definition_items(definition)
+        .into_iter()
+        .any(|item| item_builds_body(file, item, body_items, &mut stack))
+}
+
+fn item_builds_body(
+    file: &MappedFile,
+    item: u64,
+    body_items: Option<&BTreeSet<u64>>,
+    stack: &mut Vec<u64>,
+) -> bool {
+    if let Some(mapped) = file
+        .mappings
+        .mapped_items
+        .iter()
+        .find(|mapped| mapped.entity_id == item)
+    {
+        let Some(rep) = mapped.mapped_representation else {
+            return false;
+        };
+        if stack.contains(&rep) {
+            return false;
+        }
+        stack.push(rep);
+        let result = file
+            .connected_representation_items(rep)
+            .into_iter()
+            .any(|inner| item_builds_body(file, inner, body_items, stack));
+        stack.pop();
+        return result;
+    }
+    if let Some(body_items) = body_items {
+        return body_items.contains(&item);
+    }
+    file.solids.iter().any(|record| record.id == item)
+        || file.solid_replicas.iter().any(|record| record.id == item)
+        || file
+            .extruded_area_solids
+            .iter()
+            .any(|record| record.id == item)
+        || file
+            .extruded_face_solids
+            .iter()
+            .any(|record| record.id == item)
+        || file
+            .revolved_area_solids
+            .iter()
+            .any(|record| record.id == item)
+        || file
+            .revolved_face_solids
+            .iter()
+            .any(|record| record.id == item)
+        || file
+            .surface_curve_swept_area_solids
+            .iter()
+            .any(|record| record.id == item)
+        || file
+            .surface_curve_swept_face_solids
+            .iter()
+            .any(|record| record.id == item)
+        || file
+            .swept_disk_solids
+            .iter()
+            .any(|record| record.id == item)
+        || file.shell_models.iter().any(|model| model.id == item)
+        || file
+            .face_based_surface_models
+            .iter()
+            .any(|model| model.id == item)
+        || file.geometric_sets.iter().any(|set| set.id == item)
+        || file
+            .geometric_set_replicas
+            .iter()
+            .any(|replica| replica.id == item)
+        || file.tessellated_shapes.iter().any(|shape| shape.id == item)
+        || file.tessellated_faces.iter().any(|face| face.id == item)
+        || file
+            .edge_based_wireframe_models
+            .iter()
+            .any(|model| model.id == item)
+        || file
+            .shell_based_wireframe_models
+            .iter()
+            .any(|model| model.id == item)
+        || file
+            .csg_primitives
+            .iter()
+            .any(|primitive| primitive.id == item)
+        || file.boolean_results.iter().any(|result| result.id == item)
+}
+
+/// Whether a simple STEP keyword names a shape item that builds a body
+/// (the streaming counterpart of the record-family check above).
+pub(crate) fn keyword_builds_body(keyword: &str) -> bool {
+    matches!(
+        keyword,
+        "manifold_solid_brep"
+            | "faceted_brep"
+            | "brep_with_voids"
+            | "solid_replica"
+            | "extruded_area_solid"
+            | "extruded_face_solid"
+            | "revolved_area_solid"
+            | "revolved_face_solid"
+            | "surface_curve_swept_area_solid"
+            | "surface_curve_swept_face_solid"
+            | "swept_disk_solid"
+            | "shell_based_surface_model"
+            | "face_based_surface_model"
+            | "geometric_set"
+            | "geometric_curve_set"
+            | "geometric_set_replica"
+            | "tessellated_solid"
+            | "tessellated_shell"
+            | "triangulated_face"
+            | "complex_triangulated_face"
+            | "cubic_bezier_triangulated_face"
+            | "edge_based_wireframe_model"
+            | "shell_based_wireframe_model"
+            | "right_circular_cylinder"
+            | "right_circular_cone"
+            | "sphere"
+            | "block"
+            | "right_angular_wedge"
+            | "rectangular_pyramid"
+            | "tetrahedron"
+            | "convex_hexahedron"
+            | "torus"
+            | "ellipsoid"
+            | "eccentric_cone"
+            | "boxed_half_space"
+            | "half_space_solid"
+            | "boolean_result"
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::test_support::parse_text;
+    use nalgebra::{Point3, Vector3};
+
+    const TWO_LEVEL: &str = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#8=APPLICATION_CONTEXT('core data for automotive mechanical design processes');\n\
+#9=APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#8);\n\
+#10=PRODUCT('top','top','',(#8));\n\
+#11=PRODUCT_DEFINITION_FORMATION('','',#10);\n\
+#12=PRODUCT_DEFINITION('design','',#11,#9);\n\
+#13=PRODUCT_DEFINITION_SHAPE('','',#12);\n\
+#14=SHAPE_DEFINITION_REPRESENTATION(#13,#30);\n\
+#16=PRODUCT('BOLT-1','bolt','a bolt',(#8));\n\
+#17=PRODUCT_DEFINITION_FORMATION('','',#16);\n\
+#20=PRODUCT_DEFINITION('design','',#17,#9);\n\
+#21=PRODUCT_DEFINITION_SHAPE('','',#20);\n\
+#22=SHAPE_DEFINITION_REPRESENTATION(#21,#40);\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(1.,0.,0.));\n\
+#3=VECTOR('',#2,1.);\n\
+#4=LINE('',#1,#3);\n\
+#5=TRIMMED_CURVE('',#4,(0.),(2.),.T.,.PARAMETER.);\n\
+#70=GEOMETRIC_SET('',(#5));\n\
+#50=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#60=CARTESIAN_POINT('',(10.,0.,0.));\n\
+#51=DIRECTION('',(0.,0.,1.));\n\
+#52=DIRECTION('',(1.,0.,0.));\n\
+#25=AXIS2_PLACEMENT_3D('',#50,#51,#52);\n\
+#80=AXIS2_PLACEMENT_3D('',#50,#51,#52);\n\
+#87=AXIS2_PLACEMENT_3D('',#60,#51,#52);\n\
+#30=SHAPE_REPRESENTATION('',(#80,#87),#9);\n\
+#40=SHAPE_REPRESENTATION('',(#25,#70),#9);\n\
+#90=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','bolt_1','',#12,#20,$);\n\
+#91=PRODUCT_DEFINITION_SHAPE('Placement','',#90);\n\
+#92=ITEM_DEFINED_TRANSFORMATION('','',#25,#87);\n\
+#93=( REPRESENTATION_RELATIONSHIP('','',#40,#30) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#92) SHAPE_REPRESENTATION_RELATIONSHIP() );\n\
+#94=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#93,#91);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+
+    #[test]
+    fn structure_first_conversion_then_geometry_on_demand() {
+        let file = parse_text(TWO_LEVEL);
+        let tolerances = Tolerances::spike();
+        let mut step =
+            build_step_assembly(&file, &tolerances, &AssemblyBuildOptions::structure_only())
+                .unwrap();
+        assert_eq!(step.assembly().definition_count(), 2);
+        let root_def = step.definition_id(12).unwrap();
+        let bolt_def = step.definition_id(20).unwrap();
+        assert!(
+            step.assembly()
+                .definition(root_def)
+                .unwrap()
+                .is_subassembly()
+        );
+        assert!(step.assembly().definition(bolt_def).unwrap().is_part());
+        assert_eq!(step.part_id(12), None);
+        assert_eq!(step.part_id(20), Some(bolt_def));
+
+        let root_instance = step.root_instance(12).unwrap();
+        let occurrence_instance = step.occurrence_id(90).unwrap();
+        let placed = step.assembly().placed_parts().unwrap();
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].path, vec![root_instance, occurrence_instance]);
+        assert_eq!(placed[0].definition, bolt_def);
+        assert!((placed[0].world.translation - Vector3::new(10.0, 0.0, 0.0)).norm() < 1e-12);
+
+        assert!(step.assembly().part_bodies(bolt_def).unwrap().is_none());
+        let bounds = step.assembly().part_bounds(bolt_def).unwrap().unwrap();
+        assert!((bounds.min - Point3::new(0.0, 0.0, 0.0)).norm() < 1e-9);
+        assert!((bounds.max - Point3::new(2.0, 0.0, 0.0)).norm() < 1e-9);
+
+        let metadata = step.assembly().definition(bolt_def).unwrap().metadata();
+        assert_eq!(metadata.name, "bolt");
+        assert_eq!(metadata.number.as_deref(), Some("BOLT-1"));
+        assert_eq!(metadata.description, "a bolt");
+        let occurrence_metadata = step
+            .assembly()
+            .instance(occurrence_instance)
+            .unwrap()
+            .metadata()
+            .unwrap();
+        assert_eq!(occurrence_metadata.name, "bolt_1");
+
+        assert_eq!(
+            step.load_definition_geometry(&file, 20, &tolerances)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            step.assembly()
+                .part_bodies(bolt_def)
+                .unwrap()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    const TWO_OCCURRENCES: &str = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#8=APPLICATION_CONTEXT('core data for automotive mechanical design processes');\n\
+#9=APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#8);\n\
+#10=PRODUCT('top','top','',(#8));\n\
+#11=PRODUCT_DEFINITION_FORMATION('','',#10);\n\
+#12=PRODUCT_DEFINITION('design','',#11,#9);\n\
+#13=PRODUCT_DEFINITION_SHAPE('','',#12);\n\
+#14=SHAPE_DEFINITION_REPRESENTATION(#13,#30);\n\
+#16=PRODUCT('BOLT-1','bolt','a bolt',(#8));\n\
+#17=PRODUCT_DEFINITION_FORMATION('','',#16);\n\
+#20=PRODUCT_DEFINITION('design','',#17,#9);\n\
+#21=PRODUCT_DEFINITION_SHAPE('','',#20);\n\
+#22=SHAPE_DEFINITION_REPRESENTATION(#21,#40);\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(1.,0.,0.));\n\
+#3=VECTOR('',#2,1.);\n\
+#4=LINE('',#1,#3);\n\
+#5=TRIMMED_CURVE('',#4,(0.),(2.),.T.,.PARAMETER.);\n\
+#70=GEOMETRIC_SET('',(#5));\n\
+#50=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#60=CARTESIAN_POINT('',(10.,0.,0.));\n\
+#51=DIRECTION('',(0.,0.,1.));\n\
+#52=DIRECTION('',(1.,0.,0.));\n\
+#25=AXIS2_PLACEMENT_3D('',#50,#51,#52);\n\
+#80=AXIS2_PLACEMENT_3D('',#50,#51,#52);\n\
+#87=AXIS2_PLACEMENT_3D('',#60,#51,#52);\n\
+#30=SHAPE_REPRESENTATION('',(#80,#87),#9);\n\
+#40=SHAPE_REPRESENTATION('',(#25,#70),#9);\n\
+#90=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','bolt_1','',#12,#20,$);\n\
+#91=PRODUCT_DEFINITION_SHAPE('Placement','',#90);\n\
+#92=ITEM_DEFINED_TRANSFORMATION('','',#25,#87);\n\
+#93=( REPRESENTATION_RELATIONSHIP('','',#40,#30) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#92) SHAPE_REPRESENTATION_RELATIONSHIP() );\n\
+#94=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#93,#91);\n\
+#95=NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','bolt_2','',#12,#20,$);\n\
+#96=PRODUCT_DEFINITION_SHAPE('Placement','',#95);\n\
+#97=ITEM_DEFINED_TRANSFORMATION('','',#25,#80);\n\
+#98=( REPRESENTATION_RELATIONSHIP('','',#40,#30) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#97) SHAPE_REPRESENTATION_RELATIONSHIP() );\n\
+#99=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#98,#96);\n\
+#200=PRESENTATION_STYLE_ASSIGNMENT(());\n\
+#201=STYLED_ITEM('hide',(#200),#90);\n\
+#202=INVISIBILITY((#201));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+
+    #[test]
+    fn step_presentation_invisibility_maps_to_instance_visibility() {
+        let tolerances = Tolerances::spike();
+        let file = parse_text(TWO_OCCURRENCES);
+        let step = build_step_assembly(&file, &tolerances, &AssemblyBuildOptions::structure_only())
+            .unwrap();
+        let first = step.occurrence_id(90).unwrap();
+        let second = step.occurrence_id(95).unwrap();
+        assert!(!step.assembly().instance(first).unwrap().visible());
+        assert!(step.assembly().instance(second).unwrap().visible());
+        let visible = step.assembly().visible_parts().unwrap();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].path.last(), Some(&second));
+        let hidden = step
+            .assembly()
+            .placed_parts()
+            .unwrap()
+            .into_iter()
+            .find(|part| part.path.last() == Some(&first))
+            .unwrap();
+        assert!(!hidden.visible);
+
+        let hidden_layer = TWO_OCCURRENCES.replace(
+            "#200=PRESENTATION_STYLE_ASSIGNMENT(());\n",
+            "#210=PRESENTATION_LAYER_ASSIGNMENT('hidden','',(#40));\n\
+#211=INVISIBILITY((#210));\n\
+#200=PRESENTATION_STYLE_ASSIGNMENT(());\n",
+        );
+        let file = parse_text(&hidden_layer);
+        let step = build_step_assembly(&file, &tolerances, &AssemblyBuildOptions::structure_only())
+            .unwrap();
+        assert!(
+            !step
+                .assembly()
+                .instance(step.occurrence_id(90).unwrap())
+                .unwrap()
+                .visible()
+        );
+        assert!(
+            !step
+                .assembly()
+                .instance(step.occurrence_id(95).unwrap())
+                .unwrap()
+                .visible()
+        );
+        assert!(step.assembly().visible_parts().unwrap().is_empty());
+
+        let hidden_root = TWO_OCCURRENCES.replace(
+            "#200=PRESENTATION_STYLE_ASSIGNMENT(());\n",
+            "#212=PRESENTATION_STYLE_ASSIGNMENT(());\n\
+#213=STYLED_ITEM('hide root',(#212),#12);\n\
+#214=INVISIBILITY((#213));\n\
+#200=PRESENTATION_STYLE_ASSIGNMENT(());\n",
+        );
+        let file = parse_text(&hidden_root);
+        let step = build_step_assembly(&file, &tolerances, &AssemblyBuildOptions::structure_only())
+            .unwrap();
+        let root = step.root_instance(12).unwrap();
+        assert!(!step.assembly().instance(root).unwrap().visible());
+        assert!(step.assembly().visible_parts().unwrap().is_empty());
+    }
+
+    #[test]
+    fn contextual_step_styles_map_to_occurrence_colour_and_visibility() {
+        let styled = TWO_OCCURRENCES.replace(
+            "#200=PRESENTATION_STYLE_ASSIGNMENT(());\n\
+#201=STYLED_ITEM('hide',(#200),#90);\n\
+#202=INVISIBILITY((#201));\n",
+            "#220=COLOUR_RGB('ctx',0.25,0.5,0.75);\n\
+#221=SURFACE_STYLE_USAGE(.BOTH.,#222);\n\
+#222=SURFACE_SIDE_STYLE('',(#223));\n\
+#223=SURFACE_STYLE_FILL_AREA(#224);\n\
+#224=FILL_AREA_STYLE('',(#225));\n\
+#225=FILL_AREA_STYLE_COLOUR('',#220);\n\
+#226=PRESENTATION_STYLE_BY_CONTEXT((#221),#91);\n\
+#227=STYLED_ITEM('context colour',(#226),#40);\n\
+#190=COLOUR_RGB('override',0.9,0.1,0.2);\n\
+#191=SURFACE_STYLE_USAGE(.BOTH.,#192);\n\
+#192=SURFACE_SIDE_STYLE('',(#193));\n\
+#193=SURFACE_STYLE_FILL_AREA(#194);\n\
+#194=FILL_AREA_STYLE('',(#195));\n\
+#195=FILL_AREA_STYLE_COLOUR('',#190);\n\
+#196=PRESENTATION_STYLE_BY_CONTEXT((#191),#91);\n\
+#197=STYLED_ITEM('base',(),#40);\n\
+#198=CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM('override',(#196),#40,#197,(#91));\n\
+#228=STYLED_ITEM('base hide',(),#40);\n\
+#229=CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM('hidden occ',(),#40,#228,(#96));\n\
+#232=INVISIBILITY((#229));\n",
+        );
+        let tolerances = Tolerances::spike();
+        let file = parse_text(&styled);
+        assert_eq!(
+            file.metadata()
+                .styled_items
+                .iter()
+                .find(|item| item.id == 227)
+                .and_then(|item| item.context_occurrence),
+            Some(90)
+        );
+        assert_eq!(
+            file.metadata()
+                .styled_items
+                .iter()
+                .find(|item| item.id == 198)
+                .and_then(|item| item.context_occurrence),
+            Some(90)
+        );
+        assert_eq!(
+            file.metadata()
+                .styled_items
+                .iter()
+                .find(|item| item.id == 229)
+                .and_then(|item| item.context_occurrence),
+            Some(95)
+        );
+        assert!(file.plain_colour_of(40).is_none());
+        assert_eq!(
+            file.colour_of(90)
+                .map(|colour| [colour.red, colour.green, colour.blue]),
+            Some([0.9, 0.1, 0.2])
+        );
+        assert!(file.item_visible(90));
+        assert!(!file.item_visible(95));
+        let step = build_step_assembly(&file, &tolerances, &AssemblyBuildOptions::structure_only())
+            .unwrap();
+        let first = step.occurrence_id(90).unwrap();
+        let second = step.occurrence_id(95).unwrap();
+        let bolt_definition = step.definition_id(20).unwrap();
+        assert!(
+            step.assembly()
+                .definition(bolt_definition)
+                .unwrap()
+                .metadata()
+                .colour
+                .is_none()
+        );
+        let first_instance = step.assembly().instance(first).unwrap();
+        assert!(first_instance.visible());
+        assert_eq!(
+            first_instance
+                .metadata()
+                .and_then(|metadata| metadata.colour),
+            Some([0.9, 0.1, 0.2])
+        );
+        let second_instance = step.assembly().instance(second).unwrap();
+        assert!(!second_instance.visible());
+        assert!(
+            second_instance
+                .metadata()
+                .and_then(|metadata| metadata.colour)
+                .is_none()
+        );
+
+        let mut source: &[u8] = styled.as_bytes();
+        let streamed =
+            crate::assembly_stream::read_step_assembly_stream(&mut source, &tolerances).unwrap();
+        let streamed_first = streamed
+            .assembly()
+            .instance(streamed.occurrence_id(90).unwrap())
+            .unwrap();
+        let streamed_second = streamed
+            .assembly()
+            .instance(streamed.occurrence_id(95).unwrap())
+            .unwrap();
+        assert!(streamed_first.visible());
+        assert_eq!(
+            streamed_first
+                .metadata()
+                .and_then(|metadata| metadata.colour),
+            Some([0.9, 0.1, 0.2])
+        );
+        assert!(!streamed_second.visible());
+        assert_eq!(streamed.assembly().visible_parts().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn eager_conversion_attaches_all_bodies_of_one_definition() {
+        let text = TWO_LEVEL.replace(
+            "#40=SHAPE_REPRESENTATION('',(#25,#70),#9);\n",
+            "#40=SHAPE_REPRESENTATION('',(#25,#70,#71),#9);\n\
+#71=GEOMETRIC_SET('',(#5));\n",
+        );
+        let file = parse_text(&text);
+        let step = build_step_assembly(
+            &file,
+            &Tolerances::spike(),
+            &AssemblyBuildOptions::with_geometry(),
+        )
+        .unwrap();
+        let bolt_def = step.part_id(20).unwrap();
+        let bodies = step.assembly().part_bodies(bolt_def).unwrap().unwrap();
+        assert_eq!(bodies.len(), 2);
+    }
+
+    #[test]
+    fn product_with_own_geometry_and_children_splits_into_subassembly_and_own_part() {
+        let text = TWO_LEVEL.replace(
+            "#30=SHAPE_REPRESENTATION('',(#80,#87),#9);\n",
+            "#30=SHAPE_REPRESENTATION('',(#80,#87,#72),#9);\n\
+#72=GEOMETRIC_SET('',(#5));\n",
+        );
+        let file = parse_text(&text);
+        let mut step = build_step_assembly(
+            &file,
+            &Tolerances::spike(),
+            &AssemblyBuildOptions::structure_only(),
+        )
+        .unwrap();
+        let root_def = step.definition_id(12).unwrap();
+        let own_part = step.part_id(12).unwrap();
+        assert_ne!(root_def, own_part);
+        assert!(
+            step.assembly()
+                .definition(root_def)
+                .unwrap()
+                .is_subassembly()
+        );
+        assert!(step.assembly().definition(own_part).unwrap().is_part());
+        assert!(step.assembly().part_bodies(own_part).unwrap().is_none());
+        let placed = step.assembly().placed_parts().unwrap();
+        assert_eq!(placed.len(), 2);
+        assert_eq!(placed[0].definition, own_part);
+        assert!((placed[0].world.translation - Vector3::zeros()).norm() < 1e-12);
+        assert_eq!(placed[1].definition, step.definition_id(20).unwrap());
+        assert_eq!(step.load_geometry(&file, &Tolerances::spike()).unwrap(), 2);
+        assert_eq!(
+            step.assembly()
+                .part_bodies(own_part)
+                .unwrap()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn flat_product_without_occurrences_becomes_a_root_part_instance() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(1.,0.,0.));\n\
+#3=VECTOR('',#2,1.);\n\
+#4=LINE('',#1,#3);\n\
+#5=TRIMMED_CURVE('',#4,(0.),(2.),.T.,.PARAMETER.);\n\
+#6=GEOMETRIC_SET('',(#5));\n\
+#8=APPLICATION_CONTEXT('core data for automotive mechanical design processes');\n\
+#9=APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#8);\n\
+#10=PRODUCT('SOLO','solo','',(#8));\n\
+#11=PRODUCT_DEFINITION_FORMATION('','',#10);\n\
+#12=PRODUCT_DEFINITION('design','',#11,#9);\n\
+#13=PRODUCT_DEFINITION_SHAPE('','',#12);\n\
+#14=SHAPE_DEFINITION_REPRESENTATION(#13,#30);\n\
+#30=SHAPE_REPRESENTATION('',(#6),#9);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let step = build_step_assembly(
+            &file,
+            &Tolerances::spike(),
+            &AssemblyBuildOptions::with_geometry(),
+        )
+        .unwrap();
+        let def = step.definition_id(12).unwrap();
+        assert!(step.assembly().definition(def).unwrap().is_part());
+        let root = step.root_instance(12).unwrap();
+        let placed = step.assembly().placed_parts().unwrap();
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].path, vec![root]);
+        assert_eq!(step.assembly().part_bodies(def).unwrap().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn scaled_occurrence_placement_is_converted_to_similarity() {
+        let text = TWO_LEVEL.replace(
+            "#92=ITEM_DEFINED_TRANSFORMATION('','',#25,#87);",
+            "#92=CARTESIAN_TRANSFORMATION_OPERATOR_3D('',*,*,#60,2.,*);",
+        );
+        let file = parse_text(&text);
+        let step = build_step_assembly(
+            &file,
+            &Tolerances::spike(),
+            &AssemblyBuildOptions::structure_only(),
+        )
+        .unwrap();
+        let placed = step.assembly().placed_parts().unwrap();
+        assert_eq!(placed.len(), 1);
+        assert!((placed[0].world.scale - 2.0).abs() < 1e-12);
+        let point = placed[0].world.apply_point(Point3::new(1.0, 0.0, 0.0));
+        assert!((point - Point3::new(12.0, 0.0, 0.0)).norm() < 1e-9);
+        let bounds = step.assembly().world_bounds().unwrap().expect("bounds");
+        assert!((bounds.min - Point3::new(10.0, 0.0, 0.0)).norm() < 1e-9);
+        assert!((bounds.max - Point3::new(14.0, 0.0, 0.0)).norm() < 1e-9);
+    }
+}

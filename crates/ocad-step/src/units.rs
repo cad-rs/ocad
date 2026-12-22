@@ -221,7 +221,7 @@ fn is_shape_rep(keyword: &str) -> bool {
 
 /// Whether the item entity is a B-rep record a solid or shell model is built
 /// from.
-fn is_brep_item(keyword: &str) -> bool {
+pub(crate) fn is_brep_item(keyword: &str) -> bool {
     keyword == "manifold_solid_brep"
         || keyword == "brep_with_voids"
         || keyword == "faceted_brep"

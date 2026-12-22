@@ -1943,11 +1943,62 @@ impl GeometryMapper {
 
     /// Resolves every instance in id order and records topology structure.
     /// Content problems are counted, never fatal.
-    pub fn finalize(mut self) -> Result<MappedFile, StepError> {
+    pub fn finalize(self) -> Result<MappedFile, StepError> {
+        self.finalize_with_domains(true)
+    }
+
+    /// Resolves a structure-only instance subset: assembly, metadata,
+    /// mappings and unit context are extracted, while semantic domains the
+    /// streaming structure reader never retains stay empty.
+    pub(crate) fn finalize_structure(self) -> Result<MappedFile, StepError> {
+        self.finalize_with_domains(false)
+    }
+
+    /// Resolves a selective geometry subset with units carried from the
+    /// structure pass, extracting only the mapped geometry and mapping
+    /// records needed for body construction.
+    pub(crate) fn finalize_geometry(
+        mut self,
+        units: FileUnits,
+        uncertainty_mm: Option<f64>,
+    ) -> Result<MappedFile, StepError> {
+        self.units = units;
+        self.file.units = units;
+        self.file.uncertainty_mm = uncertainty_mm;
+        self.resolve_and_flush();
+        crate::mapping::extract_mappings(&self.instances, &mut self.file);
+        self.finish_raw_table();
+        Ok(self.file)
+    }
+
+    fn finalize_with_domains(mut self, all_domains: bool) -> Result<MappedFile, StepError> {
         let extracted = crate::units::extract(&self.instances);
         self.units = extracted.units;
         self.file.units = extracted.units;
         self.file.uncertainty_mm = extracted.uncertainty_mm;
+        self.resolve_and_flush();
+        crate::assembly::extract_assembly(&self.instances, &mut self.file)?;
+        self.file.metadata = crate::metadata::extract_metadata(
+            &self.instances,
+            &self.file.complex_groups,
+            &self.file.assembly,
+        );
+        if all_domains {
+            crate::pmi::extract_pmi(&self.instances, &mut self.file);
+            crate::annotation::extract_annotation(&self.instances, &mut self.file);
+        }
+        crate::mapping::extract_mappings(&self.instances, &mut self.file);
+        if all_domains {
+            crate::feature::extract_features(&self.instances, &mut self.file);
+            crate::fea::extract_fea(&self.instances, &mut self.file);
+            crate::kinematics::extract_kinematics(&self.instances, &mut self.file);
+            crate::validation::extract_validation(&self.instances, &mut self.file);
+        }
+        self.finish_raw_table();
+        Ok(self.file)
+    }
+
+    fn resolve_and_flush(&mut self) {
         self.next_synthetic = self
             .instances
             .keys()
@@ -1993,22 +2044,14 @@ impl GeometryMapper {
                 Built::Other => {}
             }
         }
-        crate::assembly::extract_assembly(&self.instances, &mut self.file)?;
-        self.file.metadata =
-            crate::metadata::extract_metadata(&self.instances, &self.file.complex_groups);
-        crate::pmi::extract_pmi(&self.instances, &mut self.file);
-        crate::annotation::extract_annotation(&self.instances, &mut self.file);
-        crate::mapping::extract_mappings(&self.instances, &mut self.file);
-        crate::feature::extract_features(&self.instances, &mut self.file);
-        crate::fea::extract_fea(&self.instances, &mut self.file);
-        crate::kinematics::extract_kinematics(&self.instances, &mut self.file);
-        crate::validation::extract_validation(&self.instances, &mut self.file);
+    }
+
+    fn finish_raw_table(&mut self) {
         if self.discard_entities {
             self.file.complex_groups.clear();
         } else {
-            self.file.entities = self.instances;
+            self.file.entities = std::mem::take(&mut self.instances);
         }
-        Ok(self.file)
     }
 
     /// Pull-based resolution with memoization (the reference implementations'
@@ -3617,7 +3660,7 @@ impl GeometryMapper {
         let point = match parent {
             MappedPoint::P3(point) => {
                 let transform = self.replica_transform(operator_id)?;
-                MappedPoint::P3(transform.point(point))
+                MappedPoint::P3(transform.apply_point(point))
             }
             MappedPoint::P2(point) => {
                 let transform = self.replica_transform_2d(operator_id)?;
@@ -5422,28 +5465,28 @@ impl GeometryMapper {
         Ok(match surface {
             MappedSurface::Plane(plane) => MappedSurface::Plane(
                 Plane::try_new(
-                    transform.point(plane.origin()),
-                    direction_or_err(transform.direction(plane.u_dir()))?,
-                    direction_or_err(transform.direction(plane.v_dir()))?,
+                    transform.apply_point(plane.origin()),
+                    direction_or_err(transform.apply_direction(plane.u_dir()))?,
+                    direction_or_err(transform.apply_direction(plane.v_dir()))?,
                 )
                 .map_err(|_| Skip::Bad("replicated plane did not validate"))?,
             ),
             MappedSurface::Cylinder(cylinder) => MappedSurface::Cylinder(
                 Cylinder::try_new(
-                    transform.point(cylinder.origin()),
-                    direction_or_err(transform.direction(cylinder.axis()))?,
-                    direction_or_err(transform.direction(cylinder.x_dir()))?,
-                    direction_or_err(transform.direction(cylinder.y_dir()))?,
+                    transform.apply_point(cylinder.origin()),
+                    direction_or_err(transform.apply_direction(cylinder.axis()))?,
+                    direction_or_err(transform.apply_direction(cylinder.x_dir()))?,
+                    direction_or_err(transform.apply_direction(cylinder.y_dir()))?,
                     cylinder.radius() * scale,
                 )
                 .map_err(|_| Skip::Bad("replicated cylinder did not validate"))?,
             ),
             MappedSurface::Cone(cone) => MappedSurface::Cone(
                 Cone::try_new(
-                    transform.point(cone.apex()),
-                    direction_or_err(transform.direction(cone.axis()))?,
-                    direction_or_err(transform.direction(cone.x_dir()))?,
-                    direction_or_err(transform.direction(cone.y_dir()))?,
+                    transform.apply_point(cone.apex()),
+                    direction_or_err(transform.apply_direction(cone.axis()))?,
+                    direction_or_err(transform.apply_direction(cone.x_dir()))?,
+                    direction_or_err(transform.apply_direction(cone.y_dir()))?,
                     cone.semi_angle(),
                 )
                 .map_err(|_| Skip::Bad("replicated cone did not validate"))?
@@ -5451,20 +5494,20 @@ impl GeometryMapper {
             ),
             MappedSurface::Sphere(sphere) => MappedSurface::Sphere(
                 Sphere::try_new(
-                    transform.point(sphere.center()),
-                    direction_or_err(transform.direction(sphere.x_dir()))?,
-                    direction_or_err(transform.direction(sphere.y_dir()))?,
-                    direction_or_err(transform.direction(sphere.z_dir()))?,
+                    transform.apply_point(sphere.center()),
+                    direction_or_err(transform.apply_direction(sphere.x_dir()))?,
+                    direction_or_err(transform.apply_direction(sphere.y_dir()))?,
+                    direction_or_err(transform.apply_direction(sphere.z_dir()))?,
                     sphere.radius() * scale,
                 )
                 .map_err(|_| Skip::Bad("replicated sphere did not validate"))?,
             ),
             MappedSurface::Torus(torus) => MappedSurface::Torus(
                 Torus::try_new(
-                    transform.point(torus.center()),
-                    direction_or_err(transform.direction(torus.x_dir()))?,
-                    direction_or_err(transform.direction(torus.y_dir()))?,
-                    direction_or_err(transform.direction(torus.z_dir()))?,
+                    transform.apply_point(torus.center()),
+                    direction_or_err(transform.apply_direction(torus.x_dir()))?,
+                    direction_or_err(transform.apply_direction(torus.y_dir()))?,
+                    direction_or_err(transform.apply_direction(torus.z_dir()))?,
                     torus.major_radius() * scale,
                     torus.minor_radius() * scale,
                 )
@@ -5475,7 +5518,8 @@ impl GeometryMapper {
                     .controls()
                     .iter()
                     .map(|control| {
-                        let point = transform.point(Point3::new(control.x, control.y, control.z));
+                        let point =
+                            transform.apply_point(Point3::new(control.x, control.y, control.z));
                         Vector4::new(point.x, point.y, point.z, control.w)
                     })
                     .collect();
@@ -5502,8 +5546,8 @@ impl GeometryMapper {
                 MappedSurface::Revolution {
                     basis: basis_id,
                     axis: Axis1Frame {
-                        origin: transform.point(axis.origin),
-                        dir: direction_or_err(transform.direction(axis.dir))?,
+                        origin: transform.apply_point(axis.origin),
+                        dir: direction_or_err(transform.apply_direction(axis.dir))?,
                     },
                 }
             }
@@ -5522,7 +5566,7 @@ impl GeometryMapper {
                 }
                 MappedSurface::Extrusion {
                     basis: basis_id,
-                    direction: direction_or_err(transform.direction(*direction))?,
+                    direction: direction_or_err(transform.apply_direction(*direction))?,
                     magnitude: magnitude * scale,
                 }
             }
@@ -6116,26 +6160,26 @@ fn replicate_curve(
     Some(match curve {
         MappedCurve::Line(line, magnitude) => MappedCurve::Line(
             Line3::try_new(
-                transform.point(line.origin()),
-                direction_or_err(transform.direction(line.derivative())).ok()?,
+                transform.apply_point(line.origin()),
+                direction_or_err(transform.apply_direction(line.derivative())).ok()?,
             )
             .ok()?,
             magnitude * scale,
         ),
         MappedCurve::Circle(circle) => MappedCurve::Circle(
             Circle3::try_new(
-                transform.point(circle.center()),
-                direction_or_err(transform.direction(circle.x_dir())).ok()?,
-                direction_or_err(transform.direction(circle.y_dir())).ok()?,
+                transform.apply_point(circle.center()),
+                direction_or_err(transform.apply_direction(circle.x_dir())).ok()?,
+                direction_or_err(transform.apply_direction(circle.y_dir())).ok()?,
                 circle.radius() * scale,
             )
             .ok()?,
         ),
         MappedCurve::Ellipse(ellipse) => MappedCurve::Ellipse(
             Ellipse3::try_new(
-                transform.point(ellipse.center()),
-                direction_or_err(transform.direction(ellipse.x_dir())).ok()?,
-                direction_or_err(transform.direction(ellipse.y_dir())).ok()?,
+                transform.apply_point(ellipse.center()),
+                direction_or_err(transform.apply_direction(ellipse.x_dir())).ok()?,
+                direction_or_err(transform.apply_direction(ellipse.y_dir())).ok()?,
                 ellipse.major_radius() * scale,
                 ellipse.minor_radius() * scale,
             )
@@ -6143,18 +6187,18 @@ fn replicate_curve(
         ),
         MappedCurve::Parabola(parabola) => MappedCurve::Parabola(
             Parabola3::try_new_with_x(
-                transform.point(parabola.vertex()),
-                direction_or_err(transform.direction(parabola.normal())).ok()?,
-                direction_or_err(transform.direction(parabola.x_dir())).ok()?,
+                transform.apply_point(parabola.vertex()),
+                direction_or_err(transform.apply_direction(parabola.normal())).ok()?,
+                direction_or_err(transform.apply_direction(parabola.x_dir())).ok()?,
                 parabola.focal() * scale,
             )
             .ok()?,
         ),
         MappedCurve::Hyperbola(hyperbola) => MappedCurve::Hyperbola(
             Hyperbola3::try_new(
-                transform.point(hyperbola.center()),
-                direction_or_err(transform.direction(hyperbola.x_dir())).ok()?,
-                direction_or_err(transform.direction(hyperbola.y_dir())).ok()?,
+                transform.apply_point(hyperbola.center()),
+                direction_or_err(transform.apply_direction(hyperbola.x_dir())).ok()?,
+                direction_or_err(transform.apply_direction(hyperbola.y_dir())).ok()?,
                 hyperbola.major_radius() * scale,
                 hyperbola.minor_radius() * scale,
             )
@@ -6165,7 +6209,7 @@ fn replicate_curve(
                 .controls()
                 .iter()
                 .map(|control| {
-                    let point = transform.point(Point3::new(control.x, control.y, control.z));
+                    let point = transform.apply_point(Point3::new(control.x, control.y, control.z));
                     Vector4::new(point.x, point.y, point.z, control.w)
                 })
                 .collect();
@@ -6196,7 +6240,7 @@ fn replicate_curve(
             basis: Box::new(replicate_curve(basis, transform, depth + 1)?),
             basis_id: *basis_id,
             distance: distance * scale,
-            ref_dir: direction_or_err(transform.direction(*ref_dir)).ok()?,
+            ref_dir: direction_or_err(transform.apply_direction(*ref_dir)).ok()?,
         },
     })
 }

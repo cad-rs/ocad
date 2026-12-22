@@ -6,5 +6,15 @@ rust-version.workspace = true
 license.workspace = true
 description = "Assembly structure and spatial indexing for large assemblies."
 
+[dependencies]
+ocad-brep = { path = "../ocad-brep" }
+ocad-math = { path = "../ocad-math" }
+ocad-topoalgo = { path = "../ocad-topoalgo" }
+nalgebra.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+ocad-build = { path = "../ocad-build" }
+
 [lints]
 workspace = true

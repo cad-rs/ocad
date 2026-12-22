@@ -242,7 +242,7 @@ impl BodyBuilder {
             .map_err(|_| BuildError::MissingPrerequisite)
     }
 
-    /// Attaches a parameter-space curve to one edge of a face (M-03).
+    /// Attaches a parameter-space curve to one edge of a face.
     pub fn add_face_pcurve(
         &mut self,
         face: FaceId,

@@ -26,4 +26,4 @@ pub use deterministic::{cos, sin};
 pub use interval::Interval;
 pub use predicates::{Sign, orient2d};
 pub use tolerance::Tolerances;
-pub use transform::Rigid3;
+pub use transform::{Rigid3, Similarity3};

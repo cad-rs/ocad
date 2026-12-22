@@ -12,6 +12,8 @@ use std::time::Instant;
 
 use ocad_step::{Driver, GeometryMapper, StepWriteOptions};
 
+use crate::bench_support::peak_rss_mb;
+
 const DEFAULT_DIR: &str = "temp/step-bench";
 
 pub fn run(args: &[String]) -> Result<(), String> {
@@ -237,20 +239,5 @@ impl<W: Write> Write for CountingWriter<W> {
 
     fn flush(&mut self) -> std::io::Result<()> {
         self.inner.flush()
-    }
-}
-
-fn peak_rss_mb() -> f64 {
-    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-    if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } != 0 {
-        return 0.0;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        usage.ru_maxrss as f64 / (1024.0 * 1024.0)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        usage.ru_maxrss as f64 * 1024.0 / (1024.0 * 1024.0)
     }
 }

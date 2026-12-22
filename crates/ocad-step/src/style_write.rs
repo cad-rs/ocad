@@ -840,7 +840,17 @@ impl StyleWriter<'_> {
         for styled in styled_items {
             let styles = self.reference_list(&styled.styles, RefRole::Style)?;
             let item = self.reference(styled.item, RefRole::Item)?;
-            let body = if styled.over_riding {
+            let body = if !styled.style_context.is_empty() {
+                let over = match styled.over_riding_item {
+                    Some(over) => self.reference(over, RefRole::Style)?,
+                    None => "$".into(),
+                };
+                let contexts = self.reference_list(&styled.style_context, RefRole::Other)?;
+                format!(
+                    "CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM('{}',{styles},{item},{over},{contexts})",
+                    escape_text(&styled.name)
+                )
+            } else if styled.over_riding {
                 let over = match styled.over_riding_item {
                     Some(over) => self.reference(over, RefRole::Style)?,
                     None => "$".into(),
@@ -876,7 +886,15 @@ impl StyleWriter<'_> {
                 hidden.push(layer.id);
             }
         }
+        hidden.extend(
+            model
+                .styled_items
+                .iter()
+                .filter(|styled| !styled.visible)
+                .map(|styled| styled.id),
+        );
         if !hidden.is_empty() {
+            hidden.sort_unstable();
             let items = hidden
                 .iter()
                 .map(|id| format!("#{id}"))
@@ -1007,6 +1025,10 @@ mod tests {
 #44=OVER_RIDING_STYLED_ITEM('override',(#30),#6,#31);\n\
 #45=MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('md',(#31,#43,#44),#4);\n\
 #46=MECHANICAL_DESIGN_AND_DRAUGHTING_RELATIONSHIP('rel','desc',#45,#4);\n\
+#47=STYLED_ITEM('hidden',(#30),#6);\n\
+#48=INVISIBILITY((#47));\n\
+#49=CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM('ctx',(#30),#6,#31,(#6));\n\
+#50=INVISIBILITY((#49));\n\
 ENDSEC;\nEND-ISO-10303-21;\n";
 
     #[test]
@@ -1024,6 +1046,9 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(round.point_styles, model.point_styles);
         assert_eq!(round.text_styles, model.text_styles);
         assert_eq!(round.styled_items, model.styled_items);
+        assert!(model.styled_items.iter().any(|styled| !styled.visible));
+        assert!(round.hidden_items.contains(&6));
+        assert_eq!(round.hidden_items, model.hidden_items);
         assert_eq!(round.layers, model.layers);
         assert_eq!(
             round.curve_style_font_patterns,

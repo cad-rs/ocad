@@ -8,6 +8,7 @@ description = "STEP (AP203/AP214/AP242) reader and writer."
 
 [dependencies]
 nalgebra.workspace = true
+ocad-assembly = { path = "../ocad-assembly" }
 ocad-build = { path = "../ocad-build" }
 ocad-brep = { path = "../ocad-brep" }
 ocad-geom = { path = "../ocad-geom" }

@@ -508,3 +508,484 @@
 - **环面-回转壁整圆棱边补充 (2026-12-20)**: cadrs `rim_blend.rs:47-180,1100-1185` 的 `Meridian::Circle` 处理环面圆与 `Meridian::Line` 的线-圆求交 (倒角点取 `rim_chamfer_at` 的 rim 半径圆交点), springrep `rolling.rs:850-1042,950-1050` 的 `Ring`/`ring_of` 接受同轴 `Surface::Torus` 与 `Cylinder`/`Cone` 并保存两接触圆与环面主半径/管弧, SolidCore `fillet_exact/class.rs:141-465,1533-1684` 的 `QuadricKind::Torus`/`Meridian::Line`/`Meridian::Circle` 与 `circle_offset_meridian` 分类圆-线偏移交点. 本仓据此新增 `try_blend_torus_revolved_rim`: 子午面环面偏移圆与回转面偏移线求交取近根 (圆角), 或环面经圆与 rim 半径圆交点取正向支 (倒角), 输出精确环面或回转直线带; 分别按参数裁短环面接缝圆与回转面接缝直线, 保留其余拓扑/窗口/pcurve/容差与壳方向.
 
 - **环面-球面整圆棱边补充 (2026-12-20)**: cadrs `rim_blend.rs:47-180,1100-1185` 的 `Meridian::Circle` 同时覆盖 Torus/Sphere 子午圆并对两偏移圆求交, `rim_chamfer_at` 以 rim 为心距离圆与面子午圆求交; springrep `rolling.rs:850-1042,950-1050` 的 `Ring`/`ring_of` 接受同轴 `Surface::Torus` 与 `Surface::Sphere` 两面并保存两接触圆与环面主半径/管弧; SolidCore `fillet_exact/class.rs:141-465,1533-1684` 的 `QuadricKind::Torus`/`Meridian::Circle` 与 `circle_offset_meridian` 覆盖两圆偏移分类. 本仓据此新增 `try_blend_torus_sphere_rim`: 以共同子午圆中心/半径统一球面与环面 (球心或管心圆), 圆角取一般圆-圆偏移近根、倒角取 rim 半径圆-子午圆交点正向支, 输出精确环面或回转直线带; 两面接缝大圆参数裁短并保留其余拓扑/窗口/pcurve/容差与壳方向.
+
+## 9. 装配结构与大型装配体（Assembly / Large Assemblies，2026-12-21）
+
+**调研问题**: `ocad-assembly` 的数据模型如何做到原型/实例分离、嵌套子装配共享、层级变换、按需几何与千万级实例的可扩展性? 对照开源内核的装配 crate 与 STEP 装配展开实现, 选定第一片实现形态.
+
+**核对范围与版本**: 只读本地快照 `temp/face-window-survey/repos/{popkern,brepkit,cadrs,geop,Workpiece}`、`temp/oss-ssi-survey/data/geop`、`temp/wp0.5-pcurves-refs/truck`、`temp/face-window-survey/repos/solidcore`、`temp/scx/data/docs`; OCCT XCAF/STEPCAFControl 与 `BRepGraph` 按 `docs/requirements.md` 1.3 对标表和 `docs/competitor-survey.md` §5 的既有调研核对, 本机未逐行审阅其装配源文件.
+
+| 参照 | 装配数据模型 | 遍历/世界变换 | 几何与共享 | 可借鉴 / 差异 |
+|---|---|---|---|---|
+| **popkern** | `popkern-assembly/src/assembly.rs:14-100`: `DefinitionId(u32)` + `DefinitionContent::{Part(Model), Assembly(Vec<Instance>)}`, `Instance { name, definition, placement, visible }`, 根 `root: Vec<Instance>` | `tree.rs:54-165` 递归 `expand` 生成 `TreeRow`; `resolve` 按名字路径查找 | `flatten.rs:103-130` 按需构建/变换 `FlatBody`; `parts_cache.rs:68-118` 以定义缓存已构建 Part; `step_import.rs:52-200` 将 STEP 产品树按“有子件的产品=子装配, 自带几何=原点 part”导入 | 定义/实例两分与共享子装配是最直接的形态; 递归展开不满足 L-02, 本仓改显式栈; 每实例内嵌 `name: String` 对千万级偏重 |
+| **brepkit** | `crates/operations/src/assembly.rs:25-140`: 扁平 `components: Vec<Component>` + `ComponentId(usize)` + `parent/children` + 共享 `SolidId`; `roots` 保存顶层顺序 | `world_transform` (`:148-160`) 沿父链循环; `placed_components` (`:177-198`) 显式栈先序; `bill_of_materials` (`:224-238`) 按几何去重计数 | 每个 component 只引用 `SolidId`, 不复制几何; 组件可按父子挂接 | 显式栈与“共享几何句柄”直接采用; 其每父子路径独立存 component 行, 子装配多实例复用会重复存出现行, 本仓用定义树存一次 |
+| **cadrs** | `crates/cadrs_core/src/assembly/mod.rs:292-354`: `Instance` 独立记录 (UUID、`Pose`、hidden/fixed/suppressed/flexible 等); `structure.rs` 把子装配实例展开为 `Occurrence` | 应用层 `occurrences`/`structure` 计算各层 `pose`/`in_top`/`in_child`; 文档层命令驱动 | `instances.rs:25-180`: `InstanceList` 按 `PIECE=1024` 分块 `Arc<Vec<Instance>>` 写时复制, 首次查找建 `InstanceId -> index`; `bom.rs` 分层/扁平 BOM | 分块共享、ID 索引和“实例与几何来源分离”值得后续撤销/大规模演进借鉴; 其 mate/solver/BOM 设置属于应用层, 本内核不引入 |
+| **truck** | `truck-assembly/src/assy.rs:7-49`: 通用 DAG, 节点 `NodeEntity<Shape, NodeAttrs>`, 边 `EdgeEntity<Matrix, EdgeAttrs>`, `Assembly = Dag<...>` | `dag.rs:189-250, 656-712`: `Path` 累乘边矩阵, `maximal_paths_iter` 惰性产出路径 | `Shape` 泛型由上层决定; 共享通过 DAG 节点复用 | DAG/惰性路径值得参考; 但通用图不直接表达“定义/实例”的业务约束, 需要上层另建校验 |
+| **geop** | `ops/geop-ops-model/src/placed/mod.rs:114-200`: `Located`/`Placed` 引用程序文件实例, `placed_parts` 汇总; `ops/geop-ops-assembly` 负责 mates/拖动/爆炸 | 应用层按 name/state 计算放置; 编辑时 `Settler` 求解 mates | 多处实例共享同一绘制/构建结果 (`ops/geop-ops-assembly/src/placed.rs`), 移动不重建几何 | 实例只引用原型、共享构建结果的方向一致; 强绑定程序文件与约束求解, 不在内核范围 |
+| **SolidCore / scx** | `solidcore-record/src/step/product.rs:75-90, 1149-1190`: `ProductStructure` 多个扁平向量 + 实体 id 序索引; `MAX_ASSEMBLY_DEPTH=32`, `MAX_VISITS=100_000`; `solidcore-ops/src/step_assembly.rs:26-120`: `placed_bodies` 从产品结构产出 `(entity, world matrix)` | `ProductStructure::instances` (`:1150-1190`) 与 `placed_bodies` 递归展开, 超深度/超访问数拒绝; scx `01-architecture.md:102,561` 把 `step_assembly` 放在 `scx-step`, 内核用 `Brep`/`Placed { body, frame }`, 无独立 assembly crate | 结构先解析为扁平数据, 几何由 body/ops 组装; 同一产品结构只存一份 | 扁平向量 + 索引布局采用; 递归展开和固定 100k 访问上限不适合本仓 L-02 与千万级目标, 本仓显式栈并按调用方限制; STEP 适配层仍归 `ocad-step` |
+| **OCCT** | XCAF/OCAF 文档层 `XCAFDoc_ShapeTool` 原型/引用 label 树 + `STEPCAFControl` 读写装配; OCCT 8.0 `BRepGraph` 在产品/实例模型层提供关联表表示 | `TopLoc_Location`/实例位置链与 `BRepGraph` 遍历; 文档层管理名称/颜色/层 | 原型几何标记为共享, 出现只存位置; 空间查询有 `BVH`/`BRepBndLib` | 原型/出现分离与元数据挂载方式一致; label/文档层过重, 内核采用稠密索引 + 纯值 `Assembly` |
+
+**行业收敛与关键观察**:
+
+1. **定义树是主流**: popkern、OCCT、STEP 产品结构都把“定义”与“出现”分开; 定义只存一次, 出现只存变换. brepkit 的平铺 component 更易实现但会在子装配复用时重复出现行, 不适合本仓以共享子装配支撑大装配的方向.
+2. **紧凑存储/稳定 ID 是共识**: brepkit、SolidCore、cadrs 都用索引/句柄引用实体, 并把热数据放在扁平容器; cadrs 的 1024 分块 Arc 共享是百万实例文档的后续优化, 第一片先保持扁平 `Vec` + 32 位不可复用 ID.
+3. **显式栈遍历**: popkern 与 SolidCore 的展开都是递归; 本仓 L-02 明确要求遍历不依赖递归, brepkit 的 `placed_components` 是直接参照.
+4. **几何按需**: popkern 的 `flatten`/`parts_cache` 表明几何应在使用时才构建/变换; 内核 `ocad-assembly` 不持有加载器, 只在 part 定义上留可选几何/局部包围盒槽位, 由 `ocad-step`/会话按需填充.
+5. **约束在层次边界**: 环、父定义类型、未知 ID 在构造时拒绝 (popkern `check_acyclic`); 深度/访问量上限只在展开时按场景配置 (SolidCore 的固定上限是一个保守默认, 本仓不硬编码到数据结构里).
+
+### 路线结论
+
+采用 **定义树 + 扁平运行表**: `DefinitionId`/`InstanceId` 为稠密 32 位索引; `Definition` 分为 `Part` (可选 `Body` 几何和可选局部包围盒) 与 `Subassembly` (子出现列表 + 元数据); `Instance` 只存 `definition`/`parent`/`Rigid3`/`visible`/可选元数据. 遍历与环检测全部用显式栈; 世界变换按 `Rigid3::compose` 组合; `visit_placed` 以路径切片回调避免为每行分配路径, 另提供 `placed_parts` 便利方法; 几何/包围盒由调用方按需填充. 详见 `docs/adr/0001-assembly-structure.md` 与 `docs/tech-selection.md` §120. 本片覆盖 L-01/L-02 核心数据模型与 L-04/L-06 的槽位/元数据; L-05 空间索引与 STEP 适配留作后续片.
+
+## 10. 装配空间索引（Spatial Index / BVH & Picking，2026-12-21）
+
+**调研问题**: 大型装配体在内存中已有 `Assembly` 定义树与每个零件的局部包围盒后, 如何建立装配级包围盒层次结构 (L-05), 支持盒查询 (视锥裁剪的宽相) 与拾取 (射线宽相), 而不复制每个实例的几何?
+
+**核对范围**: `temp/face-window-survey/repos/brepkit/crates/math/src/{bvh,aabb}.rs`, `temp/face-window-survey/repos/cadrs/crates/cadrs_kernel/src/native/bvh.rs`, `temp/face-window-survey/repos/Workpiece/{lib/render/src/bvh.rs,lib/core/src/ray}` 与 `cad/cad-ui/src/picking.rs`, `temp/face-window-survey/repos/popkern/crates/popkern-assembly/src/mesh_bvh.rs`, 以及 OCCT `src/FoundationClasses/TKMath/BVH` 包名与 `tests/lowalgos/bvh` (OCCT 只读, 未逐行核对全部查询入口).
+
+| 参照 | 树结构与构建 | 查询接口 | 可借鉴 / 差异 |
+|---|---|---|---|
+| **brepkit** | `crates/math/src/bvh.rs:12-75`: 扁平 `nodes: Vec<BvhNode>`, 递归 SAH/最长轴式分割, 叶节点存 primitive id; `WHOLE`/NaN 箱放在独立子树; `aabb.rs:187-320`: `Aabb3::intersects`/`ray_intersects`(slab) | `query_overlap_into` (`:88-111`), `query_ray_into` (`:123-...`), `query_line_into`, `query_closest` (`:...`) 提供复用缓冲的 `_into` 变体与最近点剪枝 | 扁平节点 + 复用输出缓冲 + 显式栈直接采用; `_into` 接口避免查询热路径反复分配; 其 `query_closest` 说明 AABB 距离只是下界, 精确最近点需回调窄相 |
+| **cadrs** | `crates/cadrs_kernel/src/native/bvh.rs:32-130`: 递归中位数分割: 按中心盒最长轴 `select_nth_unstable_by`, 叶最多 `LEAF=4`, 节点拥有 `boxes` + `items`; `ray_box` (`:193-...`) 做区间 `[t0,t1]` slab 测试; `pairs` (`:137-...)` 双树遍历 | `query` (盒重叠) 与 `ray` (射线段), 返回叶子原始索引 | 中位数最长轴分割简单、确定、易验证; 叶大小 4 与盒/射线接口直接采用; 其 `Node` 用 `Box` 树节点, 本仓改扁平 `Vec<Node>` 省分配 |
+| **Workpiece** | `lib/render/src/bvh.rs:112-...`: 扁平节点 (`at,count,min,max`), 构建时 16 桶 SAH 分割三角形, 深度超 `DEEP` 后改中位数, 显式栈构建; 叶大小 `LEAF=4` | 射线遍历显式栈, 针对三角形拾取; `cad/cad-ui/src/picking.rs` 定义世界/实例路径、深度与类别 (`顶点/边/面`) 排序 | 扁平节点、`LEAF=4`、显式栈构建与查询采用; 三角形 SAH 和深度/类别拾取策略属于渲染/UI 窄相, 本仓只做 AABB 宽相 |
+| **popkern** | `crates/popkern-assembly/src/mesh_bvh.rs:1-160`: 每个 definition 的局部三角网格建一次 BVH, 每个 placement 变换三角形并重拟合节点盒, 不复制定义网格 | 两个网格的 branch-and-bound 距离/相交, 点包含射线奇偶 | “原型索引建一次, 实例变换后重拟合”的思路可作为后续按定义共享 BVH 的原型; 本片先按展开后的 `PlacedPart` 建 AABB 树, 保持查询简单 |
+| **OCCT** | `src/FoundationClasses/TKMath/BVH` (OCCT 8.x 通用 BVH 包, 含盒/队列构建与线性化) 与 `tests/lowalgos/bvh` | 盒/射线/最近对象的通用 BVH 查询, 供选择与求交使用 | 通用 BVH 分层 (构建器/树/查询) 与“宽相保守、窄相精确”的分界与主流一致; 本仓用轻量扁平实现, 不引入选择框架 |
+
+**行业收敛与关键观察**:
+
+1. **静态 AABB 树 + 显式栈** 是共同形态: 装配实例的几何在会话内不可变, 先建静态树最直接; 查询返回候选 ID, 由调用方做窄相精确求交/拾取.
+2. **分割策略两派**: 中位数最长轴分割 (cadrs) 代码短、最坏情况可预期、确定; SAH 桶分割 (Workpiece/brepkit) 查询更优但构造成本高. 本片先采用中位数最长轴分割, 叶大小 4; 后续以基准决定是否改 SAH.
+3. **扁平节点与 `_into` 缓冲**: brepkit/Workpiece 都避免每个节点堆分配, brepkit 提供复用结果缓冲; 对大型装配查询热路径重要.
+4. **保守宽相**: 视锥只做 AABB 平面对齐测试 (可能误收不可漏收), 射线只做 AABB slab; 精确点/三角形测试留给后续几何窄相.
+5. **空间索引不存几何**: 只存世界 AABB、定义/路径引用, 路径放共享 ID arena; 实例几何仍在 part 定义中共享.
+
+### 路线结论
+
+在 `ocad-assembly` 新增 `SpatialIndex`: 从 `Assembly::visit_placed` 展开有局部包围盒的叶零件, 以 `bounds.transformed(world)` 得世界 AABB, 扁平 `Vec<Node>` 按最长轴中位数分割 (叶最多 4 项), 路径存入共享 `path_ids` arena; 提供 `query_bounds(_into)`、`query_frustum(_into)`、`query_ray` (按 `t_enter` 排序) 与 `instance(index)` 视图. 详见 `docs/adr/0002-assembly-spatial-index.md` 与 `docs/tech-selection.md` §121. 限制: 仅 AABB 宽相; 无增量更新/重拟合, 无按定义共享 BVH, 无精确几何窄相; 后续接入 STEP 流式几何时补.
+
+## 11. STEP 装配结构到 ocad-assembly 的适配（STEP Product Structure → Assembly，2026-12-21）
+
+**调研问题**: STEP 的 `PRODUCT` / `PRODUCT_DEFINITION` / `NEXT_ASSEMBLY_USAGE_OCCURRENCE` / 放置记录如何转换为本仓的 `ocad_assembly::Assembly`? 转换时如何保持原型/实例分离、共享子装配、元数据、局部包围盒, 并支持 L-04 的结构先行/几何按需?
+
+**核对范围**: `temp/face-window-survey/repos/popkern/crates/popkern-assembly/src/step_import.rs` (`:52-360`), `temp/face-window-survey/repos/springrep/src/step/read.rs` (`:108-150, 275-340, 745-850`), `temp/face-window-survey/repos/solidcore/crates/solidcore-record/src/step/product.rs` (`:75-90, 1149-1190`), `temp/face-window-survey/repos/solidcore/crates/solidcore-ops/src/step_assembly.rs` (`:26-120`), 本仓 `crates/ocad-step/src/{assembly.rs,assembly_tree.rs,brep.rs}`.
+
+| 参照 | STEP → 装配的拆解规则 | 几何/元数据 | 失败与边界处理 | 可借鉴 / 差异 |
+|---|---|---|---|---|
+| **popkern** | `step_import.rs:52-140, 180-260`: 先子后父收集可达 product; 有子件的 product = 子装配; 有自带实体的 product 建立 part 定义; 单根装配的出现提升为顶层, 多根各放到原点; 带自有实体又有子件的产品在子装配原点放一个 part 实例 | `record_part` (`:300-360`) 把每个实体体 raw_body 记入 part 模型、取文件精度、把颜色设为 part appearance; 报告统计 products/parts/subassemblies/instances/solids/refused_solids/refused_instances | 非刚体放置、环、无效几何不猜, 记入 report 并跳过其余可加载部分; 完全无产品实体时报错说明文件携带的形状类型 | 自有几何+子件拆成原点 part、结构按产品/出现分离、报告化失败直接采用; 其 part 可含多实体, 对应本仓 part 多 Body 模型; 它只支持刚体且把几何一次构建进 part, 本仓把几何留槽位按需加载 |
+| **SolidCore / scx** | `product.rs:83-90, 1149-1190`: 产品结构为扁平向量 (products/definitions/representations/links/occurrences/roots), `instances()` 带深度/访问上限展开; `step_assembly.rs:26-120`: `placed_bodies` 将产品结构展开为带世界矩阵的 `PlacedBody` | 结构读取与 body 构造分离 (先结构后 ops 构建); 名称/颜色按 stylistic records 保存, 由上层选色 | 深度 >32、访问 >100k、缺引用、环或奇异映射一律带原因拒绝 | 扁平索引布局与结构化拒绝一致; 其结构/几何分离正对应本仓 L-04 的 `load_geometry` 延迟; 本仓不使用固定的 100k 访问上限 |
+| **springrep** | `src/step/read.rs:108-150, 275-340, 745-850`: 以 `placement` 为对象保存每次装配 use 的变换与父链; `PRODUCT_DEFINITION` / shape rep / mapped item 沿产品链解析; 无根可达的产品位于环上时拒绝 | 几何与 placement 分离, 出现复用同一 solid | 循环、循环装配、缺失/冲突关系拒绝; `place_uses_without_relationship` 处理无关系放置 | “每个出现只存 placement、共享原型几何”与多关系冲突处理方向一致; 本仓复用 `ocad-step` 已解析的 `OccurrenceRecord` 放置记录 (含 operator/帧解析与拒绝表) |
+| **ocad-step 现有** | `assembly.rs:33-120, 217-305`: 已提取 `ProductRecord` (id/definition/identifier/name/description/shape_rep) 与 `OccurrenceRecord` (id/name/parent/child/placement); `occurrence_transform` 返回 `Similarity3`; `assembly_tree.rs:36-115` 重建写侧产品树; `brep.rs:6653-6743` `definition_bodies` 建局部体 | `metadata.rs` 提供 `item_names`、`item_colours`/`colour_of`; `assembly.rs:398-460` 提供递归定义包围盒; 本片新增 `definition_own_bounds` 只算定义自身形状 | `rejected_occurrences` 记录非法 operator; `assembly_tree`/`brep` 对拒绝放置返回 `BrepError::Rejected`; 循环用栈保护截断 | 直接使用现有记录与 `definition_bodies`; 新增转换模块不重复解析 STEP, 保留 `MappedFile` 为唯一真值 |
+
+**行业收敛与关键观察**:
+
+1. **产品定义树是转换的脊**: 所有实现都把 `PRODUCT_DEFINITION` 映射为定义、`NAUO` 映射为出现、放置只挂在出现上; 共享 product 定义天然变成共享原型的多次出现.
+2. **自有几何 + 子件拆分**: popkern 把这种产品拆成“子装配 + 原点 part”; 本仓 `Definition` 区分 Part/Subassembly (ADR 0001), 采用同一拆法保持一致.
+3. **结构先于几何**: SolidCore 把产品结构读取与 body 构造分给不同层; 本仓 `Assembly` 的 part 几何槽位支持同样分层, 转换默认只建结构/元数据/记录包围盒, `load_geometry` 再按定义构建 `Body`.
+4. **拒绝要带原因**: 非法放置 (非刚体/未解析帧)、环、未知定义必须结构化拒绝而不是静默 identity; popkern 的 report 跳过策略和 SolidCore/springrep 的拒绝策略各有适用场景, 本仓当前转换返回 `BrepError::Rejected` 便于上层发现坏文件, 后续可加逐项 report/部分加载选项.
+5. **元数据来自表示风格**: 产品/出现名称来自 STEP 名称字段, 颜色通过 `colour_of` 解析目标 item (或产品/表示实体); 未解析颜色留空, 不猜.
+
+### 路线结论
+
+在 `ocad-step` 新增 `assembly_build.rs` (`build_step_assembly` + `StepAssembly`): 以现有 `AssemblyModel` 的产品/出现为输入, 预建定义映射; 有子出现者建 `Subassembly`, 有自有几何者另建 `Part` 并在子装配原点放实例; 顶层产品 (不被任何出现作为 child) 在根放置 identity 实例, 无出现文件按产品平铺为根实例; 元数据映射 name/identifier/description/colour, 局部包围盒用 `definition_own_bounds`; 结构先行模式下几何槽位留空, `load_geometry` / `load_definition_geometry` 用 `definition_bodies` 按需填充 (支持一个 part 多 Body). 非刚体 (scale != 1)、未解析放置、`rejected_occurrences` 与组装错误返回 `BrepError::Rejected`. 详见 `docs/adr/0003-step-assembly-adapter.md` 与 `docs/tech-selection.md` §122.
+
+## 12. 装配实例相似变换（Similarity Placement，2026-12-21）
+
+**调研问题**: STEP 的 `CARTESIAN_TRANSFORMATION_OPERATOR_3D` 带正均匀缩放时, 装配实例和层级变换应如何携带 scale, 而不把缩放复制进几何或丢失世界包围盒? 同时对照只接受刚体的装配内核如何处理缩放.
+
+**核对范围**: `temp/face-window-survey/repos/solidcore/crates/solidcore-kernel/src/geom/step_matrix.rs:114-143`, `temp/face-window-survey/repos/brepkit/crates/io/src/step/assembly.rs:544-620, 650-664`, `temp/face-window-survey/repos/popkern/crates/popkern-assembly/src/placement.rs:1-120`, `temp/face-window-survey/repos/cadrs/crates/cadrs_core/src/assembly/mod.rs:106-140`, 本仓 `crates/ocad-step/src/{assembly.rs,brep.rs}` 与 `crates/ocad-build/src/scale.rs`.
+
+| 参照 | 放置/变换表示 | 缩放处理 | 可借鉴 / 差异 |
+|---|---|---|---|
+| **SolidCore** | `step_matrix.rs:114-143` `operator_matrix(axis1,axis2,axis3,origin,scale,scale2,scale3)`: 轴列分别乘 `scale/scale2/scale3`, 缺省回退 `scale` 或 1; 非有限/零比例拒绝; `concat` 组合 4×4 矩阵 | 矩阵层支持各轴独立缩放 (非均匀); `step_assembly.rs` 沿产品树组合矩阵并应用到 body/包围盒 | 允许 STEP 出现携带 scale, 用矩阵组合; 本仓现阶段只做正均匀 scale (O-701 等比缩放 P0, 非等比 P2), 用显式 `Similarity3` 保持字段语义与确定性 |
+| **brepkit** | `crates/io/src/step/assembly.rs:544-620`: `CARTESIAN_TRANSFORMATION_OPERATOR_3D` 解析 `local_origin/scale/axis`; `frame_matrix` (`:650-664`) 把 `factor` 乘到三轴, 单位换算 `unit` 单独乘到 origin | 比例直接进入线性部分, 与单位换算区分 | 缩放与单位换算解耦、缩放只进线性部分的方向一致; 其矩阵表示未区分刚体/相似变换, 本仓用类型区分 |
+| **popkern** | `placement.rs:1-120`: `Placement` 校验正交列与正行列式, 明确拒绝 scale/shear/mirror; 理由: mirror 翻转实体、scale 改变零件本质, 属定义级操作 | 出现只允许刚体; 非刚体导入失败/拒绝 | 与 L-01/L-02 的“实例只存变换”不冲突但更严格; 本仓因 STEP 真实文件携带 scale 且 O-701 支持等比缩放, 选择在 `ocad-assembly` 支持正均匀 scale |
+| **cadrs** | `cadrs_core/src/assembly/mod.rs:106-140`: `Pose { rotation: Matrix3, translation: Vec3 }`, 装配实例刚体放置 | 装配 pose 不含缩放; 缩放/变换在特征或内核操作层 | 应用层 mate/求解依赖刚体假设; 本内核不引入 mate, 因此可直接把 `Similarity3` 放进出现 |
+| **ocad-step 既有** | `assembly.rs:2378-2425` `parse_similarity_operator`: 允许正均匀 scale, 拒绝非有限/<=0/左手; `occurrence_transform` 返回 `Similarity3`; `assembly_tree.rs:105-110` 写回时 transform 与 scale 分开 | `brep.rs:4627-4650` `replica_body`: `scale==1` 直接刚体变换, 否则 `ocad_build::scaled_body` 先缩放再刚体变换; `assembly.rs:130-180` `transform_scaled_bounds` 缩放包围盒角点 | 相似变换与缩放后几何已有依据; 本片将 `Similarity3` 提升到 `ocad-math` 共享, 避免装配/STEP 两份定义 |
+
+**行业收敛与关键观察**:
+
+1. **STEP 出现允许正缩放**: 产品结构放置的线性部分是相似/仿射矩阵, 主流读取器都不应静默丢弃 scale; 若内核只支持刚体, 要么显式拒绝 (popkern), 要么在导入边界把它当定义级变换处理.
+2. **缩放与单位换算分开**: brepkit/ocad-step 都把文件长度单位换算和摆放缩放分开, 避免把单位因子混入出现 scale.
+3. **世界包围盒必须按缩放重算**: 变换角点时先 `s*p` 再 `R` 再 `t`; 只对刚体位移/旋转的旧实现会在缩放下低估/错算包围盒与宽相索引.
+4. **范围选择**: SolidCore 矩阵支持非均匀缩放, 但本仓 O-701 当前只要求等比缩放 P0、非等比 P2; 先支持正均匀缩放, 非均匀/镜像仍拒绝, 后续需要时再引入仿射变换类型.
+
+### 路线结论
+
+在 `ocad-math` 定义共享的 `Similarity3 { rotation, scale, translation }` (identity/new/apply_point/apply_vector/apply_direction/rigid_part/is_rigid/compose/inverse), `ocad-step` 改为重新导出并删除本地重复结构, 适配层不再拒绝 `scale != 1`; `ocad-assembly` 的 `Instance`、世界变换、`PlacedInstance`/`PlacedPart`、`Bounds::transformed` 与 `SpatialIndex` 全部改用 `Similarity3`. 非正/非有限/非均匀缩放仍由 STEP 解析或上层边界拒绝. 详见 `docs/adr/0004-assembly-similarity-transforms.md` 与 `docs/tech-selection.md` §123.
+
+## 13. 装配空间索引的更新与重拟合（Spatial Index Update / Refit，2026-12-21）
+
+**调研问题**: 会话允许修改实例变换或局部包围盒 (`set_instance_transform`/`set_part_bounds`), 甚至增删实例; 装配空间索引如何在不每次重排整棵树的前提下保持正确, 并在结构变化时安全回退?
+
+**核对范围**: `temp/face-window-survey/repos/popkern/crates/popkern-assembly/src/mesh_bvh.rs:188-255` (放置后重拟合), `temp/face-window-survey/repos/cadrs/crates/cadrs_kernel/src/native/bvh.rs`、`temp/face-window-survey/repos/Workpiece/lib/render/src/bvh.rs`、`temp/face-window-survey/repos/brepkit/crates/math/src/bvh.rs` (静态建树/查询, 未见 refit 入口), `~/works/OCCT/src/FoundationClasses/TKMath/BVH` (通用 BVH 包, 未核对到统一 refit 契约).
+
+| 参照 | 更新能力 | 可借鉴 / 差异 |
+|---|---|---|
+| **popkern** | `mesh_bvh.rs:210-255`: `WorldMesh::new(local, world)` 复用局部树的 `nodes` 克隆, 按 `local.order` 变换三角形, 然后从 `nodes.len()-1` 逆序重算每个节点盒; 叶节点从该叶三角形重算, 内部节点取两子盒并集; 注释说明一次平移/摆动不必每步重排序重建树 | **逆序 refit 的节点布局前提** (父在子前, 子索引大于父) 与我们的扁平树完全一致; 其叶上直接存变换后的图元, 本仓条目按 `order` 存 `Entry`, refit 只改条目世界 AABB 和节点盒. 它只处理同一局部树重放, 本仓还需区分“仅变换/局部盒变化”与“实例集合变化” |
+| **cadrs / Workpiece / brepkit** | `cadrs` `bvh.rs`、`Workpiece` `bvh.rs`、`brepkit` `bvh.rs` 均提供建树 + 查询; 未见增量更新/refit API | 静态树在装配编辑后只能重建; 本仓保留重建作为结构变化的安全路径, 热路径 (只改变换/局部盒) 走 refit |
+| **OCCT** | `TKMath/BVH` 提供构建器与树对象 (只读); 未逐项核对 refit | 与行业“静态建树 + 查询”的基准一致; 本仓增加显式 `IndexUpdate` 返回值让调用方可见是 refit 还是 rebuild |
+
+**关键观察**:
+
+1. **几何变化与结构变化要先分开**: 只改实例变换/局部包围盒时条目数、顺序、路径与定义都不变, 可只更新每条的 world AABB 并逆序 refit 节点; 增删实例或有无包围盒的 part 改变时条目集合变化, 必须重建排序与拓扑.
+2. **refit 的正确性条件是节点布局**: 建树时父节点先于子节点被编号 (子索引 > 父索引), 因此逆序一遍即可从叶到根重算; 任何父后子的布局会破坏这一 O(n) 路径.
+3. **refit 后树质量可能退化**: 大幅移动实例不改变树的分割结构, 查询仍正确但剪枝可能变差; 本仓把 refit 定位为轻量同步路径, 后续必要时可按质量阈值触发 rebuild.
+4. **结果确定**: 未变化时返回 `UpToDate`; 比较 bounds 与结构做精确 `==` (f64 位值), 不做容差近似, 保持 5.3 的确定性.
+
+### 路线结论
+
+`SpatialIndex::update(&Assembly) -> Result<IndexUpdate, AssemblyError>` 复用 `collect_entries` 比较条目数、共享路径 arena、定义与路径范围; 结构相同时更新 `entries` 世界 AABB, 原地 `refit_nodes` (逆序重算叶/内节点盒) 返回 `Refitted` (bounds 全等则 `UpToDate`); 结构变化时重建 `order`/`nodes` 返回 `Rebuilt`. 详见 `docs/adr/0005-assembly-spatial-refit.md` 与 `docs/tech-selection.md` §124.
+
+## 14. 装配编辑：实例删除与稳定 ID（Stable IDs / Tombstones，2026-12-21）
+
+**调研问题**: 装配支持后续编辑 (删除出现、删除定义、修改元数据/几何槽位) 时, ID 如何保持稳定且不被复用, 删除子装配出现时共享定义与子出现如何处理?
+
+**核对范围**: `temp/scx/data/docs/{01-architecture.md:470-485, 1450-1465, 1500-1505; 07-conventions.md:500-535}`, `temp/face-window-survey/repos/cadrs/crates/cadrs_core/src/assembly/{instances.rs:25-220, commands.rs:203-280}`, `temp/face-window-survey/repos/popkern/crates/popkern-assembly/src/assembly.rs:56-90, 340-470`, `temp/face-window-survey/repos/brepkit/crates/operations/src/assembly.rs` (无删除 API), 本仓 `crates/ocad-assembly/src/assembly.rs`.
+
+| 参照 | ID/槽位策略 | 删除语义 | 可借鉴 / 差异 |
+|---|---|---|---|
+| **SolidCore / scx** | scx `01-architecture.md:477-483`: dense u32 IDs "never reused"; 删除槽留 `None`; `Brep::compact()` 显式压缩并返回 `IdMap`; 存档保持 id, 连续删除槽写成计数; `07-conventions.md:503-530`: `Arena<T> = Vec<Option<T>>`, 删除 id 永不复用 | 实体删除只把槽置 `None`; 显式 compact 才回收并改变 id | 直接采用 `Vec<Option<T>>` + 永不复用 + 独立 live 计数; 本仓暂不提供 compact/IdMap, 后续需要时再加 |
+| **cadrs** | `instances.rs:25-220`: 实例按 1024 分块 `Arc` 共享; `remove`/`retain` 按位置/谓词保留其他实例 ID; UUID 标识实例; `commands.rs:203-276`: `DeleteInstances` 先查所有 ID 存在, 删除子装配出现时其内部出现/parts 一并移除, 保留其他出现 | 删除不回收/重排其他实例 ID; 子装配实例删除级联其内部出现 | 删除子装配出现应让子树不可达; 本仓共享定义模型下删除出现只移除该出现行, 其定义的子出现仍属于共享定义, 其他出现继续使用 |
+| **popkern** | `assembly.rs:56-90, 340-470`: 定义/实例用 `Vec` 追加, `InstanceRef { parent, index }` 因实例从不重排而稳定; 无一般删除接口 | 以追加为主、不移动既有出现 | 本仓删除后保留剩余兄弟顺序并退役删除 id, 不 shift 其他 ID |
+| **brepkit** | `assembly.rs`: `components: Vec<Component>`, 只有添加/查询, 无删除 API | 无删除 | 说明仅靠索引位置在删除时会破坏稳定引用; 本仓采用 tombstone 避免 |
+
+**关键观察**:
+
+1. **ID 稳定优先于紧凑**: 删除后如果直接 `Vec::remove` 会把后面所有 ID 前移, 破坏 `SpatialIndex` 路径、调用方引用和 STEP 映射; 采用 `Vec<Option<T>>` 槽位 + 永不复用 ID 是 scx 的明确规则, cadrs 也按 ID retain 而非重排.
+2. **定义树与出现树的删除语义不同**: 删除一个出现只解除它所在父定义/根的链接; 若它是共享子装配的出现, 定义与其子出现保留 (其他出现仍共享); cadrs 因没有共享定义概念需要级联删内部出现. 删除定义时则必须先没有存活出现引用它, 并清理它拥有的子出现行; 子出现指向的定义保持存活.
+3. **live 计数与迭代**: 槽位墓碑要求所有查询用 `Option::as_ref`/`flatten` 跳过死槽; 维护 `live_definitions`/`live_instances` 避免每次 O(n) 统计; `visit_placed` 深度上限用 live 定义数.
+4. **空间索引同步**: 删除后条目集合变化, `SpatialIndex::update` 走 `Rebuilt` 分支; 无需特殊删除逻辑.
+
+### 路线结论
+
+`Assembly` 的定义/出现 arena 改为 `Vec<Option<...>>` + `live_definitions`/`live_instances` 计数, ID 稠密、单调、永不复用; 新增 `remove_instance` (清理父/根链接、保留兄弟顺序、退役 ID)、`remove_definition` (有存活引用返回 `DefinitionInUse`, 否则移除其拥有的子出现行后退役定义)、`set_definition_metadata`、`clear_part_bodies`. `SpatialIndex::update` 在删除后重建. 详见 `docs/adr/0006-assembly-stable-id-editing.md` 与 `docs/tech-selection.md` §125.
+
+## 15. B-rep 自动包围盒（Body / Part Bounds，2026-12-21）
+
+**调研问题**: 非 STEP 来源 (建模/低层构造) 的 `Body` 没有记录级包围盒, `ocad-assembly` 的 `world_bounds`/`SpatialIndex` 会跳过它. 如何在拓扑算法层计算一个保守、不依赖采样的 `Body` 包围盒, 供 part 局部 bounds 自动填充?
+
+**核对范围**: `temp/face-window-survey/repos/brepkit/crates/operations/src/measure/bounding_box.rs:1-260`, `temp/face-window-survey/repos/solidcore/crates/solidcore-kernel/src/query/{brep.rs:199-285, edge.rs:203-360}`, `temp/face-window-survey/repos/cadrs/crates/cadrs_kernel/src/native/kernel.rs:1199-1310, 3831-3870`, 本机 OCCT `src/ModelingAlgorithms/TKTopAlgo/BRepBndLib/BRepBndLib.cxx` (`Add`/`AddOptimal`/`AddClose`).
+
+| 参照 | 盒子组成/策略 | 可借鉴 / 差异 |
+|---|---|---|
+| **brepkit** | `measure/bounding_box.rs:1-130`: 顶点为基, 面按类型扩展: 平面不扩展, 球/环用解析或保持点, 柱/锥用边采样, NURBS 内部稀疏采样; `hold_nurbs_faces` (`:160-200`) 用正权控制点凸包保护 NURBS; `solid_bounding_box_transformed` 在放置框架下精确求交/控制点盒, 旋转圆柱不用旋转后的角点盒 | **正权 NURBS 控制点凸包**与**按曲面类型分支**直接采用; 其采样在一般曲面上不是严格证明, 本仓原则是不以采样冒充保守界; 其 "transformed box 不取旋转 AABB 角点" 的紧致目标属于 E-05 后续, 本仓 body 局部盒先保守 |
+| **SolidCore** | `query/brep.rs:199-285`: 顶点 + 每条有曲线边的 `Curve::calculate_bounding_box` (不紧时查 tight) + 每个面的 surface box; `approx` 大 brep 只保留顶点; locked box 缓存; 可配置按 zone tolerance 扩张; `query/edge.rs` tight box 先顶点再查曲线紧盒 | **顶点/边/面三段式**与 `approx` 降级开关采用; 本仓暂不加缓存/locked box (调用方 part bounds 已缓存); 不默认按 tolerance 扩张 (几何真实位置为准) |
+| **cadrs** | `native/kernel.rs:1199-1310`: `extent_along` 对边按线/圆/椭圆精确求导数为零的候选与 NURBS 采样+Newton, 面用内部法向极值求解; `bounding_box` 缓存每体 AABB; `size_hint` 用顶点/控制点盒 | 解析曲线精确候选 (端点+驻点) 与 NURBS 控制点凸包采用; 其 face interior extrema 需 UV trim 分类器, 本仓改用曲面解析界/边界旋转界, 保持不依赖分类器 |
+| **OCCT** | `BRepBndLib.cxx`: `Add`/`AddOptimal` 遍历 face/edge/vertex; 非平面面交给 BndLib_AddSurface, 平面面走边; `AddOptimal` 用 `FindExactUVBounds` + `AdjustFaceBox`; 有三角化时可走三角化盒; 容差按 `useShapeTolerance` 扩张; `AddClose` 边+顶点 | 面/边/顶点全覆盖与按面类型分支一致; 本仓不依赖三角化 (纯几何求值器) 也不默认扩 shape tolerance; 解析/控制点公式与 OCCT `BndLib_*` 思路同形 |
+
+**关键观察**:
+
+1. **保守界不能只靠采样**: 对解析曲线/曲面与正权 NURBS, 有严格解析界/控制凸包; 任意采样可能漏掉采样点之间的极值.
+2. **曲面只需补齐边界之外的内部凸起**: 线性于 v 的直纹类 (平面/柱/锥/拉伸面) 在有限面域上坐标极值出现在边界边, 边界边盒已覆盖; 球/环/旋转面/样条需要额外的面内解析/控制点/旋转盒界.
+3. **分段保守优先**: 有界解析/控制点公式优先; 无法给出保守界的载体返回 `None`, 由调用方决定失败, 不返回错误盒导致 `SpatialIndex` 漏检.
+4. **正权合同**: `ocad-geom` 的 `BSplineCurve`/`BSplineSurface` 构造强制正权, 控制点凸包成立; helper 仍检查权重有限且 > 0.
+
+### 路线结论
+
+在 `ocad-topoalgo` 新增 `body_bounds(&Body) -> Option<BodyBounds>`: 顶点全集 ∪ 非退化边曲线保守盒 (线端点; 圆/椭圆解析全盒; 抛物线/双曲线端点+坐标驻点; 样条控制点; 裁剪递归; 偏移基盒+|d|) ∪ 面表面保守盒 (平面/柱/锥/拉伸用边界边盒; 球/环解析全盒; 样条控制点; 旋转面边界盒绕轴旋转保守展开; 偏移基面盒递归扩展). `ocad-assembly::set_part_bounds_from_bodies` 对所有已加载 Body 取并集并写入 part bounds. 详见 `docs/adr/0007-body-bounds.md` 与 `docs/tech-selection.md` §126.
+
+## 16. 装配编辑：Reparent / Reorder 与显式 Compaction（2026-12-21）
+
+**调研问题**: 实例删除之外的编辑动作 (移动出现到另一子装配/根、同父重排) 如何保持实例 ID, 以及墓碑累积后如何显式压缩回收并让调用方更新引用?
+
+**核对范围**: `temp/scx/data/docs/01-architecture.md:477-485, 1450-1465, 1500-1505`, `temp/scx/data/docs/07-conventions.md:500-535`, `temp/face-window-survey/repos/cadrs/crates/cadrs_core/src/assembly/{commands.rs:1-330, structure.rs}`, `temp/face-window-survey/repos/popkern/crates/popkern-assembly/src/assembly.rs:56-90, 340-470`.
+
+| 参照 | 移动/重排 | 压缩/ID 重映射 | 可借鉴 / 差异 |
+|---|---|---|---|
+| **scx** | 编辑通过 `Draft`/`finish` 修改体, ID 永不复用; 删除槽留 `None` | `Brep::compact(&self) -> (Brep, IdMap)` 显式压缩; 存档保留 id, 连续删除槽写计数 | 本仓 `compact(&mut self) -> IdMap` 直接采用显式压缩 + 映射 translator; 不引入 Draft |
+| **cadrs** | `structure.rs` 提供 `MoveToNewSubassembly`/`MoveIntoSubassembly`/`MoveOutOfSubassembly`/`DissolveSubassembly`, 重组后保持世界位置且是一个撤销步骤 | 实例按 `InstanceId`/Id retain, 不重排存活 ID; 未见统一压缩 + IdMap | 本仓提供低层 `move_instance`/`reparent_instance`/`reorder_instance` 保持实例 ID; 世界位置保持由调用方调整 transform (后续会话命令层做) |
+| **popkern** | `InstanceRef { parent, index }` 稳定依赖实例从不重排; 没有移动/重排 API | 无 compaction | 本仓移动后兄弟顺序更新但实例 ID 不变 (不返回 index-based ref) |
+
+**关键观察**: 移动必须对目标定义做环检查 (防止出现环); 同父重排可复用同一 detach/attach 路径; 压缩只回收墓碑并重排 ID, 必须返回 `IdMap` 并同步更新所有内部引用 (实例 definition/parent、定义 children、roots), 之后 `SpatialIndex::update` 必然走 `Rebuilt`.
+
+### 路线结论
+
+新增 `move_instance(instance, parent, index)`、`reparent_instance(instance, parent)`、`reorder_instance(instance, index)` (目标 index 按移除后的兄弟列表 clamp); `Parent::Definition` 校验非 part 与迭代环检查; `compact() -> IdMap` 移除死槽、按存活顺序重分配稠密 ID, 更新实例/父/子/根全部引用并返回 `IdMap` (`definition`/`instance`/`is_identity`). 详见 `docs/adr/0008-assembly-compaction-reparent.md` 与 `docs/tech-selection.md` §127.
+
+## 17. 大型装配合成基准（Assembly Benchmark，2026-12-21）
+
+**调研问题**: 需求 5.1/5.2 的大型装配体指标 (10 万实例、后续千万级) 缺合成基准与工具 (WP0.12); 如何用仓库内工具测量结构构建、遍历、空间索引构建/查询/更新的时间与峰值 RSS, 并验证扩展计数与包围盒?
+
+**核对范围**: 需求 4.6/5.1/5.2/5.6/WP0.12, 本仓 `xtask/src/step_bench.rs` 的报告/gate/RSS 模式, `temp/face-window-survey/repos/cadrs/crates/cadrs_core/src/assembly/instances.rs:25-180` 的百万实例分块测试与 `commands.rs` 编辑路径 (开放源码中未见现成大型装配生成器; cadrs 的百万实例测试是少数大实例参照), `temp/scx/data/docs/01-architecture.md` 的千万级 ID/压缩约束.
+
+**决策**: 新增 `cargo xtask assembly-bench` (WP0.12 工具): 生成 `prototypes` 个共享 part 定义、`depth` 层嵌套 subassembly、每层 `fanout` 个子出现, 根放 `ceil(instances / fanout^depth)` 个实例, 使用确定性网格平移 (`SIDE=16`, 步长 2) 排布; 只测结构与包围盒, 不带几何; 验证展开叶数、世界包围盒解析公式, 索引条目数; 测 `structure/traverse/index/query/update` 时间与 peak RSS; 支持 `--max-rss-mb`/`--max-structure-ms`/`--max-index-ms` gate; 输出 TSV 到 `temp/assembly-bench/bench.tsv` (默认).
+
+**实测 (2026-12-21, release, arm64 macOS)**:
+- 100k 实例 (`prototypes=1000, depth=2, fanout=10, queries=1000`, 1002 defs/1020 stored rows/100000 leaves): structure `0.0004s`, traverse `0.0098s`, index `0.0223s`, query `0.0558s`, update `0.0094s`, peak RSS `26.9 MB`.
+- 1M 实例 (`prototypes=10000, depth=2, fanout=10, queries=200`, 10002 defs/10020 stored rows/1000000 leaves): structure `0.0020s`, traverse `0.0989s`, index `0.2897s`, query `0.0144s`, update `0.1081s`, peak RSS `253.3 MB`.
+- 结论: 结构/展开/索引近似线性扩展; 1M 结构+索引 <0.4s, 峰值 ~253MB; 千万级预计数 GB 级 (合成无几何、debug/不同硬件另记), 后续需测真实大装配与内存优化.
+## 18. STEP 流式装配结构读取（Streaming Structure Extraction，2026-12-21）
+
+**调研问题**: L-04 要求装配结构先加载、几何按需加载，且解析不要求整个文件同时在内存中；`ocad-step` 已有增量 lexer 与 `EntitySink` 流式 parser，但 `GeometryMapper` 仍把所有 DATA 实体收入实例表后 `finalize`，`build_step_assembly` 也只能从完整 `MappedFile` 转换。如何在保持现有装配/元数据/变换语义的前提下，流式提取装配结构而不保留几何实体？
+
+**核对范围**: `temp/face-window-survey/repos/solidcore/crates/solidcore-record/src/step/p21.rs`（`parse`/`Exchange` 全文解析）与 `step/product.rs:801`（`read(ex: &Exchange)` 从完整解析结果取产品结构）、`temp/face-window-survey/repos/popkern/crates/popkern-io/src/step/{import.rs, document.rs, mapping/product.rs}`（完整 `StepDocument`/产品树）、`temp/face-window-survey/repos/brepkit/crates/io/src/step/{reader.rs, assembly.rs}`（`parse_step_entities(input: &str) -> HashMap<u64, StepEntity>` 后建装配）、`temp/face-window-survey/repos/springrep/src/step/{read.rs, part21.rs}`（`part21::File` 完整文件表后按 placement 建体）、本仓 `crates/ocad-step/src/{lexer.rs, parser.rs, geom.rs, assembly.rs, assembly_build.rs, metadata.rs}` 与 `crates/ocad-step/src/document.rs`（`stream_document` 的分块回调形态）、需求 §1.2 原则 6 / §5.2 / L-04 / F-03 / SF-13.
+
+| 参照 | 读取/缓冲形态 | 产品结构提取时机 | 几何与结构关系 | 可借鉴 / 差异 |
+|---|---|---|---|---|
+| **SolidCore** | `p21.rs:953-1000` 对整段文本 `parse` 成 `Exchange`；公开带字节上限/内存预算的 `parse_with_budget`，不提供按需流式结构回调 | `step/product.rs:801` `read(ex)` 从已解析 Exchange 的完整实体表建扁平 `ProductStructure`（含 product/definitions/occurrences/links），后续 `step_assembly.rs` 展开 | 解析实例表全部驻留；`ProductStructure` 与 body 构造分层，但结构提取仍依赖完整解析 | 借鉴“产品结构与 body 构造分层”和扁平结构记录；差异：本仓不保存整表，结构 pass 只保留结构字段 |
+| **popkern** | `popkern-io/src/step/import.rs` 一次导入生成 `StepDocument`（含 products/geometry/opaque bag）；`document.rs` 的 `StepProductNode` 是扁平节点 | `mapping/product.rs:31-120` 在完整 `StepDocument` 上折叠产品树，`popkern-assembly/step_import.rs` 再消费 | 几何与产品同在 `StepDocument`，装配导入一次性持有 | 其“产品树扁平节点 + 自有几何拆原点 part”已在 §11 采纳；差异：本仓结构读取不拥有完整文档 |
+| **brepkit** | `reader.rs:39-100` 把 `input: &str` 切分并建 `HashMap<u64, StepEntity>`；`assembly.rs` 读取该实体表 | 先整文件解析，再按产品/出现记录折叠装配；不支持跨 chunk 重放 | 所有几何与结构实体同一 HashMap | 保留“单遍解析先收集后链接”的思路用于本仓 filtered file 内部；差异：本仓用增量 `Driver` + 两遍过滤，不在内存保存几何 HashMap |
+| **springrep** | `part21::File` 已有全文件实体表；`step/read.rs:108-150, 275-340, 745-850` 遍历产品/placement | 全文件读取后构造 placement 与产品 | solid 几何一次构建、placement 复用 | 借鉴共享原型只存 placement；差异：本仓结构先于几何且不要求完整 `File` |
+| **本仓既有** | `lexer.rs`/`parser.rs` 已是增量 `Driver::feed(chunk, sink)` + `EntitySink`；`geom.rs` 的 `GeometryMapper` 仍 `instances: BTreeMap<u64, Entity>` 全量缓冲并在 `finalize` 解析；`stream_document` 已用回调分块写出（§5） | `assembly.rs::extract_assembly(&instances, file)` 依赖完整 `MappedFile`；`assembly_build.rs::build_step_assembly(file, ...)` 依赖完整映射结果 | 结构先行只在转换层延迟 body 构建，输入仍完整驻留 | 以现有增量 parser 为层 1-2 基础，新增结构 sink + 可重放 chunk source 的两遍过滤；几何不驻留 |
+
+**行业收敛与关键观察**:
+
+1. **参考实现都未做到结构级常驻内存**: SolidCore 明确用内存预算限制整文解析；popkern/brepkit/springrep 均先建完整实例表/实体表。OCCT 的 STEP 读取同样先建工作会话模型（需求 §1.3 将“大型装配体的流式加载与原型共享”列在超出 OCCT 的范围）。因此本仓的增量 parser 是继续向前的正确入口，不能退回整文件字符串或整实例表。
+2. **结构记录与几何记录在 STEP 中混排**: 结构记录（产品链/NAUO/关系/CDSR/IDT/CTO）引用放置帧（`AXIS2_PLACEMENT_3D`），帧再引用 `CARTESIAN_POINT`/`DIRECTION`；这些坐标实体与海量几何点混在同一 DATA 段且允许前向引用。单遍只保留结构记录无法解析放置；全量保留点/方向又退化为几何驻留。
+3. **两遍过滤是结构级内存的最小方案**: 第一遍只存结构与样式/单位记录，同时把放置帧压缩存储（每帧 4 个 id，未设置的轴用 0 哨兵）并在结束前按 IDT 引用过滤到所需帧；由所需帧与 3D 变换算子得到 placement 点/方向 id 集合。第二遍按 id 集合只回收这些点/方向，再复用现有 `GeometryMapper` 结构路径（assembly+metadata+mapping+units）和装配转换器，语义与全文件转换一致。
+4. **可重放输入源**: 本仓内核 crate 不做文件 I/O（第 6 章规则 4），因此用 `StepChunkSource::feed_chunks` 抽象可重放的字节块源；切片/Vec 可直接实现，调用方以“重新打开文件/重置 reader”实现第二遍。`Driver` 仍由库内部按 pass 新建。
+5. **局部包围盒的取舍**: 结构 pass 丢弃几何记录后无法计算记录级局部 bounds；结构先行的 `Assembly` 可立即用于层级/变换/元数据与后续几何槽位加载，调用方需在加载几何后用 `set_part_bounds_from_bodies`/`load_definition_geometry` 补充 bounds。记录级 bounds 仍然由完整 `MappedFile` 路径提供。
+
+### 路线结论
+
+在 `ocad-step` 新增 `assembly_stream` 模块：`StepChunkSource`（可重放分块源）、`StepAssemblyStreamError`、`read_step_assembly_stream(source, t)`；第一遍 `StructurePass` 保留产品/出现/放置关系/形状表示项列表/mapped item/样式/单位记录与紧凑帧索引并记录 body item id 与单位 context 所需关键字，第二遍 `PickPass` 仅回收 placement 引用的点/方向；随后用 `GeometryMapper::finalize_structure`（assembly+metadata+mapping+units）与 `build_step_assembly_filtered`（结构先行、跳过记录级 bounds）生成 `StepAssembly`。结果与 `build_step_assembly(structure_only)` 的定义、实例、层级变换、元数据/颜色一致，局部 bounds 为空，需后续按需加载几何。详见 `docs/adr/0009-assembly-streaming-structure.md` 与 `docs/tech-selection.md` §129.
+
+## 19. STEP 流式按需几何加载（Selective Geometry Loading，2026-12-21）
+
+**调研问题**: L-04 的“几何按需加载”在结构流式读取后如何落地：给定选中的产品定义/原型，能否只从可重放源解析其形状表示可达的几何记录并构建 `Body`，不把整文件几何实例表或无关零件的几何常驻内存？
+
+**核对范围**: 本机 OCCT `src/DataExchange/TKDESTEP/STEPControl/STEPControl_Reader.hxx:44-120`（文档列 `ReadStream`、`TransferRoots`/`TransferList`/`TransferEntity`/`TransferOneRoot`/`TransferOne`）、`STEPCAFControl/STEPCAFControl_Reader.hxx:99-131` 与 `.cxx:362-392`（`ReadStream`、`TransferOneRoot` 走部分 Transfer），`temp/face-window-survey/repos/solidcore/crates/solidcore-record/src/step/{product.rs:83-195, 865-970; read.rs:1-80}`（`ProductStructure` 的 `ItemKind::Body(BodyKind)` 记实体 id、body 由 topology reader 按实体 id 读）、`temp/face-window-survey/repos/popkern/crates/popkern-io/src/step/mapping/{product.rs:31-170, shape_reach.rs:34-143}`（`ShapeReach` 沿表示项/mapped item/plain shape_rep_relationship 收集 solids，排除 foreign 产品表示），`temp/face-window-survey/repos/brepkit/crates/io/src/step/{reader.rs:39-100, assembly.rs}`，`temp/face-window-survey/repos/springrep/src/step/{read.rs:108-150, 275-340, 745-850, part21.rs}`，本仓 `crates/ocad-step/src/{assembly_stream.rs, assembly_build.rs, geom.rs, brep.rs}` 与 L-04/F-03/SF-13.
+
+| 参照 | 选择性转几何机制 | 缓冲/依赖处理 | 可借鉴 / 差异 |
+|---|---|---|---|
+| **OCCT** | `STEPControl_Reader.hxx:44-68` 明确列举按 entity/root 的部分转换：`TransferEntity(ent)`、`TransferList(list)`、`TransferOneRoot(num)`、`TransferOne(num)`；`STEPCAFControl_Reader` 提供 `TransferOneRoot` 转单个产品根；`ReadStream` 从流读入模型 | 先 `ReadFile`/`ReadStream` 把整个 STEP 模型载入工作会话，部分 Transfer 只是延迟几何构造；实体引用通过完整模型表解析 | 借鉴“结构/文档先读，几何按根或实体按需 Transfer”的分层语义；差异：本仓不保留完整模型表，用可重放源 + 紧凑邻接索引 + 过滤收集实现真正的记录级选择性读取 |
+| **SolidCore** | `product.rs:166-195` 的表示项 `ItemKind::Body(BodyKind)` 只存 body 实体 id，注释写明 body 由 topology reader 从实体 id 读取；`step_assembly.rs` 展开产品结构得 `(entity, transform)` | 产品结构读取与 body 构造分层，但 body 读取仍依赖完整 `Exchange` 实体表；`read.rs` 有深度/计数上限 | 借鉴“产品定义 -> 表示 -> body 根实体 id”的布局，本仓 `StepAssemblyLayout` 同形保存 shape rep/rep_items/rep_links/mapped_reps；差异：不把整表留在内存 |
+| **popkern** | `mapping/product.rs` 先构造全部 `brep_solids`，再由 `ShapeReach::solids` 从表示项递归表示关系与 mapped item 并把 solid 附到产品；`foreign` 集合阻止进入其他产品自有表示 | 几何先全部构建、再按表示可达性分配；`ShapeReach` 是内存中的实体图 | 借鉴“表示可达性包含 plain shape_rep_relationship 与 mapped item、排除其他产品自有表示”的遍历规则（本仓 `connected_representations` + 闭包遍历）；差异：本仓不在内存建完整实体图，仅建非叶实体的紧凑引用索引 |
+| **brepkit / springrep** | brepkit `reader.rs` 先 `parse_step_entities(&str) -> HashMap`，assembly 读取该全表；springrep 先建 `part21::File`，solid 构建一次后由 placement 复用 | 均为整文件实体表/全量 solid 构建，无按原型选择加载 | 佐证共享原型只构建一次/按 placement 放置的收敛语义；其缓冲形态不可用于结构后按需加载 |
+| **本仓既有** | `assembly_stream.rs` 结构两遍过滤已得到 `StepAssembly`（`products/occurrences/transforms/metadata`），但 `load_geometry`/`load_definition_geometry` 需要完整 `MappedFile`；`brep.rs` 有公开 `representation_bodies(rep, t)` 可按表示 id 建体；`geom.rs` 的 `GeometryMapper` 需完整实例表 | `StepAssembly` 未保存可重建形状表示引用的轻量布局；过滤后缺少按任意引用顺序收集依赖闭包的索引 | 新增 `StepAssemblyLayout`（shape_reps/rep_items/rep_links/mapped_reps/units/uncertainty）与两遍选择性加载：紧凑邻接扫描 + 闭包收集，复用 `representation_bodies` 与 `GeometryMapper::finalize_geometry`，用 `body_bounds` 补 bounds |
+
+**行业收敛与关键观察**:
+
+1. **结构与几何分层是共同结构**: OCCT 把它表达为“文档/模型”与“启动 Transfer 的根/实体”；SolidCore 把 body 根实体 id 放进产品结构而 body 读取在 topology reader；popkern 先有全部 solids 再按 `ShapeReach` 归属到产品。本仓延续 `StepAssembly` 结构先行 + `representation_bodies` 按表示构图，不把 STEP 逻辑放进 `ocad-assembly`.
+2. **按需加载必须处理表示可达关系**: 真实 STEP 会把形状表示拆成仅含 placement 轴的 shape representation 与关联的 `ADVANCED_BREP_SHAPE_REPRESENTATION`（简单 `SHAPE_REPRESENTATION_RELATIONSHIP` 链接），并用 `MAPPED_ITEM`/`REPRESENTATION_MAP` 复用几何。只从 shape rep 向前引用闭包会漏掉被关系链接的表示；需先按 `rep_items` + `rep_links` + mapped-item 目标求出连通表示集合（popkern `ShapeReach` 同理，但排除其他产品自有表示），再取闭包。
+3. **任意前向/后向引用下的单遍过滤不可行**: 选中根在文件中通常靠后，其依赖靠前；若单遍遇到根后再收集靠前依赖会漏掉。按依赖层反复重扫文件代价高；改为先在内存建立仅含“有引用记录”的紧凑邻接表（点/方向/数值等叶实体不占条目），BFS 求闭包后丢弃邻接表，再用第二遍按 id 集合保留原始实体；既支持任意引用顺序又避免全实体表驻留。实际工程权衡记录为：邻接表 O(非叶记录+引用数)，不是严格 O(选中几何) 内存，但远小于完整 `Entity` 表.
+4. **映射几何依赖必须带入闭包**: `MAPPED_ITEM` 的变换解析需要 `REPRESENTATION_MAP` 的 origin 与 `mapping_target` 帧及其点/方向；闭包从表示项遍历全部引用自然包含它们；几何-only 的 mapper finalize 需跑 resolver + `extract_mappings`，跳过产品/样式/PMI 等域，单位从结构 pass 的 `FileUnits` 继承以保证与完整解析一致.
+5. **过滤后 bounds 来源**: 记录级 `definition_own_bounds` 依赖完整拓扑记录与产品链；选择性过滤文件不保留产品/样式链，构造出的 `Body` 用 `ocad_topoalgo::body_bounds` 求保守并集写入 part bounds；无法求界时保留空 bounds，不把部分盒当完整盒.
+
+### 路线结论
+
+在 `ocad-step` 扩展 `assembly_stream`: 结构读取时把 `StepAssemblyLayout`（definition -> shape_rep、rep_items、rep_links、mapped_rep_links、units/uncertainty）存入 `StepAssembly`；`StepAssembly::load_geometry_stream` / `load_definition_geometry_stream` / `load_definitions_geometry_stream` 通过紧凑 `AdjacencyPass` 求选中表示连通集合的引用闭包、`PickPass` 过滤收集实体、`GeometryMapper::finalize_geometry(units, uncertainty)` 映射、设置过滤文件的 `assembly.rep_items/rep_links`，再按 `representation_bodies(shape_rep, t)` 建体并挂到对应 part，bounds 由 `set_part_bounds_from_bodies` 补齐. 详见 `docs/adr/0010-assembly-selective-geometry.md` 与 `docs/tech-selection.md` §130.
+
+## 20. 装配有效可见性、元数据叠加与可见性感知空间索引（Effective Visibility & Metadata，2026-12-21）
+
+**调研问题**: `ocad-assembly` 的 `Instance::visible` 与 occurrence `Metadata` 已存在，但遍历/placed parts/空间索引没有把“祖先隐藏则后代隐藏”的规则贯通，也没有把 occurrence 元数据与定义元数据叠加的接口；渲染裁剪与拾取、L-06 元数据查询如何与参考实现对齐？
+
+**核对范围**: `temp/face-window-survey/repos/popkern/crates/popkern-assembly/src/{tree.rs:52-165, flatten.rs:100-130, document_ops.rs:185-205, assembly.rs:95-105, 470-480}`; `temp/face-window-survey/repos/cadrs/crates/cadrs_core/src/assembly/{structure.rs:57-135, 300-330, 360-380, 615-630, 405-430; commands.rs:372-398; mod.rs:959-1005}`; 本机 OCCT `src/DataExchange/TKXCAF/XCAFPrs/XCAFPrs_Style.hxx:80-83,139`, `XCAFPrs/XCAFPrs_AISObject.cxx:191`, `XCAFDoc/XCAFDoc_ColorTool.cxx:442-455`, `STEPCAFControl/STEPCAFControl_Reader.cxx:1065-1080, 2255-2365`; 本仓 `crates/ocad-assembly/src/{assembly.rs, spatial.rs, metadata.rs}` 与 L-05, L-06, R-04/R-07.
+
+| 参照 | 有效可见性/隐藏语义 | 元数据/外观叠加 | 空间查询/rendering 关系 | 可借鉴 / 差异 |
+|---|---|---|---|---|
+| **popkern** | `tree.rs:92-103` `TreeRow.visible` 注释 "this instance and every ancestor visible"; `expand` (`:130-163`) `visible = frame.visible && instance.visible`, 子帧继承; `flatten.rs:103-130` `FlatBody.visible: row.visible`; `document_ops.rs`/viewer 过滤 visible | `assembly.rs:64-68` `Instance.visible` 本地开关; product metadata `solid_color` 进入 part appearance (`step_import.rs:345-354`); 没有 occurrence 元数据 overlay | `tree()` 展开所有行并带 effective visibility; `flatten()` 保留所有 body 带 visible flag，由调用方过滤 | 直接采用 `visible = ancestor_visible && local_visible` 与 `PlacedInstance`/`PlacedPart` 的有效可见字段，保留所有遍历行供结构面板使用 |
+| **cadrs** | `structure.rs:327, 425, 623, 649`: occurrence `hidden = inst.hidden \|\| o.hidden` (祖先隐藏 OR 传播); `commands.rs:372-398` `SetInstancesHidden` 改实例 hidden; `instance_parts` 把 hidden 传给 view PartProps | `mod.rs:959-990`: 先取源 part 的 `appearance/faces/material/properties`, 再 `if let Some(a) = o.appearance { p.appearance = Some(a); p.faces.clear(); }`; 嵌套 `structure.rs:326, 622` `inst.appearance.or(o.appearance)` (外层实例覆盖子级) | `part_batches.rs` 按 `props.hidden`/`cache.is_hidden` 过滤绘制; 空间拾取/渲染只用可见 parts | 采用隐藏沿祖先 OR 传播与“实例元数据覆盖源定义字段”的语义; 本仓不引入应用层 PartProps/材质，只保留 `Metadata` 字段级 overlay; 祖先 appearance 传播留作后续 |
+| **OCCT XCAF** | `XCAFPrs_Style` 每标签保存 `myIsVisible` + surface/curve colour; `XCAFPrs_AISObject` 将 `!IsVisible()` 写入 drawer `SetHidden`; `STEPCAFControl_Reader.cxx` 读入 invisibility/layer 时 `SetVisibility(label,false)`; `XCAFPrs.cxx:188-193` 层隐藏影响显示样式 | 样式以 label 为单位绑定颜色/可见性; 读取器把 STEP 样式写入 label; 显示对象消费合并后的 style | 显示/拾取对象由 style visibility 控制；文档层保留完整标签树 | 借鉴“可见性/颜色是显示层属性并与文档完整结构分开”的分层：本仓保留所有 occurrence 供结构/编辑使用，有效可见性标志与可见性感知空间索引提供给显示/拾取 |
+| **brepkit / SolidCore** | brepkit `operations/src/assembly.rs` 只建组件树/包围盒/BOM，无 visible/hidden 字段; SolidCore `product.rs` 有 body/item 颜色但无装配 occurrence 可见性 | SolidCore 颜色按 entity id 归属 body/item，选择一个颜色留给 ops 层 | 只做静态结构和包围盒，不涉及隐藏过滤 | 说明可见性与元数据解析属于内核装配模型应提供的装配呈现事实层，但不应把渲染/选择策略带进内核; 本仓只提供有效标志与查询过滤 |
+
+**行业收敛与关键观察**:
+
+1. **有效可见性是本地开关沿路径的 AND**: popkern `visible = frame.visible && instance.visible`, cadrs `hidden = inst.hidden || o.hidden` 等价; 隐藏子装配使后代全部隐藏，但不应改写子 occurrence 的本地可见性标志，否则“恢复父级显示”会丢失原状态. 本仓遍历时把本地标志 `Instance::visible` 与有效标志 `PlacedInstance::visible` 分离.
+2. **结构遍历不因隐藏而丢行**: popkern `tree()` 与 cadrs `occurrences` 保留隐藏项并携带标志/字段，只有显示/拾取过滤；否则层级面板、编辑和恢复显示会丢结构. 本仓 `visit_placed`/`placed_parts` 输出全部出现并带 `visible`, 另提供 `visible_parts` 便利过滤.
+3. **空间索引应只含可见几何**: 隐藏项若进入 BVH，视锥裁剪会提交多余绘制、射线拾取会命中不可见零件; cadrs 绘制批次按 hidden 过滤、popkern flatten 后按 visible 过滤. 本仓 `SpatialIndex` 直接跳过有效不可见项；隐藏/显示改变条目集合，`update` 走 `Rebuilt`，无需新更新分支.
+4. **元数据叠加按字段而非整体替换**: cadrs 先继承源 part 属性再让实例 appearance 覆盖并清空面级覆盖; 本仓 `Metadata::overlay` 以“non-empty name / Some number / non-empty description / Some colour 覆盖 base，否则回落 base”实现定义->出现的字段级叠加；`PlacedInstance::effective_metadata` 与 `Assembly::effective_metadata(path)` 暴露给查询/渲染. 祖先多层外观覆盖 (cadrs 外层优先) 不在本片范围.
+5. **路径查询复用校验**: `Assembly::effective_metadata(path)` 与 `world_transform(path)` 共享 `resolve_path`，保证非法路径/未知实例的错误语义一致.
+
+### 路线结论
+
+`Assembly::visit_placed` 用显式栈携带祖先可见性计算 `PlacedInstance.visible = ancestors_visible && instance.visible()`；`PlacedPart` 增 `visible` 字段，新增 `visible_parts()`；`Metadata::overlay` 实现字段级叠加，`PlacedInstance::effective_metadata` 与 `Assembly::effective_metadata(path)` 解析有效元数据；`SpatialIndex::build/update` 的 `collect_entries` 跳过 `!placed.visible`，隐藏/显示导致条目集合变化时 `update` 返回 `Rebuilt`. 详见 `docs/adr/0011-assembly-effective-visibility.md` 与 `docs/tech-selection.md` §131.
+
+## 21. 装配定义用量统计（Definition Usage / BOM Quantities，2026-12-21）
+
+**调研问题**: 大型装配体需要在不展开数百万/千万次出现的前提下回答“每个定义/原型在完整树中有多少个实例（含有效可见数量）”；参考实现如何组织 BOM/用量统计，哪些属于内核查询、哪些属于应用层?
+
+**核对范围**: `temp/face-window-survey/repos/brepkit/crates/operations/src/assembly.rs:140-267` (`placed_components` 显式栈、`bill_of_materials` 按 distinct solid 树序首次出现分组计数), `temp/face-window-survey/repos/cadrs/crates/cadrs_core/src/assembly/{bom.rs:1-35, 210-290, 340-380, 750-790; structure.rs:57-135}`, `temp/face-window-survey/repos/popkern/crates/popkern-assembly/src/{tree.rs:155-160, flatten.rs:100-130, parts_cache.rs}`, `temp/face-window-survey/repos/solidcore/crates/solidcore-ops/src/step_assembly.rs:26-120` 与 `solidcore-record/src/step/product.rs:83-195`, 本仓 `crates/ocad-assembly/src/assembly.rs` 与需求 4.6 L-01..L-06/5.1.
+
+| 参照 | 用量/BOM 统计形态 | 展开方式与复杂度 | 可见性/字段 | 可借鉴 / 差异 |
+|---|---|---|---|---|
+| **brepkit** | `assembly.rs:224-267` `bill_of_materials()`: 每个 distinct solid 一条 `BomEntry { name, solid_index, instance_count }`, 按树序首个 component 的顺序; `placed_components` 用显式栈展开 | 先 `placed_components()` 全量展开所有路径再统计 | 无 visible 概念 | 直接采用“按定义原型分组 + 树序首次出现排序”的输出语义; 差异: 本仓不先物化展开列表，用定义图 DP O(defs+rows) 统计 |
+| **cadrs** | `bom.rs:1-35, 210-290`: 结构化 BOM (每父级下数量/缩进) 与扁平 BOM (跨全树累加数量); 行按 owner+路径归并; 另有被排除项、质量、模板、CSV 等应用层行为 | 通过 `structure::occurrences` 展开所有拓扑并按 parent 路径合并 | 支持 suppressed 过滤; 隐藏另有 flag | 借鉴扁平数量=跨全树累加、按首次出现顺序; 不引入 BOM 设置/列/模板/质量/排除等应用层策略; 本仓提供内核级 usage 原始计数 |
+| **popkern** | `tree.rs:155-160` `leaves()` 返回所有树行; `flatten.rs:100-130` 按叶展开并按定义缓存 parts (`parts_cache.rs`); 无独立计数接口 | 展开产物/叶列表后才可统计 | `TreeRow.visible` 有效可见 | 佐证共享原型按定义复用; 其缺少无需展开的统计，本仓在定义 DAG 上 DP 统计 |
+| **SolidCore** | `ProductStructure` 扁平定义/出现表; `step_assembly.rs` 递归展开 `placed_bodies` 并限制深度/访问数; 无用量统计 API | 全量展开 | 无可见性 | 说明展开式统计在深层共享子装配上代价高；本仓用拓扑序 DP 并检查 u64 计数溢出，不展开路径 |
+
+**行业收敛与关键观察**:
+
+1. **分组键是定义/原型，不是路径**: brepkit 按 distinct solid、cadrs 扁平 BOM 按 source owner、popkern flatten 复用定义 parts；引擎/渲染想知道“每个原型多少实例”而不想知道所有路径。路径仅在点击/高亮时需要，属于可选展开查询.
+2. **树序首次出现是稳定输出顺序**: brepkit BOM 按树中首个 component 排序; cadrs BOM 按 Instances 列表首次出现。可通过定义图从根按兄弟顺序做一次首次访问 DFS 得到，不必展开重复出现路径.
+3. **数量可以在定义 DAG 上 DP，而不展开树**: 每个定义的总出现数 = 根直接放置数 + Σ 父定义总出现数 × 该父定义内此子定义的出现行数; 有效可见数量可用同一半环: 子可见量 += 父可见量 (若该子出现本地可见) 否则 0。定义图由 `place` 保证无环，Kahn 拓扑序一次 O(定义数 + 出现行数) 完成，10 层 fanout 10 只对应 10 行数据却能表示 10^10 展开量。
+4. **溢出与确定性**: 计数使用 u64 并 checked_add，溢出返回结构化 `CountOverflow` 而非回绕/饱和; 顺序仅依赖定义/根/兄弟的存储顺序，确定性可复现.
+5. **内核与应用层边界**: cadrs BOM 的列模板、缩进编号、排除项、质量和 CSV 导出属于应用层; 内核提供 `DefinitionUsage` 原始计数 (总量与有效可见量)，上层可按视图与元数据组合.
+
+### 路线结论
+
+`Assembly::definition_usage() -> Result<Vec<DefinitionUsage>, AssemblyError>` 在定义 DAG 上使用 Kahn 拓扑序计算每个可达定义 (根/子定义) 的展开总出现数与有效可见出现数 (`u64`, checked_add 溢出返回 `CountOverflow`)，输出按展开先序中定义首次出现的顺序，未从根可达的定义省略。`DefinitionUsage { definition, occurrences, visible_occurrences }` 从 `ocad-assembly` 导出。详见 `docs/adr/0012-assembly-definition-usage.md` 与 `docs/tech-selection.md` §132.
+
+## 22. STEP 装配端到端流式基准（`step-assembly-bench`，2026-12-21）
+
+**调研问题**: 补齐 L-04/L-05 的实测缺口: 在一个真实分块源上的大 STEP 装配，流式结构读取（ADR 0009）、按需选择性几何（ADR 0010）和空间索引（ADR 0002/0011）合起来的耗时与峰值内存是多少? `ocad-assembly` 的结构/遍历/BVH 已有 `assembly-bench`（§17），`ocad-step` 的整文映射吞吐有 `step-bench`（§5/TS-24），但两者都未覆盖“STEP 流式结构 → 部分原型几何 → 装配 BVH”链路.
+
+**核对范围**: 需求 5.1/5.2/WP1.9/WP2.11/L-04/L-05; 本仓 `xtask/src/{step_bench.rs, assembly_bench.rs}` 的报告/gate/RSS/生成器模式, `crates/ocad-step/src/assembly_stream.rs` 的 `StepChunkSource`/`read_step_assembly_stream`/`load_definitions_geometry_stream`, `crates/ocad-assembly/src/spatial.rs`；参考实现侧无现成“STEP 流式结构 + 按需几何 + BVH”基准: OCCT 以完整会话 Transfer 为口径, SolidCore/springrep/popkern/brepkit 先建整表或全量 solids (§18/§19)，因此本工具以本仓管线实测为主，不直接对比外部数字.
+
+**工具决策**: 新增 `cargo xtask step-assembly-bench`:
+- 生成确定性 AP214 合成装配: 1 个根产品、`prototypes` 个共享 part 定义（每个含独立几何: `GEOMETRIC_SET` + 裁剪直线 wire body，长度按 `1 + (prototype % 8)` 变化）、`instances` 条 `NEXT_ASSEMBLY_USAGE_OCCURRENCE` 摆放（IDT 帧放在 16×16 网格、步长 2），按 `i % prototypes` 复用原型；文件生成用流式写文件不驻留全文字符串.
+- `FileChunkSource` 实现 `StepChunkSource`: 以 `--chunk-kb`（默认 64 KB）分块重开文件并喂 `Driver`；`StepChunkSource::feed_chunks` 返回 `StepAssemblyStreamError`，新增 `Source(String)` 承载 I/O 错误，内核仍无文件 I/O.
+- 测量阶段: (1) `read_step_assembly_stream` 结构两遍; 校验定义数 `P+1`、stored instances `N+1`、root/原型 shape rep 映射与 `definition_usage` 展开总数 `N`; (2) `load_definitions_geometry_stream` 对前 `load_prototypes` 个定义两遍读取（邻接扫描 + 收集），校验 body 数、bounds、未选中定义未加载、世界 bounds 与网格解析公式一致（1e-9）; (3) `SpatialIndex::build` + 盒/射线查询（每查询围绕真实网格位置，断言盒查询命中至少自身条目）+ `update` 断言 `UpToDate`; 校验条目数与解析公式一致、index bounds 与期望一致.
+- 输出 TSV（默认 `temp/assembly-bench/step-e2e.tsv`）列: file_mb/prototypes/instances/loaded_prototypes/stored_definitions/stored_instances/queries/structure_s/geometry_s/index_s/query_s/update_s/loaded_bodies/index_entries/box_hits/ray_hits/peak_rss_structure_mb/peak_rss_geometry_mb/peak_rss_mb/passes/file; 可选 gates `--max-rss-mb/--max-structure-ms/--max-geometry-ms/--max-index-ms`; `--keep` 保留生成文件.
+
+**实测 (2026-12-21, release, arm64 macOS)**:
+- 5k 实例 / 100 原型 / 加载 4 原型 (`file 2.31 MB`, `passes=4`, `entries=200`): structure `0.1569s`, geometry `0.0520s`, index `0.0002s`, query(200) `0.0001s`, update `0.0001s`, peak RSS `46.0 MB`.
+- 50k 实例 / 1000 原型 / 加载 8 原型 (`file 24.05 MB`, `passes=4`, `entries=400`): structure `2.5401s`, geometry `0.5953s`, index `0.0033s`, query(200) `0.0005s`, update `0.0028s`, peak RSS `305.6 MB`.
+- 分块实验: 同 5k 数据把 `--chunk-kb` 从 1024 降到 64，peak RSS 从 `88.5 MB` 降到 `45.0 MB`（解析器一轮 lexer token 缓冲随 chunk 增大），故默认 64 KB.
+- 观察: 结构两遍扫描吞吐约 10–15 MB/s（文件大小/结构时间），远快于整文 `GeometryMapper` 的 ~4.4 MB/s (step-bench, 含映射)；内存与结构记录数线性，与未加载几何体量无关；50k 实例的 305 MB 主要来自结构原始记录/映射峰值，后续可在 parser 层按关键字丢弃或直接产出结构字段以降低常数；当前生成器原型为线 frame 身，不含 1M 面 B-rep，面级几何复杂度基准需后续在真实/更重合成模型上补.
+
+### 路线结论
+
+`cargo xtask step-assembly-bench` 形成“STEP 结构先读 → 按需原型几何 → 装配 BVH/查询/更新”的可复测链路与 TSV/gate 口径; `StepChunkSource` 支持源错误 (`StepAssemblyStreamError::Source`)。详见 `docs/tech-selection.md` §133.
+
+## 23. 可复用流式几何索引（Reusable Geometry Index，2026-12-21）
+
+**调研问题**: 结构先行加载后，调用方常按原型逐个按需取几何（渐进显示 R-07/SF-13）。上一版每次 `load_definition_geometry_stream` 都重做“邻接扫描 + 收集”两遍；如何在结构不变的重复按需加载间复用引用关系，把后续每次降为一遍收集?
+
+**核对范围**: 本机 OCCT `STEPControl/STEPControl_Reader.hxx:44-68` 与 `STEPCAFControl/STEPCAFControl_Reader.hxx:107-131`（已加载模型上按 entity/root 反复 `TransferEntity`/`TransferOneRoot`，不重读文件）; `temp/face-window-survey/repos/solidcore/crates/solidcore-record/src/step/read.rs`（按实体 id 读曲线/曲面，`BTreeMap`/`Arc` 缓存共享实体）与 `solidcore-ops/src/step_assembly.rs`; `temp/face-window-survey/repos/popkern/crates/popkern-assembly/src/parts_cache.rs`（按 definition 缓存已构建 Part，签名校验后跨检查复用）; 本仓 `crates/ocad-step/src/assembly_stream.rs` 的 `StepAssembly::{load_geometry_stream, load_definition_geometry_stream, load_definitions_geometry_stream}`、`AdjacencyPass` 与 `PickPass`.
+
+| 参照 | 重复按需加载的复用点 | 是否重读/重索引 | 可借鉴 / 差异 |
+|---|---|---|---|
+| **OCCT** | 文件先完整读入 STEP 模型; 之后每次 `TransferEntity`/`TransferOneRoot` 直接访问模型表与 `Transfer_TransientProcess` 缓存 | 模型表常驻，不重解析 | 借鉴“文档先加载，几何按实体/根逐个转”的重复按需语义; 差异: 本仓不驻留完整模型，只保留紧凑邻接索引 |
+| **SolidCore** | `step/read.rs` 从 `Exchange` 按 entity id 读取几何并缓存共享实体 (`Arc`/`BTreeMap`) | 完整 `Exchange` 常驻 | 借鉴共享实体只解析一次; 本仓每次收集 pass 仍解析源文本，但只保留所选闭包实体 |
+| **popkern** | `parts_cache.rs` 以 definition 为键缓存已构建 Part，签名变化时失效 | 不重扫文件 | 借鉴按原型复用构建结果; 本仓不缓存 Body (由 `Assembly` 持有)，但在流式源上复用引用索引，避免重扫邻接 |
+| **本仓旧实现** | 每次 load 调 `AdjacencyPass` + `PickPass`，两遍源扫描 | 每定义重复邻接扫描 | `StepGeometryIndex` 将邻接索引提升为可复用对象 |
+
+**关键观察**: 邻接关系只依赖源文件实体引用图，与选中原型无关；把 `AdjacencyPass` 排序后作为 `StepGeometryIndex` 持有，每次 load 只需在内存做 BFS 闭包 + 一次 `PickPass` 收集 + 建体。索引对象必须对应同一文档/可重放源，调用方可在结构读取后构建一次供多个原型逐步加载；内存与上一版单次 load 的邻接表同阶.
+
+### 路线结论
+
+新增公开 `StepGeometryIndex`: `build(source)` 做一次邻接扫描并固化排序索引; `load_geometry`/`load_definition_geometry`/`load_definitions_geometry(step, source, ..., t)` 复用该索引，每次只做一遍收集扫描；现有 `StepAssembly::load_*_stream` 保留（每次自建索引两遍）。详见 `docs/adr/0013-assembly-geometry-index.md` 与 `docs/tech-selection.md` §134.
+
+
+## 25. STEP 呈现可见性导入（Presentation Invisibility / Layers → Instance.visible，2026-12-21）
+
+**调研问题**: STEP 装配文件通过 `STYLED_ITEM`/`INVISIBILITY`/`PRESENTATION_LAYER_ASSIGNMENT` 表达隐藏或层可见性；`ocad-assembly` 已有有效可见性与可见性感知空间索引，但 STEP 适配器目前只把呈现链用于颜色/元数据，隐藏状态在导入后丢失。参考实现如何解析并映射这类可见性？哪些粒度属于内核装配事实？
+
+**核对范围**: 本机 OCCT `StepVisual/StepVisual_InvisibleItem.hxx:31-56`（`INVISIBLE_ITEM` 选择 `STYLED_ITEM`、`PRESENTATION_LAYER_ASSIGNMENT`、`PRESENTATION_REPRESENTATION`），`STEPConstruct/STEPConstruct_Styles.cxx:559-593`（`LoadInvisStyles` 收集被 `INVISIBILITY` 列出的 styled item），`STEPCAFControl/STEPCAFControl_Reader.cxx:1036-1083, 1264-1273, 1377-1447, 2013-2100, 2240-2360`（样式不可见性与 `ReadLayers` 层可见性映射到 XCAF label/layer，`propagateColorToParts` 向下传播不可见性），`STEPCAFControl/STEPCAFControl_Writer.cxx:1505-1540, 1655-1695, 2118-2195`（写出 `INVISIBILITY` 引用 styled item；层只能赋给表示项、无法赋给实例）；`temp/face-window-survey/repos/cadrs/crates/cadrs_core/src/assembly/{structure.rs:57, 105, 125, 326, 424, 622; mod.rs:959-1005}`（`hidden = inst.hidden || ancestor.hidden` 与属性继承）与 `native/step.rs:1819-1983`（只读风格颜色/覆盖，不读 `INVISIBILITY`）；`temp/face-window-survey/repos/popkern/crates/popkern-assembly/src/{tree.rs:92-103, 130-163, flatten.rs:103-130}`（有效可见性与过滤）及 `popkern-io/src/step/mapping/presentation.rs:1-40, 144-170`（颜色与层名，不含可见性）；`temp/face-window-survey/repos/solidcore/crates/solidcore-record/src/step/product.rs:323-340, 715-735, 1139-1150`（`StyledItem` 仅颜色/样式，无 invisibility）；`temp/face-window-survey/repos/Workpiece/cad/cad-ui/src/picking.rs:791-875`（应用层按有效可见性过滤显示/拾取）；本仓 `crates/ocad-step/src/{metadata.rs, assembly_build.rs, assembly_stream.rs, style_write.rs}` 与 `crates/ocad-assembly/src/assembly.rs`.
+
+| 参照 | STEP 可见性来源 | 映射粒度/语义 | 其他项目的做法 | 可借鉴 / 差异 |
+|---|---|---|---|---|
+| **OCCT** | `INVISIBILITY` 列出 `STYLED_ITEM` 或 `PRESENTATION_LAYER_ASSIGNMENT`；`LoadInvisStyles` 收集被隐藏的 styled item；`ReadLayers` 标记隐藏层；样式读取时 `anIsVisible=false`，随后 `SetVisibility(label,false)` | 读取器将隐藏状态放到 XCAF 颜色/层工具 label 或层；`propagateColorToParts` 把父/根不可见性传播给无自有状态的子件 | 完整实现；写回时以 `INVISIBILITY` 引用 styled item 表示 label 不可见，层只赋给表示项而非实例 | 采用其两类来源（styled item 与 layer）与“父不可见向子传播”的语义；差异: 本仓映射到 `Instance.visible`（出现级）+既有祖先 AND 有效可见性，不改写定义；不复制 XCAF 层/视图工具 |
+| **cadrs** | STEP 读取只处理 `STYLED_ITEM`/`OVER_RIDING_STYLED_ITEM` 的颜色，不解析 `INVISIBILITY` | 装配层 `hidden = inst.hidden || ancestor.hidden`，`instance_parts` 继承/覆盖可见性与 appearance；按 hidden 过滤批次 | 内核有隐藏标志与传播，但 STEP 导入丢失隐藏样式/层 | 借鉴出现级隐藏与祖先传播语义（本仓已在 `visit_placed`/索引中实现）；本切片补齐 STEP 到出现可见性的映射 |
+| **popkern** | STEP presentation 映射只处理颜色链与 `PRESENTATION_LAYER_ASSIGNMENT` 名称，无 `INVISIBILITY` | `TreeRow.visible` 为有效可见；flatten/渲染按 visible 过滤 | 有有效可见性查询，无 STEP 可见性导入 | 佐证“呈现事实放装配/显示过滤层”；本仓把 STEP 隐藏显式落到 `Instance.visible`，后续可直接复用已实现的有效可见性与空间索引过滤 |
+| **SolidCore** | `StyledItem` 只记录样式/颜色与覆盖关系；层级/层写出但不解析 `INVISIBILITY` | 装配结构无 occurrence 可见性字段 | 不处理呈现隐藏 | 说明 STEP 可见性不是所有内核的既有能力；本仓在自研 STEP 适配器中补齐，且保持几何/结构转换独立 |
+| **Workpiece** | 无 STEP 读取链 | 显示/拾取层按 `Visibility` 过滤显示实体 | 应用层过滤而非内核装配状态 | 参考其隐藏不参与可见几何查询的边界；本仓通过 `Instance.visible` + 可见性感知 `SpatialIndex` 已保证隐藏出现不出现在查询结果 |
+
+**行业收敛与关键观察**:
+
+1. **`INVISIBILITY` 有两种常见目标**: schema 的 `INVISIBLE_ITEM` 同时允许 `STYLED_ITEM` 与 `PRESENTATION_LAYER_ASSIGNMENT`。OCCT 写出器对不可见 label 写“隐藏的 styled item”，而本仓原有写出习惯是“隐藏的 layer”；解析必须同时识别两者，否则会漏掉主流 CAD 导出文件中的隐藏状态。
+2. **层通常赋给表示项而非实例**: OCCT 写出器明确注释“there is no way to assign layer to instance in STEP”，层项目标是几何表示项；因此适配器把定义层的产品定义/产品/形状表示及其直接项（以及出现的 NAUO/子形状表示）作为出现可见性候选，任何候选被隐藏即隐藏该出现。该粒度是出现级，不能表达面/边级独立隐藏。
+3. **隐藏是本地出现事实，不是定义共享属性**: 同一 part 定义的不同出现可能一个隐藏、一个可见；`Instance.visible` 是出现级标志，已有 `visit_placed` 的祖先 AND 规则负责有效可见性，空间索引因此自动排除隐藏出现及其子树，无需在 STEP 适配器里展开或剪枝.
+4. **内核不引入呈现工具**: OCCT 的层/视图/标签工具属于 XCAF 呈现层；本仓仅把 STEP 呈现解析结果压缩成 `StyledItemRecord.visible`、`LayerRecord.visible` 和派生 `hidden_items` 集合，并由 `MappedFile::item_visible` 提供统一谓词，渲染策略仍留在应用层.
+5. **写出保持一致**: 写出器把隐藏层与不可见 styled item 合并进 `INVISIBILITY`，可被本仓解析器与 OCCT 读取器重新识别，避免本仓自己写出的隐藏信息在往返中丢失.
+
+### 路线结论
+
+在 `ocad-step` 呈现元数据中记录 `StyledItemRecord.visible` 与 `MetadataModel.hidden_items`，提供 `MappedFile::item_visible(item)`（不可见 styled item 目标或隐藏层成员均返回 false）；写出器在 `INVISIBILITY` 中同时发出隐藏层和不可见 styled item。STEP 装配构建与流式结构读取在放置 occurrence/root 时计算 `definition_visible`/`occurrence_visible`，对隐藏者调用 `Assembly::set_instance_visible(false)`，由既有装配有效可见性、空间索引与射线拾取自动过滤；隐藏状态在完整读取与流式读取之间保持一致。详见 `docs/adr/0015-step-presentation-visibility.md` 与 `docs/tech-selection.md` §136.
+
+
+## 26. 可见性保持空间索引（Visibility-Preserving Spatial Index，2026-12-21）
+
+**调研问题**: 大型装配中隐藏/显示操作频繁。上一版 `SpatialIndex` 只把有效可见条目放进树，隐去任一实例都改变条目集合与路径 arena，`update` 只能整树重建并重新中位数分割。参考实现如何把可见性过滤与空间结构解耦，使显隐切换不重建 BVH，同时保证查询结果与可见性一致？
+
+**核对范围**: 本仓既有空间索引调研（`docs/competitor-survey.md` §10 / ADR 0002）中的 brepkit `crates/math/src/bvh.rs:12-180`（扁平节点、复用输出缓冲）、cadrs `crates/cadrs_kernel/src/native/bvh.rs:32-210`（中位数最长轴分割、`LEAF=4`、盒/射线查询）、Workpiece `lib/render/src/bvh.rs:1-420` 与 `cad/cad-ui/src/picking.rs:455-490, 791-875`（树查询与可见集合过滤）、popkern `popkern-assembly/src/mesh_bvh.rs:1-120`（按定义共享局部 BVH + 变换重拟合）；可见性侧 `cadrs/crates/cadrs_core/src/assembly/structure.rs:310-335, 615-655`（`hidden = inst.hidden || ancestor.hidden`）、`cadrs_core/src/render.rs:383-393`（渲染场景跳过 hidden part）、`cadrs_app/src/part_batches.rs:1430-1440, 1528-1538`（按 hidden 集合过滤批次而不重建几何）、`popkern-assembly/src/{tree.rs:130-160, flatten.rs:103-130}`（有效可见性随展开行传递、由显示层过滤）、`Workpiece/cad/cad-ui/src/picking.rs:850-875`（拾取前按 shown 实例过滤）；本仓 `crates/ocad-assembly/src/spatial.rs`、ADR 0011.
+
+| 参照 | 空间结构如何保持 | 可见性以何种形式叠加 | 显隐变化的代价 | 可借鉴 / 差异 |
+|---|---|---|---|---|
+| **cadrs** | BVH 按几何/实例盒构建，`native/bvh.rs` 查询返回条目索引 | `hidden` 是 occurrence/PartProps 属性；`render::scene` 跳过 hidden，`part_batches` 用 `is_hidden` 过滤绘制批次与选择索引 | 只更新可见集合/过滤条件，不重建树/几何 | 借鉴“空间结构保留全部候选、查询/绘制层过滤 hidden”；差异: 本仓把过滤下移到 `SpatialIndex` 查询入口与节点 `visible_count`，并以 `visible_bounds` 提供可见集合包围盒 |
+| **popkern** | `mesh_bvh` 为每个定义建局部 BVH，placement 只变换并重拟合节点盒 | `TreeRow.visible`/`FlatBody.visible` 携带有效可见性，viewer/ops 遍历时过滤 | 显隐不改变局部/世界 BVH 拓扑 | 借鉴有效可见性作为数据标志、与结构分离；差异: 本仓装配级 AABB 树以条目可见位 + 节点可见计数做完全隐藏子树剪枝 |
+| **Workpiece** | `bvh.rs` 是静态扁平树；面/边采样 bounds 与查询不随显隐重建 | `Visibility`/`shown_instances` 在拾取/绘制候选前过滤 | 只影响候选集合 | 借鉴隐藏实例不参与拾取与遮挡；差异: 本仓在索引查询内部统一过滤，调用方无需重复判断 |
+| **brepkit** | 扁平 BVH 复用输出缓冲；查询只读树与条目 | 无装配可见性概念 | 不适用 | 借鉴扁平数组 + 复用查询/确定性结果；差异: 本仓新增节点可见计数以在混合可见/隐藏树中剪枝 |
+| **OCCT** | XCAF/呈现树持有可见性样式属性，AIS 显示对象按 label 可见性显示/隐藏 | 可见性是呈现属性，不属于 B-rep/装配拓扑 | 切换显示属性不重建装配拓扑 | 说明可见性应与空间索引条目集合解耦；本仓用惰性过滤而非呈现对象 |
+
+**行业收敛与关键观察**:
+
+1. **可见性是查询过滤谓词，不应决定树成员**: cadrs/popkern/Workpiece 都保留场景/树结构，显隐只影响候选过滤或绘制批次；若把隐藏条目从树中删掉，显隐会触发 O(n log n) 重建并改变条目索引/path arena，频繁显隐不可接受.
+2. **节点可见计数让过滤保持剪枝效率**: 仅保留叶子过滤会让完全隐藏的子树仍被遍历；在每个节点维护 `visible_count`，`visit_candidates` 遇到 `visible_count == 0` 直接跳过，叶内只访问 `entry.visible == true` 的条目，盒/视锥/射线查询共用同一入口.
+3. **条目索引稳定**: 树成员包含全部有 bounds 的 leaf occurrence 后，条目索引按预序固定；显隐只翻转可见位与计数，查询结果仍按条目索引/`t_enter` 确定性排序，`SpatialInstance` 暴露 `visible` 供直接按索引访问时识别隐藏条目.
+4. **可见包围盒与全包围盒分离**: 树根盒覆盖全部条目（含隐藏）；另维护 `visible_bounds` 供相机取景/场景范围使用，并在 build/update 时随可见集合重算；`bounds()` 保持树成员的全包围盒语义.
+5. **显隐更新仍保持 O(n) 而非重建**: `update` 需要重新访问放置树收集条目/检测编辑；结构未变时只复制 bounds/visible、重算 `visible_bounds` 与节点底部向上的 bounds/visible_count，返回 `Refitted`；只有增删/重排/重定义形状才 `Rebuilt`.
+
+### 路线结论
+
+`SpatialIndex` 改为保存全部有局部 bounds 的放置叶条目（`Entry.visible`），`Node` 增加 `visible_count`，新增 `visible_len()`/`visible_bounds()`/`SpatialInstance.visible`；`visit_candidates` 统一跳过完全隐藏子树与隐藏条目。显隐/变换编辑在结构不变时原地刷新并返回 `IndexUpdate::Refitted`，不再重建；所有盒/视锥/射线查询自动只返回有效可见条目。详见 `docs/adr/0016-visibility-preserving-spatial-index.md` 与 `docs/tech-selection.md` §137.
+
+
+## 27. 祖先呈现元数据传播与可见世界包围盒（Ancestor Presentation Overlay & Visible Bounds，2026-12-22）
+
+**调研问题**: `Assembly::effective_metadata` 目前只做“叶 occurrence over 叶 definition”；当子装配 occurrence 带颜色覆盖时，后代零件拿不到该颜色。同时 `world_bounds()` 包含隐藏零件，相机取景/视口 fit 需要只按有效可见零件求包围盒。参考实现如何传播祖先呈现元数据、优先级如何，以及可见场景包围盒从哪里取？
+
+**核对范围**: 本机 OCCT `STEPCAFControl/STEPCAFControl_Reader.cxx:1036-1083`（`propagateColorToParts` 把父/根颜色与不可见性传播给无自有状态的子件）、`1196-1210`（装配组件样式用 `SetInstanceColor` 设置实例颜色）; `temp/face-window-survey/repos/cadrs/crates/cadrs_core/src/assembly/{structure.rs:326-327, 622-623; mod.rs:948-1005}`（`appearance: inst.appearance.or(o.appearance)`、`hidden: inst.hidden || o.hidden`；`instance_parts` 用实例 appearance 覆盖源 part 属性）、`cadrs_core/src/render.rs:383-393`（场景跳过 hidden part）与 `cadrs_render/src/lib.rs:137-139`（场景 bounds 来自可见三角形 BVH）；`temp/face-window-survey/repos/Workpiece/cad/cad-ui/src/preview.rs:71-76`（`view::scene(world, &visibility, library).bounds()`）、`cad-ui/src/model/display.rs:156-175`（按 shown 实例求 extent）、`cad-ui/src/picking.rs:455-490, 791-875`（按可见集合过滤）；`temp/face-window-survey/repos/popkern/crates/popkern-assembly/src/{tree.rs:130-160, flatten.rs:103-130}`（有效可见随行传递，显示层过滤）；本仓 `crates/ocad-assembly/src/{assembly.rs, metadata.rs, spatial.rs}`、ADR 0011.
+
+| 参照 | 祖先呈现继承 | 优先级 | 可见包围盒来源 | 可借鉴 / 差异 |
+|---|---|---|---|---|
+| **cadrs** | 嵌套展开时 `appearance: inst.appearance.or(o.appearance)`；`instance_parts` 先取源 part props，再被 occurrence appearance 覆盖 | 外层 occurrence appearance 优先于内层 occurrence；任一 occurrence appearance 优先于 part definition | `render::scene` 跳过 hidden part 后构建场景，`Scene::bounds` 取可见三角形 BVH | 借鉴出现级 appearance 沿层级向下传播、外层显式覆盖优先，以及可见包围盒只含可见集合；差异: 本仓只传播颜色字段并保持名字/编号/描述留在叶节点 |
+| **OCCT** | `propagateColorToParts` 从父/根 label 向子件传播颜色与不可见性；组件样式通过 `SetInstanceColor` 放到实例 | 传播颜色只在子组件无自有颜色时填入（子自有颜色优先）；不可见性父隐藏覆盖子 | 显示对象/相机基于可见呈现对象；无独立装配级 bounds API | 借鉴祖先颜色与不可见性向下传递的语义；差异: 本仓按 cadrs 外层 occurrence 覆盖优先，且不传播子装配定义颜色（见限制） |
+| **Workpiece** | 无 occurrence 颜色继承层级；材质/颜色按零件和面属性 | 面/零件属性优先 | `preview::bounds` 用带 `Visibility` 的场景 bounds；`display.rs` 按 shown 求 extent | 借鉴“可见包围盒只统计 shown/visible 实例”；差异: 本仓在 `Assembly` 查询层提供 `visible_world_bounds`，无需先建渲染场景 |
+| **popkern** | 展开行携带有效可见性，不传播外观 | 无外观继承 | 由显示层按 visible 过滤后计算 | 佐证有效可见性过滤应在装配查询/显示过滤层生效；本仓一并提供内核可见包围盒 |
+
+**行业收敛与关键观察**:
+
+1. **祖先 occurrence 显式颜色覆盖应向下生效**: 子装配出现上的颜色是用户/STEP 组件级覆盖；若不传播，叶零件只能看到自己的定义/出现颜色。cadrs 用 `inst.appearance.or(o.appearance)` 让外层 occurrence 覆盖优先于内层 occurrence 与 part 定义；本仓采用同一“外层 occurrence 元数据颜色优先”规则，与祖先隐藏 AND 规则一致——祖先显式状态不被后代静默覆盖.
+2. **只传播呈现字段，不传播标识字段**: OCCT 只传播颜色/可见性，cadrs 也只继承 appearance/material/properties；名称、编号、描述属于节点自身语义。若把子装配 occurrence 名称传给叶零件会污染 BOM/选择名称，因此本仓只让 `colour` 沿祖先链生效，其他字段仍按叶 occurrence over 叶 definition 解析.
+3. **祖先定义颜色与 occurrence 覆盖分开**: 本切片只传播祖先 occurrence 的 metadata 颜色；子装配定义自身的 metadata 颜色不会自动下推到子件，避免“定义默认色”无意覆盖叶零件自有颜色；这与 ADR 0011 记录的“祖先子装配 occurrence 元数据向下传播”范围一致.
+4. **可见包围盒按有效可见性求解**: Workpiece 的 `preview.rs` 直接取带 visibility 的场景 bounds，`display.rs` 只遍历 shown 实例；本仓 `world_bounds()` 保留所有有界放置的并集（结构/编辑需要），新增 `visible_world_bounds()` 在遍历中跳过 `!placed.visible` 的实例，和 `SpatialIndex::visible_bounds()` 提供同一可见集合的装配级/索引级视图.
+5. **结果确定且与遍历一致**: `effective_metadata(path)` 与 `visit_placed` 共用同一祖先颜色规则；`visible_world_bounds` 与 `world_bounds` 共用同一次显式栈遍历，不展开路径列表，顺序无关（包围盒并集交换律）.
+
+### 路线结论
+
+`PlacedInstance` 增加 `ancestor_colour: Option<[f64; 3]>`，`visit_placed` 的 Enter 帧携带“最外层祖先 occurrence 颜色”，子节点只在其为 None 时用自己的 occurrence metadata 颜色补位；`effective_metadata()`/`Assembly::effective_metadata(path)` 把祖先颜色作为最高优先级颜色覆盖，名字/编号/描述仍按叶 occurrence over 叶 definition。新增 `Assembly::visible_world_bounds()` 与 `world_bounds()` 共享有界遍历并过滤有效可见性；`world_bounds()` 语义保持不变。详见 `docs/adr/0017-ancestor-metadata-visible-bounds.md` 与 `docs/tech-selection.md` §138.
+
+
+## 29. STEP 上下文样式解析到装配出现（Contextual STEP Styles -> Occurrence，2026-12-22）
+
+**调研问题**: AP242/AP214 装配文件常用上下文样式表达“某个子件出现”的颜色/隐藏：`PRESENTATION_STYLE_BY_CONTEXT` 把样式绑定到上下文，`CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM` 再附带 `STYLE_CONTEXT` 列表；样式目标往往是表示项而非 NAUO。参考实现怎样把上下文链解析回装配出现？现有 `ocad-step` 仅保留了原始记录，未把这类样式映射到 `occurrence.id`，导致装配适配器取不到出现颜色/可见性.
+
+**核对范围**: 本机 OCCT `STEPCAFControl/STEPCAFControl_Reader.cxx:1010-1035`（`findStyledSR` 从 `PRESENTATION_STYLE_BY_CONTEXT` 取上下文表示）、`1085-1218`（`SetAssemblyComponentStyle` 将组件样式设为实例颜色 `SetInstanceColor`）、`1255, 1309`（组件样式走该路径）; `temp/face-window-survey/repos/cadrs/crates/cadrs_kernel/src/native/step.rs:1827-2035`（`Styles::read` 收集 `STYLED_ITEM`/`OVER_RIDING_STYLED_ITEM`/`CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM`，按普通样式先、覆盖样式后处理；上下文链来自上下文 style assignment 或 `STYLE_CONTEXT` 列表，`occurrence_of` 沿 PDS/CDSR/关系表示/SDR 解析，排除面目标，写入 occurrence 颜色）; `temp/face-window-survey/repos/popkern/crates/popkern-io/src/step/mapping/presentation.rs:31-95`（仅普通 `STYLED_ITEM` 颜色映射到 product，不解析上下文）; 本仓 `crates/ocad-step/src/{metadata.rs, assembly_build.rs, style_write.rs}` 与 `docs/adr/0015-step-presentation-visibility.md`.
+
+| 参照 | 上下文来源 | 目标解析 | 颜色/可见性落点 | 可借鉴 / 差异 |
+|---|---|---|---|---|
+| **OCCT** | `PRESENTATION_STYLE_BY_CONTEXT` 的 style context（表示）；`CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM` 组件样式 | `findStyledSR` 找上下文形状表示；样式读取时识别组件样式并调用 `SetAssemblyComponentStyle` | `SetInstanceColor` 写到该组件实例；隐藏同样作用到实例 label | 借鉴“组件样式是实例覆盖，应落到出现而非共享定义”；差异: 本仓不建 XCAF 标签，只解析到 `occurrence.id` 并复用现有 `Metadata.colour`/`Instance.visible` |
+| **cadrs** | 样式参考链中的 `PRESENTATION_STYLE_BY_CONTEXT` 或上下文覆盖的 `STYLE_CONTEXT` 列表（取最后一个） | `occurrence_of` 递归解析：NAUO 直接命中，PDS 取定义，CDSR 取表示关系，表示关系反查 CDSR，形状表示经 SDR/PDS 到 NAUO；面目标不映射到整出现 | `Styles.occurrences` 以 NAUO id 存颜色；后续覆盖普通样式 | 本仓直接采用其上下文链与“面目标不映射出现”规则，并按实体顺序合并到 `item_colours`/`hidden_items` |
+| **popkern** | 不解析上下文样式 | 仅 `STYLED_ITEM` 目标匹配 product solid items | product 级别 `solid_color` | 说明普通 STEP 读取器常忽略上下文样式；本仓补齐装配出现级映射 |
+| **本仓旧实现** | 只解析 `PRESENTATION_STYLE_BY_CONTEXT` 为 style assignment 记录；`CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM` 简单实体只取前 4 参数，复杂实体未匹配；样式颜色 keyed by target item | 适配器只查 `colour_of(occurrence.id)` / `item_visible(occurrence.id)` | 上下文样式目标为表示项时，出现取不到颜色/隐藏 | 本切片把上下文解析回 NAUO，结果仍通过既有 `colour_of`/`item_visible` API 暴露，不改装配模型 |
+
+**行业收敛与关键观察**:
+
+1. **组件样式必须映射到出现，而不是污染定义**: 上下文样式的语义是“在该装配上下文中覆盖该组件”，同一零件定义的其他出现不应因此变色；cadrs 与 OCCT 都把它归到 occurrence/instance，本仓写入 `StyledItemRecord.context_occurrence` 并把颜色/隐藏登记到该 occurrence id，定义颜色路径保持不变.
+2. **上下文链要穿透 PDS/CDSR/表示关系/SDR**: 上下文选择子通常指向表示或关系，而不是 NAUO 本身；本仓 `StyleContextResolver` 从原始实体建立 `PDS -> 定义`、`CDSR -> PDS`、`表示关系 -> PDS`、`形状表示 -> PDS` 映射，递归解析到 NAUO，深度上限 6 防环.
+3. **两种上下文载体都要支持**: `PRESENTATION_STYLE_BY_CONTEXT` 把上下文放在 style assignment 上；`CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM` 的 `STYLE_CONTEXT` 列表放在第 5 个参数，且复杂实例分组需按列表顺序区分 styles 列表与 context 列表；两者同时存在时优先取 style assignment 的上下文（与 cadrs 一致）.
+4. **面目标不提升为整出现样式**: 一个面在某个出现上下文中的颜色/隐藏不能代表整个零件出现；本仓沿用 cadrs 规则，目标为 `ADVANCED_FACE`/`FACE_SURFACE`/`ORIENTED_FACE` 时不解析到 occurrence，仍保留其 item 级记录供后续面级呈现层使用.
+5. **写出保持上下文**: 本仓写出器对带 `style_context` 的 styled item 输出 `CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM` 及上下文列表，避免上下文覆盖在 style 模型往返中丢失.
+
+### 路线结论
+
+在 `ocad-step` 呈现元数据中为 `StyledItemRecord` 增加 `style_context: Vec<u64>` 与解析结果 `context_occurrence: Option<u64>`；`MetadataModel` 增加 `plain_item_colours`（非上下文目标颜色）供定义颜色解析使用；`extract_metadata` 接收已抽取的 `AssemblyModel`，通过 `StyleContextResolver` 解析简单/复杂上下文链，将上下文样式的颜色写入 `item_colours[occurrence]`、不可见上下文样式写入 `hidden_items[occurrence]`，并按 `(over_riding, id)` 排序合并颜色（普通样式先、覆盖样式后）；使 STEP 装配适配器既有 `colour_of`/`item_visible` 直接得到出现级颜色/隐藏，同时上下文样式不会通过共享定义项污染整个零件定义；`style_write` 写出带上下文的覆盖样式. 详见 `docs/adr/0019-step-contextual-styles.md` 与 `docs/tech-selection.md` §140.
+
+
+## 31. 空间修订快路径与可复用射线查询缓冲（Spatial Revision Fast Path & Ray Query Buffer，2026-12-22）
+
+**调研问题**: `SpatialIndex::update` 在装配未发生空间修改时仍要遍历整棵树以确认 `UpToDate`；`query_ray` 每次分配新 `Vec`，与盒/视锥的 `_into` 缓冲复用不一致；`assembly-bench` 也缺显隐切换 `Refitted` 的耗时指标。参考实现如何用版本/签名跳过未变计算、如何复用查询缓冲，以及如何量化显隐更新？
+
+**核对范围**: `temp/face-window-survey/repos/popkern/crates/popkern-assembly/src/parts_cache.rs:11-26, 63-115`（按 definition 签名判断缓存是否可用，签名变化才重建）；`temp/face-window-survey/repos/Workpiece/cad/cad-ui/src/picking.rs:449-467, 534-600`（采样缓存按 `World::stamp` 复用，未变世界不重复采样）；`temp/face-window-survey/repos/cadrs/crates/cadrs_app/src/part_batches.rs:1028-1040`（`marks` 仅在 selected/hovered/pointed/apart 变化时重比百万实例批次）；`temp/face-window-survey/repos/brepkit/crates/math/src/bvh.rs:12-180`（`query_overlap_into`/`query_ray_into` 复用输出缓冲）；本仓 `docs/competitor-survey.md` §17/§26、`crates/ocad-assembly/src/{assembly.rs, spatial.rs}`、`xtask/src/assembly_bench.rs`.
+
+| 参照 | 未变跳过机制 | 缓冲复用 | 对显隐/编辑验证的启示 | 可借鉴 / 差异 |
+|---|---|---|---|---|
+| **popkern** | `CachedParts.signature` 与当前定义签名比较，不变直接返回缓存 | 缓存 `Arc<CachedParts>` | 通过内容签名而非每次重算确认缓存有效 | 本仓 `Assembly.spatial_revision` 类似签名，但只覆盖空间事实，且单调递增不需要哈希整模型 |
+| **Workpiece** | `World::stamp` 区分采样缓存对应世界；stamp 变化才重建 | 采样表按 stamp 复用 | 拾取缓存对未变世界可跳过 | 本仓由装配维护空间修订号，索引与调用方缓存可直接比较 |
+| **cadrs** | `PartBatches` 的 `marks` 仅在关注集合变化时更新批量数据 | 批次缓存 | 显隐/选中变更≠全量重算 | 本仓显隐更新走 `Refitted` 且修订号避免无变更扫描 |
+| **brepkit** | — | 扁平 BVH 查询提供 `_into` 输出缓冲复用 | 高频查询避免重复分配 | 本仓新增 `query_ray_into` 与既有 `query_bounds_into`/`query_frustum_into` 对齐 |
+
+**行业收敛与关键观察**:
+
+1. **区分无变更与有编辑**: 索引更新最便宜的正确路径是先判断“自上次构建/更新以来装配是否发生空间修改”。本仓在 `Assembly` 维护 `spatial_revision: u64`，仅结构/变换/可见性/part bounds 编辑递增；元数据与 body-only 编辑不影响空间索引故不递增。`SpatialIndex` 记录构建/更新时的修订号，相等时 O(1) 返回 `UpToDate`，否则再走已有的 O(n) 收集/比较/刷新路径.
+2. **修订号只描述空间事实**: 元数据编辑（名称/颜色）不触发空间索引重算；body 变化未改 bounds 时不影响索引 AABB；`set_part_bounds_from_bodies` 通过 `set_part_bounds` 递增。这样调用方可用同一修订号缓存索引/包围盒/可见集合，而不会因无关编辑失效.
+3. **查询缓冲 API 一致性**: 参照 brepkit 的 `_into` 模式，新增 `SpatialIndex::query_ray_into`，先清空调用方缓冲再填充并按 `(t_enter, index)` 排序；`query_ray_into` 清空并填充调用方缓冲后排序，`query_ray` 委托它，减少重复查询分配并让热循环可复用缓冲.
+4. **显隐基准验证**: `assembly-bench` 隐藏首个根出现后调用 `index.update`，断言 `IndexUpdate::Refitted` 且 `visible_len < len`，输出 `visibility_update_s` 并支持 `--max-visibility-ms` gate；未变更更新则受益于修订号快路径.
+
+### 路线结论
+
+`Assembly` 新增 `spatial_revision()` 与内部递增点，`SpatialIndex` 保存修订号并在 `update` 相等时直接 `UpToDate`；`SpatialIndex` 新增 `query_ray_into` 复用缓冲；`cargo xtask assembly-bench` 增加显隐切换更新耗时列与 gate。详见 `docs/adr/0021-spatial-revision-and-ray-buffer.md` 与 `docs/tech-selection.md` §142.
+
+

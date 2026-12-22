@@ -5,6 +5,7 @@
 //!
 //! Kernel crate: pure computation (chapter 6, rule 4).
 
+pub mod bounds;
 pub mod classify;
 pub mod domain;
 pub mod ef;
@@ -26,6 +27,7 @@ pub use crate::domain::{
     surface_param_spans, surface_to_uv, surface_to_uv_seeded, swept_loop_density_integral,
     swept_ray_carrier_hits, swept_surface_distance, uv_to_surface_point,
 };
+pub use bounds::{BodyBounds, body_bounds};
 pub use classify::{
     ClassifyCache, ClassifyError, PointClass, RayFaceHit, RayFaceHits, SplineRayGrid,
     classify_point, classify_point_cached, ray_face_hits, ray_face_hits_prepared,

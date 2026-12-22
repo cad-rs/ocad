@@ -1514,14 +1514,14 @@ impl Body {
     }
 
     /// Maps an edge parameter to the face's parameter space through the
-    /// attached pcurve, when one exists (M-03).
+    /// attached pcurve, when one exists.
     pub fn edge_parameter_to_uv(&self, face: FaceId, edge: EdgeId, t: f64) -> Option<Point2<f64>> {
         let pcurve = self.face_pcurve(face, edge)?;
         Some(pcurve_uv(pcurve, t))
     }
 
     /// Maps an edge parameter to face parameters through the pcurve branch
-    /// for one loop-use direction (M-03).
+    /// for one loop-use direction.
     pub fn edge_parameter_to_uv_for_use(
         &self,
         face: FaceId,
