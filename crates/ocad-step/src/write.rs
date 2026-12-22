@@ -1830,6 +1830,7 @@ struct BSplineSurfaceGroups {
     v_mults: String,
     u_knots: String,
     v_knots: String,
+    knot_spec: &'static str,
     weights: Option<String>,
 }
 
@@ -2579,7 +2580,7 @@ impl<'a> BodyWriter<'a> {
         let k0 = self.builder.real(lo)?;
         let k1 = self.builder.real(hi)?;
         Ok(self.builder.add_dedup(format!(
-            "B_SPLINE_CURVE_WITH_KNOTS('',1,(#{pa},#{pb}),.UNSPECIFIED.,.F.,.F.,(2,2),({k0},{k1}),.UNSPECIFIED.)"
+            "B_SPLINE_CURVE_WITH_KNOTS('',1,(#{pa},#{pb}),.UNSPECIFIED.,.F.,.F.,(2,2),({k0},{k1}),.PIECEWISE_BEZIER_KNOTS.)"
         )))
     }
 
@@ -2624,16 +2625,17 @@ impl<'a> BodyWriter<'a> {
         let (distinct, mults) = knot_mults(curve.knots());
         let mults_text = ints(&mults);
         let knots_text = self.reals(&distinct)?;
+        let knot_spec = knot_form(curve.degree(), curve.knots()).token();
         let rational = controls.iter().any(|c| c.w != 1.0);
         if rational {
             let weights = self.reals(&controls.iter().map(|c| c.w).collect::<Vec<_>>())?;
             Ok(self.builder.add_dedup(format!(
-                "(BOUNDED_CURVE() B_SPLINE_CURVE({},({controls_text}),.UNSPECIFIED.,.F.,.F.) B_SPLINE_CURVE_WITH_KNOTS(({mults_text}),({knots_text}),.UNSPECIFIED.) CURVE() GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_CURVE(({weights})) REPRESENTATION_ITEM(''))",
+                "(BOUNDED_CURVE() B_SPLINE_CURVE({},({controls_text}),.UNSPECIFIED.,.F.,.F.) B_SPLINE_CURVE_WITH_KNOTS(({mults_text}),({knots_text}),{knot_spec}) CURVE() GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_CURVE(({weights})) REPRESENTATION_ITEM(''))",
                 curve.degree()
             )))
         } else {
             Ok(self.builder.add_dedup(format!(
-                "B_SPLINE_CURVE_WITH_KNOTS('',{},({controls_text}),.UNSPECIFIED.,.F.,.F.,({mults_text}),({knots_text}),.UNSPECIFIED.)",
+                "B_SPLINE_CURVE_WITH_KNOTS('',{},({controls_text}),.UNSPECIFIED.,.F.,.F.,({mults_text}),({knots_text}),{knot_spec})",
                 curve.degree()
             )))
         }
@@ -2885,16 +2887,17 @@ impl<'a> BodyWriter<'a> {
         let (distinct, mults) = knot_mults(curve.knots());
         let mults_text = ints(&mults);
         let knots_text = self.reals(&distinct)?;
+        let knot_spec = knot_form(curve.degree(), curve.knots()).token();
         let rational = controls.iter().any(|c| c.w != 1.0);
         if rational {
             let weights = self.reals(&controls.iter().map(|c| c.w).collect::<Vec<_>>())?;
             Ok(self.builder.add_dedup(format!(
-                "(BOUNDED_CURVE() B_SPLINE_CURVE({},({controls_text}),.UNSPECIFIED.,.F.,.F.) B_SPLINE_CURVE_WITH_KNOTS(({mults_text}),({knots_text}),.UNSPECIFIED.) CURVE() GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_CURVE(({weights})) REPRESENTATION_ITEM(''))",
+                "(BOUNDED_CURVE() B_SPLINE_CURVE({},({controls_text}),.UNSPECIFIED.,.F.,.F.) B_SPLINE_CURVE_WITH_KNOTS(({mults_text}),({knots_text}),{knot_spec}) CURVE() GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_CURVE(({weights})) REPRESENTATION_ITEM(''))",
                 curve.degree()
             )))
         } else {
             Ok(self.builder.add_dedup(format!(
-                "B_SPLINE_CURVE_WITH_KNOTS('',{},({controls_text}),.UNSPECIFIED.,.F.,.F.,({mults_text}),({knots_text}),.UNSPECIFIED.)",
+                "B_SPLINE_CURVE_WITH_KNOTS('',{},({controls_text}),.UNSPECIFIED.,.F.,.F.,({mults_text}),({knots_text}),{knot_spec})",
                 curve.degree()
             )))
         }
@@ -3074,6 +3077,7 @@ impl<'a> BodyWriter<'a> {
         } else {
             None
         };
+        let knot_spec = surface_knot_spec(surface);
         Ok(BSplineSurfaceGroups {
             degree_u: surface.degree_u(),
             degree_v: surface.degree_v(),
@@ -3082,6 +3086,7 @@ impl<'a> BodyWriter<'a> {
             v_mults,
             u_knots,
             v_knots,
+            knot_spec,
             weights,
         })
     }
@@ -3103,25 +3108,27 @@ impl<'a> BodyWriter<'a> {
                 ""
             };
             Ok(self.builder.add_dedup(format!(
-                "(BOUNDED_SURFACE() B_SPLINE_SURFACE({},{},({}),.UNSPECIFIED.,.F.,.F.,.F.) B_SPLINE_SURFACE_WITH_KNOTS(({}),({}),({}),({}),.UNSPECIFIED.) GEOMETRIC_REPRESENTATION_ITEM(){orientation}{rational} REPRESENTATION_ITEM('') SURFACE())",
+                "(BOUNDED_SURFACE() B_SPLINE_SURFACE({},{},({}),.UNSPECIFIED.,.F.,.F.,.F.) B_SPLINE_SURFACE_WITH_KNOTS(({}),({}),({}),({}),{}) GEOMETRIC_REPRESENTATION_ITEM(){orientation}{rational} REPRESENTATION_ITEM('') SURFACE())",
                 parts.degree_u,
                 parts.degree_v,
                 parts.rows,
                 parts.u_mults,
                 parts.v_mults,
                 parts.u_knots,
-                parts.v_knots
+                parts.v_knots,
+                parts.knot_spec
             )))
         } else {
             Ok(self.builder.add_dedup(format!(
-                "B_SPLINE_SURFACE_WITH_KNOTS('',{},{},({}),.UNSPECIFIED.,.F.,.F.,.F.,({}),({}),({}),({}),.UNSPECIFIED.)",
+                "B_SPLINE_SURFACE_WITH_KNOTS('',{},{},({}),.UNSPECIFIED.,.F.,.F.,.F.,({}),({}),({}),({}),{})",
                 parts.degree_u,
                 parts.degree_v,
                 parts.rows,
                 parts.u_mults,
                 parts.v_mults,
                 parts.u_knots,
-                parts.v_knots
+                parts.v_knots,
+                parts.knot_spec
             )))
         }
     }
@@ -3400,6 +3407,130 @@ fn knot_mults(knots: &[f64]) -> (Vec<f64>, Vec<usize>) {
         }
     }
     (distinct, mults)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KnotForm {
+    NonUniform,
+    Uniform,
+    QuasiUniform,
+    PiecewiseBezier,
+}
+
+impl KnotForm {
+    fn token(self) -> &'static str {
+        match self {
+            Self::NonUniform => ".UNSPECIFIED.",
+            Self::Uniform => ".UNIFORM_KNOTS.",
+            Self::QuasiUniform => ".QUASI_UNIFORM_KNOTS.",
+            Self::PiecewiseBezier => ".PIECEWISE_BEZIER_KNOTS.",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MultiplicityForm {
+    Constant,
+    QuasiConstant,
+    NonConstant,
+}
+
+fn adjacent_epsilon(value: f64) -> f64 {
+    let next = f64::from_bits(value.to_bits() + 1);
+    if value >= 0.0 {
+        next - value
+    } else {
+        value - next
+    }
+}
+
+fn uniform_knots(knots: &[f64]) -> bool {
+    if knots.len() < 2 {
+        return true;
+    }
+    let mut ui = knots[0].abs();
+    let mut uj = knots[1].abs();
+    let mut du0 = (knots[1] - knots[0]).abs();
+    let mut eps = adjacent_epsilon(ui) + adjacent_epsilon(uj) + adjacent_epsilon(du0);
+    for i in 1..knots.len() - 1 {
+        ui = knots[i].abs();
+        uj = knots[i + 1].abs();
+        let du1 = (knots[i + 1] - knots[i]).abs();
+        if (du1 - du0).abs() > eps {
+            return false;
+        }
+        du0 = du1;
+        eps = adjacent_epsilon(ui) + adjacent_epsilon(uj) + adjacent_epsilon(du0);
+    }
+    true
+}
+
+fn multiplicity_form(mults: &[usize]) -> MultiplicityForm {
+    if mults.len() < 2 {
+        return MultiplicityForm::Constant;
+    }
+    let first = mults[0];
+    let mut form = MultiplicityForm::Constant;
+    let mut current = mults[1];
+    let last = mults.len() - 1;
+    for (i, &value) in mults.iter().enumerate().skip(1) {
+        if i == 1 {
+            if current != first {
+                form = MultiplicityForm::QuasiConstant;
+            }
+        } else if i == last {
+            let expected = if form == MultiplicityForm::QuasiConstant {
+                first
+            } else {
+                current
+            };
+            if value != expected {
+                form = MultiplicityForm::NonConstant;
+            }
+        } else {
+            if current != value {
+                return MultiplicityForm::NonConstant;
+            }
+            current = value;
+        }
+    }
+    form
+}
+
+fn knot_form(degree: usize, knots: &[f64]) -> KnotForm {
+    let (distinct, mults) = knot_mults(knots);
+    if uniform_knots(&distinct) {
+        match multiplicity_form(&mults) {
+            MultiplicityForm::Constant if distinct.len() == 2 => {
+                return KnotForm::PiecewiseBezier;
+            }
+            MultiplicityForm::Constant if mults.first() == Some(&1) => {
+                return KnotForm::Uniform;
+            }
+            MultiplicityForm::QuasiConstant if mults.first() == Some(&(degree + 1)) => {
+                if let Some(&inner) = mults.get(1) {
+                    if inner == degree {
+                        return KnotForm::PiecewiseBezier;
+                    }
+                    if inner == 1 {
+                        return KnotForm::QuasiUniform;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    KnotForm::NonUniform
+}
+
+fn surface_knot_spec(surface: &ocad_geom::BSplineSurface) -> &'static str {
+    let u = knot_form(surface.degree_u(), surface.knots_u());
+    let v = knot_form(surface.degree_v(), surface.knots_v());
+    if u == v {
+        u.token()
+    } else {
+        KnotForm::NonUniform.token()
+    }
 }
 
 /// A unit corner normal for the tessellated writer: normalized when finite
@@ -5530,6 +5661,60 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let bodies = read_bodies(&double);
         assert_eq!(bodies.len(), 2);
         assert_eq!(sorted_points(&bodies[0]), sorted_points(&bodies[1]));
+    }
+
+    #[test]
+    fn knot_form_follows_reference_classification() {
+        let curve = |degree: usize, knots: &[f64]| knot_form(degree, knots);
+        // Single clamped span is piecewise Bezier (the reference's
+        // `CKnots.Length() == 2` constant-multiplicity branch).
+        assert_eq!(
+            curve(2, &[0., 0., 0., 1., 1., 1.]),
+            KnotForm::PiecewiseBezier
+        );
+        assert_eq!(curve(1, &[0., 0., 2., 2.]), KnotForm::PiecewiseBezier);
+        // Uniform spacing with clamped ends (degree + 1, 1, 1, degree + 1).
+        assert_eq!(
+            curve(2, &[0., 0., 0., 1., 2., 3., 3., 3.]),
+            KnotForm::QuasiUniform
+        );
+        // Unequal spacing stays unspecified.
+        assert_eq!(
+            curve(2, &[0., 0., 0., 1., 2., 4., 4., 4.]),
+            KnotForm::NonUniform
+        );
+        assert_eq!(
+            curve(2, &[0., 0., 0., 1., 2., 3., 3., 3.]).token(),
+            ".QUASI_UNIFORM_KNOTS."
+        );
+    }
+
+    #[test]
+    fn spline_writer_emits_the_classified_knot_spec() {
+        let tols = Tolerances::spike();
+        let mut builder = ocad_build::BodyBuilder::new();
+        let start = builder.add_vertex(Point3::new(0.0, 0.0, 0.0));
+        let end = builder.add_vertex(Point3::new(2.0, 0.0, 0.0));
+        let spline = ocad_geom::BSplineCurve::try_new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 3.0, 3.0],
+            vec![
+                Vector4::new(0.0, 0.0, 0.0, 1.0),
+                Vector4::new(0.5, 1.0, 0.0, 1.0),
+                Vector4::new(1.0, 0.0, 0.0, 1.0),
+                Vector4::new(1.5, -1.0, 0.0, 1.0),
+                Vector4::new(2.0, 0.0, 0.0, 1.0),
+            ],
+        )
+        .unwrap();
+        builder
+            .add_edge(Curve3::Spline(spline), (0.0, 3.0), start, end, &tols)
+            .unwrap();
+        let body = builder.build();
+        let text = write_step(&[&body], &StepWriteOptions::default()).unwrap();
+        assert!(text.contains(".QUASI_UNIFORM_KNOTS."), "{text}");
+        let back = &read_bodies(&text)[0];
+        assert_eq!(back.topo().len_edges(), 1);
     }
 
     #[test]
