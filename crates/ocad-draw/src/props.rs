@@ -207,6 +207,179 @@ fn props(session: &mut Session, family: Prop, args: &[String]) -> Result<String,
 /// arc-length / area weighted average of the boundary geometry — exact for
 /// straight edges, full circles and planar polygons, and always inside the
 /// element's own extent, which is all the corpus element locator needs.
+/// The area-weighted surface centroid of a single-face body. Planar
+/// faces integrate exactly over their boundary polygons (shoelace areas,
+/// internal loops subtracting through their sign); analytic curved faces
+/// integrate over their parameter window with the Jacobian weight
+/// (`|normal|` per sample, points kept by a UV even-odd test against the
+/// boundary) — the reference property engine's quadrature at a fixed
+/// 48x48 grid. Non-analytic surfaces return `None` (the caller falls
+/// back to the boundary average).
+fn face_surface_centroid(shape: &ocad_brep::Body) -> Option<nalgebra::Point3<f64>> {
+    use ocad_topo::Loop;
+    let geometry = shape.face(ocad_topo::FaceId(0)).ok()?;
+    let loops: Vec<&Loop> = shape
+        .topo()
+        .face_loops(ocad_topo::FaceId(0))?
+        .iter()
+        .collect();
+    // Dense UV polylines of the boundary loops (the trimming signal the
+    // reference integrators classify on).
+    let mut polylines: Vec<Vec<(f64, f64)>> = Vec::with_capacity(loops.len());
+    for loop_ in &loops {
+        let mut samples = Vec::new();
+        for use_ in &loop_.uses {
+            let edge = shape.edge(use_.edge).ok()?;
+            if edge.degenerated {
+                continue;
+            }
+            let steps = 48usize;
+            for step in 0..=steps {
+                let fraction = step as f64 / steps as f64;
+                // Sample along the loop's traversal so the polygon winds
+                // consistently (a reversed use runs against the edge's
+                // stored direction).
+                let parameter = if use_.sense.is_forward() {
+                    edge.range.0 + (edge.range.1 - edge.range.0) * fraction
+                } else {
+                    edge.range.1 - (edge.range.1 - edge.range.0) * fraction
+                };
+                let point = edge.curve.point(parameter).ok()?;
+                samples.push(ocad_topoalgo::surface_to_uv(&geometry.surface, point).ok()?);
+            }
+        }
+        if samples.len() >= 3 {
+            polylines.push(samples);
+        }
+    }
+    if polylines.is_empty() {
+        return None;
+    }
+    let mut u1 = f64::INFINITY;
+    let mut u2 = f64::NEG_INFINITY;
+    let mut v1 = f64::INFINITY;
+    let mut v2 = f64::NEG_INFINITY;
+    for sample in &polylines {
+        for (u, v) in sample {
+            u1 = u1.min(*u);
+            u2 = u2.max(*u);
+            v1 = v1.min(*v);
+            v2 = v2.max(*v);
+        }
+    }
+    // A single closed-circle loop under-spans a revolution band; the
+    // face's own natural window is the authoritative extent there (the
+    // reference integrator reads the face's UV bounds for the same
+    // reason).
+    if let Some((wu1, wu2, wv1, wv2)) = geometry.window {
+        u1 = wu1;
+        u2 = wu2;
+        v1 = wv1;
+        v2 = wv2;
+    }
+    match &geometry.surface {
+        // Planar faces: exact polygon moments in the plane frame, the
+        // signed shoelace areas making internal loops subtract (the
+        // reference planar integrator's polygon-moments shape).
+        ocad_brep::Surface::Plane(plane) => {
+            // The signed polygon moments: the centroid of a loop with
+            // shoelace sum S is Σ(a+b)·cross / (3S) (the cross sums run
+            // at twice the area, so the divisor is 3S, not 6A), and the
+            // signed combination makes internal loops subtract.
+            let mut total_cross = 0.0f64;
+            let mut total_num = nalgebra::Vector2::zeros();
+            for sample in &polylines {
+                for index in 0..sample.len() {
+                    let a = sample[index];
+                    let b = sample[(index + 1) % sample.len()];
+                    let cross = a.0 * b.1 - b.0 * a.1;
+                    total_cross += cross;
+                    total_num += nalgebra::Vector2::new(a.0 + b.0, a.1 + b.1) * cross;
+                }
+            }
+            if total_cross.abs() < 1.0e-12 {
+                return None;
+            }
+            let center = total_num / (3.0 * total_cross);
+            Some(plane.origin() + plane.u_dir() * center.x + plane.v_dir() * center.y)
+        }
+        // Analytic curved faces: a full-revolution boundary (the u winding
+        // over one turn) integrates the whole revolution band over the
+        // boundary's v-extent — a seam-folded polygon cannot be trimmed by
+        // a point-in-polygon test; partially-trimmed faces integrate over
+        // their UV polygon.
+        surface => {
+            if surface.evaluate(0.0, 0.0).is_err() {
+                return None;
+            }
+            let tau = std::f64::consts::TAU;
+            let wrap = |delta: f64| delta - tau * ((delta + std::f64::consts::PI) / tau).floor();
+            // The reference classifier reads the boundary's u winding;
+            // our loops may traverse the two rim circles of a wall in
+            // opposite directions, so the signed sum can cancel — the
+            // total angular coverage (sum of wrapped step magnitudes)
+            // detects the full turn either way.
+            let coverage: f64 = polylines
+                .iter()
+                .map(|sample| {
+                    let steps: f64 = sample
+                        .windows(2)
+                        .map(|pair| wrap(pair[1].0 - pair[0].0).abs())
+                        .sum();
+                    let close = wrap(sample[0].0 - sample[sample.len() - 1].0).abs();
+                    let _ = close;
+                    steps
+                })
+                .sum();
+            let full_revolution = coverage >= tau - 1.0e-3;
+            let inside_polygon = |u: f64, v: f64| -> bool {
+                let mut crossings = 0usize;
+                for sample in &polylines {
+                    for index in 0..sample.len() {
+                        let a = sample[index];
+                        let b = sample[(index + 1) % sample.len()];
+                        if (a.1 > v) != (b.1 > v) {
+                            let t = (v - a.1) / (b.1 - a.1);
+                            if a.0 + t * (b.0 - a.0) > u {
+                                crossings += 1;
+                            }
+                        }
+                    }
+                }
+                !crossings.is_multiple_of(2)
+            };
+            let grid = 48usize;
+            let mut weighted = nalgebra::Vector3::zeros();
+            let mut total = 0.0f64;
+            for iu in 0..grid {
+                let u = if full_revolution {
+                    u1 + tau * (iu as f64 + 0.5) / grid as f64
+                } else {
+                    u1 + (u2 - u1) * (iu as f64 + 0.5) / grid as f64
+                };
+                let v_span = v2 - v1;
+                for iv in 0..grid {
+                    let v = v1 + v_span * (iv as f64 + 0.5) / grid as f64;
+                    if !full_revolution && !inside_polygon(u, v) {
+                        continue;
+                    }
+                    let Ok(point) = surface.evaluate(u, v) else {
+                        continue;
+                    };
+                    let jacobian = point.normal.norm();
+                    weighted += point.point.coords * jacobian;
+                    total += jacobian;
+                }
+            }
+            if total > 1.0e-12 {
+                Some(nalgebra::Point3::from(weighted / total))
+            } else {
+                None
+            }
+        }
+    }
+}
+
 fn center_of_gravity(shape: &ocad_brep::Body) -> nalgebra::Point3<f64> {
     let topo = shape.topo();
     let samples_of = |curve: &ocad_brep::Curve3, range: (f64, f64)| -> Vec<nalgebra::Point3<f64>> {
@@ -225,16 +398,34 @@ fn center_of_gravity(shape: &ocad_brep::Body) -> nalgebra::Point3<f64> {
         }
         nalgebra::Point3::from(sum / points.len().max(1) as f64)
     };
-    // One single edge: the arc-length weighted curve average.
+    // One single edge: the arc-length weighted curve average
+    // (the first moment of the curve over its length).
     if topo.len_edges() == 1 && topo.len_faces() == 0 {
         if let Ok(geometry) = shape.edge(ocad_topo::EdgeId(0)) {
             if !geometry.degenerated {
-                return average(&samples_of(&geometry.curve, geometry.range));
+                let points = samples_of(&geometry.curve, geometry.range);
+                let mut weighted = nalgebra::Vector3::zeros();
+                let mut total = 0.0f64;
+                for pair in points.windows(2) {
+                    let weight = (pair[1] - pair[0]).norm();
+                    weighted += (pair[0].coords + pair[1].coords) * 0.5 * weight;
+                    total += weight;
+                }
+                if total > 0.0 {
+                    return nalgebra::Point3::from(weighted / total);
+                }
             }
         }
     }
-    // One single face: the outer loop's dense polyline average.
+    // One single face: the area-weighted surface centroid — planar faces
+    // integrate exactly over their boundary polygons, curved analytic
+    // faces sample the parameter window with the Jacobian weight (the
+    // reference property engine's quadrature); anything non-analytic
+    // falls back to the boundary average below.
     if topo.len_faces() == 1 && topo.len_shells() == 0 && topo.len_solids() == 0 {
+        if let Some(center) = face_surface_centroid(shape) {
+            return center;
+        }
         let mut points = Vec::new();
         for loop_ in topo.face_loops(ocad_topo::FaceId(0)).unwrap_or(&[]) {
             for use_ in &loop_.uses {
@@ -557,6 +748,52 @@ mod tests {
         assert_eq!(
             vprops(&mut s, &["b".into(), "1e-13".into()]).unwrap_err(),
             "epsilon is too small"
+        );
+    }
+
+    #[test]
+    fn face_centroid_integrates_the_surface() {
+        // The full cylinder wall: the area-weighted centroid sits on the
+        // axis at mid height (the reference integrator's analytic answer).
+        let solid = crate::bodies::cylinder_body(1.0, 2.0, 2.0, 0.0, 5.0);
+        let wall_face = (0..solid.topo().len_faces() as u32)
+            .map(ocad_topo::FaceId)
+            .find(|face| {
+                matches!(
+                    solid.face(*face).unwrap().surface,
+                    ocad_brep::Surface::Cylinder(_)
+                )
+            })
+            .expect("cylinder wall face");
+        let wall = crate::shapes::face_body(&solid, wall_face).unwrap();
+        for use_ in wall.topo().face_loops(ocad_topo::FaceId(0)).unwrap()[0]
+            .uses
+            .iter()
+        {
+            let g = wall.edge(use_.edge).unwrap();
+            println!(
+                "LOOPDBG edge {:?} degen {} curve {:?} range {:?}",
+                use_.edge,
+                g.degenerated,
+                std::mem::discriminant(&g.curve),
+                g.range
+            );
+        }
+        let center = center_of_gravity(&wall);
+        let expected = nalgebra::Point3::new(1.0, 2.0, 2.5);
+        assert!(
+            (center - expected).norm() < 5.0e-3,
+            "wall centroid {center} vs axis midpoint {expected}"
+        );
+        // A planar face: the exact polygon centroid.
+        let box_body = crate::bodies::box_body([0.0, 0.0, 0.0], [4.0, 6.0, 2.0]);
+        let side = crate::shapes::face_body(&box_body, ocad_topo::FaceId(0)).unwrap();
+        let center = center_of_gravity(&side);
+        // Box face 0 is the x=0 wall (y spans 6, z spans 2).
+        let expected = nalgebra::Point3::new(0.0, 3.0, 1.0);
+        assert!(
+            (center - expected).norm() < 1.0e-9,
+            "planar centroid {center} vs polygon centroid {expected}"
         );
     }
 }

@@ -1587,3 +1587,19 @@ OCCT ChFi3d 同族, 新增 `chamfer_stripe.rs`:
 - **结果**: `chamfer` 全网格 **155 ok / 106 failed / 18 skipped**, 与
   0.352 基线逐案 0 flipped; ocad-modeling 137 / ocad-draw 267 passed;
   新增折叠板壳回归测试。
+
+## 71. 2026-12-22 第六十九轮: props 重心升级为真面积分
+
+0.350 折线均值 CG (自拟近似) 证实是 sequence 网格 26 例配对失败的阻塞
+项 (曲面面片偏差 ~0.037 > 容差 1e-2)。按 OCCT BRepGProp 面积分形态 +
+brepkit face_integrator 分类学重写 props 重心:
+
+- 棱: 弧长加权梯形; 平面面: 带符号鞋带多边形矩 (除数 3·Σcross——Σcross
+  是 2 倍面积, 本片抓到的差半 bug); 解析曲面: 48×48 Jacobian 网格积
+  分; 整周判定用绝对弧跨度和 (符号 winding 在我们环上抵消, 偏离记录);
+  window 为整周带权威跨度; 非解析退回边界均值。
+- CCH face 1 对照本机 DRAWEXE: 偏差 0.037 → 0.0032; ocad-draw 268
+  passed; chamfer 语料 155 ok / 0 flipped。
+- sequence 后续步骤仍断: 根因 = 首次 chamfer 重建后面序漂移 (参考原地
+  保序; 布尔重建任意序)。面序稳定化首版丢壳结构已回退, 下一片保结构
+  重排。
