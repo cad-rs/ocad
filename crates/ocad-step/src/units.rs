@@ -371,9 +371,6 @@ fn schema_derived_group_arity_matches_the_hand_values() {
 mod tests {
     use super::*;
 
-    // The validator layer's removal left these record builders without
-    // callers; they stay for the unit fixtures that still reference them.
-    #[allow(dead_code)]
     fn entity(id: u64, keyword: &str, params: Vec<Param>) -> (u64, Entity) {
         (
             id,
@@ -385,7 +382,6 @@ mod tests {
         )
     }
 
-    #[allow(dead_code)]
     fn si_unit(id: u64, facet: &str, prefix: Option<&str>, name: &str) -> (u64, Entity) {
         let keyword = match facet {
             "length" => "length_unit&named_unit&si_unit",
@@ -546,7 +542,6 @@ mod tests {
     /// A context entity (degree angle implied) plus its length unit
     /// records. A unitary `length_factor` is the millimetre; anything else is
     /// an inch conversion over a centi-metre base (2.54 cm = 25.4 mm).
-    #[allow(dead_code)]
     fn unit_context(
         id: u64,
         length_id: u64,
