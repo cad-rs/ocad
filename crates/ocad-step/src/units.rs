@@ -367,6 +367,7 @@ fn schema_derived_group_arity_matches_the_hand_values() {
     assert_eq!(group_arity("organization"), Some(3));
 }
 
+#[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;

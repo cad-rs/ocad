@@ -178,7 +178,7 @@ impl Driver {
                     }
                     let params = self.take_params()?;
                     self.take_statement_end()?;
-                    sink.header(&keyword, &params)?;
+                    sink.header(keyword, &params)?;
                 }
                 Section::BetweenSections => {
                     let keyword = match self.take_keyword_opt() {

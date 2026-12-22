@@ -10280,6 +10280,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(file.oriented_paths[0].orientation, Some(false));
     }
 
+    #[test]
     fn tessellated_wire_point_set_and_surface_set_records_extract() {
         let file = parse_text(
             "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));\n             ENDSEC;\nDATA;\n\
@@ -10308,6 +10309,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(tri.triangles, vec![[0, 1, 2]]);
     }
 
+    #[test]
     fn surface_curve_swept_solid_records_extract() {
         let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
 #1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\

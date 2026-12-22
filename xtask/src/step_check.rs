@@ -115,11 +115,11 @@ impl EntitySink for Collector {
         let groups = self
             .pending
             .take()
-            .unwrap_or_else(|| vec![(entity.keyword.clone(), entity.params.clone())]);
+            .unwrap_or_else(|| vec![(entity.keyword.clone().into_owned(), entity.params.clone())]);
         self.records.insert(
             entity.id,
             Record {
-                kind: entity.keyword,
+                kind: entity.keyword.clone().into_owned(),
                 params: entity.params,
                 groups,
             },

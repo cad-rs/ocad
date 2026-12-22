@@ -62,7 +62,10 @@ pub(crate) fn intern_keyword(text: &str) -> &'static str {
     use std::sync::{Mutex, OnceLock};
     static TABLE: OnceLock<Mutex<HashMap<&'static str, &'static str>>> = OnceLock::new();
     let table = TABLE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut table = table.lock().expect("intern table poisoned");
+    let mut table = match table.lock() {
+        Ok(table) => table,
+        Err(poisoned) => poisoned.into_inner(),
+    };
     if let Some(interned) = table.get(text) {
         return interned;
     }
@@ -844,7 +847,7 @@ mod tests {
             vec![
                 EntityId(12),
                 Assign,
-                Keyword("cylinder".into()),
+                Keyword("cylinder"),
                 ListOpen,
                 Str("a".into()),
                 Comma,
@@ -852,7 +855,7 @@ mod tests {
                 Comma,
                 Int(42),
                 Comma,
-                Enumeration("t".into()),
+                Enumeration("t"),
                 Comma,
                 Dollar,
                 Comma,
