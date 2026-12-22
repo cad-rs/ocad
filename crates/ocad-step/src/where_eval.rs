@@ -258,6 +258,14 @@ enum Expr {
         item: Box<Expr>,
         checked: Box<Expr>,
     },
+    DimensionalExponents(Vec<Expr>),
+    DeriveDimensionalExponents(Box<Expr>),
+    DimensionsForSiUnit(Box<Expr>),
+    ValidUnits(Box<Expr>),
+    ValidMeasureValue(Box<Expr>),
+    ValidCalendarDate(Box<Expr>),
+    ValidTime(Box<Expr>),
+    LeapYear(Box<Expr>),
     GetPropertyDefinitionRepresentations(Box<Expr>),
     GetShapeAspectPropertyDefinitionRepresentations(Box<Expr>),
     GetShapeAspects(Box<Expr>),
@@ -560,6 +568,61 @@ impl Parser {
                         item: Box::new(item),
                         checked: Box::new(checked),
                     })
+                }
+                "dimensional_exponents" => {
+                    self.eat_punct('(');
+                    let mut args = Vec::new();
+                    while !self.eat_punct(')') {
+                        args.push(self.parse_expr()?);
+                        if self.eat_punct(',') {
+                            continue;
+                        }
+                        self.eat_punct(')');
+                        break;
+                    }
+                    Some(Expr::DimensionalExponents(args))
+                }
+                "derive_dimensional_exponents" => {
+                    self.eat_punct('(');
+                    let value = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::DeriveDimensionalExponents(Box::new(value)))
+                }
+                "dimensions_for_si_unit" => {
+                    self.eat_punct('(');
+                    let value = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::DimensionsForSiUnit(Box::new(value)))
+                }
+                "valid_units" => {
+                    self.eat_punct('(');
+                    let value = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::ValidUnits(Box::new(value)))
+                }
+                "valid_measure_value" => {
+                    self.eat_punct('(');
+                    let value = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::ValidMeasureValue(Box::new(value)))
+                }
+                "valid_calendar_date" => {
+                    self.eat_punct('(');
+                    let value = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::ValidCalendarDate(Box::new(value)))
+                }
+                "valid_time" => {
+                    self.eat_punct('(');
+                    let value = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::ValidTime(Box::new(value)))
+                }
+                "leap_year" => {
+                    self.eat_punct('(');
+                    let value = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::LeapYear(Box::new(value)))
                 }
                 "usedin" => {
                     self.eat_punct('(');
@@ -866,6 +929,53 @@ impl Ctx<'_> {
                 }
                 _ => Value::Unknown,
             },
+            Expr::DimensionalExponents(args) => {
+                let mut out = Vec::with_capacity(args.len());
+                for arg in args {
+                    match self.eval(arg) {
+                        Value::Int(value) => out.push(Value::Real(value as f64)),
+                        Value::Real(value) => out.push(Value::Real(value)),
+                        _ => return Value::Unknown,
+                    }
+                }
+                Value::List(out)
+            }
+            Expr::DeriveDimensionalExponents(value) => match self.eval(value) {
+                Value::Ref(target) => self.derive_dimensional_exponents(target),
+                _ => Value::Unknown,
+            },
+            Expr::DimensionsForSiUnit(value) => {
+                let name = match self.eval(value) {
+                    Value::Enum(name) => name,
+                    _ => return Value::Unknown,
+                };
+                match dimensional_exponents_for_si_unit(&name) {
+                    Some(exponents) => real_exponents(exponents),
+                    None => Value::Unknown,
+                }
+            }
+            Expr::ValidUnits(value) => match self.eval(value) {
+                Value::Ref(target) => self.valid_units(target),
+                _ => Value::Unknown,
+            },
+            Expr::ValidMeasureValue(value) => match self.eval(value) {
+                Value::Real(value) => Value::Bool(value > 0.0),
+                Value::Int(value) => Value::Bool(value > 0),
+                Value::Unset | Value::Derived | Value::Unknown => Value::Unknown,
+                _ => Value::Bool(true),
+            },
+            Expr::ValidCalendarDate(value) => match self.eval(value) {
+                Value::Ref(target) => self.valid_calendar_date(target),
+                _ => Value::Unknown,
+            },
+            Expr::ValidTime(value) => match self.eval(value) {
+                Value::Ref(target) => self.valid_time(target),
+                _ => Value::Unknown,
+            },
+            Expr::LeapYear(value) => match self.eval(value) {
+                Value::Int(year) => Value::Bool(leap_year(year)),
+                _ => Value::Unknown,
+            },
             Expr::UsingItems { item, checked } => match self.eval(item) {
                 Value::Ref(target) => {
                     let checked = match self.eval(checked) {
@@ -912,6 +1022,169 @@ impl Ctx<'_> {
             }
         }
         out.into_iter().collect()
+    }
+
+    fn derive_dimensional_exponents(&self, target: u64) -> Value {
+        if self.instance_is_subtype(target, "derived_unit") {
+            let Value::List(elements) = self.ref_attr(target, "elements") else {
+                return Value::Unknown;
+            };
+            let mut out = [0.0f64; 7];
+            for element in elements {
+                let Value::Ref(element) = element else {
+                    return Value::Unknown;
+                };
+                let Value::Real(exponent) = self.ref_attr(element, "exponent") else {
+                    return Value::Unknown;
+                };
+                let Value::Ref(unit) = self.ref_attr(element, "unit") else {
+                    return Value::Unknown;
+                };
+                let Value::List(exponents) = self.derive_dimensional_exponents(unit) else {
+                    return Value::Unknown;
+                };
+                if exponents.len() != 7 {
+                    return Value::Unknown;
+                }
+                for (axis, weight) in exponents.iter().enumerate() {
+                    let Value::Real(weight) = weight else {
+                        return Value::Unknown;
+                    };
+                    out[axis] += exponent * weight;
+                }
+            }
+            return real_exponents(out);
+        }
+        if self.instance_is_subtype(target, "si_unit") {
+            let Value::Enum(name) = self.ref_attr(target, "name") else {
+                return Value::Unknown;
+            };
+            return dimensional_exponents_for_si_unit(&name)
+                .map(real_exponents)
+                .unwrap_or(Value::Unknown);
+        }
+        if self.file.entities.contains_key(&target) {
+            match self.ref_attr(target, "dimensions") {
+                Value::Ref(exponents) => self
+                    .dimensional_exponents_value(exponents)
+                    .unwrap_or(Value::Unknown),
+                _ => Value::Unknown,
+            }
+        } else {
+            Value::Unknown
+        }
+    }
+
+    fn dimensional_exponents_value(&self, target: u64) -> Option<Value> {
+        let entity = self.file.entities.get(&target)?;
+        let schema_entity = self.schema.entity(&entity.keyword)?;
+        let mut out = Vec::with_capacity(schema_entity.attributes.len());
+        for attr in schema_entity.attributes {
+            match self.ref_attr(target, attr.name) {
+                Value::Int(value) => out.push(Value::Real(value as f64)),
+                Value::Real(value) => out.push(Value::Real(value)),
+                _ => return None,
+            }
+        }
+        (out.len() == 7).then_some(Value::List(out))
+    }
+
+    fn valid_units(&self, target: u64) -> Value {
+        let Value::Ref(unit) = self.ref_attr(target, "unit_component") else {
+            return Value::Unknown;
+        };
+        let Value::List(actual) = self.derive_dimensional_exponents(unit) else {
+            return Value::Unknown;
+        };
+        let Some(typed_name) = self.ref_typed_name(target, "value_component") else {
+            return Value::Unknown;
+        };
+        let Some(expected) = expected_unit_dimensions(&typed_name) else {
+            return Value::Unknown;
+        };
+        Value::Bool(values_equal(
+            &real_exponents(expected),
+            &Value::List(actual),
+        ))
+    }
+
+    fn valid_calendar_date(&self, target: u64) -> Value {
+        let Value::Int(year) = self.ref_attr(target, "year_component") else {
+            return Value::Unknown;
+        };
+        let Value::Int(day) = self.ref_attr(target, "day_component") else {
+            return Value::Unknown;
+        };
+        let Value::Int(month) = self.ref_attr(target, "month_component") else {
+            return Value::Unknown;
+        };
+        let max_day = match month {
+            4 | 6 | 9 | 11 => 30,
+            2 if leap_year(year) => 29,
+            2 => 28,
+            _ => 31,
+        };
+        Value::Bool((1..=max_day).contains(&day))
+    }
+
+    fn valid_time(&self, target: u64) -> Value {
+        match self.ref_attr(target, "second_component") {
+            Value::Unset => Value::Bool(true),
+            Value::Derived | Value::Unknown => Value::Unknown,
+            _ => match self.ref_attr(target, "minute_component") {
+                Value::Unset => Value::Bool(false),
+                Value::Derived | Value::Unknown => Value::Unknown,
+                _ => Value::Bool(true),
+            },
+        }
+    }
+
+    fn instance_is_subtype(&self, target: u64, base: &str) -> bool {
+        let Some(base_entity) = self.schema.entity(base) else {
+            return false;
+        };
+        if let Some(entity) = self.file.entities.get(&target) {
+            return entity.keyword.split('&').any(|keyword| {
+                self.schema
+                    .entity(keyword)
+                    .is_some_and(|actual| self.schema.is_subtype(actual, base_entity))
+            });
+        }
+        self.file.complex_groups.get(&target).is_some_and(|groups| {
+            groups.iter().any(|(keyword, _)| {
+                self.schema
+                    .entity(keyword)
+                    .is_some_and(|actual| self.schema.is_subtype(actual, base_entity))
+            })
+        })
+    }
+
+    fn ref_typed_name(&self, target: u64, name: &str) -> Option<String> {
+        if let Some(entity) = self.file.entities.get(&target) {
+            let schema_entity = self.schema.entity(&entity.keyword)?;
+            let index = schema_entity
+                .attributes
+                .iter()
+                .position(|attr| attr.name == name)?;
+            typed_param_name(entity.params.get(index)?).map(|name| name.to_ascii_lowercase())
+        } else if let Some(groups) = self.file.complex_groups.get(&target) {
+            for (keyword, params) in groups {
+                let Some(schema_entity) = self.schema.entity(keyword) else {
+                    continue;
+                };
+                if let Some(index) = schema_entity
+                    .own_attributes
+                    .iter()
+                    .position(|attr| attr.name == name)
+                {
+                    return typed_param_name(params.get(index)?)
+                        .map(|name| name.to_ascii_lowercase());
+                }
+            }
+            None
+        } else {
+            None
+        }
     }
 
     /// The representation items and founded items that use `target`, directly
@@ -1091,6 +1364,14 @@ impl Ctx<'_> {
         if names.len() > 1 && self.schema.entity(&names[0]).is_some() {
             names.remove(0);
         }
+        if names.len() == 2
+            && self
+                .schema
+                .enumeration_values(&names[0])
+                .is_some_and(|values| values.contains(&names[1].as_str()))
+        {
+            return Value::Enum(names[1].clone());
+        }
         let Some(first) = names.first() else {
             return Value::Ref(self.entity_id);
         };
@@ -1145,9 +1426,6 @@ impl Ctx<'_> {
     }
 
     fn ref_attr(&self, target: u64, name: &str) -> Value {
-        let Some(entity) = self.file.entities.get(&target) else {
-            return Value::Unknown;
-        };
         if let Some(groups) = self.file.complex_groups.get(&target) {
             for (keyword, params) in groups {
                 let Some(entity) = self.schema.entity(keyword) else {
@@ -1163,6 +1441,9 @@ impl Ctx<'_> {
             }
             return Value::Unknown;
         }
+        let Some(entity) = self.file.entities.get(&target) else {
+            return Value::Unknown;
+        };
         let Some(schema_entity) = self.schema.entity(&entity.keyword) else {
             return Value::Unknown;
         };
@@ -1182,6 +1463,71 @@ impl Ctx<'_> {
             .map(param_value)
             .unwrap_or(Value::Unset)
     }
+}
+
+fn typed_param_name(param: &Param) -> Option<&str> {
+    match param {
+        Param::Typed(name, _) => Some(name.as_str()),
+        _ => None,
+    }
+}
+
+fn real_exponents(values: [f64; 7]) -> Value {
+    Value::List(values.into_iter().map(Value::Real).collect())
+}
+
+fn dimensional_exponents_for_si_unit(name: &str) -> Option<[f64; 7]> {
+    let exponents = match name {
+        "metre" => [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        "gram" => [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        "second" => [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+        "ampere" => [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+        "kelvin" => [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        "mole" => [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        "candela" => [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        "radian" | "steradian" => [0.0; 7],
+        "hertz" => [0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0],
+        "newton" => [1.0, 1.0, -2.0, 0.0, 0.0, 0.0, 0.0],
+        "pascal" => [-1.0, 1.0, -2.0, 0.0, 0.0, 0.0, 0.0],
+        "joule" => [2.0, 1.0, -2.0, 0.0, 0.0, 0.0, 0.0],
+        "watt" => [2.0, 1.0, -3.0, 0.0, 0.0, 0.0, 0.0],
+        "coulomb" => [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0],
+        "volt" => [2.0, 1.0, -3.0, -1.0, 0.0, 0.0, 0.0],
+        "farad" => [-2.0, -1.0, 4.0, 1.0, 0.0, 0.0, 0.0],
+        "ohm" => [2.0, 1.0, -3.0, -2.0, 0.0, 0.0, 0.0],
+        "siemens" => [-2.0, -1.0, 3.0, 2.0, 0.0, 0.0, 0.0],
+        "weber" => [2.0, 1.0, -2.0, -1.0, 0.0, 0.0, 0.0],
+        "tesla" => [0.0, 1.0, -2.0, -1.0, 0.0, 0.0, 0.0],
+        "henry" => [2.0, 1.0, -2.0, -2.0, 0.0, 0.0, 0.0],
+        "degree_celsius" => [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        "lumen" => [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        "lux" => [-2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        "becquerel" => [0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0],
+        "gray" | "sievert" => [2.0, 0.0, -2.0, 0.0, 0.0, 0.0, 0.0],
+        _ => return None,
+    };
+    Some(exponents)
+}
+
+fn expected_unit_dimensions(measure_type: &str) -> Option<[f64; 7]> {
+    let exponents = match measure_type {
+        "length_measure" | "positive_length_measure" => [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        "mass_measure" => [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        "time_measure" => [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+        "electric_current_measure" => [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+        "thermodynamic_temperature_measure" => [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        "amount_of_substance_measure" => [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        "luminous_intensity_measure" => [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        "plane_angle_measure" | "solid_angle_measure" | "ratio_measure" => [0.0; 7],
+        "area_measure" => [2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        "volume_measure" => [3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        _ => return None,
+    };
+    Some(exponents)
+}
+
+fn leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
 }
 
 fn param_value(param: &Param) -> Value {
@@ -1363,6 +1709,61 @@ mod tests {
                 None,
                 "#6 in using_representations(#1)"
             ),
+            Outcome::True
+        );
+    }
+
+    #[test]
+    fn unit_and_calendar_where_functions_are_evaluated() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n\
+             #1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+             #2=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.),#1);\n\
+             #3=CALENDAR_DATE(2024,29,2);\n\
+             #4=CALENDAR_DATE(2023,29,2);\n\
+             #5=LOCAL_TIME(0,$,0.,$);\n\
+             #6=LOCAL_TIME(0,0,0.,$);\n\
+             ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        let schema = ap214();
+        let inverse = build_inverse(schema, &file);
+        let evaluate_on = |id: u64, expression: &str| {
+            let entity = schema
+                .entity(&file.entities.get(&id).unwrap().keyword)
+                .unwrap();
+            let params = &file.entities.get(&id).unwrap().params;
+            evaluate(
+                schema, &file, &inverse, id, entity, params, None, expression,
+            )
+        };
+        assert!(
+            matches!(
+                evaluate_on(2, "self.unit_component = self.unit_component"),
+                Outcome::True
+            ),
+            "attr equality probe failed"
+        );
+        assert_eq!(
+            evaluate_on(
+                2,
+                "derive_dimensional_exponents(self.unit_component) = dimensional_exponents(1.,0.,0.,0.,0.,0.,0.)"
+            ),
+            Outcome::True
+        );
+        assert_eq!(evaluate_on(2, "valid_units(self)"), Outcome::True);
+        assert_eq!(
+            evaluate_on(
+                2,
+                "derive_dimensional_exponents(self.unit_component) = dimensions_for_si_unit(si_unit_name.metre)"
+            ),
+            Outcome::True
+        );
+        assert_eq!(evaluate_on(3, "valid_calendar_date(self)"), Outcome::True);
+        assert_eq!(evaluate_on(4, "valid_calendar_date(self)"), Outcome::False);
+        assert_eq!(evaluate_on(5, "valid_time(self)"), Outcome::False);
+        assert_eq!(evaluate_on(6, "valid_time(self)"), Outcome::True);
+        assert_eq!(
+            evaluate_on(3, "leap_year(self.year_component)"),
             Outcome::True
         );
     }

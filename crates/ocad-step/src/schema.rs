@@ -251,6 +251,17 @@ impl Schema {
         self.types.get(index as usize)
     }
 
+    /// Allowed values of a named enumeration type.
+    pub fn enumeration_values(&self, name: &str) -> Option<&'static [&'static str]> {
+        self.types.iter().find_map(|kind| match kind {
+            SchemaType::Enumeration {
+                name: type_name,
+                values,
+            } if *type_name == Some(name) => Some(*values),
+            _ => None,
+        })
+    }
+
     /// Whether `entity` is `ancestor` or derives from it.
     pub fn is_subtype(&self, entity: &SchemaEntity, ancestor: &SchemaEntity) -> bool {
         if entity.name == ancestor.name {
