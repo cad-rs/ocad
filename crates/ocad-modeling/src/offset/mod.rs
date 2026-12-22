@@ -1959,44 +1959,17 @@ fn solve_mitre_point(
     if seed_uvs.len() != count {
         return None;
     }
-    // The mitre corner lives slightly outside the source trimming: widen
-    // each finite carrier axis by a quarter span so the Newton uv may step
-    // into the extension band (the carriers evaluate their end polynomials
-    // there).
-    let bounds: Vec<(f64, f64, f64, f64)> = carriers
-        .iter()
-        .map(|carrier| {
-            let (u0, u1, v0, v1) = carrier.uv_bounds();
-            let widen = |lo: f64, hi: f64| -> (f64, f64) {
-                if hi.is_finite() && lo.is_finite() {
-                    let span = (hi - lo).max(1.0);
-                    (lo - 0.25 * span, hi + 0.25 * span)
-                } else {
-                    (lo, hi)
-                }
-            };
-            let (u0, u1) = widen(u0, u1);
-            let (v0, v1) = widen(v0, v1);
-            (u0, u1, v0, v1)
-        })
-        .collect();
     let residuals = |unknowns: &[f64]| -> Option<Vec<f64>> {
         let x = Point3::new(unknowns[0], unknowns[1], unknowns[2]);
         let mut residuals = Vec::with_capacity(3 * count + usize::from(plane.is_some()));
         for (index, carrier) in carriers.iter().enumerate() {
-            // Jacobian perturbations may step past a finite carrier domain;
-            // clamp every evaluation into it (the clamp matches the main
-            // iteration's own).
-            let mut u = unknowns[3 + 2 * index];
-            let mut v = unknowns[4 + 2 * index];
-            let (u0, u1, v0, v1) = bounds[index];
-            if u1.is_finite() {
-                u = u.clamp(u0, u1);
-            }
-            if v1.is_finite() {
-                v = v.clamp(v0, v1);
-            }
-            let point = carrier.point(u, v).ok()?;
+            // Extended evaluation: the mitre corner lives outside the source
+            // trimming, and the end-span de Boor evaluation extends the end
+            // polynomial exactly.
+            let point = carrier
+                .point_and_derivatives_extended(unknowns[3 + 2 * index], unknowns[4 + 2 * index])
+                .ok()?
+                .0;
             residuals.push(x.x - point.x);
             residuals.push(x.y - point.y);
             residuals.push(x.z - point.z);
@@ -2014,21 +1987,6 @@ fn solve_mitre_point(
         unknowns[3 + 2 * index] = u;
         unknowns[4 + 2 * index] = v;
     }
-    // Newton uv steps may leave a finite carrier domain; clamp each axis to
-    // its carrier's own bounds (unbounded axes pass through).
-    let clamp_uvs = |unknowns: &mut [f64]| {
-        for (index, (u0, u1, v0, v1)) in bounds.iter().enumerate() {
-            let u = &mut unknowns[3 + 2 * index];
-            if u1.is_finite() {
-                *u = u.clamp(*u0, *u1);
-            }
-            let v = &mut unknowns[4 + 2 * index];
-            if v1.is_finite() {
-                *v = v.clamp(*v0, *v1);
-            }
-        }
-    };
-    clamp_uvs(&mut unknowns);
     let eps = 1.0e-6;
     for _iteration in 0..32 {
         let current = residuals(&unknowns)?;
@@ -2071,7 +2029,6 @@ fn solve_mitre_point(
             for (index, value) in delta.iter().enumerate() {
                 candidate[index] += value / divisor;
             }
-            clamp_uvs(&mut candidate);
             let candidate_x = Point3::new(candidate[0], candidate[1], candidate[2]);
             if (candidate_x - anchor).norm() > bound {
                 continue;
@@ -2112,14 +2069,66 @@ fn carrier_uvs_at(carriers: &[&Surface], seed: Point3<f64>) -> Option<Vec<UvPair
     carriers
         .iter()
         .map(|carrier| {
-            // Composition carriers share their basis parameterization, and
-            // the seed points here sit on the basis surface — project there
-            // (the offset carrier's own projection has no branch ambiguity).
-            let surface = match carrier {
-                Surface::Offset(offset) => &offset.basis,
-                other => other,
+            // Scan over the extended band, then Newton on the point-carrier
+            // residual (the seeding the corner-Newton isolation test
+            // converges from; the carrier projections picked branches that
+            // broke the descent).
+            let (u0, u1, v0, v1) = carrier.uv_bounds();
+            let grid = 12usize;
+            let span_u = if u1.is_finite() && u0.is_finite() {
+                u1 - u0
+            } else {
+                1.0
             };
-            ocad_topoalgo::surface_to_uv(surface, seed).ok()
+            let span_v = if v1.is_finite() && v0.is_finite() {
+                v1 - v0
+            } else {
+                1.0
+            };
+            let mut best = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
+            let mut best_distance = f64::INFINITY;
+            for i in 0..=grid {
+                for j in 0..=grid {
+                    let u = if u1.is_finite() && u0.is_finite() {
+                        u0 + span_u * (i as f64 / grid as f64)
+                    } else {
+                        0.0
+                    };
+                    let v = if v1.is_finite() && v0.is_finite() {
+                        v0 + span_v * (j as f64 / grid as f64)
+                    } else {
+                        0.0
+                    };
+                    if let Ok((q, _, _)) = carrier.point_and_derivatives_extended(u, v) {
+                        let distance = (q - seed).norm_squared();
+                        if distance < best_distance {
+                            best_distance = distance;
+                            best = (u, v);
+                        }
+                    }
+                }
+            }
+            let mut uv = best;
+            for _ in 0..24 {
+                let Ok((q, du, dv)) = carrier.point_and_derivatives_extended(uv.0, uv.1) else {
+                    break;
+                };
+                let residual = seed - q;
+                let a = du.dot(&du);
+                let b = du.dot(&dv);
+                let c = dv.dot(&dv);
+                let det = a * c - b * b;
+                if det.abs() <= 1.0e-30 {
+                    break;
+                }
+                let step_u = (c * residual.dot(&du) - b * residual.dot(&dv)) / det;
+                let step_v = (a * residual.dot(&dv) - b * residual.dot(&du)) / det;
+                if !(step_u.is_finite() && step_v.is_finite()) {
+                    break;
+                }
+                uv = (uv.0 + step_u, uv.1 + step_v);
+            }
+            Some(uv)
         })
         .collect()
 }
