@@ -2611,11 +2611,11 @@ fn try_blend_revolved_rims(
         || body.topo().len_shells() != 1
         || !(3..=5).contains(&body.topo().len_faces())
     {
-        return Ok(None);
+        return { chamfer_debug(|| "RIM gate decline".to_string()); Ok(None) };
     }
     let solid = body.solid(SolidId(0)).map_err(|_| BlendError::Missing)?;
     if !solid.voids.is_empty() {
-        return Ok(None);
+        return { chamfer_debug(|| "RIM gate decline".to_string()); Ok(None) };
     }
     let shell_faces = body
         .solid_faces(SolidId(0))
@@ -2637,7 +2637,7 @@ fn try_blend_revolved_rims(
         }
     }
     if cap_faces.len() != 2 || candidates.is_empty() {
-        return Ok(None);
+        return { chamfer_debug(|| "RIM gate decline".to_string()); Ok(None) };
     }
     let mut edge_faces: BTreeMap<EdgeId, BTreeSet<FaceId>> = BTreeMap::new();
     for use_ in shell_faces {
@@ -2655,7 +2655,7 @@ fn try_blend_revolved_rims(
         }
     }
     if edge_faces.len() != body.topo().len_edges() {
-        return Ok(None);
+        return { chamfer_debug(|| "RIM gate decline".to_string()); Ok(None) };
     }
     for &edge in &selected {
         if !edge_faces.contains_key(&edge) {
