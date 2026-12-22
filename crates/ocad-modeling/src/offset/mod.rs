@@ -1764,6 +1764,10 @@ fn build_generic_sheet(
                 .linear
                 .max(edge_geometry.tolerance)
                 .max(plans[plan_index].tolerance);
+            // A sharp edge between non-tangent carriers: the shared image
+            // is the carriers' intersection curve (the reference's
+            // Inter3d/Inter2d machinery), not the source-uv image. Typed
+            // rejection until the intersection slice lands.
             if !mapped_images_agree(
                 &plans[first_face].offset_surface,
                 &mapped_curve,
@@ -1771,7 +1775,12 @@ fn build_generic_sheet(
                 &other_curve,
                 range,
                 tolerance,
-            ) {}
+            ) {
+                return Err(OffsetError::UnsupportedGeometry {
+                    entity: EntityRef::Edge(edge),
+                    kind: "sharp edge between non-planar or non-tangent sheets",
+                });
+            }
             edge_tolerance = edge_tolerance.max(plans[plan_index].tolerance);
         }
         let new_edge = builder
