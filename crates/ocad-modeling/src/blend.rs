@@ -11568,6 +11568,27 @@ fn build_revolved_sector_profile_blend(
     Ok(b.build())
 }
 
+#[cfg(test)]
+pub(crate) fn test_sector_wall(
+    radius_bottom: f64,
+    radius_top: f64,
+    height: f64,
+    angle: f64,
+    t: &Tolerances,
+) -> Result<Body, BlendError> {
+    build_revolved_sector_rim_blend(
+        RevolvedWall {
+            radius_bottom,
+            radius_top,
+            height,
+        },
+        angle,
+        None,
+        None,
+        t,
+    )
+}
+
 fn build_revolved_sector_rim_blend(
     wall: RevolvedWall,
     angle: f64,

@@ -4120,6 +4120,52 @@ mod solid_tests {
     }
 
     #[test]
+    fn reference_partial_angle_sector_offsets() {
+        let tolerances = tols();
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let three_quarters = 1.5 * std::f64::consts::PI;
+        for (body, outward, expected) in [
+            (
+                crate::blend::test_sector_wall(5.0, 5.0, 10.0, quarter, &tolerances).unwrap(),
+                1.0,
+                494.623f64,
+            ),
+            (
+                crate::blend::test_sector_wall(5.0, 5.0, 10.0, quarter, &tolerances).unwrap(),
+                -1.0,
+                45.204f64,
+            ),
+            (
+                crate::blend::test_sector_wall(5.0, 5.0, 10.0, three_quarters, &tolerances)
+                    .unwrap(),
+                -1.0,
+                230.266f64,
+            ),
+            (
+                crate::blend::test_sector_wall(9.0, 4.0, 15.0, quarter, &tolerances).unwrap(),
+                1.0,
+                1070.66f64,
+            ),
+            (
+                crate::blend::test_sector_wall(9.0, 4.0, 15.0, quarter, &tolerances).unwrap(),
+                -1.0,
+                191.044f64,
+            ),
+        ] {
+            let result = match offset_solid(&body, outward, &opts(), &tolerances) {
+                Ok(result) => result,
+                Err(error) => panic!("outward={outward} error={error:?}"),
+            };
+            let measured = volume(&result);
+            let tolerance = (expected * 5.0e-5).max(0.05);
+            assert!(
+                (measured - expected).abs() <= tolerance,
+                "outward={outward} volume={measured} expected={expected}"
+            );
+        }
+    }
+
+    #[test]
     fn round_offset_sphere_torus_and_cone_are_consistent() {
         let sphere = sphere_solid(2.0).unwrap();
         let round_sphere = offset_solid(&sphere, 0.5, &round(), &tols()).unwrap();

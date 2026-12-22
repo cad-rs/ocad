@@ -14,7 +14,7 @@ use ocad_brep::{Body, Curve3, FaceGeometry, Surface};
 use ocad_build::BodyBuilder;
 use ocad_geom::{Circle3, Line3, Plane};
 use ocad_math::Tolerances;
-use ocad_math::deterministic::{atan2, cos, sin, tan};
+use ocad_math::deterministic::{atan2, cos, log, sin, tan};
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, SolidId, VertexId};
 use ocad_topoalgo::solid_volume;
 
@@ -254,18 +254,897 @@ pub(super) fn offset_solid_direct(
             body, face, distance, options, tolerances,
         )?);
     }
-    let Some(layout) = detect_revolved_layout(body, &plans) else {
-        return Ok(None);
-    };
-    for plan in &plans {
-        if plan.class == SheetClass::Inverted {
-            return Err(OffsetError::NoMaterial {
-                distance: plan.outward_displacement,
-            });
+    if let Some(layout) = detect_revolved_layout(body, &plans) {
+        for plan in &plans {
+            if plan.class == SheetClass::Inverted {
+                return Err(OffsetError::NoMaterial {
+                    distance: plan.outward_displacement,
+                });
+            }
+        }
+        let result = build_revolved_offset(body, &plans, &layout, tolerances)?;
+        return Ok(Some(result));
+    }
+    if let Some(layout) = detect_partial_revolved_layout(body, &plans, tolerances) {
+        for plan in &plans {
+            if plan.class == SheetClass::Inverted {
+                return Err(OffsetError::NoMaterial {
+                    distance: plan.outward_displacement,
+                });
+            }
+        }
+        let result = build_partial_revolved_offset(body, &plans, &layout, tolerances)?;
+        return Ok(Some(result));
+    }
+    Ok(None)
+}
+
+struct PartialRevolvedLayout {
+    wall_plan: usize,
+    cap_plans: [usize; 2],
+    side_plans: [usize; 2],
+}
+
+fn detect_partial_revolved_layout(
+    body: &Body,
+    plans: &[FacePlan],
+    tolerances: &Tolerances,
+) -> Option<PartialRevolvedLayout> {
+    if body.topo().len_solids() != 1
+        || body.topo().len_shells() != 1
+        || body.topo().len_faces() != 5
+        || plans.len() != 5
+        || !body.solid(SolidId(0)).ok()?.voids.is_empty()
+    {
+        return None;
+    }
+    let mut wall = None;
+    for (index, plan) in plans.iter().enumerate() {
+        let axis = match &plan.source_geometry.surface {
+            Surface::Cylinder(cylinder) => cylinder.axis(),
+            Surface::Cone(cone) => cone.axis(),
+            _ => continue,
+        };
+        if wall.is_some() {
+            return None;
+        }
+        wall = Some((index, axis));
+    }
+    let (wall_plan, wall_axis) = wall?;
+    let axis = wall_axis;
+    let angular = tolerances.angular.max(1.0e-12);
+    let mut caps = Vec::new();
+    let mut sides = Vec::new();
+    for (index, plan) in plans.iter().enumerate() {
+        if index == wall_plan {
+            continue;
+        }
+        let Surface::Plane(plane) = &plan.source_geometry.surface else {
+            return None;
+        };
+        let cross = plane.normal().cross(&axis).norm();
+        let dot = plane.normal().dot(&axis);
+        if cross <= angular {
+            caps.push(index);
+        } else if dot.abs() <= angular {
+            sides.push(index);
+        } else {
+            return None;
         }
     }
-    let result = build_revolved_offset(body, &plans, &layout, tolerances)?;
-    Ok(Some(result))
+    if caps.len() != 2 || sides.len() != 2 {
+        return None;
+    }
+    let side_surfaces = [
+        plans[sides[0]].source_geometry.surface.clone(),
+        plans[sides[1]].source_geometry.surface.clone(),
+    ];
+    let (Surface::Plane(first_side), Surface::Plane(second_side)) =
+        (&side_surfaces[0], &side_surfaces[1])
+    else {
+        return None;
+    };
+    if first_side.normal().cross(&second_side.normal()).norm() <= angular {
+        return None;
+    }
+    Some(PartialRevolvedLayout {
+        wall_plan,
+        cap_plans: [caps[0], caps[1]],
+        side_plans: [sides[0], sides[1]],
+    })
+}
+
+fn partial_revolved_offset_plane(
+    body: &Body,
+    plan: &FacePlan,
+    tolerances: &Tolerances,
+) -> Result<Option<Plane>, OffsetError> {
+    let Surface::Plane(plane) = &plan.source_geometry.surface else {
+        return Ok(None);
+    };
+    let outward = body.face_outward_normal(plan.source_face, plane.normal());
+    let outward_length = outward.norm();
+    if !(outward_length.is_finite() && outward_length > tolerances.linear) {
+        return Err(OffsetError::InvalidInput {
+            reason: "partial revolved face normal is degenerate",
+        });
+    }
+    let outward = outward / outward_length;
+    let origin = plane.origin() + outward * plan.outward_displacement;
+    let mapped = Plane::try_new(origin, plane.u_dir(), plane.v_dir()).map_err(|_| {
+        OffsetError::InvalidResult {
+            reason: "partial revolved offset plane is invalid",
+        }
+    })?;
+    Ok(Some(mapped))
+}
+
+fn intersect_three_planes(planes: [&Plane; 3], tolerances: &Tolerances) -> Option<Point3<f64>> {
+    let (p0, p1, p2) = (planes[0], planes[1], planes[2]);
+    let (n0, n1, n2) = (p0.normal(), p1.normal(), p2.normal());
+    let det = n0.dot(&n1.cross(&n2));
+    if !det.is_finite() || det.abs() <= tolerances.angular.max(1.0e-14) {
+        return None;
+    }
+    let r0 = n0.dot(&p0.origin().coords);
+    let r1 = n1.dot(&p1.origin().coords);
+    let r2 = n2.dot(&p2.origin().coords);
+    let point = (n1.cross(&n2) * r0 + n2.cross(&n0) * r1 + n0.cross(&n1) * r2) / det;
+    if point.iter().all(|value| value.is_finite()) {
+        Some(Point3::from(point))
+    } else {
+        None
+    }
+}
+
+fn plane_line_circle_point(
+    side: &Plane,
+    cap: &Plane,
+    circle: &Circle3,
+    reference: Point3<f64>,
+    tolerances: &Tolerances,
+) -> Option<Point3<f64>> {
+    let center = circle.center();
+    let side_length = side.normal().norm();
+    if !(side_length.is_finite() && side_length > tolerances.linear) {
+        return None;
+    }
+    let side_normal = side.normal() / side_length;
+    let distance = side_normal.dot(&(center - side.origin()));
+    let radius = circle.radius();
+    let remaining = radius * radius - distance * distance;
+    let tol = tolerances.linear.max(1.0e-12);
+    if !remaining.is_finite() || remaining <= tol * tol {
+        return None;
+    }
+    let cap_normal = cap.normal();
+    let cap_length = cap_normal.norm();
+    if !(cap_length.is_finite() && cap_length > tolerances.linear) {
+        return None;
+    }
+    let cap_normal = cap_normal / cap_length;
+    let direction = side_normal.cross(&cap_normal);
+    let direction_length = direction.norm();
+    if !(direction_length.is_finite() && direction_length > tolerances.angular.max(1.0e-12)) {
+        return None;
+    }
+    let direction = direction / direction_length;
+    let closest = center - side_normal * distance;
+    let offset = direction * remaining.sqrt();
+    let first = closest + offset;
+    let second = closest - offset;
+    if (first - reference).norm_squared() <= (second - reference).norm_squared() {
+        Some(first)
+    } else {
+        Some(second)
+    }
+}
+
+fn section_curve_parameter(
+    curve: &ocad_geomalgo::SectionCurve,
+    point: Point3<f64>,
+    tolerance: f64,
+) -> Option<f64> {
+    use ocad_geomalgo::SectionCurve;
+    match curve {
+        SectionCurve::Line(line) => {
+            let derivative = line.derivative();
+            let length_squared = derivative.norm_squared();
+            if !(length_squared.is_finite() && length_squared > 0.0) {
+                return None;
+            }
+            let parameter = (point - line.origin()).dot(&derivative) / length_squared;
+            let mapped = line.origin() + derivative * parameter;
+            ((mapped - point).norm() <= tolerance).then_some(parameter)
+        }
+        SectionCurve::Circle(circle) => {
+            let relative = point - circle.center();
+            let x = relative.dot(&circle.x_dir());
+            let y = relative.dot(&circle.y_dir());
+            let parameter = atan2(y, x);
+            ((circle.point(parameter) - point).norm() <= tolerance).then_some(parameter)
+        }
+        SectionCurve::Parabola(parabola) => {
+            let relative = point - parabola.vertex();
+            let parameter = relative.dot(&parabola.y_dir());
+            ((parabola.point(parameter) - point).norm() <= tolerance).then_some(parameter)
+        }
+        SectionCurve::Hyperbola(hyperbola) => {
+            let relative = point - hyperbola.center();
+            let sinh = relative.dot(&hyperbola.y_dir()) / hyperbola.minor_radius();
+            let root = (sinh * sinh + 1.0).sqrt();
+            let parameter = if sinh >= 0.0 {
+                log(sinh + root)
+            } else {
+                -log(-sinh + root)
+            };
+            (parameter.is_finite() && (hyperbola.point(parameter) - point).norm() <= tolerance)
+                .then_some(parameter)
+        }
+        _ => None,
+    }
+}
+
+fn reverse_curve_parameter(curve: &Curve3) -> Option<Curve3> {
+    match curve {
+        Curve3::Line(line) => Line3::try_new(line.origin(), -line.derivative())
+            .ok()
+            .map(Curve3::Line),
+        Curve3::Circle(circle) => Circle3::try_new(
+            circle.center(),
+            circle.x_dir(),
+            -circle.y_dir(),
+            circle.radius(),
+        )
+        .ok()
+        .map(Curve3::Circle),
+        Curve3::Ellipse(ellipse) => ocad_geom::Ellipse3::try_new(
+            ellipse.center(),
+            ellipse.x_dir(),
+            -ellipse.y_dir(),
+            ellipse.major_radius(),
+            ellipse.minor_radius(),
+        )
+        .ok()
+        .map(Curve3::Ellipse),
+        Curve3::Hyperbola(hyperbola) => ocad_geom::Hyperbola3::try_new(
+            hyperbola.center(),
+            hyperbola.x_dir(),
+            -hyperbola.y_dir(),
+            hyperbola.major_radius(),
+            hyperbola.minor_radius(),
+        )
+        .ok()
+        .map(Curve3::Hyperbola),
+        _ => None,
+    }
+}
+
+fn conic_section_between(
+    side: &Plane,
+    cone: &ocad_geom::Cone,
+    start: Point3<f64>,
+    end: Point3<f64>,
+    tolerances: &Tolerances,
+) -> Option<(Curve3, (f64, f64))> {
+    use ocad_geom::AnalyticSurface;
+    use ocad_geomalgo::{SectionCurve, SurfacePairResult};
+    let result = ocad_geomalgo::intersect_analytic(
+        &AnalyticSurface::Plane(side.clone()),
+        &AnalyticSurface::Cone(cone.clone()),
+        tolerances,
+    )
+    .ok()?;
+    let curves: Vec<SectionCurve> = match result {
+        SurfacePairResult::Curves(curves) | SurfacePairResult::Tangent(curves) => curves,
+        SurfacePairResult::Mixed { curves, .. } => curves,
+        _ => Vec::new(),
+    };
+    let match_tolerance = (tolerances.linear.max(1.0e-7) * 256.0).max(tolerances.linear);
+    let mut best: Option<(f64, Curve3, (f64, f64))> = None;
+    for curve in curves {
+        let Some(start_parameter) = section_curve_parameter(&curve, start, match_tolerance) else {
+            continue;
+        };
+        let Some(end_parameter) = section_curve_parameter(&curve, end, match_tolerance) else {
+            continue;
+        };
+        if (end_parameter - start_parameter).abs() <= tolerances.angular.max(1.0e-12) {
+            continue;
+        }
+        let mapped = match &curve {
+            SectionCurve::Line(line) => Curve3::Line(line.clone()),
+            SectionCurve::Circle(circle) => Curve3::Circle(circle.clone()),
+            SectionCurve::Ellipse(ellipse) => Curve3::Ellipse(ellipse.clone()),
+            SectionCurve::Parabola(parabola) => Curve3::Parabola(parabola.clone()),
+            SectionCurve::Hyperbola(hyperbola) => Curve3::Hyperbola(hyperbola.clone()),
+            SectionCurve::Spline(spline) => Curve3::Spline(spline.clone()),
+        };
+        let (Ok(mapped_start), Ok(mapped_end)) =
+            (mapped.point(start_parameter), mapped.point(end_parameter))
+        else {
+            continue;
+        };
+        let residual = (mapped_start - start).norm() + (mapped_end - end).norm();
+        if residual > match_tolerance {
+            continue;
+        }
+        let replace = best
+            .as_ref()
+            .is_none_or(|(best_residual, _, _)| residual < *best_residual);
+        if replace {
+            best = Some((residual, mapped, (start_parameter, end_parameter)));
+        }
+    }
+    let (_, curve, range) = best?;
+    if range.1 >= range.0 {
+        return Some((curve, range));
+    }
+    let reversed = reverse_curve_parameter(&curve)?;
+    Some((reversed, (-range.0, -range.1)))
+}
+
+fn build_partial_revolved_offset(
+    body: &Body,
+    plans: &[FacePlan],
+    layout: &PartialRevolvedLayout,
+    tolerances: &Tolerances,
+) -> Result<(Body, Vec<OffsetSheetRecord>), OffsetError> {
+    let wall_plan = &plans[layout.wall_plan];
+    let source_wall = &wall_plan.source_geometry.surface;
+    let offset_wall = &wall_plan.offset_surface;
+    if !matches!(source_wall, Surface::Cylinder(_) | Surface::Cone(_))
+        || !matches!(offset_wall, Surface::Cylinder(_) | Surface::Cone(_))
+    {
+        return Err(OffsetError::InvalidResult {
+            reason: "partial revolved source wall missing",
+        });
+    }
+    let offset_planes = plans
+        .iter()
+        .map(|plan| partial_revolved_offset_plane(body, plan, tolerances))
+        .collect::<Result<Vec<_>, _>>()?;
+    let cap_planes = [
+        offset_planes[layout.cap_plans[0]]
+            .as_ref()
+            .ok_or(OffsetError::InvalidResult {
+                reason: "partial revolved cap offset missing",
+            })?,
+        offset_planes[layout.cap_plans[1]]
+            .as_ref()
+            .ok_or(OffsetError::InvalidResult {
+                reason: "partial revolved cap offset missing",
+            })?,
+    ];
+    let side_planes = [
+        offset_planes[layout.side_plans[0]]
+            .as_ref()
+            .ok_or(OffsetError::InvalidResult {
+                reason: "partial revolved side offset missing",
+            })?,
+        offset_planes[layout.side_plans[1]]
+            .as_ref()
+            .ok_or(OffsetError::InvalidResult {
+                reason: "partial revolved side offset missing",
+            })?,
+    ];
+    let source_caps = [
+        match &plans[layout.cap_plans[0]].source_geometry.surface {
+            Surface::Plane(plane) => plane,
+            _ => {
+                return Err(OffsetError::InvalidResult {
+                    reason: "partial revolved cap source missing",
+                });
+            }
+        },
+        match &plans[layout.cap_plans[1]].source_geometry.surface {
+            Surface::Plane(plane) => plane,
+            _ => {
+                return Err(OffsetError::InvalidResult {
+                    reason: "partial revolved cap source missing",
+                });
+            }
+        },
+    ];
+    let source_sides = [
+        match &plans[layout.side_plans[0]].source_geometry.surface {
+            Surface::Plane(plane) => plane,
+            _ => {
+                return Err(OffsetError::InvalidResult {
+                    reason: "partial revolved side source missing",
+                });
+            }
+        },
+        match &plans[layout.side_plans[1]].source_geometry.surface {
+            Surface::Plane(plane) => plane,
+            _ => {
+                return Err(OffsetError::InvalidResult {
+                    reason: "partial revolved side source missing",
+                });
+            }
+        },
+    ];
+    let mut wall_vertices = BTreeSet::new();
+    let wall_loops =
+        body.topo()
+            .face_loops(wall_plan.source_face)
+            .ok_or(OffsetError::MissingGeometry {
+                entity: EntityRef::Face(wall_plan.source_face),
+            })?;
+    for loop_ in wall_loops {
+        for use_ in &loop_.uses {
+            if let Some(vertex) = body.topo().edge_start(use_.edge) {
+                wall_vertices.insert(vertex);
+            }
+            if let Some(vertex) = body.topo().edge_end(use_.edge) {
+                wall_vertices.insert(vertex);
+            }
+        }
+    }
+    let point_tol = tolerances.linear * 16.0;
+    let mut builder = BodyBuilder::new();
+    let mut new_vertices: BTreeMap<VertexId, VertexId> = BTreeMap::new();
+    for index in 0..body.topo().len_vertices() as u32 {
+        let vertex = VertexId(index);
+        let point = body
+            .point(vertex)
+            .map_err(|_| OffsetError::MissingGeometry {
+                entity: EntityRef::Vertex(vertex),
+            })?;
+        let wall_vertex = wall_vertices.contains(&vertex);
+        if !wall_vertex
+            && source_sides
+                .iter()
+                .any(|plane| (point - plane.origin()).dot(&plane.normal()).abs() > point_tol)
+        {
+            return Err(OffsetError::UnsupportedGeometry {
+                entity: EntityRef::Vertex(vertex),
+                kind: "partial revolved offset vertex",
+            });
+        }
+        let cap_index = source_caps
+            .iter()
+            .position(|plane| (point - plane.origin()).dot(&plane.normal()).abs() <= point_tol)
+            .ok_or(OffsetError::UnresolvedVertex {
+                vertex,
+                faces: vec![
+                    plans[layout.cap_plans[0]].source_face,
+                    plans[layout.cap_plans[1]].source_face,
+                ],
+            })?;
+        let new_point = if !wall_vertex {
+            intersect_three_planes(
+                [side_planes[0], side_planes[1], cap_planes[cap_index]],
+                tolerances,
+            )
+            .ok_or(OffsetError::UnresolvedVertex {
+                vertex,
+                faces: vec![
+                    plans[layout.side_plans[0]].source_face,
+                    plans[layout.side_plans[1]].source_face,
+                    plans[layout.cap_plans[cap_index]].source_face,
+                ],
+            })?
+        } else {
+            let side_index = source_sides
+                .iter()
+                .position(|plane| (point - plane.origin()).dot(&plane.normal()).abs() <= point_tol)
+                .ok_or(OffsetError::UnresolvedVertex {
+                    vertex,
+                    faces: vec![plans[layout.cap_plans[cap_index]].source_face],
+                })?;
+            let circle =
+                circle_from_wall_and_plane(offset_wall, cap_planes[cap_index], tolerances)?;
+            plane_line_circle_point(
+                side_planes[side_index],
+                cap_planes[cap_index],
+                &circle,
+                point,
+                tolerances,
+            )
+            .ok_or(OffsetError::UnresolvedVertex {
+                vertex,
+                faces: vec![
+                    plans[layout.side_plans[side_index]].source_face,
+                    plans[layout.cap_plans[cap_index]].source_face,
+                    wall_plan.source_face,
+                ],
+            })?
+        };
+        let vertex_tol = body
+            .vertex_tolerance(vertex)
+            .unwrap_or(tolerances.linear)
+            .max(tolerances.linear);
+        let mapped = builder.add_vertex_with_tolerance(new_point, vertex_tol);
+        new_vertices.insert(vertex, mapped);
+    }
+    let mut edge_plan_tol = tolerances.linear;
+    for plan in plans {
+        edge_plan_tol = edge_plan_tol
+            .max(plan.tolerance)
+            .max(plan.source_geometry.tolerance);
+    }
+    let edge_tolerances = Tolerances {
+        linear: edge_plan_tol,
+        angular: tolerances.angular,
+    };
+    let mut loop_uses_by_face: BTreeMap<FaceId, Vec<(EdgeId, Sense)>> = BTreeMap::new();
+    for face_index in 0..body.topo().len_faces() as u32 {
+        let face = FaceId(face_index);
+        let loops = body
+            .topo()
+            .face_loops(face)
+            .ok_or(OffsetError::MissingGeometry {
+                entity: EntityRef::Face(face),
+            })?;
+        let mut uses = Vec::new();
+        for loop_ in loops {
+            for use_ in &loop_.uses {
+                uses.push((use_.edge, use_.sense));
+            }
+        }
+        loop_uses_by_face.insert(face, uses);
+    }
+    let face_has_edge = |face: FaceId, edge: EdgeId| {
+        loop_uses_by_face
+            .get(&face)
+            .is_some_and(|uses| uses.iter().any(|(used, _)| *used == edge))
+    };
+    let cap_face_indices = [layout.cap_plans[0], layout.cap_plans[1]];
+    let mut new_edges: BTreeMap<EdgeId, EdgeId> = BTreeMap::new();
+    for edge_index in 0..body.topo().len_edges() as u32 {
+        let edge = EdgeId(edge_index);
+        let geometry = body.edge(edge).map_err(|_| OffsetError::MissingGeometry {
+            entity: EntityRef::Edge(edge),
+        })?;
+        if geometry.degenerated {
+            return Err(OffsetError::UnsupportedGeometry {
+                entity: EntityRef::Edge(edge),
+                kind: "partial revolved offset degenerate edge",
+            });
+        }
+        let start = body
+            .topo()
+            .edge_start(edge)
+            .ok_or(OffsetError::MissingGeometry {
+                entity: EntityRef::Edge(edge),
+            })?;
+        let end = body
+            .topo()
+            .edge_end(edge)
+            .ok_or(OffsetError::MissingGeometry {
+                entity: EntityRef::Edge(edge),
+            })?;
+        let new_start = *new_vertices
+            .get(&start)
+            .ok_or(OffsetError::MissingGeometry {
+                entity: EntityRef::Vertex(start),
+            })?;
+        let new_end = *new_vertices.get(&end).ok_or(OffsetError::MissingGeometry {
+            entity: EntityRef::Vertex(end),
+        })?;
+        let p_start = builder
+            .peek()
+            .point(new_start)
+            .map_err(|_| OffsetError::InvalidResult {
+                reason: "partial revolved edge vertex missing",
+            })?;
+        let p_end = builder
+            .peek()
+            .point(new_end)
+            .map_err(|_| OffsetError::InvalidResult {
+                reason: "partial revolved edge vertex missing",
+            })?;
+        match &geometry.curve {
+            Curve3::Line(_) => {
+                let side_position = layout
+                    .side_plans
+                    .iter()
+                    .position(|&plan_index| face_has_edge(plans[plan_index].source_face, edge));
+                let touches_wall = face_has_edge(wall_plan.source_face, edge);
+                let conic_edge = matches!(source_wall, Surface::Cone(_))
+                    && touches_wall
+                    && side_position.is_some();
+                if conic_edge {
+                    let Some(side_position) = side_position else {
+                        continue;
+                    };
+                    let Surface::Cone(offset_cone) = offset_wall else {
+                        return Err(OffsetError::InvalidResult {
+                            reason: "partial revolved offset cone missing",
+                        });
+                    };
+                    let Some((curve, range)) = conic_section_between(
+                        side_planes[side_position],
+                        offset_cone,
+                        p_start,
+                        p_end,
+                        tolerances,
+                    ) else {
+                        return Err(OffsetError::UnresolvedVertex {
+                            vertex: start,
+                            faces: vec![
+                                wall_plan.source_face,
+                                plans[layout.side_plans[side_position]].source_face,
+                            ],
+                        });
+                    };
+                    let new_edge = builder
+                        .add_edge(curve, range, new_start, new_end, &edge_tolerances)
+                        .map_err(|_| OffsetError::InvalidResult {
+                            reason: "partial revolved conic edge construction failed",
+                        })?;
+                    new_edges.insert(edge, new_edge);
+                } else {
+                    let delta = p_end - p_start;
+                    let length = delta.norm();
+                    if !(length.is_finite() && length > tolerances.linear) {
+                        return Err(OffsetError::UnresolvedVertex {
+                            vertex: start,
+                            faces: vec![],
+                        });
+                    }
+                    let line = Line3::try_new(p_start, delta / length).map_err(|_| {
+                        OffsetError::InvalidResult {
+                            reason: "partial revolved line edge is invalid",
+                        }
+                    })?;
+                    let new_edge = builder
+                        .add_edge(
+                            Curve3::Line(line),
+                            (0.0, length),
+                            new_start,
+                            new_end,
+                            &edge_tolerances,
+                        )
+                        .map_err(|_| OffsetError::InvalidResult {
+                            reason: "partial revolved line edge construction failed",
+                        })?;
+                    new_edges.insert(edge, new_edge);
+                }
+            }
+            Curve3::Circle(circle) => {
+                let cap_plan = cap_face_indices
+                    .iter()
+                    .copied()
+                    .find(|&cap_index| face_has_edge(plans[cap_index].source_face, edge))
+                    .ok_or(OffsetError::MissingGeometry {
+                        entity: EntityRef::Edge(edge),
+                    })?;
+                let cap_plane =
+                    offset_planes[cap_plan]
+                        .as_ref()
+                        .ok_or(OffsetError::InvalidResult {
+                            reason: "partial revolved arc cap missing",
+                        })?;
+                let raw_circle = circle_from_wall_and_plane(offset_wall, cap_plane, tolerances)?;
+                let curve = Circle3::try_new(
+                    raw_circle.center(),
+                    circle.x_dir(),
+                    circle.y_dir(),
+                    raw_circle.radius(),
+                )
+                .map_err(|_| OffsetError::InvalidResult {
+                    reason: "partial revolved arc circle is invalid",
+                })?;
+                let angle_of = |point: Point3<f64>| -> Result<f64, OffsetError> {
+                    let relative = point - curve.center();
+                    let x = relative.dot(&curve.x_dir());
+                    let y = relative.dot(&curve.y_dir());
+                    if x.abs() <= tolerances.linear && y.abs() <= tolerances.linear {
+                        return Err(OffsetError::InvalidResult {
+                            reason: "partial revolved arc point is degenerate",
+                        });
+                    }
+                    Ok(atan2(y, x))
+                };
+                let start_angle = angle_of(p_start)?;
+                let end_angle = angle_of(p_end)?;
+                let direction = if geometry.range.1 >= geometry.range.0 {
+                    1.0
+                } else {
+                    -1.0
+                };
+                let delta = if direction > 0.0 {
+                    (end_angle - start_angle).rem_euclid(std::f64::consts::TAU)
+                } else {
+                    (start_angle - end_angle).rem_euclid(std::f64::consts::TAU)
+                };
+                if !(delta.is_finite() && delta > tolerances.angular) {
+                    return Err(OffsetError::InvalidResult {
+                        reason: "partial revolved arc span is degenerate",
+                    });
+                }
+                let range = if direction > 0.0 {
+                    (start_angle, start_angle + delta)
+                } else {
+                    (start_angle, start_angle - delta)
+                };
+                let new_edge = builder
+                    .add_edge(
+                        Curve3::Circle(curve),
+                        range,
+                        new_start,
+                        new_end,
+                        &edge_tolerances,
+                    )
+                    .map_err(|_| OffsetError::InvalidResult {
+                        reason: "partial revolved arc edge construction failed",
+                    })?;
+                new_edges.insert(edge, new_edge);
+            }
+            _ => {
+                return Err(OffsetError::UnsupportedGeometry {
+                    entity: EntityRef::Edge(edge),
+                    kind: "partial revolved curve kind",
+                });
+            }
+        }
+    }
+    let mut output_faces: BTreeMap<FaceId, FaceId> = BTreeMap::new();
+    let mut records = Vec::with_capacity(plans.len());
+    for (plan_index, plan) in plans.iter().enumerate() {
+        let source_loops = body
+            .topo()
+            .face_loops(plan.source_face)
+            .ok_or(OffsetError::MissingGeometry {
+                entity: EntityRef::Face(plan.source_face),
+            })?
+            .to_vec();
+        let mut loops = Vec::with_capacity(source_loops.len());
+        for loop_ in &source_loops {
+            let mut uses = Vec::with_capacity(loop_.uses.len());
+            for use_ in &loop_.uses {
+                let new_edge = *new_edges
+                    .get(&use_.edge)
+                    .ok_or(OffsetError::MissingGeometry {
+                        entity: EntityRef::Edge(use_.edge),
+                    })?;
+                uses.push(EdgeUse {
+                    edge: new_edge,
+                    sense: use_.sense,
+                });
+            }
+            loops.push(Loop { uses });
+        }
+        let face_tol = plan
+            .source_geometry
+            .tolerance
+            .max(plan.tolerance)
+            .max(tolerances.linear);
+        let face_tolerances = Tolerances {
+            linear: face_tol,
+            angular: tolerances.angular,
+        };
+        let face_surface = offset_planes[plan_index]
+            .clone()
+            .map(Surface::Plane)
+            .unwrap_or_else(|| plan.offset_surface.clone());
+        let output_face = builder
+            .add_face(
+                face_surface.clone(),
+                plan.source_geometry.sense,
+                loops,
+                &face_tolerances,
+            )
+            .map_err(|_| OffsetError::InvalidResult {
+                reason: "partial revolved face construction failed",
+            })?;
+        if let Some((u1, u2, v1, v2)) = plan.source_geometry.window {
+            let (a_u, a_v) = plan.surface_map.map(u1, v1);
+            let (b_u, b_v) = plan.surface_map.map(u2, v2);
+            let mapped = (a_u.min(b_u), a_u.max(b_u), a_v.min(b_v), a_v.max(b_v));
+            builder
+                .set_face_window(output_face, Some(mapped))
+                .map_err(|_| OffsetError::InvalidResult {
+                    reason: "partial revolved window transfer failed",
+                })?;
+        }
+        builder
+            .set_face_outer(output_face, plan.source_geometry.outer.clone())
+            .map_err(|_| OffsetError::InvalidResult {
+                reason: "partial revolved outer transfer failed",
+            })?;
+        let mut attached = BTreeSet::new();
+        for loop_ in &source_loops {
+            for use_ in &loop_.uses {
+                if !attached.insert(use_.edge) {
+                    continue;
+                }
+                let new_edge = *new_edges
+                    .get(&use_.edge)
+                    .ok_or(OffsetError::MissingGeometry {
+                        entity: EntityRef::Edge(use_.edge),
+                    })?;
+                let edge_geometry =
+                    builder
+                        .peek()
+                        .edge(new_edge)
+                        .map_err(|_| OffsetError::MissingGeometry {
+                            entity: EntityRef::Edge(use_.edge),
+                        })?;
+                if edge_geometry.degenerated {
+                    continue;
+                }
+                let image = ocad_topoalgo::project_curve(
+                    &face_surface,
+                    &edge_geometry.curve,
+                    edge_geometry.range,
+                    face_tol,
+                )
+                .ok_or(OffsetError::InvalidResult {
+                    reason: "partial revolved pcurve projection failed",
+                })?;
+                builder
+                    .add_face_pcurve(output_face, new_edge, image.curve, edge_geometry.range)
+                    .map_err(|_| OffsetError::InvalidResult {
+                        reason: "partial revolved pcurve attachment failed",
+                    })?;
+            }
+        }
+        output_faces.insert(plan.source_face, output_face);
+        records.push(OffsetSheetRecord {
+            output_face,
+            source_face: plan.source_face,
+            role: SheetRole::OffsetFace {
+                source: plan.source_face,
+                displacement: plan.outward_displacement,
+                class: plan.class,
+            },
+            accuracy: plan.accuracy,
+            bound: plan.bound,
+            tolerance: face_tol,
+        });
+    }
+    let solid = body
+        .solid(SolidId(0))
+        .map_err(|_| OffsetError::InvalidInput {
+            reason: "partial revolved solid missing",
+        })?;
+    let shell_faces = body
+        .topo()
+        .shell_faces(solid.shell)
+        .ok_or(OffsetError::MissingGeometry {
+            entity: EntityRef::Shell(solid.shell),
+        })?;
+    let uses = shell_faces
+        .iter()
+        .map(|use_| {
+            output_faces
+                .get(&use_.face)
+                .copied()
+                .map(|face| FaceUse {
+                    face,
+                    sense: use_.sense,
+                })
+                .ok_or(OffsetError::MissingGeometry {
+                    entity: EntityRef::Face(use_.face),
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let shell_tol = body
+        .shell_tolerance(solid.shell)
+        .unwrap_or(tolerances.linear)
+        .max(tolerances.linear);
+    let shell_id = builder
+        .add_shell(
+            uses,
+            &Tolerances {
+                linear: shell_tol,
+                angular: tolerances.angular,
+            },
+        )
+        .map_err(|_| OffsetError::InvalidResult {
+            reason: "partial revolved shell construction failed",
+        })?;
+    builder
+        .add_solid(shell_id)
+        .map_err(|_| OffsetError::InvalidResult {
+            reason: "partial revolved solid construction failed",
+        })?;
+    let result = builder.build();
+    super::validate_closed_result(&result, tolerances)?;
+    Ok((result, records))
 }
 
 struct RevolvedLayout {
