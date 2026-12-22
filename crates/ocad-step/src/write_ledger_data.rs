@@ -155,6 +155,7 @@ pub const WRITE: &[&str] = &[
     "geometric_tolerance_with_datum_reference",
     "geometric_tolerance_with_maximum_tolerance",
     "geometric_tolerance_with_modifiers",
+    "geometrically_bounded_surface_shape_representation",
     "geometrically_bounded_wireframe_shape_representation",
     "global_uncertainty_assigned_context",
     "global_unit_assigned_context",

@@ -1172,10 +1172,15 @@ impl Context {
         let mut items = Vec::new();
         let mut solid_items = Vec::new();
         let mut surface_items = Vec::new();
+        let mut bounded_surface_items = Vec::new();
         let mut curve_items = Vec::new();
         let mut styled_items = Vec::new();
         for part in &product.parts {
             let curve_only = part.body.topo().len_faces() == 0
+                && part.body.topo().len_shells() == 0
+                && part.body.topo().len_solids() == 0;
+            let surface_set = !self.options.tessellated
+                && part.body.topo().len_faces() > 0
                 && part.body.topo().len_shells() == 0
                 && part.body.topo().len_solids() == 0;
             if let Some(colour) = part.colour {
@@ -1216,6 +1221,8 @@ impl Context {
                     solid_items.push(item);
                 } else if curve_only {
                     curve_items.push(item);
+                } else if surface_set {
+                    bounded_surface_items.push(item);
                 } else {
                     surface_items.push(item);
                 }
@@ -1274,8 +1281,13 @@ impl Context {
         for (_, placement, _) in &children {
             items.push(placement.id());
         }
-        let representation =
-            self.representation(&items, &solid_items, &surface_items, &curve_items);
+        let representation = self.representation(
+            &items,
+            &solid_items,
+            &surface_items,
+            &bounded_surface_items,
+            &curve_items,
+        );
         let shape = self
             .builder
             .add(format!("PRODUCT_DEFINITION_SHAPE('','',#{definition})"));
@@ -1505,16 +1517,35 @@ impl Context {
         items: &[u64],
         solids: &[u64],
         surfaces: &[u64],
+        bounded_surfaces: &[u64],
         curves: &[u64],
     ) -> u64 {
         let keyword = if self.options.tessellated && (!solids.is_empty() || !surfaces.is_empty()) {
             "TESSELLATED_SHAPE_REPRESENTATION"
-        } else if !solids.is_empty() && surfaces.is_empty() && curves.is_empty() {
+        } else if !solids.is_empty()
+            && surfaces.is_empty()
+            && bounded_surfaces.is_empty()
+            && curves.is_empty()
+        {
             "ADVANCED_BREP_SHAPE_REPRESENTATION"
-        } else if solids.is_empty() && !surfaces.is_empty() && curves.is_empty() {
+        } else if solids.is_empty()
+            && !surfaces.is_empty()
+            && bounded_surfaces.is_empty()
+            && curves.is_empty()
+        {
             "MANIFOLD_SURFACE_SHAPE_REPRESENTATION"
-        } else if solids.is_empty() && surfaces.is_empty() && !curves.is_empty() {
+        } else if solids.is_empty()
+            && surfaces.is_empty()
+            && bounded_surfaces.is_empty()
+            && !curves.is_empty()
+        {
             "GEOMETRICALLY_BOUNDED_WIREFRAME_SHAPE_REPRESENTATION"
+        } else if solids.is_empty()
+            && surfaces.is_empty()
+            && !bounded_surfaces.is_empty()
+            && curves.is_empty()
+        {
+            "GEOMETRICALLY_BOUNDED_SURFACE_SHAPE_REPRESENTATION"
         } else {
             "SHAPE_REPRESENTATION"
         };
@@ -4848,6 +4879,14 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             assert!(
                 text.contains("GEOMETRIC_REPRESENTATION_ITEM() ORIENTED_SURFACE(.F.)")
                     && text.contains("B_SPLINE_SURFACE(1,1,"),
+                "{text}"
+            );
+            assert!(
+                text.contains("GEOMETRICALLY_BOUNDED_SURFACE_SHAPE_REPRESENTATION("),
+                "{text}"
+            );
+            assert!(
+                !text.contains("MANIFOLD_SURFACE_SHAPE_REPRESENTATION("),
                 "{text}"
             );
             if rational {
