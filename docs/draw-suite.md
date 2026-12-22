@@ -1453,3 +1453,26 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   本轮 **215 ok / 5 failed / 1 skipped** (command=0 data=1 viewer=0;
   stock_divergence=5: C8、D1、J6、J8、X4)，diff 2 个 fail→ok、无回归。
   剩余 5 失败: TODO 期望面积 0 不完整参考测试（Q3、Q8、U7、W7、Y7）。
+
+## 66. 2026-12-22 第六十三轮: 平面轮廓 `fillet2d`/`chamfer2d` (O-406)
+
+改动与重跑 `fillet2d`（10 例）结果:
+
+- **2D 解析引擎** (`crates/ocad-geomalgo/src/profile_blend.rs`):
+  `ProfileEdge2`/`ProfileKind2` 描述平面内定向线段/圆弧；`fillet_profile_2d`
+  按公共端点、两切向量与角平分线求圆心，偏移线/偏移圆求交覆盖线段-线段、
+  线段-圆弧、圆弧-线段（交换反向复用）与圆弧-圆弧，选支按参考的 `radius ± r`
+  条件并对近消尽情形尝试 `radius - 100*Confusion`；`chamfer_profile_2d` 处理
+  两线性棱的 `distance1`/`distance2` 接触点。
+- **DRAW 命令** (`crates/ocad-draw/src/fillet2d.rs`, `lib.rs`, `registry.rs`):
+  注册 `fillet2d result wire (or edge1 edge2) radius` 与
+  `chamfer2d result wire (or edge1 edge2) length1 length2`。边对形态更新两条
+  邻边并写入结果边；wire 形态按 `trimmed1 + middle + trimmed2` 重组共享顶点
+  三边线框。自动求共面平面并建立任意 3D 平面的 2D 正交框架，支持平移/倾斜
+  平面内的直线与圆弧；非共面、非解析载体、缺参/缺公共点返回错误。
+- **结果**: `cargo xtask draw-corpus run --filter fillet2d --profile corrected`
+  **10 ok / 0 failed / 0 skipped**（fillet2d A1–A9 + chamfer2d A1；此前命令
+  未注册）。`ocad-geomalgo --lib` 110 passed；`ocad-draw --lib fillet2d`
+  6 passed；clippy、fmt、layers、`cargo test --workspace` 通过。
+- **限制**: 仅解析直线/圆弧，未接入非解析曲线的数值迭代与自交弧预切分；
+  `chamfer2d` 仅支持两直线；未支持闭合整圆或非平面对象。

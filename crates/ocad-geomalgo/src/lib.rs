@@ -10,6 +10,7 @@ pub mod gcc_ana;
 pub mod implicit;
 pub mod offset;
 pub mod param_surface;
+pub mod profile_blend;
 pub mod surface_surface;
 
 pub use curve_curve::{CurveCurveHit, CurveCurvePoint, LineOrCircle, curve_curve};
@@ -28,6 +29,10 @@ pub use offset::{
 };
 pub use param_surface::{
     ParamSurface, march_imp_param, march_imp_param_in, march_param_pair, march_param_pair_from,
+};
+pub use profile_blend::{
+    Chamfer2d, Fillet2d, ProfileBlendError, ProfileEdge2, ProfileKind2, chamfer_profile_2d,
+    fillet_profile_2d,
 };
 pub use surface_surface::{
     IntersectError, SectionCurve, SurfacePairResult, cylinder_cylinder_ellipse_nodes,

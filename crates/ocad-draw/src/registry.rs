@@ -16,6 +16,7 @@ use crate::commands;
 use crate::convert;
 use crate::curves;
 use crate::extrema;
+use crate::fillet2d;
 use crate::harness;
 use crate::intersect;
 use crate::law;
@@ -1075,6 +1076,16 @@ impl Registry {
                     name: "blend",
                     bind: None,
                     handler: blend::blend,
+                },
+                Command {
+                    name: "fillet2d",
+                    bind: Some(Bind::Arg),
+                    handler: fillet2d::fillet2d,
+                },
+                Command {
+                    name: "chamfer2d",
+                    bind: Some(Bind::Arg),
+                    handler: fillet2d::chamfer2d,
                 },
                 Command {
                     name: "mksurface",
