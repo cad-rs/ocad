@@ -1910,4 +1910,196 @@ mod compound_tests {
             "offset plane point {p}"
         );
     }
+    /// The uv of the nearest extended-carrier point: a scan over the
+    /// extended band refined by Newton on the point-carrier residual (the
+    /// same shape the offset-mitre machinery seeds from).
+    fn seed_uv(surface: &Surface, point: Point3<f64>) -> (f64, f64) {
+        let (u0, u1, v0, v1) = surface.uv_bounds();
+        let mut best = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
+        let mut best_distance = f64::INFINITY;
+        let grid = 12usize;
+        let spans = [
+            if u1.is_finite() && u0.is_finite() {
+                u1 - u0
+            } else {
+                1.0
+            },
+            if v1.is_finite() && v0.is_finite() {
+                v1 - v0
+            } else {
+                1.0
+            },
+        ];
+        for i in 0..=grid {
+            for j in 0..=grid {
+                let u = if u1.is_finite() && u0.is_finite() {
+                    u0 + spans[0] * (i as f64 / grid as f64)
+                } else {
+                    0.0
+                };
+                let v = if v1.is_finite() && v0.is_finite() {
+                    v0 + spans[1] * (j as f64 / grid as f64)
+                } else {
+                    0.0
+                };
+                if let Ok((q, _, _)) = surface.point_and_derivatives_extended(u, v) {
+                    let distance = (q - point).norm_squared();
+                    if distance < best_distance {
+                        best_distance = distance;
+                        best = (u, v);
+                    }
+                }
+            }
+        }
+        let mut uv = best;
+        for _ in 0..24 {
+            let Ok((q, du, dv)) = surface.point_and_derivatives_extended(uv.0, uv.1) else {
+                break;
+            };
+            let residual = point - q;
+            let a = du.dot(&du);
+            let b = du.dot(&dv);
+            let c = dv.dot(&dv);
+            let det = a * c - b * b;
+            if det.abs() <= 1.0e-30 {
+                break;
+            }
+            let step_u = (c * residual.dot(&du) - b * residual.dot(&dv)) / det;
+            let step_v = (a * residual.dot(&dv) - b * residual.dot(&du)) / det;
+            uv = (uv.0 + step_u, uv.1 + step_v);
+        }
+        uv
+    }
+
+    /// The N1 mitre corner in isolation: two offset extrusion walls over the
+    /// beziersurf cap's boundary isos plus the offset cap carrier. The
+    /// 9-unknown Newton system `x = S_i'(uv_i)` must converge from the
+    /// per-face proposals; the trace prints the residual trajectory for
+    /// convergence debugging (temp/offset-shell handoff, vertex network).
+    #[test]
+    fn n1_mitre_corner_newton_converges_from_face_proposals() {
+        use nalgebra::Vector4;
+        let row0 = [(0.0f64, 0.0, 0.0), (0.0, 5.0, 5.0), (2.0, 14.0, 3.0)];
+        let row1 = [(10.0, -5.0, -3.0), (13.0, 3.0, 0.0), (12.0, 10.0, 5.0)];
+        let mut controls = Vec::new();
+        for row in [row0, row1] {
+            for (x, y, z) in row {
+                controls.push(Vector4::new(x, y, z, 1.0));
+            }
+        }
+        let cap = BSplineSurface::try_new(
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+            controls,
+        )
+        .unwrap();
+        let dir = Vector3::new(0.0, 0.0, 20.0);
+        let iso_v0 = Curve3::Spline(cap.iso_curve_v(0.0).unwrap());
+        let iso_u0 = Curve3::Spline(cap.iso_curve_u(0.0).unwrap());
+        // The (0,0) corner: the v0-iso wall and the u0-iso wall meet here.
+        // The modeling path's wall orientations give surface_distance = -1
+        // for walls whose natural normal points into the material (the
+        // outward offset goes along -natural), and the bottom cap's carrier
+        // distance follows its own effective_forward.
+        let wall_a = Surface::Offset(Box::new(OffsetSurface {
+            basis: Surface::Extrusion(ExtrusionSurface::try_new(iso_v0, dir).unwrap()),
+            distance: -1.0,
+        }));
+        let wall_b = Surface::Offset(Box::new(OffsetSurface {
+            basis: Surface::Extrusion(ExtrusionSurface::try_new(iso_u0, dir).unwrap()),
+            distance: -1.0,
+        }));
+        let cap_carrier = Surface::Offset(Box::new(OffsetSurface {
+            basis: Surface::Spline(cap.clone()),
+            distance: 1.0,
+        }));
+        let carriers = [wall_a, wall_b, cap_carrier];
+        let source = cap.point(0.0, 0.0).unwrap();
+        // Per-face proposals: p + d * normal at the projected uv.
+        let mut proposals = Vec::new();
+        for carrier in &carriers {
+            let (u, v) = seed_uv(carrier, source);
+            let (point, du, dv) = carrier.point_and_derivatives_extended(u, v).unwrap();
+            let n = du.cross(&dv).normalize();
+            proposals.push(Point3::from(point.coords + n * 1.0));
+        }
+        let mut unknowns = vec![0.0f64; 9];
+        unknowns[0] = proposals[0].x;
+        unknowns[1] = proposals[0].y;
+        unknowns[2] = proposals[0].z;
+        for (index, proposal) in proposals.iter().enumerate() {
+            let (u, v) = seed_uv(&carriers[index], *proposal);
+            unknowns[3 + 2 * index] = u;
+            unknowns[4 + 2 * index] = v;
+        }
+        let evaluate = |unknowns: &[f64]| -> Option<Vec<f64>> {
+            let x = Point3::new(unknowns[0], unknowns[1], unknowns[2]);
+            let mut residuals = Vec::with_capacity(9);
+            for index in 0..3 {
+                let point = carriers[index]
+                    .point_and_derivatives_extended(
+                        unknowns[3 + 2 * index],
+                        unknowns[4 + 2 * index],
+                    )
+                    .ok()?
+                    .0;
+                residuals.push(x.x - point.x);
+                residuals.push(x.y - point.y);
+                residuals.push(x.z - point.z);
+            }
+            Some(residuals)
+        };
+        let eps = 1.0e-6;
+        let mut converged = false;
+        for iteration in 0..48 {
+            let Some(current) = evaluate(&unknowns) else {
+                eprintln!("DBG it{iteration} eval fail");
+                break;
+            };
+            let worst = current.iter().fold(0.0f64, |w, v| w.max(v.abs()));
+            eprintln!("DBG it{iteration} worst {worst:.6}");
+            if worst <= 1.0e-7 {
+                converged = true;
+                break;
+            }
+            let mut jacobian = nalgebra::DMatrix::zeros(9, 9);
+            for column in 0..9 {
+                let mut plus = unknowns.clone();
+                plus[column] += eps;
+                let mut minus = unknowns.clone();
+                minus[column] -= eps;
+                let Some(plus_residuals) = evaluate(&plus) else {
+                    eprintln!("DBG it{iteration} col {column} plus eval fail");
+                    break;
+                };
+                let Some(minus_residuals) = evaluate(&minus) else {
+                    eprintln!("DBG it{iteration} col {column} minus eval fail");
+                    break;
+                };
+                for row in 0..9 {
+                    jacobian[(row, column)] =
+                        (plus_residuals[row] - minus_residuals[row]) / (2.0 * eps);
+                }
+            }
+            let Some(delta) = jacobian.lu().solve(&nalgebra::DVector::from_iterator(
+                current.len(),
+                current.iter().map(|value| -value),
+            )) else {
+                eprintln!("DBG it{iteration} singular");
+                break;
+            };
+            if !delta.iter().all(|value| value.is_finite()) {
+                eprintln!("DBG it{iteration} nonfinite delta");
+                break;
+            }
+            for (index, value) in delta.iter().enumerate() {
+                unknowns[index] += value;
+            }
+        }
+        eprintln!("DBG converged {converged}");
+        eprintln!("DBG uvs {:?}", &unknowns[3..9]);
+        assert!(converged, "corner Newton must converge");
+    }
 }

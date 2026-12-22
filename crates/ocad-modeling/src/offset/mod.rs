@@ -2219,10 +2219,10 @@ fn resolve_offset_corner(
     let source = body.point(vertex).ok()?;
     let indices: Vec<usize> = face_indices.iter().copied().collect();
     let carriers: Vec<&Surface> = indices.iter().map(|&i| &plans[i].offset_surface).collect();
-    let proposals: Vec<Point3<f64>> = indices
-        .iter()
-        .map(|&i| face_offset_point(&plans[i], source, tolerances).ok())
-        .collect::<Option<Vec<_>>>()?;
+    // Seeds: the extended-carrier images of the source corner, in the same
+    // shape the corner-Newton isolation test converges from — the single
+    // offset image (carrier point at the source uv) and its double-offset
+    // push (the same image advanced one more distance along its normal).
     let distances: Vec<f64> = indices.iter().map(|&i| plans[i].surface_distance).collect();
     let vertex_tolerance = body
         .vertex_tolerance(vertex)
@@ -2230,13 +2230,37 @@ fn resolve_offset_corner(
         .max(tolerances.linear);
     let bound =
         4.0 * distances.iter().fold(0.0f64, |a, d| a.max(d.abs())) + 20.0 * tolerances.linear;
+    let proposals: Vec<Point3<f64>> = {
+        let mut out = Vec::new();
+        for (&index, carrier) in indices.iter().zip(carriers.iter()) {
+            let uvs = carrier_uvs_at(std::slice::from_ref(carrier), source);
+            let Some(&(u, v)) = uvs.as_deref().and_then(|pairs| pairs.first()) else {
+                continue;
+            };
+            let Ok((point, du, dv)) = carrier.point_and_derivatives_extended(u, v) else {
+                continue;
+            };
+            let Some(normal) = du.cross(&dv).try_normalize(1.0e-12) else {
+                continue;
+            };
+            // The carrier point already carries its offset; the push variant
+            // rides one more distance along the normal (both proved to be
+            // inside the Newton basin in the isolation test).
+            out.push(point);
+            out.push(Point3::from(
+                point.coords + normal * plans[index].surface_distance,
+            ));
+        }
+        out
+    };
     match indices.len() {
         3 => {
-            for seed in &proposals {
+            for (seed_index, seed) in proposals.iter().enumerate() {
                 let Some(uvs) = carrier_uvs_at(&carriers, *seed) else {
+                    eprintln!("DBG seed {seed_index} uv fail");
                     continue;
                 };
-                if let Some((x, _)) = solve_mitre_point(
+                match solve_mitre_point(
                     &carriers,
                     *seed,
                     &uvs,
@@ -2245,7 +2269,8 @@ fn resolve_offset_corner(
                     bound,
                     vertex_tolerance,
                 ) {
-                    return Some(x);
+                    Some((x, _)) => return Some(x),
+                    None => continue,
                 }
             }
             None
