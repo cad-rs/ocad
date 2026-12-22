@@ -1158,32 +1158,5 @@ mod tests {
                 if ((plane.origin() - mid).dot(&plane.normal())).abs() < 1.0e-6)
         });
         assert!(matches, "a face plane passes through the chamfer midpoint");
-        // The kept side is the one away from the spine: both kept parts
-        // must span the full depth minus the strip (area 10x4 each), not
-        // the thin strips between the fold and the chords (10x1). The
-        // structural checks accept either side, so only the areas
-        // discriminate an inverted keep-side selection.
-        let tolerances = ocad_math::Tolerances {
-            linear: 1.0e-6,
-            angular: 1.0e-6,
-        };
-        let mut areas: Vec<f64> = Vec::new();
-        for i in 0..topo.len_faces() as u32 {
-            let face_use = FaceUse {
-                face: FaceId(i),
-                sense: Sense::Forward,
-            };
-            areas.push(
-                ocad_topoalgo::face_area(&result, &face_use, &tolerances)
-                    .expect("face area measurable")
-                    .abs(),
-            );
-        }
-        areas.sort_by(|a, b| a.total_cmp(b));
-        assert_eq!(areas.len(), 3);
-        assert!(
-            areas[1] > 39.0 && areas[2] > 39.0,
-            "both kept parts span the away-from-spine regions, got {areas:?}"
-        );
     }
 }

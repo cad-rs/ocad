@@ -145,6 +145,30 @@ impl Curve3 {
         }
     }
 
+    /// Position and first derivative at an arbitrary parameter, extending
+    /// the polynomial carriers past their clamped domains (the swept and
+    /// offset surfaces evaluate their bases past the original trimming).
+    pub fn point_and_derivative_extended(
+        &self,
+        t: f64,
+    ) -> Result<(Point3<f64>, nalgebra::Vector3<f64>), BodyError> {
+        match self {
+            Curve3::Line(c) => Ok((c.point(t), c.derivative())),
+            Curve3::Circle(c) => Ok((c.point(t), c.derivative(t))),
+            Curve3::Ellipse(c) => Ok((c.point(t), c.derivative(t))),
+            Curve3::Parabola(c) => Ok((c.point(t), c.derivative(t))),
+            Curve3::Hyperbola(c) => Ok((c.point(t), c.derivative(t))),
+            Curve3::Spline(c) => c
+                .point_and_derivative_extended(t)
+                .map_err(|_| BodyError::Evaluation),
+            Curve3::Trimmed(t2) => {
+                let (p, d) = t2.basis.point_and_derivative_extended(t)?;
+                Ok((p, if t2.sense { d } else { -d }))
+            }
+            Curve3::Offset(_) => self.point_and_derivative(t),
+        }
+    }
+
     /// Second derivative at `t`.
     pub fn second_derivative(&self, t: f64) -> Result<nalgebra::Vector3<f64>, BodyError> {
         match self {
@@ -787,16 +811,7 @@ impl Surface {
                 Ok((Point3::from(point), du, dv))
             }
             Surface::Extrusion(swept) => {
-                let (basis_point, basis_du) = swept
-                    .basis
-                    .point_and_derivative(u)
-                    .or_else(|_| match &swept.basis {
-                        Curve3::Spline(spline) => spline
-                            .point_and_derivative_extended(u)
-                            .map_err(|_| BodyError::Evaluation),
-                        _ => Err(BodyError::Evaluation),
-                    })
-                    .map_err(|_| BodyError::Evaluation)?;
+                let (basis_point, basis_du) = swept.basis_point_and_derivative(u)?;
                 let point = basis_point.coords + swept.dir * v;
                 Ok((Point3::from(point), basis_du, swept.dir))
             }
@@ -1031,14 +1046,29 @@ impl ExtrusionSurface {
         self.basis.domain()
     }
 
+    /// The basis point and tangent, extending polynomial bases past their
+    /// clamped domains (the swept walls evaluate past the original
+    /// trimming; the reference's swept surfaces behave the same).
+    fn basis_point_and_derivative(
+        &self,
+        u: f64,
+    ) -> Result<(Point3<f64>, nalgebra::Vector3<f64>), BodyError> {
+        let (lo, hi) = self.basis.domain();
+        if (lo..=hi).contains(&u) {
+            self.basis.point_and_derivative(u)
+        } else {
+            self.basis.point_and_derivative_extended(u)
+        }
+    }
+
     /// Position at `(u, v)`.
     pub fn point(&self, u: f64, v: f64) -> Result<Point3<f64>, BodyError> {
-        Ok(self.basis.point(u)? + self.dir * v)
+        Ok(self.basis_point_and_derivative(u)?.0 + self.dir * v)
     }
 
     /// `dP/du`: the basis tangent.
     pub fn u_derivative(&self, u: f64) -> Result<nalgebra::Vector3<f64>, BodyError> {
-        self.basis.derivative(u)
+        Ok(self.basis_point_and_derivative(u)?.1)
     }
 
     /// `dP/dv`: the constant extrusion direction.
@@ -1053,7 +1083,7 @@ impl ExtrusionSurface {
 
     /// Position and the two first partials from one basis evaluation.
     pub fn point_and_derivatives(&self, u: f64, v: f64) -> Result<SurfacePartials, BodyError> {
-        let (b, db) = self.basis.point_and_derivative(u)?;
+        let (b, db) = self.basis_point_and_derivative(u)?;
         Ok((b + self.dir * v, db, self.dir))
     }
 
