@@ -41,7 +41,6 @@ mod draw_corpus;
 mod fixture_corpus;
 mod gen_builder_tests;
 mod gen_pf_tests;
-mod gen_step_schema;
 mod hlr_cases;
 mod hlr_draw;
 mod mesh_bin;
@@ -283,10 +282,6 @@ fn main() -> ExitCode {
         Some("probe-nurbs") => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             probe_nurbs::run(&rest)
-        }
-        Some("gen-step-schema") => {
-            let rest: Vec<String> = std::env::args().skip(2).collect();
-            gen_step_schema::run(&rest)
         }
         Some("gen-pf-tests") => {
             let rest: Vec<String> = std::env::args().skip(2).collect();

@@ -21,7 +21,6 @@ pub mod assembly_tree;
 pub mod brep;
 pub mod csg_write;
 pub mod document;
-pub mod document_validation;
 pub mod error;
 pub mod fea;
 pub mod fea_mesh;
@@ -88,10 +87,6 @@ pub use csg_write::{write_csg_step, write_csg_step_with_external};
 pub use document::{
     DocumentDomain, raw_entity_bodies, raw_entity_body, stream_document, write_document,
     write_document_with_domain, write_document_with_domains, write_document_with_entities,
-};
-pub use document_validation::{
-    DocumentIssue, DocumentIssueKind, DocumentIssueSeverity, DocumentValidationReport,
-    validate_document,
 };
 pub use error::StepError;
 pub use fea::{
@@ -188,9 +183,8 @@ pub use pmi::{
 };
 pub use pmi_write::{write_pmi_step, write_pmi_step_with_external, write_pmi_step_with_file};
 pub use schema::{
-    Schema, SchemaAttribute, SchemaEntity, SchemaIssue, SchemaIssueKind, SchemaIssueSeverity,
-    SchemaSelectAlternative, SchemaType, SchemaValidationReport, SimpleType, ap214, ap242,
-    schema_for_file, validate_schema, validate_schema_for_file,
+    Schema, SchemaAttribute, SchemaEntity, SchemaSelectAlternative, SchemaType, SimpleType, ap214,
+    ap242, schema_for_file,
 };
 pub use source::{BodyGroup, BodyLabels, BodySource, MappedBody, SourceTopology};
 pub use stats::CountingSink;
