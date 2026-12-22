@@ -1569,3 +1569,21 @@ rebase 到 origin/main (`face_body` 重写为顶点/边压缩 + pcurve 重映射
   平移过，重心不同是设计使然。放宽为 Mass 行相等（面积一致性已有独立断
   言）。教训: rebase 后必须全量 ci——第一轮完整 CI 跑在 rebase 前的树
   上，main 新增测试从未在本树执行。
+
+## 70. 2026-12-22 第六十八轮: 开放壳平面-平面倒角 stripe 路径
+
+chamfer 剩余 106 失败分类: 56 开放壳 + 50 实心体 (CCH 圆柱孔件)。调研
+brepkit chamfer_builder/trimmer/analytic (stripe/trim-reassembly 架构) 与
+OCCT ChFi3d 同族, 新增 `chamfer_stripe.rs`:
+
+- **增量 1**: 壳体直棱/双平面/全直线环 stripe 倒角——接触方向复用
+  into-face 语义, 2D 平面分割 (弦切环 + away-from-spine), 重建式重组装
+  (chord 边两面共享 + 倒角面 frame = (spine 切向, span)), 校验门与参考
+  checkshape 对齐 (使用计数/逐面 face_volume/总体积非零), 超范围 decline
+  落回原链。
+- **增量 2 已实现后回退**: 共享边传播可产有效壳, 但 B9×2 (参考 TODO 期
+  望倒角失败) 因我方成功与 corrected 期望分歧翻转, 待语料期望协调后随下
+  一增量回归。
+- **结果**: `chamfer` 全网格 **155 ok / 106 failed / 18 skipped**, 与
+  0.352 基线逐案 0 flipped; ocad-modeling 137 / ocad-draw 267 passed;
+  新增折叠板壳回归测试。

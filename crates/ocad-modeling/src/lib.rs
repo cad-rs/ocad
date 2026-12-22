@@ -16,6 +16,7 @@
 pub mod blend;
 pub mod boolean;
 pub mod builder;
+pub(crate) mod chamfer_stripe;
 pub(crate) mod lower_dim;
 pub mod offset;
 pub mod pcurve;

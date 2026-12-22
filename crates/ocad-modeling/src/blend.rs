@@ -1103,6 +1103,14 @@ pub fn chamfer_edges(
     let planar_tol = 1.0e-6 * scale_of(base_target).max(1.0);
     let planarized = normalized_planar_body(base_target, planar_tol);
     let target = planarized.as_ref().unwrap_or(base_target);
+    // Bare shells have no volume for the boolean cutter paths; the stripe
+    // path rebuilds them by face splitting and declines outside its scope.
+    if let Some(result) = crate::chamfer_stripe::try_stripe_chamfer(target, requests, tolerances)
+        .ok()
+        .flatten()
+    {
+        return Ok(result);
+    }
     let mut seen = BTreeSet::new();
     let edges: Vec<EdgeId> = requests
         .iter()
@@ -1673,11 +1681,11 @@ struct DirectedSeg {
     to: VertexKey,
 }
 
-fn match_tol(t: &Tolerances, scale: f64) -> f64 {
+pub(crate) fn match_tol(t: &Tolerances, scale: f64) -> f64 {
     (t.linear * 10.0).max(scale * 1.0e-9).max(1.0e-12)
 }
 
-fn scale_of(body: &Body) -> f64 {
+pub(crate) fn scale_of(body: &Body) -> f64 {
     let mut lo = Vector3::repeat(f64::INFINITY);
     let mut hi = Vector3::repeat(f64::NEG_INFINITY);
     for i in 0..body.topo().len_vertices() {
@@ -12630,7 +12638,7 @@ fn face_outer_loop_points(body: &Body, face: FaceId, tol: f64) -> Option<Vec<Poi
     (points.len() >= 3).then_some(points)
 }
 
-fn surface_plane(surface: &Surface) -> Option<ocad_geom::Plane> {
+pub(crate) fn surface_plane(surface: &Surface) -> Option<ocad_geom::Plane> {
     match surface {
         Surface::Plane(plane) => Some(plane.clone()),
         Surface::Extrusion(extrusion) => extrusion
@@ -33852,7 +33860,7 @@ fn try_blend_planar_edge_cut(
     Ok(Some(result))
 }
 
-fn planar_face_interior_direction(
+pub(crate) fn planar_face_interior_direction(
     body: &Body,
     face: FaceId,
     edge: EdgeId,
@@ -34484,7 +34492,7 @@ fn try_blend_planar_chamfer_plan(
 /// The `OCAD_CHAMF_DEBUG` diagnostics channel: one reason line on stderr when
 /// the variable is set (the corpus chamfer handler collapses modeling errors
 /// to the reference's one-line text, so reasons are only observable here).
-fn chamfer_debug(message: impl FnOnce() -> String) {
+pub(crate) fn chamfer_debug(message: impl FnOnce() -> String) {
     if std::env::var_os("OCAD_CHAMF_DEBUG").is_some() {
         eprintln!("{}", message());
     }
