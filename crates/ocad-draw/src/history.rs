@@ -531,7 +531,16 @@ mod tests {
         assert!((area(&mapped) - area(&source)).abs() < 1.0e-6);
         let mapped_props = sprops(&mut session, &["gf".into()]).unwrap();
         let source_props = sprops(&mut session, std::slice::from_ref(&face)).unwrap();
-        assert_eq!(mapped_props, source_props);
+        // sprops carries the center of gravity, which legitimately moves
+        // with the offset; congruence is the mass line.
+        let mass = |props: &str| {
+            props
+                .lines()
+                .find(|line| line.contains("Mass"))
+                .expect("sprops prints a mass line")
+                .to_string()
+        };
+        assert_eq!(mass(&mapped_props), mass(&source_props));
 
         for (index, edge_name) in edges.split_whitespace().enumerate() {
             let output = format!("ge{index}");

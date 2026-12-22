@@ -1564,3 +1564,8 @@ rebase 到 origin/main (`face_body` 重写为顶点/边压缩 + pcurve 重映射
   `dist_dist_sequence` 的 A4、C2: id 巧合错配的顺序用例现按几何正确解
   析)；新增 `reference_face_resolves_when_extraction_renumbers_edges`
   回归测试 (box 全 6 面逐一解析)。
+- **另**: main 的 `offset_history_maps_faces_edges_and_vertices` 断言
+  sprops 全串相等；0.350 起 sprops 携带重心，而 history 映射面被 offset
+  平移过，重心不同是设计使然。放宽为 Mass 行相等（面积一致性已有独立断
+  言）。教训: rebase 后必须全量 ci——第一轮完整 CI 跑在 rebase 前的树
+  上，main 新增测试从未在本树执行。
