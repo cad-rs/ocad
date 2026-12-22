@@ -2599,31 +2599,38 @@ fn parse_revolved_body(
     })
 }
 
-fn try_blend_revolved_rims(
+/// The faces a revolved rim claim may read: the solid's outer shell
+/// followed by every void shell, each with the orientation its shell
+/// carries (void faces point into the cavity, so hole walls enter the
+/// candidate pool exactly as the reference's reversed bore faces do).
+fn revolved_rim_shell_faces(body: &Body, solid: &ocad_topo::SolidData) -> Option<Vec<FaceUse>> {
+    let mut shell_faces = Vec::new();
+    let mut shells = Vec::with_capacity(1 + solid.voids.len());
+    shells.push(solid.shell);
+    shells.extend(solid.voids.iter().copied());
+    for shell in shells {
+        shell_faces.extend_from_slice(body.topo().shell_faces(shell)?);
+    }
+    Some(shell_faces)
+}
+
+/// The cap/candidate pools and edge adjacency derived from the merged
+/// shell faces.
+struct RevolvedRimCandidates {
+    cap_faces: Vec<FaceId>,
+    candidates: Vec<(FaceId, RevolvedSupport)>,
+    edge_faces: BTreeMap<EdgeId, BTreeSet<FaceId>>,
+}
+
+fn collect_revolved_rim_candidates(
     body: &Body,
-    edges: &[EdgeId],
-    spec: BlendSpec,
-    t: &Tolerances,
-) -> Result<Option<Body>, BlendError> {
-    let selected: BTreeSet<EdgeId> = edges.iter().copied().collect();
-    if selected.is_empty()
-        || body.topo().len_solids() != 1
-        || body.topo().len_shells() != 1
-        || !(3..=5).contains(&body.topo().len_faces())
-    {
-        return { chamfer_debug(|| "RIM gate decline".to_string()); Ok(None) };
-    }
-    let solid = body.solid(SolidId(0)).map_err(|_| BlendError::Missing)?;
-    if !solid.voids.is_empty() {
-        return { chamfer_debug(|| "RIM gate decline".to_string()); Ok(None) };
-    }
-    let shell_faces = body
-        .solid_faces(SolidId(0))
-        .map_err(|_| BlendError::Missing)?;
+    solid: &ocad_topo::SolidData,
+) -> Option<RevolvedRimCandidates> {
+    let shell_faces = revolved_rim_shell_faces(body, solid)?;
     let mut cap_faces = Vec::new();
     let mut candidates = Vec::new();
-    for use_ in shell_faces {
-        let geometry = body.face(use_.face).map_err(|_| BlendError::Missing)?;
+    for use_ in &shell_faces {
+        let geometry = body.face(use_.face).ok()?;
         match &geometry.surface {
             Surface::Plane(_) => cap_faces.push(use_.face),
             Surface::Cylinder(cylinder) => {
@@ -2633,18 +2640,15 @@ fn try_blend_revolved_rims(
                 candidates.push((use_.face, RevolvedSupport::Cone(cone.clone())))
             }
             Surface::Torus(_) => {}
-            _ => return Ok(None),
+            _ => return None,
         }
     }
     if cap_faces.len() != 2 || candidates.is_empty() {
-        return { chamfer_debug(|| "RIM gate decline".to_string()); Ok(None) };
+        return None;
     }
     let mut edge_faces: BTreeMap<EdgeId, BTreeSet<FaceId>> = BTreeMap::new();
-    for use_ in shell_faces {
-        let loops = body
-            .topo()
-            .face_loops(use_.face)
-            .ok_or(BlendError::Missing)?;
+    for use_ in &shell_faces {
+        let loops = body.topo().face_loops(use_.face)?;
         for loop_ in loops {
             for edge_use in &loop_.uses {
                 edge_faces
@@ -2654,8 +2658,57 @@ fn try_blend_revolved_rims(
             }
         }
     }
+    Some(RevolvedRimCandidates {
+        cap_faces,
+        candidates,
+        edge_faces,
+    })
+}
+
+fn try_blend_revolved_rims(
+    body: &Body,
+    edges: &[EdgeId],
+    spec: BlendSpec,
+    t: &Tolerances,
+) -> Result<Option<Body>, BlendError> {
+    let selected: BTreeSet<EdgeId> = edges.iter().copied().collect();
+    let solid = if selected.is_empty() || body.topo().len_solids() != 1 {
+        None
+    } else {
+        body.solid(SolidId(0)).ok()
+    };
+    let solid = match solid {
+        // The shell set must be exactly the solid's own shells: free
+        // shells keep this handler declined, as before voids were merged.
+        Some(solid)
+            if body.topo().len_shells() == 1 + solid.voids.len()
+                && (3..=5).contains(&body.topo().len_faces()) =>
+        {
+            solid
+        }
+        _ => {
+            return {
+                chamfer_debug(|| "RIM gate decline".to_string());
+                Ok(None)
+            };
+        }
+    };
+    let Some(collections) = collect_revolved_rim_candidates(body, &solid) else {
+        return {
+            chamfer_debug(|| "RIM gate decline".to_string());
+            Ok(None)
+        };
+    };
+    let RevolvedRimCandidates {
+        cap_faces,
+        candidates,
+        edge_faces,
+    } = collections;
     if edge_faces.len() != body.topo().len_edges() {
-        return { chamfer_debug(|| "RIM gate decline".to_string()); Ok(None) };
+        return {
+            chamfer_debug(|| "RIM gate decline".to_string());
+            Ok(None)
+        };
     }
     for &edge in &selected {
         if !edge_faces.contains_key(&edge) {
@@ -2691,13 +2744,12 @@ fn try_blend_revolved_rims(
         let mut bottom_blend = parsed.existing_bottom;
         if bottom_selected {
             let (wall_distance, cap_distance) =
-                rim_distances(spec, wall_face, parsed.low_cap_face, &bottom_section, tol)
-                    .map_err(|e| {
-                        chamfer_debug(|| format!(
-                            "RIM decline low cap: {e}"
-                        ));
+                rim_distances(spec, wall_face, parsed.low_cap_face, &bottom_section, tol).map_err(
+                    |e| {
+                        chamfer_debug(|| format!("RIM decline low cap: {e}"));
                         e
-                    })?;
+                    },
+                )?;
             bottom_blend = Some(if matches!(spec, BlendSpec::Fillet { .. }) {
                 RimBlend::Fillet {
                     radius: wall_distance,
@@ -2712,13 +2764,12 @@ fn try_blend_revolved_rims(
         let mut top_blend = parsed.existing_top;
         if top_selected {
             let (wall_distance, cap_distance) =
-                rim_distances(spec, wall_face, parsed.top_cap_face, &top_section, tol)
-                    .map_err(|e| {
-                        chamfer_debug(|| format!(
-                            "RIM decline top cap: {e}"
-                        ));
+                rim_distances(spec, wall_face, parsed.top_cap_face, &top_section, tol).map_err(
+                    |e| {
+                        chamfer_debug(|| format!("RIM decline top cap: {e}"));
                         e
-                    })?;
+                    },
+                )?;
             top_blend = Some(if matches!(spec, BlendSpec::Fillet { .. }) {
                 RimBlend::Fillet {
                     radius: wall_distance,
@@ -2965,9 +3016,7 @@ fn try_blend_apex_cone_rim(
     let section = rim_section(wall, true);
     let (wall_distance, cap_distance) = rim_distances(spec, wall_face, cap_face, &section, tol)
         .map_err(|e| {
-            chamfer_debug(|| format!(
-                "RIM decline section: {e}"
-            ));
+            chamfer_debug(|| format!("RIM decline section: {e}"));
             e
         })?;
     let blend = if matches!(spec, BlendSpec::Fillet { .. }) {
@@ -11186,9 +11235,7 @@ fn try_blend_revolved_sector_apex_rim(
     let section = rim_section(wall, false);
     let (wall_distance, cap_distance) = rim_distances(spec, wall_face, cap_face, &section, tol)
         .map_err(|e| {
-            chamfer_debug(|| format!(
-                "RIM decline section: {e}"
-            ));
+            chamfer_debug(|| format!("RIM decline section: {e}"));
             e
         })?;
     let blend = if matches!(spec, BlendSpec::Fillet { .. }) {
@@ -39117,6 +39164,74 @@ mod hole_rim_tests {
         assert_eq!(both.topo().len_vertices(), body.topo().len_vertices() + 2);
         assert_eq!(both.topo().len_edges(), body.topo().len_edges() + 4);
         assert_eq!(both.topo().len_faces(), body.topo().len_faces() + 2);
+    }
+
+    fn puck_with_internal_cavity() -> Body {
+        let t = Tolerances {
+            linear: 1.0e-7,
+            angular: 1.0e-12,
+        };
+        let puck = ocad_build::prim::cylinder_solid(3.0, 3.0).unwrap();
+        let sphere = ocad_build::prim::sphere_solid(0.4).unwrap();
+        let moved = ocad_build::transformed_body(
+            &sphere,
+            &ocad_math::Rigid3::new(Matrix3::identity(), Vector3::new(1.5, 1.5, 1.5)),
+        );
+        crate::slice::slice(
+            &puck,
+            crate::slice::SliceTool::Face {
+                body: &moved,
+                face: FaceId(0),
+            },
+            crate::slice::Keep::Both,
+            &t,
+        )
+        .unwrap()
+        .front
+        .unwrap()
+    }
+
+    #[test]
+    fn void_shell_faces_join_the_revolved_rim_pool() {
+        let t = Tolerances::spike();
+        let carved = puck_with_internal_cavity();
+        let solid = carved.solid(SolidId(0)).unwrap();
+        assert_eq!(solid.voids.len(), 1);
+
+        // The merged pool reads the outer shell plus the void shell, the
+        // cavity face entering with the orientation its shell carries.
+        let faces = revolved_rim_shell_faces(&carved, &solid).unwrap();
+        assert_eq!(faces.len(), carved.topo().len_faces());
+        let cavity = carved.topo().shell_faces(solid.voids[0]).unwrap();
+        assert_eq!(cavity.len(), 1);
+        assert!(
+            faces
+                .iter()
+                .any(|use_| use_.face == cavity[0].face && use_.sense == cavity[0].sense)
+        );
+
+        // The void body passes the shell gate and reaches the collection,
+        // which still declines it: the sphere cavity carrier is outside the
+        // plane/cylinder/cone/torus candidate alphabet until the per-wall
+        // cap model lands.
+        assert!(collect_revolved_rim_candidates(&carved, &solid).is_none());
+        let edge = EdgeId(0);
+        assert!(
+            try_blend_revolved_rims(&carved, &[edge], BlendSpec::Fillet { radius: 0.1 }, &t)
+                .unwrap()
+                .is_none()
+        );
+
+        // The no-void pool is unchanged: the puck collects its wall, two
+        // caps and full edge coverage as before.
+        let puck = ocad_build::prim::cylinder_solid(2.0, 3.0).unwrap();
+        let puck_solid = puck.solid(SolidId(0)).unwrap();
+        let merged = revolved_rim_shell_faces(&puck, &puck_solid).unwrap();
+        assert_eq!(merged.len(), 3);
+        let pools = collect_revolved_rim_candidates(&puck, &puck_solid).unwrap();
+        assert_eq!(pools.cap_faces.len(), 2);
+        assert_eq!(pools.candidates.len(), 1);
+        assert_eq!(pools.edge_faces.len(), puck.topo().len_edges());
     }
 
     fn box_with_boss() -> Body {
