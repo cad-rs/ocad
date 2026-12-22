@@ -2,9 +2,10 @@
 //!
 //! The evaluator covers the decidable subset used by the generated schema
 //! tables: attribute chains, `EXISTS`, `SIZEOF`, `TYPEOF`, `HIINDEX`,
-//! `LOINDEX`, comparisons, `IN`, `AND`/`OR`/`NOT` and list literals.
-//! `QUERY`, `USEDIN`, schema-local function calls and derived-attribute
-//! values are reported as unknown instead of being guessed.
+//! `LOINDEX`, comparisons, `IN`, `AND`/`OR`/`NOT`, list literals, entity-id
+//! literals and a small set of schema-local functions. `QUERY`, `USEDIN`,
+//! other function calls and derived-attribute values are reported as unknown
+//! instead of being guessed.
 
 use std::collections::BTreeSet;
 
@@ -253,6 +254,10 @@ enum Expr {
     SetIntersection(Box<Expr>, Box<Expr>),
     BagToSet(Box<Expr>),
     UsingRepresentations(Box<Expr>),
+    UsingItems {
+        item: Box<Expr>,
+        checked: Box<Expr>,
+    },
     GetPropertyDefinitionRepresentations(Box<Expr>),
     GetShapeAspectPropertyDefinitionRepresentations(Box<Expr>),
     GetShapeAspects(Box<Expr>),
@@ -447,6 +452,10 @@ impl Parser {
                 Tok::Num(n) => Some(Expr::Value(parse_negative(&n))),
                 _ => None,
             },
+            Tok::Punct('#') => match self.next()? {
+                Tok::Num(n) => n.parse::<u64>().ok().map(|id| Expr::Value(Value::Ref(id))),
+                _ => None,
+            },
             Tok::Ident(name) => match name.as_str() {
                 "true" => Some(Expr::Value(Value::Bool(true))),
                 "false" => Some(Expr::Value(Value::Bool(false))),
@@ -538,6 +547,19 @@ impl Parser {
                     let value = self.parse_expr()?;
                     self.eat_punct(')');
                     Some(Expr::UsingRepresentations(Box::new(value)))
+                }
+                "using_items" => {
+                    self.eat_punct('(');
+                    let item = self.parse_expr()?;
+                    if !self.eat_punct(',') {
+                        return None;
+                    }
+                    let checked = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::UsingItems {
+                        item: Box::new(item),
+                        checked: Box::new(checked),
+                    })
                 }
                 "usedin" => {
                     self.eat_punct('(');
@@ -829,38 +851,34 @@ impl Ctx<'_> {
             },
             Expr::UsingRepresentations(value) => match self.eval(value) {
                 Value::Ref(target) => {
-                    let Some(representation) = self.schema.entity("representation") else {
-                        return Value::Unknown;
-                    };
-                    let representation_item = self.schema.entity("representation_item");
-                    let founded_item = self.schema.entity("founded_item");
-                    let mut queue = std::collections::VecDeque::from([target]);
-                    let mut seen = BTreeSet::new();
                     let mut out = BTreeSet::new();
-                    while let Some(id) = queue.pop_front() {
-                        if !seen.insert(id) {
-                            continue;
-                        }
-                        let Some(usages) = self.inverse.get(&id) else {
-                            continue;
-                        };
-                        for usage in usages {
-                            let Some(actual) = self.schema.entity(usage.keyword) else {
-                                continue;
-                            };
-                            if usage.attr == "items"
-                                && self.schema.is_subtype(actual, representation)
-                            {
-                                out.insert(usage.entity);
-                            } else if representation_item
-                                .is_some_and(|base| self.schema.is_subtype(actual, base))
-                                || founded_item
-                                    .is_some_and(|base| self.schema.is_subtype(actual, base))
-                            {
-                                queue.push_back(usage.entity);
-                            }
-                        }
+                    for id in self.usedin_refs(target, "representation", "items") {
+                        out.insert(id);
                     }
+                    for id in self.using_items(target, &BTreeSet::new()) {
+                        out.extend(self.usedin_refs(id, "representation", "items"));
+                    }
+                    if out.is_empty() {
+                        Value::Unknown
+                    } else {
+                        Value::List(out.into_iter().map(Value::Ref).collect())
+                    }
+                }
+                _ => Value::Unknown,
+            },
+            Expr::UsingItems { item, checked } => match self.eval(item) {
+                Value::Ref(target) => {
+                    let checked = match self.eval(checked) {
+                        Value::List(items) => items
+                            .into_iter()
+                            .filter_map(|item| match item {
+                                Value::Ref(id) => Some(id),
+                                _ => None,
+                            })
+                            .collect::<BTreeSet<_>>(),
+                        _ => BTreeSet::new(),
+                    };
+                    let out = self.using_items(target, &checked);
                     if out.is_empty() {
                         Value::Unknown
                     } else {
@@ -894,6 +912,35 @@ impl Ctx<'_> {
             }
         }
         out.into_iter().collect()
+    }
+
+    /// The representation items and founded items that use `target`, directly
+    /// or indirectly, matching the schema-local `USING_ITEMS` function.
+    fn using_items(&self, target: u64, checked: &BTreeSet<u64>) -> BTreeSet<u64> {
+        let representation_item = self.schema.entity("representation_item");
+        let founded_item = self.schema.entity("founded_item");
+        let mut result = BTreeSet::new();
+        let mut visited = checked.clone();
+        visited.insert(target);
+        let mut queue = std::collections::VecDeque::from([target]);
+        while let Some(id) = queue.pop_front() {
+            let Some(usages) = self.inverse.get(&id) else {
+                continue;
+            };
+            for usage in usages {
+                let Some(actual) = self.schema.entity(usage.keyword) else {
+                    continue;
+                };
+                let is_item = representation_item
+                    .is_some_and(|base| self.schema.is_subtype(actual, base))
+                    || founded_item.is_some_and(|base| self.schema.is_subtype(actual, base));
+                if is_item && visited.insert(usage.entity) {
+                    result.insert(usage.entity);
+                    queue.push_back(usage.entity);
+                }
+            }
+        }
+        result
     }
 
     fn property_definition_representations(&self, value: &Expr, shape_aspect_only: bool) -> Value {
@@ -1257,6 +1304,64 @@ mod tests {
                 params,
                 None,
                 "sizeof(get_shape_aspects(self)) = 1"
+            ),
+            Outcome::True
+        );
+    }
+
+    #[test]
+    fn using_items_and_representations_follow_reference_chains() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n\
+             #1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+             #2=DIRECTION('',(0.,0.,1.));\n\
+             #3=DIRECTION('',(1.,0.,0.));\n\
+             #4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+             #5=PLANE('',#4);\n\
+             #6=SHAPE_REPRESENTATION('',(#5),#7);\n\
+             #7=GEOMETRIC_REPRESENTATION_CONTEXT(3);\n\
+             ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        let schema = ap214();
+        let entity = schema.entity("cartesian_point").unwrap();
+        let params = &file.entities.get(&1).unwrap().params;
+        let inverse = build_inverse(schema, &file);
+        assert_eq!(
+            evaluate(
+                schema,
+                &file,
+                &inverse,
+                1,
+                entity,
+                params,
+                None,
+                "sizeof(using_items(#1,[])) = 2"
+            ),
+            Outcome::True
+        );
+        assert_eq!(
+            evaluate(
+                schema,
+                &file,
+                &inverse,
+                1,
+                entity,
+                params,
+                None,
+                "#5 in using_items(#1,[])"
+            ),
+            Outcome::True
+        );
+        assert_eq!(
+            evaluate(
+                schema,
+                &file,
+                &inverse,
+                1,
+                entity,
+                params,
+                None,
+                "#6 in using_representations(#1)"
             ),
             Outcome::True
         );

@@ -1050,7 +1050,9 @@ fn cmd_schema_validation(args: &[String]) -> Result<(), String> {
     }
     fs::create_dir_all(out_path.parent().unwrap_or_else(|| Path::new(".")))
         .map_err(|e| format!("cannot create report directory: {e}"))?;
-    let mut text = String::from("part\tkind\tschema\tentities\tknown\terrors\twarnings\tdetail\n");
+    let mut text = String::from(
+        "part\tkind\tschema\tentities\tknown\terrors\twarnings\twhere_rules\twhere_evaluated\twhere_failed\twhere_unevaluated\tdetail\n",
+    );
     for row in rows {
         text.push_str(&row);
         text.push('\n');
