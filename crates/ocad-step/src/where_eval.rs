@@ -286,6 +286,15 @@ enum Expr {
     NmsfSurfaceCheck(Box<Expr>),
     NmsfCurveCheck(Box<Expr>),
     AdvancedFaceProperties(Box<Expr>),
+    CrossProduct(Box<Expr>, Box<Expr>),
+    ConstraintsParamBSpline([Box<Expr>; 5]),
+    AcyclicMappedRepresentation(Box<Expr>, Box<Expr>),
+    ConstraintsShellModel(Box<Expr>),
+    CurveWeightsPositive(Box<Expr>),
+    Member {
+        base: Box<Expr>,
+        name: String,
+    },
     Attr {
         names: Vec<String>,
         indices: Vec<Expr>,
@@ -314,6 +323,9 @@ enum Value {
     Enum(String),
     Ref(u64),
     List(Vec<Value>),
+    /// A computed vector (cross product): direction ratios and magnitude,
+    /// standing in for a vector instance.
+    Vector(Vec<f64>, f64),
     Unset,
     Derived,
     Unknown,
@@ -467,6 +479,23 @@ impl Parser {
     }
 
     fn parse_primary(&mut self) -> Option<Expr> {
+        let mut expr = self.parse_primary_inner()?;
+        // Postfix member access on computed values, e.g. the magnitude of a
+        // cross product result.
+        while self.eat_punct('.') {
+            let name = match self.next() {
+                Some(Tok::Ident(name)) => name,
+                _ => return None,
+            };
+            expr = Expr::Member {
+                base: Box::new(expr),
+                name,
+            };
+        }
+        Some(expr)
+    }
+
+    fn parse_primary_inner(&mut self) -> Option<Expr> {
         match self.next()? {
             Tok::Str(s) => Some(Expr::Value(Value::Str(s))),
             Tok::Num(n) => Some(Expr::Value(parse_number(&n))),
@@ -632,6 +661,68 @@ impl Parser {
                     let value = self.parse_expr()?;
                     self.eat_punct(')');
                     Some(Expr::AdvancedFaceProperties(Box::new(value)))
+                }
+                "cross_product" => {
+                    self.eat_punct('(');
+                    let left = self.parse_expr()?;
+                    if !self.eat_punct(',') {
+                        return None;
+                    }
+                    let right = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::CrossProduct(Box::new(left), Box::new(right)))
+                }
+                "constraints_param_b_spline" => {
+                    self.eat_punct('(');
+                    let mut args = Vec::new();
+                    for i in 0..5 {
+                        if i > 0 && !self.eat_punct(',') {
+                            return None;
+                        }
+                        args.push(Box::new(self.parse_expr()?));
+                    }
+                    self.eat_punct(')');
+                    let [a, b, c, d, e] = args.try_into().ok()?;
+                    Some(Expr::ConstraintsParamBSpline([a, b, c, d, e]))
+                }
+                "acyclic_mapped_representation" => {
+                    self.eat_punct('(');
+                    let parents = self.parse_expr()?;
+                    if !self.eat_punct(',') {
+                        return None;
+                    }
+                    let children = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::AcyclicMappedRepresentation(
+                        Box::new(parents),
+                        Box::new(children),
+                    ))
+                }
+                "constraints_geometry_shell_based_surface_model" => {
+                    self.eat_punct('(');
+                    let value = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::ConstraintsShellModel(Box::new(value)))
+                }
+                "curve_weights_positive" => {
+                    self.eat_punct('(');
+                    let value = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::CurveWeightsPositive(Box::new(value)))
+                }
+                "msf_surface_check" => {
+                    self.eat_punct('(');
+                    let value = self.parse_expr()?;
+                    self.eat_punct(')');
+                    // The AP214 manifold check is the same ladder as the
+                    // AP242 non-manifold one.
+                    Some(Expr::NmsfSurfaceCheck(Box::new(value)))
+                }
+                "msf_curve_check" => {
+                    self.eat_punct('(');
+                    let value = self.parse_expr()?;
+                    self.eat_punct(')');
+                    Some(Expr::NmsfCurveCheck(Box::new(value)))
                 }
                 "bag_to_set" => {
                     self.eat_punct('(');
@@ -1185,6 +1276,160 @@ impl Ctx<'_> {
             },
             Expr::AdvancedFaceProperties(value) => match self.eval(value) {
                 Value::Ref(face) => Value::Bool(self.advanced_face_properties(face)),
+                _ => Value::Unknown,
+            },
+            Expr::CrossProduct(a, b) => {
+                let (left, right) = (self.eval(a), self.eval(b));
+                let (Some(left), Some(right)) = (
+                    self.direction_ratios_of(&left),
+                    self.direction_ratios_of(&right),
+                ) else {
+                    return Value::Unknown;
+                };
+                // The reference rejects 2D operands; normalise both inputs
+                // first and propagate their zero-magnitude failure.
+                if left.len() == 2 || right.len() == 2 || left.len() != right.len() {
+                    return Value::Unknown;
+                }
+                let (Some(left), Some(right)) = (normalise_vec(&left), normalise_vec(&right))
+                else {
+                    return Value::Unknown;
+                };
+                let ratios = cross3(&left, &right);
+                let magnitude = dot3(&ratios, &ratios).sqrt();
+                Value::Vector(ratios, magnitude)
+            }
+            Expr::ConstraintsParamBSpline([degree, up_knots, up_cp, knot_mult, knots]) => {
+                let (Some(degree), Some(up_knots), Some(up_cp)) = (
+                    self.integer_of(degree),
+                    self.integer_of(up_knots),
+                    self.integer_of(up_cp),
+                ) else {
+                    return Value::Unknown;
+                };
+                let (Value::List(mult), Value::List(knots)) =
+                    (self.eval(knot_mult), self.eval(knots))
+                else {
+                    return Value::Unknown;
+                };
+                let mult: Option<Vec<i64>> = mult
+                    .iter()
+                    .map(|v| match v {
+                        Value::Int(v) => Some(*v),
+                        _ => None,
+                    })
+                    .collect();
+                let knots: Option<Vec<f64>> = knots
+                    .iter()
+                    .map(|v| match v {
+                        Value::Real(v) => Some(*v),
+                        Value::Int(v) => Some(*v as f64),
+                        _ => None,
+                    })
+                    .collect();
+                let (Some(mult), Some(knots)) = (mult, knots) else {
+                    return Value::Unknown;
+                };
+                // Indices are 1-based in the reference; bail when the file
+                // lists are too short to verify.
+                let up_knots = up_knots as usize;
+                if mult.len() < up_knots || knots.len() < up_knots {
+                    return Value::Unknown;
+                }
+                let sum: i64 = mult[..up_knots].iter().sum();
+                if degree < 1
+                    || (up_knots as i64) < 2
+                    || up_cp < degree
+                    || sum != degree + up_cp + 2
+                {
+                    return Value::Bool(false);
+                }
+                if mult[0] < 1 || mult[0] > degree + 1 {
+                    return Value::Bool(false);
+                }
+                let mut previous_knot = knots[0];
+                for (i, m) in mult.iter().enumerate().take(up_knots).skip(1) {
+                    let knot = knots[i];
+                    if *m < 1 || knot <= previous_knot {
+                        return Value::Bool(false);
+                    }
+                    let last = i + 1 == up_knots;
+                    if (!last && *m > degree) || (last && *m > degree + 1) {
+                        return Value::Bool(false);
+                    }
+                    previous_knot = knot;
+                }
+                Value::Bool(true)
+            }
+            Expr::AcyclicMappedRepresentation(parents, children) => {
+                let Value::List(parent_list) = self.eval(parents) else {
+                    return Value::Unknown;
+                };
+                let Value::List(child_list) = self.eval(children) else {
+                    return Value::Unknown;
+                };
+                let mut parent_set = BTreeSet::new();
+                for parent in &parent_list {
+                    let Value::Ref(id) = parent else {
+                        return Value::Unknown;
+                    };
+                    parent_set.insert(*id);
+                }
+                let children: Vec<u64> = child_list
+                    .iter()
+                    .filter_map(|v| match v {
+                        Value::Ref(id) => Some(*id),
+                        _ => None,
+                    })
+                    .collect();
+                match self.acyclic_mapped_representation(&parent_set, &children, 0) {
+                    Some(ok) => Value::Bool(ok),
+                    None => Value::Unknown,
+                }
+            }
+            Expr::ConstraintsShellModel(value) => match self.eval(value) {
+                Value::Ref(model) => {
+                    let Value::List(boundaries) = self.ref_attr(model, "sbsm_boundary") else {
+                        return Value::Unknown;
+                    };
+                    for boundary in &boundaries {
+                        let Value::Ref(id) = boundary else {
+                            return Value::Unknown;
+                        };
+                        if !self.instance_is_subtype(*id, "open_shell")
+                            && !self.instance_is_subtype(*id, "closed_shell")
+                        {
+                            return Value::Bool(false);
+                        }
+                    }
+                    Value::Bool(true)
+                }
+                _ => Value::Unknown,
+            },
+            Expr::CurveWeightsPositive(value) => match self.eval(value) {
+                Value::Ref(id) => match self.ref_attr(id, "weights_data") {
+                    Value::List(items) => {
+                        for item in &items {
+                            match item {
+                                Value::Real(v) if *v > 0.0 => {}
+                                Value::Int(v) if *v > 0 => {}
+                                Value::Real(_) | Value::Int(_) => return Value::Bool(false),
+                                _ => return Value::Unknown,
+                            }
+                        }
+                        Value::Bool(true)
+                    }
+                    _ => Value::Unknown,
+                },
+                _ => Value::Unknown,
+            },
+            Expr::Member { base, name } => match self.eval(base) {
+                Value::Ref(id) => self.ref_attr(id, name),
+                Value::Vector(ratios, magnitude) => match name.as_str() {
+                    "magnitude" => Value::Real(magnitude),
+                    "orientation" => Value::List(ratios.iter().map(|v| Value::Real(*v)).collect()),
+                    _ => Value::Unknown,
+                },
                 _ => Value::Unknown,
             },
             Expr::BagToSet(value) => match self.eval(value) {
@@ -1758,6 +2003,117 @@ impl Ctx<'_> {
         )
     }
 
+    /// An integer-valued expression (attribute, literal or computed).
+    fn integer_of(&self, expr: &Expr) -> Option<i64> {
+        match self.eval(expr) {
+            Value::Int(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Derived attributes referenced by WHERE rules but not serialized in
+    /// Part 21, computed per the reference DERIVE formulas.
+    fn derived_attr_value(&self, entity: &str, target: u64, name: &str) -> Option<Value> {
+        let count_of = |attr: &str| -> Option<Value> {
+            match self.ref_attr(target, attr) {
+                Value::List(items) => Some(Value::Int(items.len() as i64)),
+                _ => None,
+            }
+        };
+        let count_minus_one_of = |attr: &str| -> Option<Value> {
+            match self.ref_attr(target, attr) {
+                Value::List(items) => Some(Value::Int(items.len() as i64 - 1)),
+                _ => None,
+            }
+        };
+        match (entity, name) {
+            ("axis2_placement_3d", "p") => Some(self.axis2_placement_3d_p(target)),
+            ("b_spline_curve_with_knots", "upper_index_on_knots") => count_of("knots"),
+            ("b_spline_curve_with_knots", "upper_index_on_control_points")
+            | ("b_spline_curve", "upper_index_on_control_points") => {
+                count_minus_one_of("control_points_list")
+            }
+            ("b_spline_surface_with_knots", "knot_u_upper") => count_of("u_knots"),
+            ("b_spline_surface_with_knots", "knot_v_upper") => count_of("v_knots"),
+            ("b_spline_surface", "u_upper") => count_minus_one_of("control_points_list"),
+            ("b_spline_surface", "v_upper") => match self.ref_attr(target, "control_points_list") {
+                Value::List(rows) => Some(Value::Int(
+                    rows.first()
+                        .and_then(|row| match row {
+                            Value::List(points) => Some(points.len() as i64 - 1),
+                            _ => None,
+                        })
+                        .unwrap_or(-1),
+                )),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// `acyclic_mapped_representation` per the reference: no mapped item in
+    /// the walked item graph may map a representation from `parents`. The
+    /// depth cap stands in for the reference's implicit termination on
+    /// cyclic usage graphs.
+    fn acyclic_mapped_representation(
+        &self,
+        parents: &BTreeSet<u64>,
+        children: &[u64],
+        depth: usize,
+    ) -> Option<bool> {
+        if depth > 100 {
+            return None;
+        }
+        for child in children {
+            if !self.instance_is_subtype(*child, "mapped_item") {
+                continue;
+            }
+            let Value::Ref(source) = self.ref_attr(*child, "mapping_source") else {
+                return None;
+            };
+            let Value::Ref(representation) = self.ref_attr(source, "mapped_representation") else {
+                return None;
+            };
+            if parents.contains(&representation) {
+                return Some(false);
+            }
+            let Value::List(items) = self.ref_attr(representation, "items") else {
+                return None;
+            };
+            let mut next_items = Vec::with_capacity(items.len());
+            for item in &items {
+                let Value::Ref(id) = item else {
+                    return None;
+                };
+                next_items.push(*id);
+            }
+            let mut next_parents = parents.clone();
+            next_parents.insert(representation);
+            if !self.acyclic_mapped_representation(&next_parents, &next_items, depth + 1)? {
+                return Some(false);
+            }
+        }
+        // Items that are not mapped items: walk the entities referencing
+        // them and keep checking.
+        for child in children {
+            if self.instance_is_subtype(*child, "mapped_item") {
+                continue;
+            }
+            let referencing: Vec<u64> = self
+                .using_items(*child, &BTreeSet::new())
+                .into_iter()
+                .filter(|id| self.instance_is_subtype(*id, "representation_item"))
+                .collect();
+            if referencing.is_empty() {
+                continue;
+            }
+            if !self.acyclic_mapped_representation(parents, &referencing, depth + 1)? {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
     fn ref_typed_name(&self, target: u64, name: &str) -> Option<String> {
         if let Some(entity) = self.file.entities.get(&target) {
             let schema_entity = self.schema.entity(&entity.keyword)?;
@@ -2004,6 +2360,11 @@ impl Ctx<'_> {
         for name in &names[1..] {
             value = match value {
                 Value::Ref(target) => self.ref_attr(target, name),
+                Value::Vector(ratios, magnitude) => match name.as_str() {
+                    "magnitude" => Value::Real(magnitude),
+                    "orientation" => Value::List(ratios.iter().map(|v| Value::Real(*v)).collect()),
+                    _ => Value::Unknown,
+                },
                 _ => Value::Unknown,
             };
         }
@@ -2027,12 +2388,23 @@ impl Ctx<'_> {
                     return params.get(index).map(param_value).unwrap_or(Value::Unset);
                 }
             }
+            // Derived attributes are not serialized; compute them from the
+            // group entity that declares them.
+            for (_, _, entity) in &complex.groups {
+                if let Some(value) = self.derived_attr_value(entity.name, self.entity_id, name) {
+                    return value;
+                }
+            }
         }
         let Some(attr) = self.entity.attributes.iter().find(|attr| attr.name == name) else {
-            return Value::Unknown;
+            return self
+                .derived_attr_value(self.entity.name, self.entity_id, name)
+                .unwrap_or(Value::Unknown);
         };
         if attr.derived {
-            return Value::Derived;
+            return self
+                .derived_attr_value(self.entity.name, self.entity_id, name)
+                .unwrap_or(Value::Derived);
         }
         let index = self
             .entity
@@ -2069,9 +2441,9 @@ impl Ctx<'_> {
             return Value::Unknown;
         };
         // Derived attributes are not serialized and therefore absent from the
-        // attribute tables; `p` is computed from the placement inputs.
-        if name == "p" && schema_entity.name == "axis2_placement_3d" {
-            return self.axis2_placement_3d_p(target);
+        // attribute tables; compute them from the reference formulas.
+        if let Some(value) = self.derived_attr_value(schema_entity.name, target, name) {
+            return value;
         }
         let Some(index) = schema_entity
             .attributes
@@ -2667,6 +3039,132 @@ mod tests {
         assert_eq!(
             evaluate_on(24, "advanced_face_properties(#24)"),
             Outcome::False
+        );
+    }
+
+    #[test]
+    fn bspline_and_mapping_functions_follow_reference_bodies() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n\
+             #1=DIRECTION('',(0.,0.,1.));\n\
+             #2=CARTESIAN_POINT('',(0.,0.,0.));\n\
+             #3=AXIS2_PLACEMENT_3D('',#2,#1,#8);\n\
+             #5=CARTESIAN_POINT('',(1.,0.,0.));\n\
+             #6=CARTESIAN_POINT('',(1.,1.,0.));\n\
+             #8=DIRECTION('',(1.,0.,0.));\n\
+             #9=VECTOR('',#8,1.);\n\
+             #10=LINE('',#2,#9);\n\
+             #11=EDGE_CURVE('',#2,#5,#10,.T.);\n\
+             #12=ORIENTED_EDGE('',*,*,#11,.T.);\n\
+             #13=EDGE_LOOP('',(#12));\n\
+             #14=FACE_BOUND('',#13,.T.);\n\
+             #15=PLANE('',#3);\n\
+             #16=FACE_SURFACE('',(#14),#15,.T.);\n\
+             #17=OPEN_SHELL('',(#16));\n\
+             #18=SHELL_BASED_SURFACE_MODEL('',(#17));\n\
+             #19=SHELL_BASED_SURFACE_MODEL('',(#2));\n\
+             #20=AXIS2_PLACEMENT_3D('',#2,#1,#21);\n\
+             #21=DIRECTION('',(0.,0.,2.));\n\
+             #22=B_SPLINE_CURVE_WITH_KNOTS('',2,(#2,#5,#6),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.);\n\
+             #23=B_SPLINE_CURVE_WITH_KNOTS('',2,(#2,#5,#6),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.);\n\
+             #24=RATIONAL_B_SPLINE_CURVE('',2,(#2,#5,#6),.UNSPECIFIED.,.F.,.F.,(1.,1.,1.));\n\
+             #25=RATIONAL_B_SPLINE_CURVE('',2,(#2,#5,#6),.UNSPECIFIED.,.F.,.F.,(1.,-1.,1.));\n\
+             #26=REPRESENTATION_CONTEXT('','');\n\
+             #27=REPRESENTATION('r1',(#29),#26);\n\
+             #28=REPRESENTATION_MAP(#2,#27);\n\
+             #40=CARTESIAN_POINT('',(9.,0.,0.));\n             #29=MAPPED_ITEM('',#28,#40);\n\
+             #31=REPRESENTATION('r2',(#32),#26);\n\
+             #41=CARTESIAN_POINT('',(0.,9.,0.));\n             #32=MAPPED_ITEM('',#33,#41);\n\
+             #33=REPRESENTATION_MAP(#2,#34);\n\
+             #34=REPRESENTATION('r3',(#2),#26);\n\
+             ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        let schema = ap214();
+        let inverse = build_inverse(schema, &file);
+        let evaluate_on = |id: u64, expression: &str| {
+            let entity = schema
+                .entity(&file.entities.get(&id).unwrap().keyword)
+                .unwrap();
+            let params = &file.entities.get(&id).unwrap().params;
+            evaluate(
+                schema, &file, &inverse, id, entity, params, None, expression,
+            )
+        };
+        // Shell boundaries must be open or closed shells.
+        assert_eq!(
+            evaluate_on(18, "constraints_geometry_shell_based_surface_model(self)"),
+            Outcome::True
+        );
+        assert_eq!(
+            evaluate_on(19, "constraints_geometry_shell_based_surface_model(self)"),
+            Outcome::False
+        );
+        // cross_product magnitude over placement axes (wr4 shape).
+        assert_eq!(
+            evaluate_on(
+                3,
+                "( not ( exists ( axis ) ) ) or ( not ( exists ( ref_direction ) ) ) or ( cross_product ( axis , ref_direction ) . magnitude > 0.0 )"
+            ),
+            Outcome::True
+        );
+        assert_eq!(
+            evaluate_on(
+                20,
+                "( not ( exists ( axis ) ) ) or ( not ( exists ( ref_direction ) ) ) or ( cross_product ( axis , ref_direction ) . magnitude > 0.0 )"
+            ),
+            Outcome::False
+        );
+        assert_eq!(
+            evaluate_on(3, "cross_product(axis, #8).magnitude = 1.0"),
+            Outcome::True
+        );
+        // Knot multiplicity constraints over the derived index attributes.
+        assert_eq!(
+            evaluate_on(
+                22,
+                "constraints_param_b_spline ( degree , upper_index_on_knots , upper_index_on_control_points , knot_multiplicities , knots )"
+            ),
+            Outcome::True
+        );
+        assert_eq!(
+            evaluate_on(
+                23,
+                "constraints_param_b_spline ( degree , upper_index_on_knots , upper_index_on_control_points , knot_multiplicities , knots )"
+            ),
+            Outcome::False
+        );
+        // Weights must be positive for rational b-splines.
+        assert_eq!(
+            evaluate_on(24, "curve_weights_positive(self)"),
+            Outcome::True
+        );
+        assert_eq!(
+            evaluate_on(25, "curve_weights_positive(self)"),
+            Outcome::False
+        );
+        // Mapped representations must not map themselves (directly or up the
+        // usage graph).
+        assert_eq!(
+            evaluate_on(29, "sizeof(usedin(#29, 'representation.items')) = 1"),
+            Outcome::True
+        );
+        assert_eq!(
+            evaluate_on(29, "exists(using_representations(self))"),
+            Outcome::True
+        );
+        assert_eq!(
+            evaluate_on(
+                29,
+                "acyclic_mapped_representation ( using_representations ( self ) , [ self ] )"
+            ),
+            Outcome::False
+        );
+        assert_eq!(
+            evaluate_on(
+                32,
+                "acyclic_mapped_representation ( using_representations ( self ) , [ self ] )"
+            ),
+            Outcome::True
         );
     }
 
