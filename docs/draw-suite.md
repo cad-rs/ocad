@@ -1527,3 +1527,22 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   ok→fail 回归）。`ocad-draw --lib` 254→255 passed（新增 6 项单测）。
 - **限制**: 序列网格剩余失败是顺序倒角在中间几何上的后续边（A6 段 2–5 等）
   与曲面棱边倒角的建模缺口；非命令缺口。
+
+## 68. 2026-12-22 第六十六轮: 顺序/混合倒角建模修复
+
+改动与重跑 `chamfer`（279 例）结果:
+
+- **轮圆棱类拒绝而非报错** (`crates/ocad-modeling/src/blend.rs`):
+  `try_blend_revolved_rims` 对含非本类棱的选择改 Ok(None)，交回 dispatch
+  链（此前 Err 使混合选择必败）。参考 brepkit `chamfer()` 分层路径纪律。
+- **双刀具回退**: 平面倒角先试紧贴棱柱（保住既有通过面），失败回退 apex
+  外推棱柱（侧面/端面与体面横截相交，清除顺序通道残余棱的零宽重叠；
+  同 brepkit `chamfer_prism` 的 apex 外推），逐切割独立判读。
+- **混合弧/直分区**: `chamfer_edges` 弧类先走（specs 一致单次、不一致逐边
+  + `find_target_edge` 重匹配），直线类重匹配后一次平面通道；残段匹配器
+  从 DRAW 层移植进 ocad-modeling 共用。
+- **结果**: `chamfer` 全网格维持 **151 ok / 110 failed / 18 skipped**，与
+  基线逐案 0 flipped；`ocad-modeling --lib` 131→132 passed（新增双棱柱与
+  混合选择端到端测试）；`blend/simple` 215 ok 无回归。
+- **限制**: 墙面-平面直线棱（developable 倒角类）、带相邻残余棱、开放壳/
+  样条棱倒角仍是后续片；顺序倒角中间几何上的带相邻棱按参考语义留错。

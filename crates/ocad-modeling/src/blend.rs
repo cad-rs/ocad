@@ -1127,21 +1127,395 @@ pub fn chamfer_edges(
         let geometry = target.edge(*edge).ok()?;
         geometry.curve.point(geometry.range.0).ok()
     });
-    blend_dispatch_with_plan(
-        target,
-        &edges,
-        BlendSpec::Chamfer(first.spec),
-        Some(&plan),
-        tolerances,
-    )
-    .map(|result| {
-        reorder_reference_body(
-            &result,
-            &[target],
+    let single_pass = |body: &Body,
+                       picks: &[EdgeId],
+                       spec: BlendSpec,
+                       pass_plan: &ChamferPlan,
+                       pass_start: Option<(usize, FaceId)>,
+                       pass_hint: Option<Point3<f64>>|
+     -> Result<Body, BlendError> {
+        blend_dispatch_with_plan(body, picks, spec, Some(pass_plan), tolerances)
+            .map(|result| reorder_reference_body(&result, &[body], pass_start, pass_hint))
+    };
+    let is_curved = |body: &Body, edge: EdgeId| -> bool {
+        body.edge(edge)
+            .is_ok_and(|geometry| !matches!(blend_bare_curve(&geometry.curve), Curve3::Line(_)))
+    };
+    let curved: Vec<EdgeId> = edges
+        .iter()
+        .copied()
+        .filter(|edge| is_curved(target, *edge))
+        .collect();
+    let straight: Vec<EdgeId> = edges
+        .iter()
+        .copied()
+        .filter(|edge| !is_curved(target, *edge))
+        .collect();
+    if curved.is_empty() || straight.is_empty() {
+        return single_pass(
+            target,
+            &edges,
+            BlendSpec::Chamfer(first.spec),
+            &plan,
             start.map(|face| (0, face)),
             selected_start,
-        )
-    })
+        );
+    }
+    // Mixed curved/straight selection: the rim and sector paths run on the
+    // curved picks first — as one call when their specs agree, sequentially
+    // with re-matching otherwise — then the straight picks are re-matched on
+    // the rebuilt body and blended in one planar pass.
+    let curved_plan = ChamferPlan {
+        entries: plan
+            .entries
+            .iter()
+            .filter(|(edge, _)| curved.contains(edge))
+            .map(|(edge, entry)| (*edge, *entry))
+            .collect(),
+    };
+    let curved_uniform = curved_plan
+        .entries
+        .values()
+        .all(|entry| entry.spec == first.spec);
+    let mut after_curved = if curved_uniform {
+        single_pass(
+            target,
+            &curved,
+            BlendSpec::Chamfer(first.spec),
+            &curved_plan,
+            None,
+            None,
+        )?
+    } else {
+        let mut current = target.clone();
+        let mut curved = curved;
+        for index in 0..curved.len() {
+            let edge = curved[index];
+            let spec = curved_plan
+                .entries
+                .get(&edge)
+                .map_or(first.spec, |entry| entry.spec);
+            let single = ChamferPlan {
+                entries: curved_plan
+                    .entries
+                    .iter()
+                    .filter(|(plan_edge, _)| **plan_edge == edge)
+                    .map(|(plan_edge, entry)| (*plan_edge, *entry))
+                    .collect(),
+            };
+            current = blend_dispatch_with_plan(
+                &current,
+                &[edge],
+                BlendSpec::Chamfer(spec),
+                Some(&single),
+                tolerances,
+            )?;
+            for later in curved[index + 1..].iter_mut() {
+                if current.edge(*later).is_ok() {
+                    continue;
+                }
+                let source = target.edge(*later).map_err(|_| BlendError::Missing)?;
+                let mapped =
+                    find_target_edge(&current, &source.curve, source.range).ok_or_else(|| {
+                        BlendError::InvalidResult(
+                            "a curved chamfer edge was consumed by an earlier blend".to_string(),
+                        )
+                    })?;
+                *later = mapped;
+            }
+        }
+        current
+    };
+    let mut remapped = Vec::with_capacity(straight.len());
+    let mut remapped_entries = BTreeMap::new();
+    for &edge in &straight {
+        let geometry = target.edge(edge).map_err(|_| BlendError::Missing)?;
+        let Some(mapped) = find_target_edge(&after_curved, &geometry.curve, geometry.range) else {
+            return Err(BlendError::InvalidResult(
+                "a straight chamfer edge was consumed by the curved blends".to_string(),
+            ));
+        };
+        if let Some(entry) = plan.entries.get(&edge) {
+            remapped_entries.insert(mapped, *entry);
+        }
+        remapped.push(mapped);
+    }
+    let _ = &mut after_curved;
+    let straight_plan = ChamferPlan {
+        entries: remapped_entries,
+    };
+    let straight_start = first_face_on_edges(&after_curved, &remapped);
+    let straight_hint = remapped.first().and_then(|edge| {
+        let geometry = after_curved.edge(*edge).ok()?;
+        geometry.curve.point(geometry.range.0).ok()
+    });
+    single_pass(
+        &after_curved,
+        &remapped,
+        BlendSpec::Chamfer(first.spec),
+        &straight_plan,
+        straight_start.map(|face| (0, face)),
+        straight_hint,
+    )
+}
+
+/// Strips trimmed/offset wrappers down to the bare carrier.
+fn blend_bare_curve(curve: &Curve3) -> Curve3 {
+    match curve {
+        Curve3::Trimmed(trimmed) => blend_bare_curve(&trimmed.basis),
+        Curve3::Offset(offset) => blend_bare_curve(&offset.basis),
+        other => other.clone(),
+    }
+}
+
+/// The carrier kind used to match a source edge against a candidate.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlendEdgeKind {
+    Line,
+    Circle,
+    Ellipse,
+    Parabola,
+    Hyperbola,
+    Spline,
+    Other,
+}
+
+fn blend_edge_kind(curve: &Curve3) -> BlendEdgeKind {
+    match blend_bare_curve(curve) {
+        Curve3::Line(_) => BlendEdgeKind::Line,
+        Curve3::Circle(_) => BlendEdgeKind::Circle,
+        Curve3::Ellipse(_) => BlendEdgeKind::Ellipse,
+        Curve3::Parabola(_) => BlendEdgeKind::Parabola,
+        Curve3::Hyperbola(_) => BlendEdgeKind::Hyperbola,
+        Curve3::Spline(_) => BlendEdgeKind::Spline,
+        _ => BlendEdgeKind::Other,
+    }
+}
+
+/// Finds the edge of `body` that carries `source_curve` over
+/// `source_range`: an exact carrier and endpoint match first, then the
+/// residual segment a previous blend left on the same support line, arc or
+/// curve (the DRAW layer's selection matcher, shared with the per-edge
+/// chamfer re-mapping).
+pub fn find_target_edge(
+    body: &Body,
+    source_curve: &Curve3,
+    source_range: (f64, f64),
+) -> Option<EdgeId> {
+    let p0 = source_curve.point(source_range.0).ok()?;
+    let p1 = source_curve.point(source_range.1).ok()?;
+    let topo = body.topo();
+    let bare_source = blend_bare_curve(source_curve);
+    let same_kind = |curve: &Curve3| -> bool {
+        match (blend_edge_kind(source_curve), blend_edge_kind(curve)) {
+            (BlendEdgeKind::Other, _) | (_, BlendEdgeKind::Other) => true,
+            (a, b) => a == b,
+        }
+    };
+    let matches_endpoints = |a: &Point3<f64>, b: &Point3<f64>| {
+        ((*a - p0).norm() <= 1.0e-6 && (*b - p1).norm() <= 1.0e-6)
+            || ((*a - p1).norm() <= 1.0e-6 && (*b - p0).norm() <= 1.0e-6)
+    };
+    let mut endpoint_fallback = None;
+    for i in 0..topo.len_edges() as u32 {
+        let id = EdgeId(i);
+        let g = body.edge(id).ok()?;
+        let (Ok(a), Ok(b)) = (g.curve.point(g.range.0), g.curve.point(g.range.1)) else {
+            continue;
+        };
+        if matches_endpoints(&a, &b) {
+            if same_kind(&g.curve) {
+                return Some(id);
+            }
+            endpoint_fallback.get_or_insert(id);
+        }
+    }
+    // A previous blend may have trimmed the source edge to a residual
+    // segment on the same support line.
+    let delta = p1 - p0;
+    let length = delta.norm();
+    if length <= 1.0e-9 {
+        return None;
+    }
+    let direction = delta / length;
+    let mut best: Option<(f64, EdgeId)> = None;
+    for i in 0..topo.len_edges() as u32 {
+        let id = EdgeId(i);
+        let Ok(g) = body.edge(id) else {
+            continue;
+        };
+        let bare = blend_bare_curve(&g.curve);
+        let (Curve3::Line(line), Curve3::Line(bare_line)) = (&bare, &bare_source) else {
+            continue;
+        };
+        if line.derivative().dot(&bare_line.derivative()).abs() < 1.0 - 1.0e-7 {
+            continue;
+        }
+        let a = line.point(g.range.0);
+        let b = line.point(g.range.1);
+        let tol = 1.0e-6 * length.max(1.0);
+        let distance = |point: Point3<f64>| (point - p0).cross(&direction).norm();
+        if distance(a) > tol || distance(b) > tol {
+            continue;
+        }
+        let sa = (a - p0).dot(&direction);
+        let sb = (b - p0).dot(&direction);
+        let (lo, hi) = (sa.min(sb), sa.max(sb));
+        if lo < -tol || hi > length + tol || hi - lo <= tol {
+            continue;
+        }
+        let overlap = hi - lo;
+        if best.is_none_or(|(best_overlap, _)| overlap > best_overlap) {
+            best = Some((overlap, id));
+        }
+    }
+    if let Some((_, id)) = best {
+        return Some(id);
+    }
+    // A residual arc on the same support circle inside the original window.
+    if let Curve3::Circle(source_circle) = &bare_source {
+        let s0 = source_range.0;
+        let s1 = source_range.1;
+        let span = s1 - s0;
+        if span > 1.0e-9 {
+            let scale = source_circle.radius().max(1.0);
+            let tol = 1.0e-6 * scale;
+            let angle_tol = 1.0e-6;
+            let mut best_arc: Option<(f64, EdgeId)> = None;
+            for i in 0..topo.len_edges() as u32 {
+                let id = EdgeId(i);
+                let Ok(g) = body.edge(id) else {
+                    continue;
+                };
+                let bare = blend_bare_curve(&g.curve);
+                let Curve3::Circle(circle) = &bare else {
+                    continue;
+                };
+                if (circle.center() - source_circle.center()).norm() > tol
+                    || (circle.radius() - source_circle.radius()).abs() > tol
+                    || circle.normal().cross(&source_circle.normal()).norm() > 1.0e-5
+                {
+                    continue;
+                }
+                let start = topo.edge_start(id);
+                let end = topo.edge_end(id);
+                let (Some(start), Some(end)) = (start, end) else {
+                    continue;
+                };
+                let (Ok(a), Ok(b)) = (body.point(start), body.point(end)) else {
+                    continue;
+                };
+                let angle_of = |point: Point3<f64>| -> Option<f64> {
+                    let rel = point - source_circle.center();
+                    if (rel.norm() - source_circle.radius()).abs() > tol {
+                        return None;
+                    }
+                    let base = ocad_math::deterministic::atan2(
+                        rel.dot(&source_circle.y_dir()),
+                        rel.dot(&source_circle.x_dir()),
+                    );
+                    let mid = 0.5 * (s0 + s1);
+                    let mut wrapped = base;
+                    while wrapped - mid > std::f64::consts::PI {
+                        wrapped -= std::f64::consts::TAU;
+                    }
+                    while wrapped - mid < -std::f64::consts::PI {
+                        wrapped += std::f64::consts::TAU;
+                    }
+                    let mut angle: Option<f64> = None;
+                    for shift in -2..=2 {
+                        let candidate = wrapped + shift as f64 * std::f64::consts::TAU;
+                        if candidate >= s0 - angle_tol
+                            && candidate <= s1 + angle_tol
+                            && angle.is_none_or(|old| (candidate - mid).abs() < (old - mid).abs())
+                        {
+                            angle = Some(candidate);
+                        }
+                    }
+                    angle
+                };
+                let (Some(ta), Some(tb)) = (angle_of(a), angle_of(b)) else {
+                    continue;
+                };
+                let lo = ta.min(tb);
+                let hi = ta.max(tb);
+                let overlap = hi.min(s1) - lo.max(s0);
+                if overlap <= angle_tol {
+                    continue;
+                }
+                if best_arc.is_none_or(|(best_overlap, _)| overlap > best_overlap) {
+                    best_arc = Some((overlap, id));
+                }
+            }
+            if let Some((_, id)) = best_arc {
+                return Some(id);
+            }
+        }
+    }
+    // A residual sub-curve of an arbitrary carrier inside the source window.
+    let mut source_samples = Vec::with_capacity(5);
+    for k in 0..=4 {
+        let t = source_range.0 + (source_range.1 - source_range.0) * k as f64 / 4.0;
+        if let Ok(point) = source_curve.point(t) {
+            source_samples.push(point);
+        }
+    }
+    if source_samples.len() >= 2 {
+        let source_scale = source_samples
+            .iter()
+            .map(|point| (*point - p0).norm())
+            .fold(0.0f64, f64::max)
+            .max(1.0);
+        let tol = 1.0e-6 * source_scale;
+        let mut best_curve: Option<(f64, EdgeId)> = None;
+        for i in 0..topo.len_edges() as u32 {
+            let id = EdgeId(i);
+            let Ok(g) = body.edge(id) else {
+                continue;
+            };
+            if g.degenerated {
+                continue;
+            }
+            let mut inside = true;
+            let mut previous: Option<Point3<f64>> = None;
+            let mut length = 0.0f64;
+            let mut min_t = f64::INFINITY;
+            let mut max_t = f64::NEG_INFINITY;
+            for k in 0..=8 {
+                let t = g.range.0 + (g.range.1 - g.range.0) * k as f64 / 8.0;
+                let Ok(point) = g.curve.point(t) else {
+                    inside = false;
+                    break;
+                };
+                let Ok((source_t, distance)) =
+                    ocad_geom::project::curve_closest_point(source_curve, source_range, point)
+                else {
+                    inside = false;
+                    break;
+                };
+                if distance > tol {
+                    inside = false;
+                    break;
+                }
+                min_t = min_t.min(source_t);
+                max_t = max_t.max(source_t);
+                if let Some(prev) = previous {
+                    length += (point - prev).norm();
+                }
+                previous = Some(point);
+            }
+            if !inside || max_t - min_t <= 1.0e-9 || length <= tol {
+                continue;
+            }
+            if best_curve.is_none_or(|(best_length, _)| length > best_length) {
+                best_curve = Some((length, id));
+            }
+        }
+        if let Some((_, id)) = best_curve {
+            return Some(id);
+        }
+    }
+    endpoint_fallback
 }
 
 fn validate_chamfer_spec(spec: ChamferSpec) -> Result<(), BlendError> {
@@ -2072,7 +2446,6 @@ fn try_blend_revolved_rims(
     }
     let scale = scale_of(body);
     let tol = match_tol(t, scale);
-    let mut selection_error = None;
     for (wall_face, support) in candidates {
         let Some(parsed) =
             parse_revolved_body(body, wall_face, &support, &cap_faces, &edge_faces, tol)
@@ -2089,9 +2462,6 @@ fn try_blend_revolved_rims(
                 top_selected = true;
             } else {
                 valid_selection = false;
-                selection_error = Some(BlendError::Unsupported(
-                    "only unblended revolved rim edges are blended in this class".to_string(),
-                ));
                 break;
             }
         }
@@ -2147,9 +2517,10 @@ fn try_blend_revolved_rims(
         validate_result_like(&result, body, t)?;
         return Ok(Some(result));
     }
-    if let Some(error) = selection_error {
-        return Err(error);
-    }
+    // A selection this class cannot fully claim (a pick that is not a rim
+    // of any candidate wall) declines instead of erroring: the dispatch
+    // tries the other classes, and the caller reports a failure only when
+    // nothing claims the selection.
     Ok(None)
 }
 
@@ -33515,6 +33886,218 @@ fn planar_face_interior_direction(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn build_planar_chamfer_cutter_apex(
+    p0: Point3<f64>,
+    p1: Point3<f64>,
+    edge_dir: Vector3<f64>,
+    dirs: [Vector3<f64>; 2],
+    normals: [Vector3<f64>; 2],
+    d0: f64,
+    d1: f64,
+    t: &Tolerances,
+) -> Result<Option<Body>, BlendError> {
+    // Contacts at the requested depths on each face.
+    let a0 = p0 + dirs[0] * d0;
+    let a1 = p1 + dirs[0] * d0;
+    let b0 = p0 + dirs[1] * d1;
+    let b1 = p1 + dirs[1] * d1;
+    // The apex sits a little outside the corner, so the cutter's side faces
+    // cross the body faces along the contact lines instead of coinciding
+    // with them (a coincident side leaves a zero-width overlap the boolean
+    // classifies away; the same push drives the reference's prism drivers).
+    // The prism also overshoots the edge ends by the same sliver, so its
+    // caps cross the square end faces instead of coinciding with them.
+    let out = (normals[0] + normals[1])
+        .try_normalize(1.0e-9)
+        .ok_or_else(|| BlendError::Degenerate("degenerate chamfer wedge".into()))?;
+    let push = 1.0e-3 * d0.min(d1);
+    let p0 = p0 - edge_dir * push;
+    let p1 = p1 + edge_dir * push;
+    let x0 = p0 + out * push;
+    let x1 = p1 + out * push;
+
+    let mut builder = BodyBuilder::new();
+    let x0v = builder.add_vertex_with_tolerance(x0, t.linear);
+    let x1v = builder.add_vertex_with_tolerance(x1, t.linear);
+    let a0v = builder.add_vertex_with_tolerance(a0, t.linear);
+    let a1v = builder.add_vertex_with_tolerance(a1, t.linear);
+    let b0v = builder.add_vertex_with_tolerance(b0, t.linear);
+    let b1v = builder.add_vertex_with_tolerance(b1, t.linear);
+    let mut points = BTreeMap::new();
+    points.insert(x0v, x0);
+    points.insert(x1v, x1);
+    points.insert(a0v, a0);
+    points.insert(a1v, a1);
+    points.insert(b0v, b0);
+    points.insert(b1v, b1);
+    let mut edges = Vec::new();
+    let add_line_edge = |builder: &mut BodyBuilder,
+                         edges: &mut Vec<(VertexId, VertexId, EdgeId)>,
+                         from: Point3<f64>,
+                         to: Point3<f64>,
+                         start: VertexId,
+                         end: VertexId|
+     -> Result<(), BlendError> {
+        let delta = to - from;
+        let length = delta.norm();
+        let dir = delta
+            .try_normalize(1.0e-12)
+            .ok_or_else(|| BlendError::Degenerate("degenerate chamfer cutter edge".into()))?;
+        let line = Line3::try_new(from, dir).map_err(|_| BlendError::Missing)?;
+        let edge = builder
+            .add_edge(Curve3::Line(line), (0.0, length), start, end, t)
+            .map_err(map_build_error)?;
+        edges.push((start, end, edge));
+        Ok(())
+    };
+    add_line_edge(&mut builder, &mut edges, x0, x1, x0v, x1v)?;
+    add_line_edge(&mut builder, &mut edges, a0, a1, a0v, a1v)?;
+    add_line_edge(&mut builder, &mut edges, b0, b1, b0v, b1v)?;
+    add_line_edge(&mut builder, &mut edges, x0, a0, x0v, a0v)?;
+    add_line_edge(&mut builder, &mut edges, x0, b0, x0v, b0v)?;
+    add_line_edge(&mut builder, &mut edges, a0, b0, a0v, b0v)?;
+    add_line_edge(&mut builder, &mut edges, x1, a1, x1v, a1v)?;
+    add_line_edge(&mut builder, &mut edges, x1, b1, x1v, b1v)?;
+    add_line_edge(&mut builder, &mut edges, a1, b1, a1v, b1v)?;
+    let mut centroid = Vector3::zeros();
+    for point in [x0, x1, a0, a1, b0, b1] {
+        centroid += point.coords;
+    }
+    centroid /= 6.0;
+    let outward = |raw: Vector3<f64>, face_center: Point3<f64>| -> Vector3<f64> {
+        if raw.dot(&(face_center.coords - centroid)) >= 0.0 {
+            raw
+        } else {
+            -raw
+        }
+    };
+    let plane_from = |origin: Point3<f64>,
+                      normal: Vector3<f64>,
+                      hint: Vector3<f64>|
+     -> Result<Surface, BlendError> {
+        let normal = normal.try_normalize(1.0e-9).ok_or(BlendError::Missing)?;
+        let u = hint - normal * hint.dot(&normal);
+        let u = u.try_normalize(1.0e-9).ok_or(BlendError::Missing)?;
+        let v = normal.cross(&u);
+        Plane::try_new(origin, u, v)
+            .map(Surface::Plane)
+            .map_err(|_| BlendError::Missing)
+    };
+    let cap0_center = Point3::from((x0.coords + a0.coords + b0.coords) / 3.0);
+    let side_xa_center = Point3::from(0.25 * (x0.coords + x1.coords + a0.coords + a1.coords));
+    let side_xb_center = Point3::from(0.25 * (x0.coords + x1.coords + b0.coords + b1.coords));
+    let bevel_center = Point3::from(0.25 * (a0.coords + a1.coords + b0.coords + b1.coords));
+    let cap0_raw = (a0 - x0).cross(&(b0 - x0));
+    let cap0_out = outward(cap0_raw, cap0_center);
+    let cap0_surface = plane_from(x0, cap0_out, normals[0])?;
+    let cap1_surface = plane_from(x1, -cap0_out, normals[0])?;
+    let side_xa_raw = (x1 - x0).cross(&(a0 - x0));
+    let side_xb_raw = (x1 - x0).cross(&(b0 - x0));
+    let side_xa_surface = plane_from(x0, outward(side_xa_raw, side_xa_center), edge_dir)?;
+    let side_xb_surface = plane_from(x0, outward(side_xb_raw, side_xb_center), edge_dir)?;
+    let bevel_raw = (a1 - a0).cross(&(b0 - a0));
+    let bevel_surface = plane_from(a0, outward(bevel_raw, bevel_center), edge_dir)?;
+    let add_face = |builder: &mut BodyBuilder,
+                    surface: Surface,
+                    desired: Vector3<f64>,
+                    mut cycle: Vec<VertexId>|
+     -> Result<FaceId, BlendError> {
+        if cycle.len() < 3 {
+            return Err(BlendError::Missing);
+        }
+        let base = *points.get(&cycle[0]).ok_or(BlendError::Missing)?;
+        let mut area = Vector3::zeros();
+        for i in 0..cycle.len() {
+            let a = *points.get(&cycle[i]).ok_or(BlendError::Missing)? - base;
+            let b = *points
+                .get(&cycle[(i + 1) % cycle.len()])
+                .ok_or(BlendError::Missing)?
+                - base;
+            area += a.cross(&b);
+        }
+        if area.dot(&desired) < 0.0 {
+            cycle.reverse();
+        }
+        let mut uses = Vec::with_capacity(cycle.len());
+        for i in 0..cycle.len() {
+            let a = cycle[i];
+            let b = cycle[(i + 1) % cycle.len()];
+            let edge_use = edges
+                .iter()
+                .find_map(|&(start, end, edge)| {
+                    if start == a && end == b {
+                        Some(EdgeUse {
+                            edge,
+                            sense: Sense::Forward,
+                        })
+                    } else if start == b && end == a {
+                        Some(EdgeUse {
+                            edge,
+                            sense: Sense::Reversed,
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .ok_or(BlendError::Missing)?;
+            uses.push(edge_use);
+        }
+        builder
+            .add_face(surface, true, vec![Loop { uses }], t)
+            .map_err(map_build_error)
+    };
+    let cap0 = add_face(&mut builder, cap0_surface, cap0_out, vec![x0v, a0v, b0v])?;
+    let cap1 = add_face(&mut builder, cap1_surface, -cap0_out, vec![x1v, a1v, b1v])?;
+    let side_xa = add_face(
+        &mut builder,
+        side_xa_surface,
+        outward(side_xa_raw, side_xa_center),
+        vec![x0v, x1v, a1v, a0v],
+    )?;
+    let side_xb = add_face(
+        &mut builder,
+        side_xb_surface,
+        outward(side_xb_raw, side_xb_center),
+        vec![x0v, x1v, b1v, b0v],
+    )?;
+    let bevel = add_face(
+        &mut builder,
+        bevel_surface,
+        outward(bevel_raw, bevel_center),
+        vec![a0v, a1v, b1v, b0v],
+    )?;
+    let shell = builder
+        .add_shell(
+            vec![
+                FaceUse {
+                    face: cap0,
+                    sense: Sense::Forward,
+                },
+                FaceUse {
+                    face: cap1,
+                    sense: Sense::Forward,
+                },
+                FaceUse {
+                    face: side_xa,
+                    sense: Sense::Forward,
+                },
+                FaceUse {
+                    face: side_xb,
+                    sense: Sense::Forward,
+                },
+                FaceUse {
+                    face: bevel,
+                    sense: Sense::Forward,
+                },
+            ],
+            t,
+        )
+        .map_err(map_build_error)?;
+    builder.add_solid(shell).map_err(map_build_error)?;
+    Ok(Some(builder.build()))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_planar_chamfer_cutter(
     p0: Point3<f64>,
     p1: Point3<f64>,
@@ -33791,19 +34374,25 @@ fn try_blend_planar_chamfer_plan(
                 .try_normalize(1.0e-9)
                 .ok_or(BlendError::Missing)?;
             if outward.dot(&edge_dir).abs() > 1.0e-5 {
-                chamfer_debug(|| format!("PLANAR-CHAMF edge {edge:?}: normal not square to the edge"));
+                chamfer_debug(|| {
+                    format!("PLANAR-CHAMF edge {edge:?}: normal not square to the edge")
+                });
                 return Ok(None);
             }
             if (p0 - plane.origin()).dot(&outward).abs() > 10.0 * tol
                 || (p1 - plane.origin()).dot(&outward).abs() > 10.0 * tol
             {
-                chamfer_debug(|| format!("PLANAR-CHAMF edge {edge:?}: an endpoint off its face plane"));
+                chamfer_debug(|| {
+                    format!("PLANAR-CHAMF edge {edge:?}: an endpoint off its face plane")
+                });
                 return Ok(None);
             }
             let Some(dir) =
                 planar_face_interior_direction(body, face, edge, &edge_dir, &outward, tol)
             else {
-                chamfer_debug(|| format!("PLANAR-CHAMF edge {edge:?}: no interior direction on {face:?}"));
+                chamfer_debug(|| {
+                    format!("PLANAR-CHAMF edge {edge:?}: no interior direction on {face:?}")
+                });
                 return Ok(None);
             };
             normals[side] = outward;
@@ -33841,33 +34430,48 @@ fn try_blend_planar_chamfer_plan(
         if !d0.is_finite() || !d1.is_finite() || d0 <= tol || d1 <= tol {
             return Ok(None);
         }
-        let Some(cutter) =
-            build_planar_chamfer_cutter(p0, p1, edge_dir, dirs, normals, d0, d1, convex, t)?
-        else {
-            return Ok(None);
-        };
+        // Two cutter shapes, tried in order: the tight prism (its sides lie
+        // in the chamfered faces' planes, which the boolean resolves on
+        // well-formed picks) and the apex prism pushed past the corner and
+        // the edge ends (its sides cross every body face transversally,
+        // which survives the residual-edge picks a sequential pass leaves).
+        let cutters = [
+            build_planar_chamfer_cutter(p0, p1, edge_dir, dirs, normals, d0, d1, convex, t)?,
+            build_planar_chamfer_cutter_apex(p0, p1, edge_dir, dirs, normals, d0, d1, t)?,
+        ];
         let operation = if convex {
             crate::boolean::BoolOp::Cut
         } else {
             crate::boolean::BoolOp::Fuse
         };
-        let result = match crate::builder::boolean_with_builder(operation, &current, &cutter, t) {
-            Ok(result) => result,
-            Err(error) => {
-                chamfer_debug(|| format!("PLANAR-CHAMF edge {edge:?}: boolean failed: {error}"));
-                return Ok(None);
+        let mut cut: Option<Body> = None;
+        for cutter in cutters.into_iter().flatten() {
+            let result = match crate::builder::boolean_with_builder(operation, &current, &cutter, t)
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    chamfer_debug(|| {
+                        format!("PLANAR-CHAMF edge {edge:?}: boolean failed: {error:?}")
+                    });
+                    continue;
+                }
+            };
+            if result.topo().len_solids() != 1 || result.topo().len_faces() < 3 {
+                chamfer_debug(|| {
+                    format!(
+                        "PLANAR-CHAMF edge {edge:?}: cut shape solids {} faces {}",
+                        result.topo().len_solids(),
+                        result.topo().len_faces()
+                    )
+                });
+                continue;
             }
-        };
-        if result.topo().len_solids() != 1 || result.topo().len_faces() < 3 {
-            chamfer_debug(|| {
-                format!(
-                    "PLANAR-CHAMF edge {edge:?}: cut shape solids {} faces {}",
-                    result.topo().len_solids(),
-                    result.topo().len_faces()
-                )
-            });
-            return Ok(None);
+            cut = Some(result);
+            break;
         }
+        let Some(result) = cut else {
+            return Ok(None);
+        };
         current = result;
     }
     if validate_result_like(&current, body, t).is_err() {
@@ -41140,7 +41744,7 @@ mod chamfer_edges_tests {
     }
 
     #[test]
-    fn convex_and_concave_cutters_are_outward_oriented() {
+    fn cutter_prisms_are_outward_oriented() {
         let t = Tolerances::spike();
         let p0 = Point3::new(0.0, 0.0, 0.0);
         let p1 = Point3::new(0.0, 0.0, 10.0);
@@ -41148,6 +41752,8 @@ mod chamfer_edges_tests {
         let dirs = [Vector3::new(0.0, 1.0, 0.0), Vector3::new(1.0, 0.0, 0.0)];
         let convex_normals = [Vector3::new(-1.0, 0.0, 0.0), Vector3::new(0.0, -1.0, 0.0)];
         let concave_normals = [Vector3::new(1.0, 0.0, 0.0), Vector3::new(0.0, 1.0, 0.0)];
+        // The tight prism holds exactly the bevel cross-section times the
+        // edge length for both wedge kinds.
         for (normals, convex) in [(convex_normals, true), (concave_normals, false)] {
             let cutter =
                 build_planar_chamfer_cutter(p0, p1, edge_dir, dirs, normals, 1.0, 2.0, convex, &t)
@@ -41159,6 +41765,113 @@ mod chamfer_edges_tests {
                 "convex={convex} volume={volume}"
             );
         }
+        // The apex prism adds the outward push sliver (order 1e-3) past the
+        // edge and past both ends.
+        for normals in [convex_normals, concave_normals] {
+            let cutter =
+                build_planar_chamfer_cutter_apex(p0, p1, edge_dir, dirs, normals, 1.0, 2.0, &t)
+                    .unwrap()
+                    .unwrap();
+            let volume = ocad_topoalgo::solid_volume(&cutter, SolidId(0), &t).unwrap();
+            assert!(
+                (volume - 10.0).abs() < 0.05,
+                "volume={volume} expected the bevel prism plus the apex sliver"
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_curved_and_straight_selection_applies_both_classes() {
+        // A quarter-cylinder sector: its bottom rim arc (curved class) plus
+        // one straight meridian edge (straight class), selected together —
+        // the corpus's mixed picks.
+        let t = Tolerances::spike();
+        let body = build_revolved_sector_rim_blend(
+            RevolvedWall {
+                radius_bottom: 3.0,
+                radius_top: 3.0,
+                height: 5.0,
+            },
+            0.5 * std::f64::consts::PI,
+            None,
+            None,
+            &t,
+        )
+        .unwrap();
+        let joins_two_faces = |edge: EdgeId| -> bool {
+            (0..body.topo().len_faces() as u32)
+                .filter(|&fi| {
+                    body.topo().face_loops(FaceId(fi)).is_some_and(|loops| {
+                        loops
+                            .iter()
+                            .any(|loop_| loop_.uses.iter().any(|use_| use_.edge == edge))
+                    })
+                })
+                .count()
+                == 2
+        };
+        let arc = (0..body.topo().len_edges())
+            .find(|&i| {
+                let edge = EdgeId(i as u32);
+                matches!(
+                    blend_bare_curve(&body.edge(edge).unwrap().curve),
+                    Curve3::Circle(_)
+                ) && joins_two_faces(edge)
+            })
+            .map(|i| EdgeId(i as u32))
+            .expect("a rim arc");
+        // A top-cap radial edge: the bottom-cap radials touch the bottom
+        // rim band's contact after the curved pass, which the corpus's own
+        // sequential chunks also avoid picking.
+        let top_cap_edge = |edge: EdgeId| -> bool {
+            body.topo()
+                .edge_start(edge)
+                .and_then(|v| body.point(v).ok())
+                .is_some_and(|p| (p.z - 5.0).abs() < 1.0e-9)
+        };
+        let both_faces_planar = |edge: EdgeId| -> bool {
+            (0..body.topo().len_faces() as u32)
+                .filter(|&fi| {
+                    body.topo().face_loops(FaceId(fi)).is_some_and(|loops| {
+                        loops
+                            .iter()
+                            .any(|loop_| loop_.uses.iter().any(|use_| use_.edge == edge))
+                    })
+                })
+                .all(|fi| matches!(body.face(FaceId(fi)).unwrap().surface, Surface::Plane(_)))
+        };
+        let line = (0..body.topo().len_edges())
+            .find(|&i| {
+                let edge = EdgeId(i as u32);
+                matches!(
+                    blend_bare_curve(&body.edge(edge).unwrap().curve),
+                    Curve3::Line(_)
+                ) && joins_two_faces(edge)
+                    && both_faces_planar(edge)
+                    && top_cap_edge(edge)
+            })
+            .map(|i| EdgeId(i as u32))
+            .expect("a straight edge between two planar faces");
+        let requests = [
+            ChamferRequest {
+                edge: arc,
+                spec: ChamferSpec::Symmetric(0.2),
+                face: None,
+            },
+            ChamferRequest {
+                edge: line,
+                spec: ChamferSpec::Symmetric(0.2),
+                face: None,
+            },
+        ];
+        let out = chamfer_edges(&body, &requests, &t).unwrap();
+        let before = ocad_topoalgo::solid_volume(&body, SolidId(0), &t).unwrap();
+        let volume = ocad_topoalgo::solid_volume(&out, SolidId(0), &t).unwrap();
+        assert!(
+            volume < before,
+            "mixed selection removed nothing: {before} -> {volume}"
+        );
+        assert!(validate_result_like(&out, &body, &t).is_ok());
     }
 
     #[test]
