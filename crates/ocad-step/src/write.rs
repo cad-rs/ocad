@@ -735,6 +735,16 @@ pub fn write_mapped_document_step(
             }
             if let Some(existing) = domain_rows.get(&id) {
                 if existing != &body {
+                    let complex_source = file
+                        .entities
+                        .get(&id)
+                        .is_some_and(|entity| entity.keyword.contains('&'));
+                    if complex_source && let Some(raw_body) = raw.get(&id) {
+                        let body = crate::document::rewrite_references(raw_body, &remap);
+                        domain_rows.insert(id, body.clone());
+                        domain_external.insert(id, body);
+                        continue;
+                    }
                     return Err(WriteError::Invalid(
                         "conflicting entity ids across semantic domains",
                     ));
@@ -902,6 +912,8 @@ fn is_empty_domain_error(domain: crate::document::DocumentDomain, message: &'sta
         DocumentDomain::Kinematics => message == "empty kinematics model",
         DocumentDomain::Mapping => message == "empty mapping model",
         DocumentDomain::Validation => message == "empty validation property model",
+        DocumentDomain::Tessellated => message == "empty tessellated model",
+        DocumentDomain::Csg => message == "empty CSG model",
         DocumentDomain::Style => message == "empty presentation style model",
         DocumentDomain::Groups => message == "empty group model",
     }
@@ -922,10 +934,14 @@ fn build_mapped_pmi(
     include_part_groups: bool,
     include_part_styles: bool,
 ) -> Result<MappedPmiBuild, WriteError> {
-    let mut root = if !file.assembly().occurrences.is_empty() {
+    let tree = if !file.assembly().occurrences.is_empty() {
         crate::assembly_tree::assembly_product_tree(file, t)
             .map_err(|error| WriteError::Import(error.to_string()))?
-            .ok_or(WriteError::Invalid("assembly root"))?
+    } else {
+        None
+    };
+    let mut root = if let Some(tree) = tree {
+        tree
     } else {
         let mut chosen = Vec::new();
         for product in &file.assembly().products {
@@ -1134,12 +1150,17 @@ fn remap_pmi_to_written(
 ) {
     for shape_aspect in &mut model.shape_aspects {
         if let Some(original) = shape_aspect.of_shape {
-            let mapped = pds_map
-                .and_then(|map| map.get(&original))
-                .and_then(|definition| geometry.product_shapes.get(definition))
-                .copied()
-                .unwrap_or(geometry.root_definition_shape);
-            shape_aspect.of_shape = Some(mapped);
+            let mapped = match pds_map.and_then(|map| map.get(&original).copied()) {
+                Some(definition) => geometry
+                    .product_shapes
+                    .get(&definition)
+                    .or_else(|| geometry.occurrence_shapes.get(&definition))
+                    .copied(),
+                None => Some(geometry.root_definition_shape),
+            };
+            if let Some(mapped) = mapped {
+                shape_aspect.of_shape = Some(mapped);
+            }
         }
     }
     let remap = |id: &mut u64| {

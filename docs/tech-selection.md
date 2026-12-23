@@ -11184,3 +11184,32 @@ unknown panic 类失败清零）。
 - 语义域比较按各模型集合计数（避免 resolved 方向/变换的浮点末位噪声误报），字段级保真仍依赖各域单测；后续可在统一文档模型层增加容差字段比较。
 - 复杂实例规范化为简单记录仍是 annotation/style 既有写侧契约（`complex_annotation_records_canonicalize_on_write`），复杂组结构保真待统一文档模型；mapped 重建路径的 raw 依赖恢复仅复制源 raw，不会为重建路径单独合成新语义实体。
 - 尚未复跑 OCCT 336 件 `semantic-roundtrip` 全量门（留待提取器优化批次与语义提取全量门一起记录）。
+
+
+## 153. STEP 写侧语义域补齐：Tessellated/CSG 与共享复杂记录保真 (0.403, 2026-12-24)
+
+### 153.1 参考 (规则 6, 只读)
+
+无外部参考：沿用现有 `tessellated_write`/`csg_write`/`annotation_write`/`style_write` 与 `write_document_with_domains`/`write_mapped_document_step` 的既有写入契约，以主库、NIST、新样本和 OCCT 数据集作为语料门。
+
+### 153.2 决策
+
+- **Tessellated / CSG 文档域**：`tessellated_write`/`csg_write` 复用 `entity_writer::domain_entities` 拆出 `*_rows_with_external`/`*_entities_with_external` 与空模型判定；`DocumentDomain` 增 `Tessellated`/`Csg`，`ALL` 变为 11 个域，`write_document_with_domains` 与 `write_mapped_document_step` 的空域错误表同步；语义门禁增加两域的字段计数，重建路径跳过这两域的写行存在检查（几何重建写出的 B-rep 不再保留原 tessellated/CSG 记录）。
+- **Tessellated 记录名称保真**：`CoordinatesListRecord`/`TessellatedFaceRecord`/`TessellatedEdgeRecord`/`TessellatedVertexRecord`/`TessellatedWireRecord`/`TessellatedPointSetRecord`/`TessellatedShapeRecord`/`TriangulatedSurfaceSetRecord` 保存非空 name，writer 输出原文；空名称统一写 `''`，`annotation_write` 的 `COMPLEX_TRIANGULATED_SURFACE_SET` 空名称同样写 `''`，消除 NIST 共享复杂三角面集合在 Annotation+Tessellated 合写时的文本冲突，并保持源名称不丢。
+- **共享复杂实例保真**：当同一实体 id 被多个语义域投影为不同的简单记录（典型为 `ANNOTATION_OCCURRENCE`/`STYLED_ITEM` 组合的复杂实例）且源实体是复杂实例时，`write_document_with_domains` 保留源复杂 body；`write_mapped_document_step` 在按 `remap` 重写后同样保留。避免丢一半语义或直接报冲突。
+- **重建文档边界修复**：`build_mapped_pmi` 在存在 occurrence 但 `assembly_product_tree` 无唯一根时回退到 flat 产品选择（与 `write-roundtrip` 一致）；PMI shape aspect 的 `of_shape` 若指向已知但未写出产品 shape 的 PDS（例如 feature component definition 的 PDS）保留源引用而不是强行降级到根 PDS；`semantic-roundtrip --mapped` 的自包含检查改为比较输入/输出的悬空引用集合，只拒绝输出新增的悬空目标，容忍源文件自带损坏引用（`bug31292`/`bug32314_corrupted`）。
+- **回归测试**：新增 Tessellated/CSG 文档域重写测试、Annotation+Style 合并保留共享复杂实例测试；`ocad-step` 测试 459 → 460。
+
+### 153.3 实现与验证
+
+- 代码: `crates/ocad-step/src/{geom.rs, tessellated_write.rs, csg_write.rs, annotation_write.rs, document.rs, write.rs}`, `xtask/src/step_corpus.rs`.
+- 语义门禁最终复跑（release, arm64 macOS）：
+  - 保留路径：主库 **27/27 clean**、NIST **33/33 clean**、新样本 **52/52 clean**、OCCT **336/336 clean**；
+  - `--mapped` 重建路径：主库 **27/27 mapped_ok**、NIST **33/33 mapped_ok**、新样本 **51 mapped_ok + 1 no_brep**、OCCT **324 mapped_ok + 12 no_brep**；
+  - 域覆盖：OCCT `pmi=87 annotation=160 feature=20 fea=3 kinematics=0 mapping=95 validation=88 tessellated=7 csg=2 style=265 groups=31`；NIST `tessellated=16`；新样本 `tessellated=2`；OCCT CSG 文件 `trj10_ch1-tu-203.stp` / `trj10_ch1-id-chs.stp` 单件 preserved+mapped 均 clean。
+- 测试: `ocad-step` **460 passed**; `xtask` **50 passed**; `cargo xtask ci` 通过（36/36 geometry grid）；`fixture-corpus step` **21/21 clean**；`conformance step` **14 pass / 0 fail / 4 unsupported**；主库/NIST import、write-roundtrip、document-roundtrip 与既有门保持全绿。
+
+### 153.4 限制与后续
+
+- 共享复杂实例冲突时保留源复杂 body，因此对复杂实例两个投影侧的模型修改不会在冲突合写时落地；后续统一文档模型需按 complex group 合并写入。
+- 线框模型没有独立语义域 writer，仍由 raw 保留与几何重建路径覆盖；Tessellated/CSG 重建路径仍写出 B-rep 而不保留原 tessellated/CSG 记录。

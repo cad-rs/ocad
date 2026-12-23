@@ -1305,6 +1305,8 @@ pub struct GeometricSetRecord {
 pub struct CoordinatesListRecord {
     /// Entity id.
     pub id: u64,
+    /// Item name when non-blank.
+    pub name: Option<String>,
     /// Points in order; triangle indices are zero-based into this table.
     pub points: Vec<Point3<f64>>,
 }
@@ -1316,6 +1318,8 @@ pub struct CoordinatesListRecord {
 pub struct TessellatedFaceRecord {
     /// Entity id.
     pub id: u64,
+    /// Item name when non-blank.
+    pub name: Option<String>,
     /// Referenced `COORDINATES_LIST`.
     pub coordinates: u64,
     /// Declared point-normal bound (`pnmax`) when a non-negative integer.
@@ -1350,6 +1354,8 @@ pub struct TessellatedFaceRecord {
 pub struct TessellatedEdgeRecord {
     /// Entity id.
     pub id: u64,
+    /// Item name when non-blank.
+    pub name: Option<String>,
     /// Referenced `COORDINATES_LIST`.
     pub coordinates: u64,
     /// Optional linked edge or curve entity.
@@ -1375,6 +1381,8 @@ pub struct TessellatedEdgeRecord {
 pub struct TessellatedWireRecord {
     /// Entity id.
     pub id: u64,
+    /// Item name when non-blank.
+    pub name: Option<String>,
     /// Member `TESSELLATED_EDGE`/`TESSELLATED_VERTEX` ids.
     pub items: Vec<u64>,
     /// Optional link to a path or composite curve.
@@ -1386,6 +1394,8 @@ pub struct TessellatedWireRecord {
 pub struct TessellatedVertexRecord {
     /// Entity id.
     pub id: u64,
+    /// Item name when non-blank.
+    pub name: Option<String>,
     /// Referenced `COORDINATES_LIST`.
     pub coordinates: u64,
     /// Optional linked topology vertex (`VERTEX_POINT`).
@@ -1414,6 +1424,8 @@ pub struct TessellatedAccuracyRepresentationRecord {
 pub struct TessellatedPointSetRecord {
     /// Entity id.
     pub id: u64,
+    /// Item name when non-blank.
+    pub name: Option<String>,
     /// Referenced `COORDINATES_LIST`.
     pub coordinates: u64,
     /// Point indices into the coordinate list (zero-based).
@@ -1426,6 +1438,8 @@ pub struct TessellatedPointSetRecord {
 pub struct TriangulatedSurfaceSetRecord {
     /// Entity id.
     pub id: u64,
+    /// Item name when non-blank.
+    pub name: Option<String>,
     /// Whether the source is a `COMPLEX_TRIANGULATED_SURFACE_SET`.
     pub complex: bool,
     /// Referenced `COORDINATES_LIST`.
@@ -1490,6 +1504,8 @@ pub struct OrientedPathRecord {
 pub struct TessellatedShapeRecord {
     /// Entity id.
     pub id: u64,
+    /// Item name when non-blank.
+    pub name: Option<String>,
     /// Referenced tessellated face items.
     pub items: Vec<u64>,
     /// Whether the record is a `TESSELLATED_SOLID`.
@@ -3084,9 +3100,11 @@ impl GeometryMapper {
             }
             points.push(Point3::new(values[0], values[1], values[2]));
         }
-        self.file
-            .coordinates_lists
-            .push(CoordinatesListRecord { id, points });
+        self.file.coordinates_lists.push(CoordinatesListRecord {
+            id,
+            name: text_at(params, 0),
+            points,
+        });
 
         Ok(())
     }
@@ -3105,6 +3123,7 @@ impl GeometryMapper {
         let geometric_link = opt_ref(params.get(2))?;
         self.file.tessellated_shapes.push(TessellatedShapeRecord {
             id,
+            name: text_at(params, 0),
             items,
             solid,
             geometric_link,
@@ -3272,6 +3291,7 @@ impl GeometryMapper {
         }
         self.file.tessellated_faces.push(TessellatedFaceRecord {
             id,
+            name: text_at(params, 0),
             coordinates,
             pnmax,
             triangles,
@@ -3312,6 +3332,7 @@ impl GeometryMapper {
         };
         self.file.tessellated_edges.push(TessellatedEdgeRecord {
             id,
+            name: text_at(params, 0),
             coordinates,
             geometric_link,
             line_strip,
@@ -3339,6 +3360,7 @@ impl GeometryMapper {
         let geometric_model_link = opt_ref(params.get(2))?;
         self.file.tessellated_wires.push(TessellatedWireRecord {
             id,
+            name: text_at(params, 0),
             items,
             geometric_model_link,
         });
@@ -3354,6 +3376,7 @@ impl GeometryMapper {
             .tessellated_point_sets
             .push(TessellatedPointSetRecord {
                 id,
+                name: text_at(params, 0),
                 coordinates,
                 point_list,
             });
@@ -3378,6 +3401,7 @@ impl GeometryMapper {
             .tessellated_vertices
             .push(TessellatedVertexRecord {
                 id,
+                name: text_at(params, 0),
                 coordinates,
                 topological_link,
                 point_index,
@@ -3487,6 +3511,7 @@ impl GeometryMapper {
             .triangulated_surface_sets
             .push(TriangulatedSurfaceSetRecord {
                 id,
+                name: string_at(params, 0),
                 complex,
                 coordinates,
                 pnmax,
@@ -9853,12 +9878,14 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             vec![
                 crate::geom::TessellatedShapeRecord {
                     id: 5,
+                    name: None,
                     items: vec![2, 3],
                     solid: true,
                     geometric_link: None,
                 },
                 crate::geom::TessellatedShapeRecord {
                     id: 6,
+                    name: None,
                     items: vec![2],
                     solid: false,
                     geometric_link: None,
@@ -9971,6 +9998,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             *edge(8),
             TessellatedEdgeRecord {
                 id: 8,
+                name: Some("e".to_string()),
                 coordinates: 1,
                 geometric_link: Some(6),
                 line_strip: vec![0, 1, 2, 3],
@@ -10660,6 +10688,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             file.tessellated_vertices,
             vec![TessellatedVertexRecord {
                 id: 7,
+                name: Some("v".to_string()),
                 coordinates: 1,
                 topological_link: None,
                 point_index: 3,

@@ -855,6 +855,8 @@ fn domain_label(domain: DocumentDomain) -> &'static str {
         DocumentDomain::Kinematics => "kinematics",
         DocumentDomain::Mapping => "mapping",
         DocumentDomain::Validation => "validation",
+        DocumentDomain::Tessellated => "tessellated",
+        DocumentDomain::Csg => "csg",
         DocumentDomain::Style => "style",
         DocumentDomain::Groups => "groups",
     }
@@ -1024,6 +1026,19 @@ fn domain_counts(domain: DocumentDomain, file: &MappedFile) -> Vec<(&'static str
         ),
         DocumentDomain::Mapping => count_fields!(file.mappings, representation_maps, mapped_items,),
         DocumentDomain::Validation => count_fields!(file.validation, properties),
+        DocumentDomain::Tessellated => count_fields!(
+            file,
+            coordinates_lists,
+            tessellated_faces,
+            tessellated_edges,
+            tessellated_vertices,
+            tessellated_wires,
+            tessellated_point_sets,
+            triangulated_surface_sets,
+            tessellated_accuracy_representations,
+            tessellated_shapes,
+        ),
+        DocumentDomain::Csg => count_fields!(file, csg_primitives, boolean_results),
         DocumentDomain::Style | DocumentDomain::Groups => count_fields!(
             file.metadata,
             item_names,
@@ -1114,21 +1129,20 @@ fn check_preserved_reference_closure(
     Ok(())
 }
 
-fn check_self_contained_references(file: &MappedFile) -> Result<(), String> {
+fn missing_reference_targets(file: &MappedFile) -> BTreeSet<u64> {
     let ids: BTreeSet<u64> = file.entities.keys().copied().collect();
+    let mut missing = BTreeSet::new();
     let mut references = Vec::new();
-    for (id, entity) in &file.entities {
+    for entity in file.entities.values() {
         references.clear();
         collect_param_references(&entity.params, &mut references);
         for &referenced in &references {
             if !ids.contains(&referenced) {
-                return Err(format!(
-                    "entity #{id} references missing entity #{referenced}"
-                ));
+                missing.insert(referenced);
             }
         }
     }
-    Ok(())
+    missing
 }
 
 fn semantic_roundtrip_part(
@@ -1153,6 +1167,7 @@ fn semantic_roundtrip_part(
     }
     check_preserved_reference_closure(&first, &second)?;
     let mapped = if check_mapped {
+        let input_missing = missing_reference_targets(&first);
         match ocad_step::write_mapped_document_step(
             &first,
             &Tolerances::spike(),
@@ -1160,8 +1175,19 @@ fn semantic_roundtrip_part(
         ) {
             Ok(document) => {
                 let third = crate::step_parse::parse_mapped(document.as_bytes())?;
-                check_self_contained_references(&third)?;
+                let output_missing = missing_reference_targets(&third);
+                if let Some(&missing) = output_missing
+                    .iter()
+                    .find(|referenced| !input_missing.contains(referenced))
+                {
+                    return Err(format!(
+                        "mapped document references missing entity #{missing}"
+                    ));
+                }
                 for &domain in &domains {
+                    if matches!(domain, DocumentDomain::Tessellated | DocumentDomain::Csg) {
+                        continue;
+                    }
                     if !domain.is_present(&third) {
                         return Err(format!(
                             "mapped document lost {} records",

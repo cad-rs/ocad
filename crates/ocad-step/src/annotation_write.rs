@@ -401,7 +401,8 @@ impl AnnotationWriter<'_> {
             };
             let body = format!(
                 "COMPLEX_TRIANGULATED_SURFACE_SET({},{},{},{},{},{},{})",
-                self.table.string_opt(record.name.as_deref()),
+                self.table
+                    .string_opt(Some(record.name.as_deref().unwrap_or(""))),
                 self.refs
                     .reference(record.coordinates, RefRole::Coordinates),
                 pnmax,

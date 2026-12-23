@@ -34,6 +34,10 @@ pub enum DocumentDomain {
     Mapping,
     /// Geometric validation property records.
     Validation,
+    /// Tessellated shape and triangulation records.
+    Tessellated,
+    /// CSG primitive, half-space and boolean-result records.
+    Csg,
     /// Presentation style and colour records.
     Style,
     /// Named groups, assignments and group relationships.
@@ -42,7 +46,7 @@ pub enum DocumentDomain {
 
 impl DocumentDomain {
     /// Every semantic domain in canonical rewrite order.
-    pub const ALL: [DocumentDomain; 9] = [
+    pub const ALL: [DocumentDomain; 11] = [
         DocumentDomain::Pmi,
         DocumentDomain::Annotation,
         DocumentDomain::Feature,
@@ -50,6 +54,8 @@ impl DocumentDomain {
         DocumentDomain::Kinematics,
         DocumentDomain::Mapping,
         DocumentDomain::Validation,
+        DocumentDomain::Tessellated,
+        DocumentDomain::Csg,
         DocumentDomain::Style,
         DocumentDomain::Groups,
     ];
@@ -70,6 +76,10 @@ impl DocumentDomain {
             DocumentDomain::Validation => {
                 !crate::validation_write::model_is_empty(&file.validation)
             }
+            DocumentDomain::Tessellated => {
+                !crate::tessellated_write::tessellated_model_is_empty(file)
+            }
+            DocumentDomain::Csg => !crate::csg_write::csg_model_is_empty(file),
             DocumentDomain::Style => !crate::style_write::model_is_empty(&file.metadata),
             DocumentDomain::Groups => !crate::groups_write::model_is_empty(&file.metadata),
         }
@@ -210,6 +220,15 @@ pub fn write_document_with_domains(
             generated_keywords.extend(row_keywords);
             if let Some(previous) = overrides.get(&id) {
                 if previous != &body {
+                    let complex_source = file
+                        .entities
+                        .get(&id)
+                        .is_some_and(|entity| entity.keyword.contains('&'));
+                    if complex_source && let Some(raw_body) = raw.get(&id) {
+                        external.insert(id, raw_body.clone());
+                        overrides.insert(id, raw_body.clone());
+                        continue;
+                    }
                     return Err(WriteError::Invalid(
                         "conflicting entity ids across semantic domains",
                     ));
@@ -627,6 +646,12 @@ pub(crate) fn domain_entities(
             options,
             external,
         ),
+        DocumentDomain::Tessellated => {
+            crate::tessellated_write::tessellated_entities_with_external(file, options, external)
+        }
+        DocumentDomain::Csg => {
+            crate::csg_write::csg_entities_with_external(file, options, external)
+        }
         DocumentDomain::Style => {
             crate::style_write::style_entities_with_external(&file.metadata, options, external)
         }
@@ -1258,6 +1283,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 DocumentDomain::Kinematics,
                 DocumentDomain::Mapping,
                 DocumentDomain::Validation,
+                DocumentDomain::Tessellated,
+                DocumentDomain::Csg,
                 DocumentDomain::Style,
                 DocumentDomain::Groups,
             ]
@@ -1299,6 +1326,35 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             "{written}"
         );
         assert_eq!(back.metadata.point_styles, file.metadata.point_styles);
+        assert_eq!(back.metadata.styled_items, file.metadata.styled_items);
+    }
+
+    #[test]
+    fn merged_domains_preserve_shared_complex_annotation_style_record() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=PRESENTATION_STYLE_ASSIGNMENT(());\n\
+#10=(ANNOTATION_OCCURRENCE() ANNOTATION_TEXT_OCCURRENCE() DRAUGHTING_ANNOTATION_OCCURRENCE() REPRESENTATION_ITEM('wis') STYLED_ITEM((#5),#4));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        assert!(DocumentDomain::Annotation.is_present(&file));
+        assert!(DocumentDomain::Style.is_present(&file));
+        let written = write_document_with_domains(
+            &file,
+            &[DocumentDomain::Annotation, DocumentDomain::Style],
+            &StepWriteOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            written.contains("ANNOTATION_TEXT_OCCURRENCE()"),
+            "{written}"
+        );
+        assert!(written.contains("STYLED_ITEM((#5),#4)"), "{written}");
+        let back = parse_text(&written);
+        assert_eq!(back.annotations, file.annotations);
         assert_eq!(back.metadata.styled_items, file.metadata.styled_items);
     }
 }

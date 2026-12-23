@@ -9,7 +9,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::entity_writer::{EntityTable, ReferenceRoles, standalone_text, validate_external};
+use crate::entity_writer::{
+    EntityTable, ReferenceRoles, domain_entities, standalone_text, validate_external,
+};
 use crate::geom::{
     BooleanOperator, CsgBoxDomain, CsgPrimitivePlacement, CsgPrimitiveShape, MappedFile,
     MappedPoint, MappedSurface,
@@ -38,7 +40,16 @@ pub fn write_csg_step_with_external(
     options: &StepWriteOptions,
     external: &BTreeMap<u64, String>,
 ) -> Result<String, WriteError> {
-    if file.csg_primitives.is_empty() && file.boolean_results.is_empty() {
+    let (_, rows) = csg_rows_with_external(file, options, external)?;
+    Ok(standalone_text(&rows, options, "ocad CSG export"))
+}
+
+fn csg_rows_with_external(
+    file: &MappedFile,
+    options: &StepWriteOptions,
+    external: &BTreeMap<u64, String>,
+) -> Result<(BTreeSet<u64>, BTreeMap<u64, String>), WriteError> {
+    if csg_model_is_empty(file) {
         return Err(WriteError::Invalid("empty CSG model"));
     }
     validate_write_options(options)?;
@@ -51,7 +62,22 @@ pub fn write_csg_step_with_external(
         file,
     };
     writer.emit_records()?;
-    writer.finish()
+    let defined = writer.table.rows.keys().copied().collect();
+    let rows = writer.finish_rows()?;
+    Ok((defined, rows))
+}
+
+pub(crate) fn csg_entities_with_external(
+    file: &MappedFile,
+    options: &StepWriteOptions,
+    external: &BTreeMap<u64, String>,
+) -> Result<BTreeMap<u64, String>, WriteError> {
+    let (defined, rows) = csg_rows_with_external(file, options, external)?;
+    Ok(domain_entities(&defined, rows, external))
+}
+
+pub(crate) fn csg_model_is_empty(file: &MappedFile) -> bool {
+    file.csg_primitives.is_empty() && file.boolean_results.is_empty()
 }
 
 fn validate_model(file: &MappedFile) -> Result<(), WriteError> {
@@ -480,17 +506,13 @@ impl CsgWriter<'_> {
         )
     }
 
-    fn finish(mut self) -> Result<String, WriteError> {
+    fn finish_rows(mut self) -> Result<BTreeMap<u64, String>, WriteError> {
         self.table
             .resolve_references(&self.refs.roles, false, |_, _, _| {
                 Ok("REPRESENTATION_ITEM('')".into())
             })?;
         self.table.ensure_context()?;
-        Ok(standalone_text(
-            &self.table.rows,
-            self.table.options,
-            "ocad CSG export",
-        ))
+        Ok(self.table.rows)
     }
 }
 
@@ -852,5 +874,18 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             write_csg_step(&empty, &StepWriteOptions::default()),
             Err(WriteError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn csg_document_domain_rewrite_preserves_primitives() {
+        let file = parse_text(FIXTURE);
+        let written = crate::document::write_document_with_domain(
+            &file,
+            crate::document::DocumentDomain::Csg,
+            &StepWriteOptions::default(),
+        )
+        .unwrap();
+        let back = parse_text(&written);
+        assert_primitives_close(&file, &back);
     }
 }
