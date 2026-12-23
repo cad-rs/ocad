@@ -59,6 +59,11 @@ pub struct StepAssembly {
 /// Presentation colours and hidden flags keyed by STEP item ids, retained so
 /// face metadata can still be applied after geometry is loaded separately from
 /// the structure-only mapping file.
+pub(crate) struct OccurrenceFaceMetadata {
+    pub(crate) colours: BTreeMap<(u32, u32), [f64; 3]>,
+    pub(crate) hidden: BTreeSet<(u32, u32)>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct FaceStyleTables {
     plain_colours: BTreeMap<u64, [f64; 3]>,
@@ -107,6 +112,52 @@ impl FaceStyleTables {
             contextual_colours,
             contextual_hidden_faces: model.contextual_hidden_faces.clone(),
             contextual_hidden_items: model.contextual_hidden_items.clone(),
+        }
+    }
+
+    pub(crate) fn occurrence_face_maps<'a>(
+        &self,
+        step_occurrence: u64,
+        sources: impl IntoIterator<Item = &'a BodySource>,
+    ) -> OccurrenceFaceMetadata {
+        let contextual_colours = self.contextual_colours.get(&step_occurrence);
+        let contextual_hidden_faces = self.contextual_hidden_faces.get(&step_occurrence);
+        let contextual_hidden_items = self.contextual_hidden_items.get(&step_occurrence);
+        let mut face_colours = BTreeMap::new();
+        let mut hidden_faces = BTreeSet::new();
+        if contextual_colours.is_none()
+            && contextual_hidden_faces.is_none()
+            && contextual_hidden_items.is_none()
+        {
+            return OccurrenceFaceMetadata {
+                colours: face_colours,
+                hidden: hidden_faces,
+            };
+        }
+        for (body_index, source) in sources.into_iter().enumerate() {
+            let Ok(body_index) = u32::try_from(body_index) else {
+                continue;
+            };
+            for (face_index, face) in source.faces.iter().enumerate() {
+                let Some(face) = *face else {
+                    continue;
+                };
+                let Ok(face_index) = u32::try_from(face_index) else {
+                    continue;
+                };
+                if let Some(colour) = contextual_colours.and_then(|faces| faces.get(&face)) {
+                    face_colours.insert((body_index, face_index), *colour);
+                }
+                if contextual_hidden_faces.is_some_and(|hidden| hidden.contains(&face))
+                    || contextual_hidden_items.is_some_and(|hidden| hidden.contains(&face))
+                {
+                    hidden_faces.insert((body_index, face_index));
+                }
+            }
+        }
+        OccurrenceFaceMetadata {
+            colours: face_colours,
+            hidden: hidden_faces,
         }
     }
 }
@@ -368,38 +419,9 @@ fn apply_occurrence_face_metadata(
     mut metadata: Metadata,
     sources: &[BodySource],
 ) -> Metadata {
-    let contextual_colours = table.contextual_colours.get(&step_occurrence);
-    let contextual_hidden_faces = table.contextual_hidden_faces.get(&step_occurrence);
-    let contextual_hidden_items = table.contextual_hidden_items.get(&step_occurrence);
-    if contextual_colours.is_none()
-        && contextual_hidden_faces.is_none()
-        && contextual_hidden_items.is_none()
-    {
-        return metadata;
-    }
-    for (body_index, source) in sources.iter().enumerate() {
-        let Ok(body_index) = u32::try_from(body_index) else {
-            continue;
-        };
-        for (face_index, face) in source.faces.iter().enumerate() {
-            let Some(face) = *face else {
-                continue;
-            };
-            let Ok(face_index) = u32::try_from(face_index) else {
-                continue;
-            };
-            if let Some(colour) = contextual_colours.and_then(|faces| faces.get(&face)) {
-                metadata
-                    .face_colours
-                    .insert((body_index, face_index), *colour);
-            }
-            if contextual_hidden_faces.is_some_and(|hidden| hidden.contains(&face))
-                || contextual_hidden_items.is_some_and(|hidden| hidden.contains(&face))
-            {
-                metadata.hidden_faces.insert((body_index, face_index));
-            }
-        }
-    }
+    let maps = table.occurrence_face_maps(step_occurrence, sources.iter());
+    metadata.face_colours.extend(maps.colours);
+    metadata.hidden_faces.extend(maps.hidden);
     metadata
 }
 
@@ -1687,6 +1709,11 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             .unwrap();
         let child = &tree.children[0].child;
         assert_eq!(child.parts[0].face_colours.get(&0), Some(&[0.1, 0.2, 0.3]));
+        assert_eq!(
+            tree.children[0].face_colours.get(&(0, 0)),
+            Some(&[0.7, 0.8, 0.9])
+        );
+        assert!(tree.children[1].hidden_faces.contains(&(0, 0)));
 
         let document = crate::write::write_mapped_document_step(
             &file,

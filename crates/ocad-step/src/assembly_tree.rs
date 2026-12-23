@@ -44,7 +44,8 @@ pub fn assembly_product_tree(
         .product_of_definition(root)
         .map(|p| p.name.clone())
         .unwrap_or_default();
-    build_definition(file, root, &label, t, &mut stack).map(Some)
+    let face_styles = crate::assembly_build::FaceStyleTables::from_file(file);
+    build_definition(file, root, &label, t, &mut stack, &face_styles).map(Some)
 }
 
 fn build_definition(
@@ -53,6 +54,7 @@ fn build_definition(
     fallback_label: &str,
     t: &Tolerances,
     stack: &mut BTreeSet<u64>,
+    face_styles: &crate::assembly_build::FaceStyleTables,
 ) -> Result<StepProduct, BrepError> {
     let name = file
         .product_of_definition(definition)
@@ -106,7 +108,18 @@ fn build_definition(
         } else {
             &occurrence.name
         };
-        let child = build_definition(file, occurrence.child_definition, label, t, stack)?;
+        let child = build_definition(
+            file,
+            occurrence.child_definition,
+            label,
+            t,
+            stack,
+            face_styles,
+        )?;
+        let maps = face_styles.occurrence_face_maps(
+            occurrence.id,
+            child.parts.iter().filter_map(|part| part.source.as_ref()),
+        );
         let similarity = file
             .occurrence_transform(occurrence)
             .unwrap_or_else(crate::assembly::Similarity3::identity);
@@ -119,6 +132,8 @@ fn build_definition(
             colour: file
                 .colour_of(occurrence.id)
                 .map(|colour| [colour.red, colour.green, colour.blue]),
+            face_colours: maps.colours,
+            hidden_faces: maps.hidden,
         });
     }
     stack.remove(&definition);
