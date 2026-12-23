@@ -320,7 +320,22 @@ impl PmiWriter<'_> {
 
     fn emit_shape_aspects(&mut self, model: &PmiModel) -> Result<(), WriteError> {
         for record in &model.shape_aspects {
-            let keyword = shape_aspect_keyword(record.kind);
+            let keyword = match record.keyword.as_str() {
+                "shape_aspect" => "SHAPE_ASPECT",
+                "composite_shape_aspect" => "COMPOSITE_SHAPE_ASPECT",
+                "composite_group_shape_aspect" => "COMPOSITE_GROUP_SHAPE_ASPECT",
+                "all_around_shape_aspect" => "ALL_AROUND_SHAPE_ASPECT",
+                "datum_feature" => "DATUM_FEATURE",
+                "apex" => "APEX",
+                "between_shape_aspect" => "BETWEEN_SHAPE_ASPECT",
+                "continuos_shape_aspect" => "CONTINUOS_SHAPE_ASPECT",
+                "continuous_shape_aspect" => "CONTINUOUS_SHAPE_ASPECT",
+                "derived_shape_aspect" => "DERIVED_SHAPE_ASPECT",
+                "geometric_alignment" => "GEOMETRIC_ALIGNMENT",
+                "geometric_node" => "GEOMETRIC_NODE",
+                "perpendicular_to" => "PERPENDICULAR_TO",
+                _ => shape_aspect_keyword(record.kind),
+            };
             let body = format!(
                 "{keyword}({},{},{},{})",
                 self.string_opt(record.name.as_deref()),
@@ -335,10 +350,10 @@ impl PmiWriter<'_> {
 
     fn emit_shape_aspect_relationships(&mut self, model: &PmiModel) -> Result<(), WriteError> {
         for record in &model.shape_aspect_relationships {
-            let keyword = if record.deriving {
-                "SHAPE_ASPECT_DERIVING_RELATIONSHIP"
-            } else {
-                "SHAPE_ASPECT_RELATIONSHIP"
+            let keyword = match record.keyword.as_str() {
+                "shape_aspect_deriving_relationship" => "SHAPE_ASPECT_DERIVING_RELATIONSHIP",
+                "shape_aspect_transition" => "SHAPE_ASPECT_TRANSITION",
+                _ => "SHAPE_ASPECT_RELATIONSHIP",
             };
             let body = format!(
                 "{keyword}({},{},{},{})",
@@ -747,10 +762,14 @@ impl PmiWriter<'_> {
                     Some(number) => format!("'{number}'"),
                     None => "$".into(),
                 };
+                let target_keyword = match target.keyword.as_str() {
+                    "placed_datum_target_feature" => "PLACED_DATUM_TARGET_FEATURE",
+                    _ => "DATUM_TARGET",
+                };
                 self.add_record(
                     target.feature_entity_id,
                     format!(
-                        "DATUM_TARGET('',{}, $, .T., {number})",
+                        "{target_keyword}('',{}, $, .T., {number})",
                         self.string_opt(target.kind_token.as_deref())
                     ),
                 )?;
@@ -1517,6 +1536,7 @@ mod tests {
             assert_eq!(a.targets.len(), b.targets.len());
             for (ta, tb) in a.targets.iter().zip(&b.targets) {
                 assert_eq!(ta.feature_entity_id, tb.feature_entity_id);
+                assert_eq!(ta.keyword, tb.keyword);
                 assert_eq!(ta.kind_token, tb.kind_token);
                 assert_eq!(ta.number, tb.number);
                 assert_close(ta.length_mm, tb.length_mm);
@@ -2198,5 +2218,56 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         );
         let back = parse_text(&written);
         assert_models_close(file.pmi(), back.pmi());
+    }
+    #[test]
+    fn pmi_shape_aspect_subtypes_and_placed_target_round_trip() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#20=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#21=SHAPE_ASPECT('base','',#20,.T.);\n\
+#22=DERIVED_SHAPE_ASPECT('derived','',#20,.T.);\n\
+#23=APEX('apex','',#20,.T.);\n\
+#24=BETWEEN_SHAPE_ASPECT('between','',#20,.T.);\n\
+#25=GEOMETRIC_ALIGNMENT('align','',#20,.T.);\n\
+#26=PERPENDICULAR_TO('perp','',#20,.T.);\n\
+#27=SHAPE_ASPECT_TRANSITION('trans','',#21,#22);\n\
+#30=DATUM('',$,#20,.F.,'A');\n\
+#31=PLACED_DATUM_TARGET_FEATURE('A','point',#20,.T.,'1');\n\
+#32=SHAPE_ASPECT_RELATIONSHIP('',$,#31,#30);\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        let pmi = file.pmi();
+        let aspect = |id| {
+            pmi.shape_aspects
+                .iter()
+                .find(|item| item.entity_id == id)
+                .unwrap()
+        };
+        assert_eq!(aspect(22).keyword, "derived_shape_aspect");
+        assert_eq!(aspect(23).keyword, "apex");
+        assert_eq!(aspect(24).keyword, "between_shape_aspect");
+        assert_eq!(aspect(25).keyword, "geometric_alignment");
+        assert_eq!(aspect(26).keyword, "perpendicular_to");
+        let relationship = &pmi.shape_aspect_relationships[0];
+        assert_eq!(relationship.keyword, "shape_aspect_transition");
+        assert_eq!(
+            pmi.datums[0].targets[0].keyword,
+            "placed_datum_target_feature"
+        );
+        let text = write_pmi_step(pmi, &StepWriteOptions::default()).unwrap();
+        for keyword in [
+            "DERIVED_SHAPE_ASPECT(",
+            "APEX(",
+            "BETWEEN_SHAPE_ASPECT(",
+            "GEOMETRIC_ALIGNMENT(",
+            "PERPENDICULAR_TO(",
+            "SHAPE_ASPECT_TRANSITION(",
+            "PLACED_DATUM_TARGET_FEATURE(",
+        ] {
+            assert!(text.contains(keyword), "missing {keyword}\n{text}");
+        }
+        let back = parse_text(&text);
+        assert_models_close(pmi, back.pmi());
     }
 }

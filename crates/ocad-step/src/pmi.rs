@@ -213,6 +213,8 @@ pub struct PmiMeasureQualification {
 pub struct PmiShapeAspect {
     /// Entity id.
     pub entity_id: u64,
+    /// Source keyword (for example `derived_shape_aspect`).
+    pub keyword: String,
     /// Shape-aspect subtype.
     pub kind: ShapeAspectKind,
     /// Aspect name.
@@ -230,6 +232,8 @@ pub struct PmiShapeAspect {
 pub struct PmiShapeAspectRelationship {
     /// Entity id.
     pub entity_id: u64,
+    /// Source keyword.
+    pub keyword: String,
     /// Whether this is a `SHAPE_ASPECT_DERIVING_RELATIONSHIP`.
     pub deriving: bool,
     /// Relationship name.
@@ -460,6 +464,8 @@ pub struct PmiGeometricTolerance {
 pub struct PmiDatumTarget {
     /// Target feature entity id (`PLACED_DATUM_TARGET_FEATURE` / `DATUM_TARGET`).
     pub feature_entity_id: u64,
+    /// Source keyword of the target feature.
+    pub keyword: String,
     /// Target-kind token (point / line / rectangle / circle / area ...).
     pub kind_token: Option<String>,
     /// Target number.
@@ -1580,18 +1586,41 @@ fn expand_value_range_items(instances: &BTreeMap<u64, Entity>, items: Vec<u64>) 
     out
 }
 
+fn is_shape_aspect_subtype(keyword: &str) -> bool {
+    for schema in [crate::schema::ap214(), crate::schema::ap242()] {
+        let (Some(entity), Some(base)) = (schema.entity(keyword), schema.entity("shape_aspect"))
+        else {
+            continue;
+        };
+        if schema.is_subtype(entity, base) && entity.attributes.len() == 4 {
+            return true;
+        }
+    }
+    false
+}
+
 fn parse_shape_aspect(entity: &Entity) -> Option<PmiShapeAspect> {
     let simple = !entity.keyword.contains('&');
-    let (kind, params) = if simple {
-        let kind = match entity.keyword.as_ref() {
+    let (kind, params, keyword) = if simple {
+        let keyword = entity.keyword.as_ref();
+        let kind = match keyword {
             "shape_aspect" => ShapeAspectKind::ShapeAspect,
             "composite_shape_aspect" => ShapeAspectKind::Composite,
             "composite_group_shape_aspect" => ShapeAspectKind::CompositeGroup,
             "all_around_shape_aspect" => ShapeAspectKind::AllAround,
             "datum_feature" => ShapeAspectKind::DatumFeature,
+            "apex"
+            | "between_shape_aspect"
+            | "continuos_shape_aspect"
+            | "continuous_shape_aspect"
+            | "derived_shape_aspect"
+            | "geometric_alignment"
+            | "geometric_node"
+            | "perpendicular_to" => ShapeAspectKind::ShapeAspect,
+            _ if is_shape_aspect_subtype(keyword) => ShapeAspectKind::ShapeAspect,
             _ => return None,
         };
-        (kind, entity.params.as_slice())
+        (kind, entity.params.as_slice(), keyword.to_string())
     } else {
         let kind = if has_group(entity, "composite_group_shape_aspect") {
             ShapeAspectKind::CompositeGroup
@@ -1606,10 +1635,22 @@ fn parse_shape_aspect(entity: &Entity) -> Option<PmiShapeAspect> {
         } else {
             return None;
         };
-        (kind, group_slice(entity, "shape_aspect")?)
+        let keyword = match kind {
+            ShapeAspectKind::CompositeGroup => "composite_group_shape_aspect",
+            ShapeAspectKind::Composite => "composite_shape_aspect",
+            ShapeAspectKind::AllAround => "all_around_shape_aspect",
+            ShapeAspectKind::DatumFeature => "datum_feature",
+            ShapeAspectKind::ShapeAspect => "shape_aspect",
+        };
+        (
+            kind,
+            group_slice(entity, "shape_aspect")?,
+            keyword.to_string(),
+        )
     };
     Some(PmiShapeAspect {
         entity_id: entity.id,
+        keyword,
         kind,
         name: string_at(params, 0),
         description: string_at(params, 1),
@@ -1625,21 +1666,30 @@ fn parse_shape_aspect_relationship(entity: &Entity) -> Option<PmiShapeAspectRela
     } else {
         has_group(entity, "shape_aspect_deriving_relationship")
     };
+    let transition = simple && entity.keyword == "shape_aspect_transition";
     let relation = if simple {
-        entity.keyword == "shape_aspect_relationship" || deriving
+        entity.keyword == "shape_aspect_relationship" || deriving || transition
     } else {
         has_group(entity, "shape_aspect_relationship")
     };
     if !relation {
         return None;
     }
-    let params = if simple {
-        entity.params.as_slice()
+    let (params, keyword) = if simple {
+        (entity.params.as_slice(), entity.keyword.to_string())
     } else {
-        group_slice(entity, "shape_aspect_relationship")?
+        (
+            group_slice(entity, "shape_aspect_relationship")?,
+            if deriving {
+                "shape_aspect_deriving_relationship".to_string()
+            } else {
+                "shape_aspect_relationship".to_string()
+            },
+        )
     };
     Some(PmiShapeAspectRelationship {
         entity_id: entity.id,
+        keyword,
         deriving,
         name: string_at(params, 0),
         description: string_at(params, 1),
@@ -2026,6 +2076,7 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
                 let parameters = target_params.get(&feature).copied().unwrap_or_default();
                 targets.push(PmiDatumTarget {
                     feature_entity_id: feature,
+                    keyword: feature_entity.keyword.to_string(),
                     kind_token,
                     number,
                     length_mm: parameters.length_mm,
