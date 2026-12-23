@@ -334,15 +334,50 @@ impl PmiWriter<'_> {
                 "geometric_alignment" => "GEOMETRIC_ALIGNMENT",
                 "geometric_node" => "GEOMETRIC_NODE",
                 "perpendicular_to" => "PERPENDICULAR_TO",
+                "parallel_offset" => "PARALLEL_OFFSET",
+                "general_datum_reference" => "GENERAL_DATUM_REFERENCE",
+                "datum_reference_element" => "DATUM_REFERENCE_ELEMENT",
                 _ => shape_aspect_keyword(record.kind),
             };
-            let body = format!(
-                "{keyword}({},{},{},{})",
-                self.string_opt(record.name.as_deref()),
-                self.string_opt(record.description.as_deref()),
-                self.reference(record.of_shape),
-                self.bool_opt(record.product_definitional)
-            );
+            let body = if keyword == "PARALLEL_OFFSET" {
+                format!(
+                    "{keyword}({},{},{},{},{})",
+                    self.string_opt(record.name.as_deref()),
+                    self.string_opt(record.description.as_deref()),
+                    self.reference(record.of_shape),
+                    self.bool_opt(record.product_definitional),
+                    self.reference(record.offset)
+                )
+            } else if keyword == "GENERAL_DATUM_REFERENCE" || keyword == "DATUM_REFERENCE_ELEMENT" {
+                let base = if let Some(base) = record.datum_base {
+                    self.reference(Some(base))
+                } else if !record.datum_base_elements.is_empty() {
+                    let refs: Vec<String> = record
+                        .datum_base_elements
+                        .iter()
+                        .map(|&id| self.reference(Some(id)))
+                        .collect();
+                    format!("({})", refs.join(","))
+                } else {
+                    "$".into()
+                };
+                let modifiers = self.datum_modifier_list(&record.datum_modifiers)?;
+                format!(
+                    "{keyword}({},{},{},{},{base},{modifiers})",
+                    self.string_opt(record.name.as_deref()),
+                    self.string_opt(record.description.as_deref()),
+                    self.reference(record.of_shape),
+                    self.bool_opt(record.product_definitional),
+                )
+            } else {
+                format!(
+                    "{keyword}({},{},{},{})",
+                    self.string_opt(record.name.as_deref()),
+                    self.string_opt(record.description.as_deref()),
+                    self.reference(record.of_shape),
+                    self.bool_opt(record.product_definitional)
+                )
+            };
             self.add_record(record.entity_id, body)?;
         }
         Ok(())
@@ -951,26 +986,7 @@ impl PmiWriter<'_> {
         let mut compartments = Vec::with_capacity(references.len());
         for reference in references {
             let datum = self.reference(Some(reference.datum));
-            let modifiers = if reference.modifiers.is_empty() {
-                "$".to_string()
-            } else {
-                let mut entries = Vec::with_capacity(reference.modifiers.len());
-                for modifier in &reference.modifiers {
-                    match modifier {
-                        PmiDatumModifier::Simple(token) => {
-                            entries.push(format!(".{token}."));
-                        }
-                        PmiDatumModifier::WithValue { kind, value_mm } => {
-                            let measure = self.length_measure_simple(*value_mm)?;
-                            let id = self.alloc_extra(format!(
-                                "DATUM_REFERENCE_MODIFIER_WITH_VALUE(.{kind}.,{measure})"
-                            ));
-                            entries.push(format!("#{id}"));
-                        }
-                    }
-                }
-                format!("({})", entries.join(","))
-            };
+            let modifiers = self.datum_modifier_list(&reference.modifiers)?;
             let compartment = self.alloc_extra(format!(
                 "DATUM_REFERENCE_COMPARTMENT('',$,$,.F.,{datum},{modifiers})"
             ));
@@ -981,6 +997,31 @@ impl PmiWriter<'_> {
             compartments.join(",")
         ));
         Ok(system)
+    }
+
+    fn datum_modifier_list(
+        &mut self,
+        modifiers: &[PmiDatumModifier],
+    ) -> Result<String, WriteError> {
+        if modifiers.is_empty() {
+            return Ok("$".to_string());
+        }
+        let mut entries = Vec::with_capacity(modifiers.len());
+        for modifier in modifiers {
+            match modifier {
+                PmiDatumModifier::Simple(token) => {
+                    entries.push(format!(".{token}."));
+                }
+                PmiDatumModifier::WithValue { kind, value_mm } => {
+                    let measure = self.length_measure_simple(*value_mm)?;
+                    let id = self.alloc_extra(format!(
+                        "DATUM_REFERENCE_MODIFIER_WITH_VALUE(.{kind}.,{measure})"
+                    ));
+                    entries.push(format!("#{id}"));
+                }
+            }
+        }
+        Ok(format!("({})", entries.join(",")))
     }
 
     fn attachment_aspect_ref(&mut self, attachment: Option<&PmiAttachment>) -> String {
@@ -2319,6 +2360,63 @@ ENDSEC;\nEND-ISO-10303-21;\n",
         };
         let text = write_pmi_step(pmi, &options).unwrap();
         assert!(text.contains("DATUM_REFERENCE_COMPARTMENT("), "{text}");
+        let back = parse_text(&text);
+        assert_models_close(pmi, back.pmi());
+    }
+    #[test]
+    fn pmi_parallel_offset_and_general_datum_reference_round_trip() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#2=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.2),#1);\n\
+#20=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#21=SHAPE_ASPECT('base','',#20,.T.);\n\
+#22=PARALLEL_OFFSET('po',$,#21,.T.,#2);\n\
+#23=DATUM('',$,#20,.F.,'A');\n\
+#24=GENERAL_DATUM_REFERENCE('gdr',$,#20,.T.,#23,(.FREE_STATE.));\n\
+#25=DATUM_REFERENCE_ELEMENT('dre',$,#20,.T.,#23,(#26));\n\
+#26=DATUM_REFERENCE_MODIFIER_WITH_VALUE(.DISTANCE.,#2);\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        let pmi = file.pmi();
+        let aspect = |id| {
+            pmi.shape_aspects
+                .iter()
+                .find(|item| item.entity_id == id)
+                .unwrap()
+        };
+        assert_eq!(aspect(22).keyword, "parallel_offset");
+        assert_eq!(aspect(22).offset, Some(2));
+        let general = aspect(24);
+        assert_eq!(general.keyword, "general_datum_reference");
+        assert_eq!(general.datum_base, Some(23));
+        assert_eq!(
+            general.datum_modifiers,
+            vec![crate::pmi::PmiDatumModifier::Simple("FREE_STATE".into())]
+        );
+        let element = aspect(25);
+        assert_eq!(element.keyword, "datum_reference_element");
+        assert_eq!(element.datum_base, Some(23));
+        assert_eq!(
+            element.datum_modifiers,
+            vec![crate::pmi::PmiDatumModifier::WithValue {
+                kind: "DISTANCE".into(),
+                value_mm: 0.2,
+            }]
+        );
+        let text = write_pmi_step(pmi, &StepWriteOptions::default()).unwrap();
+        assert!(
+            text.contains("PARALLEL_OFFSET('po',$,#21,.T.,#2);"),
+            "{text}"
+        );
+        assert!(
+            text.contains("GENERAL_DATUM_REFERENCE('gdr',$,#20,.T.,#23,(.FREE_STATE.));"),
+            "{text}"
+        );
+        assert!(
+            text.contains("DATUM_REFERENCE_ELEMENT('dre',$,#20,.T.,#23,(#"),
+            "{text}"
+        );
         let back = parse_text(&text);
         assert_models_close(pmi, back.pmi());
     }

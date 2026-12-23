@@ -209,7 +209,7 @@ pub struct PmiMeasureQualification {
 }
 
 /// One shape aspect record.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PmiShapeAspect {
     /// Entity id.
     pub entity_id: u64,
@@ -225,6 +225,14 @@ pub struct PmiShapeAspect {
     pub of_shape: Option<u64>,
     /// Product-definitional flag, when present.
     pub product_definitional: Option<bool>,
+    /// Parallel-offset distance reference, when present.
+    pub offset: Option<u64>,
+    /// General-datum-reference single base datum reference, when present.
+    pub datum_base: Option<u64>,
+    /// General-datum-reference base datum reference element list.
+    pub datum_base_elements: Vec<u64>,
+    /// General-datum-reference datum modifiers.
+    pub datum_modifiers: Vec<PmiDatumModifier>,
 }
 
 /// One shape-aspect relationship record.
@@ -1636,7 +1644,10 @@ fn is_shape_aspect_subtype(keyword: &str) -> bool {
     false
 }
 
-fn parse_shape_aspect(entity: &Entity) -> Option<PmiShapeAspect> {
+fn parse_shape_aspect(
+    entity: &Entity,
+    instances: &BTreeMap<u64, Entity>,
+) -> Option<PmiShapeAspect> {
     let simple = !entity.keyword.contains('&');
     let (kind, params, keyword) = if simple {
         let keyword = entity.keyword.as_ref();
@@ -1653,7 +1664,9 @@ fn parse_shape_aspect(entity: &Entity) -> Option<PmiShapeAspect> {
             | "derived_shape_aspect"
             | "geometric_alignment"
             | "geometric_node"
-            | "perpendicular_to" => ShapeAspectKind::ShapeAspect,
+            | "perpendicular_to"
+            | "parallel_offset" => ShapeAspectKind::ShapeAspect,
+            "general_datum_reference" | "datum_reference_element" => ShapeAspectKind::ShapeAspect,
             _ if is_shape_aspect_subtype(keyword) => ShapeAspectKind::ShapeAspect,
             _ => return None,
         };
@@ -1685,6 +1698,26 @@ fn parse_shape_aspect(entity: &Entity) -> Option<PmiShapeAspect> {
             keyword.to_string(),
         )
     };
+    let offset = if keyword == "parallel_offset" {
+        params.get(4).and_then(reference)
+    } else {
+        None
+    };
+    let (datum_base, datum_base_elements, datum_modifiers) =
+        if keyword == "general_datum_reference" || keyword == "datum_reference_element" {
+            let (base, elements) = match params.get(4) {
+                Some(Param::Reference(id)) => (Some(*id), Vec::new()),
+                Some(param) => (None, references_of(param)),
+                None => (None, Vec::new()),
+            };
+            (
+                base,
+                elements,
+                parse_datum_modifiers(instances, params.get(5)),
+            )
+        } else {
+            (None, Vec::new(), Vec::new())
+        };
     Some(PmiShapeAspect {
         entity_id: entity.id,
         keyword,
@@ -1693,6 +1726,10 @@ fn parse_shape_aspect(entity: &Entity) -> Option<PmiShapeAspect> {
         description: string_at(params, 1),
         of_shape: params.get(2).and_then(reference),
         product_definitional: boolean_at(params, 3),
+        offset,
+        datum_base,
+        datum_base_elements,
+        datum_modifiers,
     })
 }
 
@@ -2205,7 +2242,7 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
                 item: entity.params.get(2).and_then(reference),
                 representation: entity.params.get(3).and_then(reference),
             });
-        } else if let Some(aspect) = parse_shape_aspect(entity) {
+        } else if let Some(aspect) = parse_shape_aspect(entity, instances) {
             out.shape_aspects.push(aspect);
         } else if let Some(relationship) = parse_shape_aspect_relationship(entity) {
             out.shape_aspect_relationships.push(relationship);
