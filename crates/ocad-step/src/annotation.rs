@@ -518,6 +518,8 @@ pub struct AnnotationAssociationRecord {
 pub struct AnnotationFontRecord {
     /// Entity id.
     pub entity_id: u64,
+    /// Lowercase source keyword.
+    pub keyword: String,
     /// Font name.
     pub name: Option<String>,
     /// Whether this is a text font (curve font otherwise).
@@ -1768,6 +1770,7 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> AnnotationModel {
         {
             out.fonts.push(AnnotationFontRecord {
                 entity_id: id,
+                keyword: entity.keyword.to_string(),
                 name: string_param(entity.params.first()),
                 text: entity.keyword == "draughting_pre_defined_text_font",
             });

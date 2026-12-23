@@ -502,10 +502,12 @@ impl AnnotationWriter<'_> {
             self.add_record(record.entity_id, body)?;
         }
         for record in &model.fonts {
-            let keyword = if record.text {
-                "DRAUGHTING_PRE_DEFINED_TEXT_FONT"
-            } else {
-                "DRAUGHTING_PRE_DEFINED_CURVE_FONT"
+            let keyword = match record.keyword.as_str() {
+                "draughting_pre_defined_text_font" => "DRAUGHTING_PRE_DEFINED_TEXT_FONT",
+                "draughting_pre_defined_curve_font" => "DRAUGHTING_PRE_DEFINED_CURVE_FONT",
+                "pre_defined_curve_font" => "PRE_DEFINED_CURVE_FONT",
+                _ if record.text => "DRAUGHTING_PRE_DEFINED_TEXT_FONT",
+                _ => "DRAUGHTING_PRE_DEFINED_CURVE_FONT",
             };
             let body = format!("{keyword}({})", self.string_opt(record.name.as_deref()));
             self.add_record(record.entity_id, body)?;
@@ -1022,5 +1024,22 @@ ENDSEC;\nEND-ISO-10303-21;\n",
         assert!(text.contains("ANNOTATION_FILL_AREA_OCCURRENCE('fillocc',(#7),#1,#5);"));
         let back = parse_text(&text);
         assert_eq!(back.annotations(), model);
+    }
+    #[test]
+    fn pre_defined_curve_font_alias_round_trips_with_source_keyword() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=PRE_DEFINED_CURVE_FONT('continuous');\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        assert_eq!(file.annotations().fonts.len(), 1);
+        assert_eq!(
+            file.annotations().fonts[0].keyword,
+            "pre_defined_curve_font"
+        );
+        let text = write_annotation_step(file.annotations(), &StepWriteOptions::default()).unwrap();
+        assert!(text.contains("PRE_DEFINED_CURVE_FONT('continuous');"));
+        let back = parse_text(&text);
+        assert_eq!(back.annotations(), file.annotations());
     }
 }

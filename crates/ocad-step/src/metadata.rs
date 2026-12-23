@@ -54,6 +54,9 @@ pub struct ColourRgb {
 pub struct StyleColour {
     /// Colour entity id.
     pub entity: u64,
+    /// Lowercase source keyword (`colour_rgb`, `draughting_pre_defined_colour`,
+    /// `pre_defined_colour`).
+    pub keyword: String,
     /// Colour name as written.
     pub name: String,
     /// RGB components when defined.
@@ -84,6 +87,8 @@ pub struct SurfaceStyleRecord {
     pub fill: Option<StyleColour>,
     /// Rendering colour, when present.
     pub rendering: Option<StyleColour>,
+    /// Rendering mode token of the `SURFACE_STYLE_RENDERING` attribute.
+    pub rendering_mode: Option<String>,
     /// Transparency in `0..=1` as written (0 opaque, 1 invisible).
     pub transparency: Option<f64>,
     /// Boundary curve style, when its target is a `CURVE_STYLE`.
@@ -1157,6 +1162,7 @@ struct SurfaceStyleTables<'a> {
     fill_styles: &'a BTreeMap<u64, Vec<u64>>,
     fill_colours: &'a BTreeMap<u64, u64>,
     renderings: &'a BTreeMap<u64, u64>,
+    rendering_modes: &'a BTreeMap<u64, String>,
     rendering_properties: &'a BTreeMap<u64, Vec<u64>>,
     transparencies: &'a BTreeMap<u64, f64>,
     boundaries: &'a BTreeMap<u64, u64>,
@@ -1176,6 +1182,7 @@ impl SurfaceStyleTables<'_> {
             .unwrap_or(SurfaceSide::Both);
         let mut fill = None;
         let mut rendering = None;
+        let mut rendering_mode = None;
         let mut transparency = None;
         let mut boundary = None;
         let mut parameter_line = None;
@@ -1195,6 +1202,7 @@ impl SurfaceStyleTables<'_> {
                 if let Some(colour_ref) = self.renderings.get(item) {
                     if rendering.is_none() {
                         rendering = self.style_colours.get(colour_ref).cloned();
+                        rendering_mode = self.rendering_modes.get(item).cloned();
                     }
                     if let Some(properties) = self.rendering_properties.get(item) {
                         for property in properties {
@@ -1231,6 +1239,7 @@ impl SurfaceStyleTables<'_> {
             side,
             fill,
             rendering,
+            rendering_mode,
             transparency,
             boundary,
             parameter_line,
@@ -1378,6 +1387,7 @@ pub(crate) fn extract_metadata_with_context(
     let mut fill_area_styles: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     let mut fill_area_style_colours: BTreeMap<u64, u64> = BTreeMap::new();
     let mut surface_style_renderings: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut rendering_modes: BTreeMap<u64, String> = BTreeMap::new();
     let mut rendering_properties: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     let mut surface_style_transparencies: BTreeMap<u64, f64> = BTreeMap::new();
     let mut surface_style_boundaries: BTreeMap<u64, u64> = BTreeMap::new();
@@ -1443,6 +1453,7 @@ pub(crate) fn extract_metadata_with_context(
                         id,
                         StyleColour {
                             entity: id,
+                            keyword: keyword.to_string(),
                             name,
                             rgb: Some([red, green, blue]),
                             pre_defined: false,
@@ -1468,6 +1479,7 @@ pub(crate) fn extract_metadata_with_context(
                     id,
                     StyleColour {
                         entity: id,
+                        keyword: keyword.to_string(),
                         name,
                         rgb,
                         pre_defined: true,
@@ -1512,6 +1524,9 @@ pub(crate) fn extract_metadata_with_context(
             "surface_style_rendering" | "surface_style_rendering_with_properties" => {
                 if let Some(colour) = reference_param(params.get(1)) {
                     surface_style_renderings.insert(id, colour);
+                    if let Some(mode) = enum_at(params, 0) {
+                        rendering_modes.insert(id, mode);
+                    }
                 }
                 if keyword == "surface_style_rendering_with_properties" {
                     let properties = list_references(params.get(2));
@@ -1843,6 +1858,7 @@ pub(crate) fn extract_metadata_with_context(
         fill_styles: &fill_area_styles,
         fill_colours: &fill_area_style_colours,
         renderings: &surface_style_renderings,
+        rendering_modes: &rendering_modes,
         rendering_properties: &rendering_properties,
         transparencies: &surface_style_transparencies,
         boundaries: &surface_style_boundaries,

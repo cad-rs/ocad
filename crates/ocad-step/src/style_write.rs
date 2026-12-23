@@ -550,7 +550,11 @@ impl StyleWriter<'_> {
         for (id, colour) in &prepared.colours {
             let name = escape_text(&colour.name);
             let body = if colour.pre_defined {
-                format!("DRAUGHTING_PRE_DEFINED_COLOUR('{name}')")
+                let keyword = match colour.keyword.as_str() {
+                    "pre_defined_colour" => "PRE_DEFINED_COLOUR",
+                    _ => "DRAUGHTING_PRE_DEFINED_COLOUR",
+                };
+                format!("{keyword}('{}')", name)
             } else {
                 let rgb = colour
                     .rgb
@@ -714,16 +718,19 @@ impl StyleWriter<'_> {
         }
         if let Some(rendering) = &surface.rendering {
             let colour = self.reference(rendering.entity, RefRole::Colour)?;
+            let mode = surface
+                .rendering_mode
+                .as_deref()
+                .unwrap_or("NORMAL_SHADING");
+            validate_token(mode, "surface rendering mode")?;
             let rendering_id = if let Some(transparency) = surface.transparency {
                 let value = real(transparency)?;
                 let transparent = self.alloc_extra(format!("SURFACE_STYLE_TRANSPARENT({value})"));
                 self.alloc_extra(format!(
-                    "SURFACE_STYLE_RENDERING_WITH_PROPERTIES(.NORMAL_SHADING.,{colour},(#{transparent}))"
+                    "SURFACE_STYLE_RENDERING_WITH_PROPERTIES(.{mode}.,{colour},(#{transparent}))"
                 ))
             } else {
-                self.alloc_extra(format!(
-                    "SURFACE_STYLE_RENDERING(.NORMAL_SHADING.,{colour})"
-                ))
+                self.alloc_extra(format!("SURFACE_STYLE_RENDERING(.{mode}.,{colour})"))
             };
             items.push(rendering_id);
         } else if let Some(transparency) = surface.transparency {
@@ -1079,6 +1086,10 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let round = reread.metadata();
 
         assert_eq!(round.style_colours, model.style_colours);
+        assert!(
+            text.contains("SURFACE_STYLE_RENDERING_WITH_PROPERTIES(.CONSTANT_SHADING.,"),
+            "rendering mode lost:\n{text}"
+        );
         assert_eq!(round.style_assignments, model.style_assignments);
         assert_eq!(round.surface_styles, model.surface_styles);
         assert_eq!(round.curve_styles, model.curve_styles);
@@ -1218,6 +1229,7 @@ ENDSEC;\nEND-ISO-10303-21;\n",
         assert_eq!(colour.rgb, Some([1.0, 0.0, 0.0]));
         let text = write_style_step(model, &StepWriteOptions::default()).unwrap();
         assert!(text.contains("PRE_DEFINED_ITEM('grid');"));
+        assert!(text.contains("PRE_DEFINED_COLOUR('red');"));
         let reread = parse_text(&text);
         let round = reread.metadata();
         assert_eq!(round.pre_defined_items, model.pre_defined_items);

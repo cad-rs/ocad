@@ -265,6 +265,8 @@ pub const WRITE: &[&str] = &[
     "point_style",
     "polyline",
     "position_tolerance",
+    "pre_defined_colour",
+    "pre_defined_curve_font",
     "pre_defined_dimension_symbol",
     "pre_defined_item",
     "pre_defined_marker",
