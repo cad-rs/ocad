@@ -400,8 +400,8 @@ pub fn surface_to_uv_seeded(
                     let (u0, u1) = swept.u_domain();
                     if u0.is_finite() && u1.is_finite() && u1 > u0 {
                         let offset_profile = |u: f64| -> Option<nalgebra::Vector3<f64>> {
-                            let basis_point = swept.basis.point(u).ok()?;
-                            let derivative = swept.basis.derivative(u).ok()?;
+                            let (basis_point, derivative) =
+                                swept.basis.point_and_derivative_extended(u).ok()?;
                             let normal = derivative.cross(&dir).try_normalize(1.0e-12)?;
                             Some(perp(basis_point.coords + offset.distance * normal))
                         };
@@ -444,7 +444,8 @@ pub fn surface_to_uv_seeded(
                             best_distance = candidate_distance;
                         }
                         let normal_at = |u: f64| -> Option<nalgebra::Vector3<f64>> {
-                            let derivative = swept.basis.derivative(u).ok()?;
+                            let (_, derivative) =
+                                swept.basis.point_and_derivative_extended(u).ok()?;
                             derivative.cross(&dir).try_normalize(1.0e-12)
                         };
                         if let (Some(profile_point), Some(normal)) =
@@ -452,9 +453,9 @@ pub fn surface_to_uv_seeded(
                         {
                             let residual = target - profile_point;
                             if residual.norm() <= 1.0e-5 * (1.0 + p.coords.norm()) {
-                                let basis_point = swept
+                                let (basis_point, _) = swept
                                     .basis
-                                    .point(best_u)
+                                    .point_and_derivative_extended(best_u)
                                     .map_err(|_| DomainError::Missing)?;
                                 let surface_point = basis_point.coords + offset.distance * normal;
                                 let v = (p.coords - surface_point).dot(&dir);
@@ -464,7 +465,20 @@ pub fn surface_to_uv_seeded(
                     }
                 }
             }
+            // The scan box extends each finite axis past the natural
+            // domain by a quarter span: the mitre network's uv reach sits
+            // outside the source trimming, and the carrier evaluates
+            // there by its own extension.
             let bounds = surface.uv_bounds();
+            let bounds = {
+                let extend = |lo: f64, hi: f64| -> (f64, f64) {
+                    let span = (hi - lo).max(f64::EPSILON);
+                    (lo - 0.25 * span, hi + 0.25 * span)
+                };
+                let (u_lo, u_hi) = extend(bounds.0, bounds.1);
+                let (v_lo, v_hi) = extend(bounds.2, bounds.3);
+                (u_lo, u_hi, v_lo, v_hi)
+            };
             let (bounds, scan) = if [bounds.0, bounds.1, bounds.2, bounds.3]
                 .iter()
                 .all(|value| value.is_finite())
@@ -833,7 +847,7 @@ pub(crate) fn project_surface_uv(
     let (u0, u1, v0, v1) = bounds;
     let refine = |mut u: f64, mut v: f64| -> (f64, f64, f64) {
         for _ in 0..32 {
-            let Ok((q, du, dv)) = surface.point_and_derivatives(u, v) else {
+            let Ok((q, du, dv)) = surface.point_and_derivatives_extended(u, v) else {
                 break;
             };
             let r = point - q;
@@ -861,8 +875,8 @@ pub(crate) fn project_surface_uv(
             }
         }
         let distance = surface
-            .point(u, v)
-            .map(|q| (point - q).norm())
+            .point_and_derivatives_extended(u, v)
+            .map(|(q, _, _)| (point - q).norm())
             .unwrap_or(f64::INFINITY);
         (u, v, distance)
     };
@@ -879,7 +893,7 @@ pub(crate) fn project_surface_uv(
         let u = u0 + (u1 - u0) * (i as f64) / (GRID as f64);
         for j in 0..=GRID {
             let v = v0 + (v1 - v0) * (j as f64) / (GRID as f64);
-            if let Ok(q) = surface.point(u, v) {
+            if let Ok((q, _, _)) = surface.point_and_derivatives_extended(u, v) {
                 let distance = (point - q).norm_squared();
                 if distance < best.2 {
                     best = (u, v, distance);
@@ -3690,6 +3704,44 @@ mod tests {
 
     fn tols() -> Tolerances {
         Tolerances::spike()
+    }
+
+    #[test]
+    fn offset_spline_projection_reaches_past_the_natural_domain() {
+        // A gentle quadratic patch over [0, 1]^2, offset by 0.1: a query
+        // past the u = 0 edge lands in the extended strip (the mitre
+        // network's reach), and the projection resolves it there.
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let mut controls = Vec::new();
+        for i in 0..3 {
+            for j in 0..3 {
+                let z = 0.2 * (i as f64) * (j as f64) / 4.0;
+                controls.push(nalgebra::Vector4::new(
+                    i as f64 / 2.0,
+                    j as f64 / 2.0,
+                    z,
+                    1.0,
+                ));
+            }
+        }
+        let patch =
+            ocad_geom::BSplineSurface::try_new(2, 2, knots.clone(), knots, controls).unwrap();
+        let carrier = Surface::Offset(Box::new(ocad_brep::OffsetSurface {
+            basis: Surface::Spline(patch),
+            distance: 0.1,
+        }));
+        let (target, _, _) = carrier.point_and_derivatives_extended(-0.05, 0.5).unwrap();
+        let query = target + nalgebra::Vector3::new(0.0, 0.0, 1.0e-9);
+        let (u, v) = surface_to_uv(&carrier, query).unwrap();
+        assert!(
+            (u - (-0.05)).abs() <= 0.02 && (v - 0.5).abs() <= 0.02,
+            "foot ({u}, {v}) missed the extended strip"
+        );
+        let (foot, _, _) = carrier.point_and_derivatives_extended(u, v).unwrap();
+        assert!(
+            (foot - query).norm() <= 1.0e-4,
+            "foot {foot:?} off the query {query:?}"
+        );
     }
 
     /// Builds one half-cylinder wall face spanning wall u in [pi, 2pi]

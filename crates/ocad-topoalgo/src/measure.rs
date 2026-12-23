@@ -73,7 +73,14 @@ pub fn face_volume(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, 
     let canonical = crate::domain::canonical_surface(&geometry.surface);
     let surface = canonical.as_ref().unwrap_or(&geometry.surface);
     if let Surface::Offset(_) = surface {
-        return offset_face_volume(body, surface, geometry.window, loops, geometry.sense);
+        return offset_face_volume(
+            body,
+            use_.face,
+            surface,
+            geometry.window,
+            loops,
+            geometry.sense,
+        );
     }
     // The geometric plane covers the oblique planar patches too: the
     // integral runs along the loop in space, not in the carrier's own
@@ -1324,7 +1331,7 @@ pub fn face_area(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, Me
         return spline_face_area(body, use_.face, s);
     }
     if let Surface::Offset(_) = surface {
-        return offset_face_area(body, surface, geometry.window, loops);
+        return offset_face_area(body, use_.face, surface, geometry.window, loops);
     }
     let mut uv_area = 0.0;
     for loop_index in 0..loops.len() {
@@ -1638,6 +1645,49 @@ fn spline_face_area(
     Ok(spline_boundary_integral(body, face, spline, &density)?.abs())
 }
 
+/// The uv bounding box of a face's boundary loops, sampled from their
+/// attached pcurves: the loop-projected reach of faces whose carrier's
+/// natural domain is unbounded or narrower than the mitre network's
+/// reach (a small pad keeps the boundary walk inside the box).
+fn loop_uv_bounds(
+    body: &Body,
+    face: ocad_topo::FaceId,
+    loops: &[ocad_topo::Loop],
+) -> Option<(f64, f64, f64, f64)> {
+    let mut u_lo = f64::INFINITY;
+    let mut u_hi = f64::NEG_INFINITY;
+    let mut v_lo = f64::INFINITY;
+    let mut v_hi = f64::NEG_INFINITY;
+    for loop_ in loops {
+        for use_ in &loop_.uses {
+            let pcurve = body
+                .face_pcurve_for_use(face, use_.edge, use_.sense)
+                .or_else(|| body.face_pcurve(face, use_.edge))?;
+            let range = body.edge(use_.edge).ok()?.range;
+            for index in 0..=32 {
+                let t = range.0 + (range.1 - range.0) * (index as f64 / 32.0);
+                let uv = pcurve.curve.point(t);
+                u_lo = u_lo.min(uv.x);
+                u_hi = u_hi.max(uv.x);
+                v_lo = v_lo.min(uv.y);
+                v_hi = v_hi.max(uv.y);
+            }
+        }
+    }
+    if !(u_lo.is_finite()
+        && u_hi.is_finite()
+        && v_lo.is_finite()
+        && v_hi.is_finite()
+        && u_hi > u_lo
+        && v_hi > v_lo)
+    {
+        return None;
+    }
+    let pad_u = 0.01 * (u_hi - u_lo);
+    let pad_v = 0.01 * (v_hi - v_lo);
+    Some((u_lo - pad_u, u_hi + pad_u, v_lo - pad_v, v_hi + pad_v))
+}
+
 /// Area of a face on a non-canonical offset surface. The analytic and
 /// planar-spline bases reduce to canonical carriers above; the remaining
 /// bases (a surface of revolution or a general spline) keep the offset
@@ -1648,17 +1698,20 @@ fn spline_face_area(
 /// projection bounded by the face window (or the finite natural domain).
 fn offset_face_area(
     body: &Body,
+    face: ocad_topo::FaceId,
     surface: &Surface,
     window: Option<(f64, f64, f64, f64)>,
     loops: &[ocad_topo::Loop],
 ) -> Result<f64, MeasureError> {
     let integrand = |u: f64, v: f64| -> Result<f64, MeasureError> {
+        // Extended evaluation: the mitre network's uv reach sits past the
+        // source trimming, and the box comes from the loops' own reach.
         let (_, du, dv) = surface
-            .point_and_derivatives(u, v)
+            .point_and_derivatives_extended(u, v)
             .map_err(|_| MeasureError::Unsupported)?;
         Ok(du.cross(&dv).norm())
     };
-    Ok(offset_face_integral(body, surface, window, loops, integrand)?.abs())
+    Ok(offset_face_integral(body, face, surface, window, loops, integrand)?.abs())
 }
 
 /// Divergence volume contribution of a face on a non-canonical offset
@@ -1668,18 +1721,21 @@ fn offset_face_area(
 /// relative to the offset carrier's parametrization.
 fn offset_face_volume(
     body: &Body,
+    face: ocad_topo::FaceId,
     surface: &Surface,
     window: Option<(f64, f64, f64, f64)>,
     loops: &[ocad_topo::Loop],
     sense: bool,
 ) -> Result<f64, MeasureError> {
     let integrand = |u: f64, v: f64| -> Result<f64, MeasureError> {
+        // Extended evaluation, for the same loop-box reach as the area
+        // integrand above.
         let (point, du, dv) = surface
-            .point_and_derivatives(u, v)
+            .point_and_derivatives_extended(u, v)
             .map_err(|_| MeasureError::Unsupported)?;
         Ok(point.coords.dot(&du.cross(&dv)))
     };
-    let integral = offset_face_integral(body, surface, window, loops, integrand)?;
+    let integral = offset_face_integral(body, face, surface, window, loops, integrand)?;
     let sign = if sense { 1.0 } else { -1.0 };
     Ok(sign * integral / 3.0)
 }
@@ -1690,6 +1746,7 @@ fn offset_face_volume(
 /// Gauss-Green boundary integration along the uv-projected loops otherwise.
 fn offset_face_integral<F>(
     body: &Body,
+    face: ocad_topo::FaceId,
     surface: &Surface,
     window: Option<(f64, f64, f64, f64)>,
     loops: &[ocad_topo::Loop],
@@ -1706,6 +1763,8 @@ where
             let (a, b, c, d) = surface.uv_bounds();
             if [a, b, c, d].iter().all(|value| value.is_finite()) && b > a && d > c {
                 (a, b, c, d)
+            } else if let Some(bounds) = loop_uv_bounds(body, face, loops) {
+                bounds
             } else {
                 return Err(MeasureError::Unsupported);
             }
@@ -1776,7 +1835,19 @@ where
             for k in 0..=samples {
                 let t = start + (end - start) * (k as f64) / (samples as f64);
                 let p = edge.curve.point(t).map_err(|_| MeasureError::Missing)?;
-                let q = project_surface_uv(surface, p, bounds, prev)?;
+                // The face's own pcurve is the exact uv image of the edge;
+                // the Newton projection stays the fallback for faces
+                // without attached curves.
+                let q = match body
+                    .face_pcurve_for_use(face, use_.edge, use_.sense)
+                    .or_else(|| body.face_pcurve(face, use_.edge))
+                {
+                    Some(pcurve) => {
+                        let uv = pcurve.curve.point(t);
+                        (uv.x, uv.y)
+                    }
+                    None => project_surface_uv(surface, p, bounds, prev)?,
+                };
                 if let Some(p0) = prev {
                     let (du, dv) = (q.0 - p0.0, q.1 - p0.1);
                     if du.abs() + dv.abs() > 1.0e-14 {
