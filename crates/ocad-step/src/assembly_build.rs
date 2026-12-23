@@ -17,6 +17,7 @@ use ocad_math::{Similarity3, Tolerances};
 
 use crate::brep::BrepError;
 use crate::geom::MappedFile;
+use crate::source::{BodySource, MappedBody};
 use crate::units::FileUnits;
 
 /// How a STEP file's assembly facts are converted.
@@ -55,6 +56,61 @@ pub struct StepAssembly {
     layout: StepAssemblyLayout,
 }
 
+/// Presentation colours and hidden flags keyed by STEP item ids, retained so
+/// face metadata can still be applied after geometry is loaded separately from
+/// the structure-only mapping file.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FaceStyleTables {
+    plain_colours: BTreeMap<u64, [f64; 3]>,
+    hidden_items: BTreeSet<u64>,
+    contextual_colours: BTreeMap<u64, BTreeMap<u64, [f64; 3]>>,
+    contextual_hidden_faces: BTreeMap<u64, BTreeSet<u64>>,
+    contextual_hidden_items: BTreeMap<u64, BTreeSet<u64>>,
+}
+
+impl FaceStyleTables {
+    pub(crate) fn from_file(file: &MappedFile) -> Self {
+        let model = file.metadata();
+        let plain_colours = model
+            .plain_item_colours
+            .keys()
+            .filter_map(|&item| {
+                file.plain_colour_of(item)
+                    .map(|colour| (item, [colour.red, colour.green, colour.blue]))
+            })
+            .collect();
+        let contextual_colours = model
+            .contextual_face_colours
+            .iter()
+            .filter_map(|(&occurrence, faces)| {
+                let resolved: BTreeMap<u64, [f64; 3]> = faces
+                    .iter()
+                    .filter_map(|(&face, &colour)| {
+                        let rgb = file
+                            .style_colour(colour)
+                            .and_then(|style| style.rgb)
+                            .or_else(|| {
+                                model
+                                    .colours
+                                    .get(&colour)
+                                    .map(|colour| [colour.red, colour.green, colour.blue])
+                            })?;
+                        Some((face, rgb))
+                    })
+                    .collect();
+                (!resolved.is_empty()).then_some((occurrence, resolved))
+            })
+            .collect();
+        Self {
+            plain_colours,
+            hidden_items: model.hidden_items.clone(),
+            contextual_colours,
+            contextual_hidden_faces: model.contextual_hidden_faces.clone(),
+            contextual_hidden_items: model.contextual_hidden_items.clone(),
+        }
+    }
+}
+
 /// Product-structure layout facts the streaming geometry loader needs after
 /// the structure-only mapping file has been dropped.
 #[derive(Debug, Clone, Default)]
@@ -65,6 +121,8 @@ pub(crate) struct StepAssemblyLayout {
     pub(crate) mapped_reps: BTreeMap<u64, Option<u64>>,
     pub(crate) units: FileUnits,
     pub(crate) uncertainty_mm: Option<f64>,
+    pub(crate) occurrence_definitions: BTreeMap<u64, u64>,
+    pub(crate) face_styles: FaceStyleTables,
 }
 
 impl StepAssemblyLayout {
@@ -167,13 +225,15 @@ impl StepAssembly {
         let Some(&part_id) = self.parts.get(&step_definition) else {
             return Ok(0);
         };
-        let bodies = file.definition_bodies(step_definition, t)?;
+        let mapped = file.definition_bodies_with_sources(step_definition, t)?;
+        let (bodies, sources) = split_mapped_bodies(mapped);
         let count = bodies.len();
         let bounds = file
             .definition_own_bounds(step_definition)
             .map(|(min, max)| Bounds::new(min, max))
             .filter(Bounds::is_valid);
         attach_geometry(&mut self.assembly, part_id, Some(bodies), bounds)?;
+        self.update_loaded_face_metadata(step_definition, &sources)?;
         Ok(count)
     }
 
@@ -185,14 +245,69 @@ impl StepAssembly {
         self.parts.keys().copied().collect()
     }
 
+    fn update_loaded_face_metadata(
+        &mut self,
+        step_definition: u64,
+        sources: &[BodySource],
+    ) -> Result<(), BrepError> {
+        if let Some(&part_id) = self.parts.get(&step_definition) {
+            let current = self
+                .assembly
+                .definition(part_id)
+                .map_err(assembly_rejected)?
+                .metadata()
+                .clone();
+            let updated =
+                apply_definition_face_metadata(&self.layout.face_styles, current, sources);
+            self.assembly
+                .set_definition_metadata(part_id, updated)
+                .map_err(assembly_rejected)?;
+        }
+        let occurrence_ids: Vec<u64> = self
+            .layout
+            .occurrence_definitions
+            .iter()
+            .filter(|(_, child)| **child == step_definition)
+            .map(|(&occurrence, _)| occurrence)
+            .collect();
+        for step_occurrence in occurrence_ids {
+            let Some(&instance) = self.occurrences.get(&step_occurrence) else {
+                continue;
+            };
+            let existing = self
+                .assembly
+                .instance(instance)
+                .map_err(assembly_rejected)?
+                .metadata()
+                .cloned();
+            let mut metadata = existing.clone().unwrap_or_default();
+            metadata = apply_occurrence_face_metadata(
+                &self.layout.face_styles,
+                step_occurrence,
+                metadata,
+                sources,
+            );
+            if existing.is_some()
+                || !metadata.face_colours.is_empty()
+                || !metadata.hidden_faces.is_empty()
+            {
+                self.assembly
+                    .set_instance_metadata(instance, Some(metadata))
+                    .map_err(assembly_rejected)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn attach_stream_bodies(
         &mut self,
         step_definition: u64,
-        bodies: Vec<Body>,
+        mapped: Vec<MappedBody>,
     ) -> Result<usize, BrepError> {
         let Some(&part_id) = self.parts.get(&step_definition) else {
             return Ok(0);
         };
+        let (bodies, sources) = split_mapped_bodies(mapped);
         let count = bodies.len();
         if count == 0 {
             return Ok(0);
@@ -200,11 +315,92 @@ impl StepAssembly {
         self.assembly
             .set_part_bodies(part_id, bodies)
             .map_err(assembly_rejected)?;
+        self.update_loaded_face_metadata(step_definition, &sources)?;
         match self.assembly.set_part_bounds_from_bodies(part_id) {
             Ok(_) | Err(AssemblyError::BoundsUnavailable(_)) => Ok(count),
             Err(error) => Err(assembly_rejected(error)),
         }
     }
+}
+
+fn split_mapped_bodies(mapped: Vec<MappedBody>) -> (Vec<Body>, Vec<BodySource>) {
+    let mut bodies = Vec::with_capacity(mapped.len());
+    let mut sources = Vec::with_capacity(mapped.len());
+    for body in mapped {
+        bodies.push(body.body);
+        sources.push(body.source);
+    }
+    (bodies, sources)
+}
+
+fn apply_definition_face_metadata(
+    table: &FaceStyleTables,
+    mut metadata: Metadata,
+    sources: &[BodySource],
+) -> Metadata {
+    for (body_index, source) in sources.iter().enumerate() {
+        let Ok(body_index) = u32::try_from(body_index) else {
+            continue;
+        };
+        for (face_index, face) in source.faces.iter().enumerate() {
+            let Some(face) = *face else {
+                continue;
+            };
+            let Ok(face_index) = u32::try_from(face_index) else {
+                continue;
+            };
+            if let Some(colour) = table.plain_colours.get(&face) {
+                metadata
+                    .face_colours
+                    .insert((body_index, face_index), *colour);
+            }
+            if table.hidden_items.contains(&face) {
+                metadata.hidden_faces.insert((body_index, face_index));
+            }
+        }
+    }
+    metadata
+}
+
+fn apply_occurrence_face_metadata(
+    table: &FaceStyleTables,
+    step_occurrence: u64,
+    mut metadata: Metadata,
+    sources: &[BodySource],
+) -> Metadata {
+    let contextual_colours = table.contextual_colours.get(&step_occurrence);
+    let contextual_hidden_faces = table.contextual_hidden_faces.get(&step_occurrence);
+    let contextual_hidden_items = table.contextual_hidden_items.get(&step_occurrence);
+    if contextual_colours.is_none()
+        && contextual_hidden_faces.is_none()
+        && contextual_hidden_items.is_none()
+    {
+        return metadata;
+    }
+    for (body_index, source) in sources.iter().enumerate() {
+        let Ok(body_index) = u32::try_from(body_index) else {
+            continue;
+        };
+        for (face_index, face) in source.faces.iter().enumerate() {
+            let Some(face) = *face else {
+                continue;
+            };
+            let Ok(face_index) = u32::try_from(face_index) else {
+                continue;
+            };
+            if let Some(colour) = contextual_colours.and_then(|faces| faces.get(&face)) {
+                metadata
+                    .face_colours
+                    .insert((body_index, face_index), *colour);
+            }
+            if contextual_hidden_faces.is_some_and(|hidden| hidden.contains(&face))
+                || contextual_hidden_items.is_some_and(|hidden| hidden.contains(&face))
+            {
+                metadata.hidden_faces.insert((body_index, face_index));
+            }
+        }
+    }
+    metadata
 }
 
 /// Converts a STEP file's products and occurrences into an
@@ -248,10 +444,15 @@ pub(crate) fn build_step_assembly_filtered(
             .push(occurrence.id);
     }
 
+    let face_styles = FaceStyleTables::from_file(file);
     let mut loaded_bodies: BTreeMap<u64, Vec<Body>> = BTreeMap::new();
+    let mut definition_sources: BTreeMap<u64, Vec<BodySource>> = BTreeMap::new();
     if options.load_geometry {
         for &definition in &definition_set {
-            loaded_bodies.insert(definition, file.definition_bodies(definition, t)?);
+            let mapped = file.definition_bodies_with_sources(definition, t)?;
+            let (bodies, sources) = split_mapped_bodies(mapped);
+            definition_sources.insert(definition, sources);
+            loaded_bodies.insert(definition, bodies);
         }
     }
 
@@ -266,7 +467,10 @@ pub(crate) fn build_step_assembly_filtered(
     let mut parts = BTreeMap::new();
 
     for &definition in &definition_set {
-        let metadata = definition_metadata(file, definition);
+        let mut metadata = definition_metadata(file, definition);
+        if let Some(sources) = definition_sources.get(&definition) {
+            metadata = apply_definition_face_metadata(&face_styles, metadata, sources);
+        }
         let has_children = occurrences_by_parent
             .get(&definition)
             .is_some_and(|children| !children.is_empty());
@@ -327,7 +531,14 @@ pub(crate) fn build_step_assembly_filtered(
                 occurrence_rejected(occurrence.id, "placement transform is unresolved")
             })?,
         };
-        let metadata = occurrence_metadata(file, occurrence);
+        let metadata = occurrence_metadata(
+            file,
+            occurrence,
+            definition_sources
+                .get(&occurrence.child_definition)
+                .map(Vec::as_slice),
+            &face_styles,
+        );
         let instance = match metadata {
             Some(metadata) => assembly.place_with_metadata(
                 Parent::Definition(parent),
@@ -393,6 +604,12 @@ pub(crate) fn build_step_assembly_filtered(
         .iter()
         .map(|mapped| (mapped.entity_id, mapped.mapped_representation))
         .collect();
+    let occurrence_definitions: BTreeMap<u64, u64> = file
+        .assembly
+        .occurrences
+        .iter()
+        .map(|occurrence| (occurrence.id, occurrence.child_definition))
+        .collect();
     let layout = StepAssemblyLayout {
         shape_reps,
         rep_items: file.assembly.rep_items.clone(),
@@ -400,6 +617,8 @@ pub(crate) fn build_step_assembly_filtered(
         mapped_reps,
         units: file.units,
         uncertainty_mm: file.uncertainty_mm,
+        occurrence_definitions,
+        face_styles,
     };
     Ok(StepAssembly {
         assembly,
@@ -495,16 +714,22 @@ fn occurrence_visible(file: &MappedFile, occurrence: &crate::assembly::Occurrenc
 fn occurrence_metadata(
     file: &MappedFile,
     occurrence: &crate::assembly::OccurrenceRecord,
+    sources: Option<&[BodySource]>,
+    face_styles: &FaceStyleTables,
 ) -> Option<Metadata> {
     let colour = file
         .colour_of(occurrence.id)
         .map(|colour| [colour.red, colour.green, colour.blue]);
-    if occurrence.name.is_empty() && colour.is_none() {
-        return None;
-    }
+    let has_base = !occurrence.name.is_empty() || colour.is_some();
     let mut metadata = Metadata::named(occurrence.name.clone());
     if let Some(colour) = colour {
         metadata = metadata.with_colour(colour);
+    }
+    if let Some(sources) = sources {
+        metadata = apply_occurrence_face_metadata(face_styles, occurrence.id, metadata, sources);
+    }
+    if !has_base && metadata.face_colours.is_empty() && metadata.hidden_faces.is_empty() {
+        return None;
     }
     Some(metadata)
 }
@@ -1219,5 +1444,219 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert!(file.item_visible(40));
         assert!(!file.item_visible_in_occurrence(40, Some(90)));
         assert!(file.item_visible_in_occurrence(40, Some(95)));
+    }
+
+    const FACE_ASSEMBLY: &str = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=CARTESIAN_POINT('',(1.,0.,0.));\n\
+#3=CARTESIAN_POINT('',(1.,1.,0.));\n\
+#4=CARTESIAN_POINT('',(0.,1.,0.));\n\
+#5=VERTEX_POINT('',#1);\n\
+#6=VERTEX_POINT('',#2);\n\
+#7=VERTEX_POINT('',#3);\n\
+#8=VERTEX_POINT('',#4);\n\
+#9=DIRECTION('',(0.,0.,1.));\n\
+#10=DIRECTION('',(1.,0.,0.));\n\
+#11=DIRECTION('',(0.,1.,0.));\n\
+#12=DIRECTION('',(-1.,0.,0.));\n\
+#13=DIRECTION('',(0.,-1.,0.));\n\
+#14=VECTOR('',#10,1.);\n\
+#15=VECTOR('',#11,1.);\n\
+#16=VECTOR('',#12,1.);\n\
+#17=VECTOR('',#13,1.);\n\
+#18=LINE('',#1,#14);\n\
+#19=LINE('',#2,#15);\n\
+#20=LINE('',#3,#16);\n\
+#21=LINE('',#4,#17);\n\
+#22=EDGE_CURVE('',#5,#6,#18,.T.);\n\
+#23=EDGE_CURVE('',#6,#7,#19,.T.);\n\
+#24=EDGE_CURVE('',#7,#8,#20,.T.);\n\
+#25=EDGE_CURVE('',#8,#5,#21,.T.);\n\
+#26=ORIENTED_EDGE('',*,*,#22,.T.);\n\
+#27=ORIENTED_EDGE('',*,*,#23,.T.);\n\
+#28=ORIENTED_EDGE('',*,*,#24,.T.);\n\
+#29=ORIENTED_EDGE('',*,*,#25,.T.);\n\
+#30=EDGE_LOOP('',(#26,#27,#28,#29));\n\
+#31=FACE_OUTER_BOUND('',#30,.T.);\n\
+#32=AXIS2_PLACEMENT_3D('',#1,#9,#10);\n\
+#33=PLANE('',#32);\n\
+#34=ADVANCED_FACE('',(#31),#33,.T.);\n\
+#35=OPEN_SHELL('',(#34));\n\
+#38=SHELL_BASED_SURFACE_MODEL('',(#35));\n\
+#100=APPLICATION_CONTEXT('core data for automotive mechanical design processes');\n\
+#101=APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#100);\n\
+#102=PRODUCT('p1','Part','desc',(#100));\n\
+#103=PRODUCT_DEFINITION_FORMATION('','',#102);\n\
+#104=PRODUCT_DEFINITION('design','',#103,#101);\n\
+#105=PRODUCT_DEFINITION_SHAPE('','',#104);\n\
+#131=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#132=CARTESIAN_POINT('',(5.,0.,0.));\n\
+#133=DIRECTION('',(0.,0.,1.));\n\
+#134=DIRECTION('',(1.,0.,0.));\n\
+#135=AXIS2_PLACEMENT_3D('',#131,#133,#134);\n\
+#136=AXIS2_PLACEMENT_3D('',#132,#133,#134);\n\
+#137=SHAPE_REPRESENTATION('part rep',(#38,#135),#101);\n\
+#138=SHAPE_DEFINITION_REPRESENTATION(#105,#137);\n\
+#110=PRODUCT('top','top','',(#100));\n\
+#111=PRODUCT_DEFINITION_FORMATION('','',#110);\n\
+#112=PRODUCT_DEFINITION('design','',#111,#101);\n\
+#113=PRODUCT_DEFINITION_SHAPE('','',#112);\n\
+#114=SHAPE_REPRESENTATION('top rep',(#136),#101);\n\
+#115=SHAPE_DEFINITION_REPRESENTATION(#113,#114);\n\
+#120=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','part_1','',#112,#104,$);\n\
+#121=PRODUCT_DEFINITION_SHAPE('Placement','',#120);\n\
+#122=ITEM_DEFINED_TRANSFORMATION('','',#135,#136);\n\
+#123=( REPRESENTATION_RELATIONSHIP('','',#137,#114) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#122) SHAPE_REPRESENTATION_RELATIONSHIP() );\n\
+#124=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#123,#121);\n\
+#150=NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','part_2','',#112,#104,$);\n\
+#151=PRODUCT_DEFINITION_SHAPE('Placement2','',#150);\n\
+#152=ITEM_DEFINED_TRANSFORMATION('','',#135,#136);\n\
+#153=( REPRESENTATION_RELATIONSHIP('','',#137,#114) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#152) SHAPE_REPRESENTATION_RELATIONSHIP() );\n\
+#154=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#153,#151);\n\
+#200=COLOUR_RGB('base',0.1,0.2,0.3);\n\
+#201=SURFACE_STYLE_USAGE(.BOTH.,#202);\n\
+#202=SURFACE_SIDE_STYLE('',(#203));\n\
+#203=SURFACE_STYLE_FILL_AREA(#204);\n\
+#204=FILL_AREA_STYLE('',(#205));\n\
+#205=FILL_AREA_STYLE_COLOUR('',#200);\n\
+#206=PRESENTATION_STYLE_ASSIGNMENT((#201));\n\
+#207=STYLED_ITEM('base face',(#206),#34);\n\
+#220=COLOUR_RGB('ctx',0.7,0.8,0.9);\n\
+#221=SURFACE_STYLE_USAGE(.BOTH.,#222);\n\
+#222=SURFACE_SIDE_STYLE('',(#223));\n\
+#223=SURFACE_STYLE_FILL_AREA(#224);\n\
+#224=FILL_AREA_STYLE('',(#225));\n\
+#225=FILL_AREA_STYLE_COLOUR('',#220);\n\
+#226=PRESENTATION_STYLE_BY_CONTEXT((#221),#121);\n\
+#227=STYLED_ITEM('ctx face',(#226),#34);\n\
+#250=PRESENTATION_STYLE_BY_CONTEXT((),#151);\n\
+#251=STYLED_ITEM('hide face',(#250),#34);\n\
+#252=INVISIBILITY((#251));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+
+    #[test]
+    fn face_styles_land_in_definition_and_occurrence_metadata() {
+        let tolerances = Tolerances::spike();
+        let file = parse_text(FACE_ASSEMBLY);
+        assert_eq!(
+            file.plain_colour_of(34)
+                .map(|colour| [colour.red, colour.green, colour.blue]),
+            Some([0.1, 0.2, 0.3])
+        );
+        assert_eq!(file.metadata().contextual_face_colours[&120][&34], 220);
+        assert!(file.metadata().contextual_hidden_faces[&150].contains(&34));
+
+        let step = build_step_assembly(&file, &tolerances, &AssemblyBuildOptions::with_geometry())
+            .unwrap();
+        let part = step.part_id(104).unwrap();
+        let definition = step.assembly().definition(part).unwrap().metadata();
+        assert_eq!(definition.face_colours.get(&(0, 0)), Some(&[0.1, 0.2, 0.3]));
+        assert!(definition.hidden_faces.is_empty());
+
+        let first = step.occurrence_id(120).unwrap();
+        let second = step.occurrence_id(150).unwrap();
+        let first_metadata = step.assembly().instance(first).unwrap().metadata().unwrap();
+        assert_eq!(
+            first_metadata.face_colours.get(&(0, 0)),
+            Some(&[0.7, 0.8, 0.9])
+        );
+        assert!(first_metadata.hidden_faces.is_empty());
+        let second_metadata = step
+            .assembly()
+            .instance(second)
+            .unwrap()
+            .metadata()
+            .unwrap();
+        assert!(second_metadata.hidden_faces.contains(&(0, 0)));
+        assert!(second_metadata.face_colours.is_empty());
+
+        let placed = step.assembly().placed_parts().unwrap();
+        let first_placed = placed
+            .iter()
+            .find(|part| part.path.last() == Some(&first))
+            .unwrap();
+        let effective = step
+            .assembly()
+            .effective_metadata(&first_placed.path)
+            .unwrap();
+        assert_eq!(effective.face_colour(0, 0), Some([0.7, 0.8, 0.9]));
+        assert!(effective.face_visible(0, 0));
+        let second_placed = placed
+            .iter()
+            .find(|part| part.path.last() == Some(&second))
+            .unwrap();
+        let effective = step
+            .assembly()
+            .effective_metadata(&second_placed.path)
+            .unwrap();
+        assert_eq!(effective.face_colour(0, 0), Some([0.1, 0.2, 0.3]));
+        assert!(!effective.face_visible(0, 0));
+
+        let mut lazy =
+            build_step_assembly(&file, &tolerances, &AssemblyBuildOptions::structure_only())
+                .unwrap();
+        assert!(
+            lazy.assembly()
+                .definition(part)
+                .unwrap()
+                .metadata()
+                .face_colours
+                .is_empty()
+        );
+        assert_eq!(
+            lazy.load_definition_geometry(&file, 104, &tolerances)
+                .unwrap(),
+            1
+        );
+        let definition = lazy.assembly().definition(part).unwrap().metadata();
+        assert_eq!(definition.face_colours.get(&(0, 0)), Some(&[0.1, 0.2, 0.3]));
+        let lazy_first = lazy
+            .assembly()
+            .instance(lazy.occurrence_id(120).unwrap())
+            .unwrap()
+            .metadata()
+            .unwrap();
+        assert_eq!(lazy_first.face_colours.get(&(0, 0)), Some(&[0.7, 0.8, 0.9]));
+        let lazy_second = lazy
+            .assembly()
+            .instance(lazy.occurrence_id(150).unwrap())
+            .unwrap()
+            .metadata()
+            .unwrap();
+        assert!(lazy_second.hidden_faces.contains(&(0, 0)));
+
+        let mut source = FACE_ASSEMBLY.as_bytes();
+        let mut streamed =
+            crate::assembly_stream::read_step_assembly_stream(&mut source, &tolerances).unwrap();
+        assert_eq!(
+            streamed
+                .load_geometry_stream(&mut source, &tolerances)
+                .unwrap(),
+            1
+        );
+        let streamed_part = streamed.part_id(104).unwrap();
+        let definition = streamed
+            .assembly()
+            .definition(streamed_part)
+            .unwrap()
+            .metadata();
+        assert_eq!(definition.face_colours.get(&(0, 0)), Some(&[0.1, 0.2, 0.3]));
+        let streamed_first = streamed
+            .assembly()
+            .instance(streamed.occurrence_id(120).unwrap())
+            .unwrap()
+            .metadata()
+            .unwrap();
+        assert_eq!(
+            streamed_first.face_colours.get(&(0, 0)),
+            Some(&[0.7, 0.8, 0.9])
+        );
+        let streamed_second = streamed
+            .assembly()
+            .instance(streamed.occurrence_id(150).unwrap())
+            .unwrap()
+            .metadata()
+            .unwrap();
+        assert!(streamed_second.hidden_faces.contains(&(0, 0)));
     }
 }

@@ -512,7 +512,7 @@ fn load_definitions_geometry<S: StepChunkSource + ?Sized>(
     file.assembly.rep_links = rep_links;
     let mut total = 0;
     for (step_definition, shape_rep) in selected {
-        let bodies = file.representation_bodies(shape_rep, t)?;
+        let bodies = file.representation_bodies_with_sources(shape_rep, t)?;
         total += step.attach_stream_bodies(step_definition, bodies)?;
     }
     Ok(total)
