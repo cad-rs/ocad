@@ -337,6 +337,7 @@ impl PmiWriter<'_> {
                 "parallel_offset" => "PARALLEL_OFFSET",
                 "general_datum_reference" => "GENERAL_DATUM_REFERENCE",
                 "datum_reference_element" => "DATUM_REFERENCE_ELEMENT",
+                "common_datum" => "COMMON_DATUM",
                 _ => shape_aspect_keyword(record.kind),
             };
             let body = if keyword == "PARALLEL_OFFSET" {
@@ -347,6 +348,19 @@ impl PmiWriter<'_> {
                     self.reference(record.of_shape),
                     self.bool_opt(record.product_definitional),
                     self.reference(record.offset)
+                )
+            } else if keyword == "COMMON_DATUM" {
+                format!(
+                    "{keyword}({},{},{},{},{},{},{},{},{})",
+                    self.string_opt(record.name.as_deref()),
+                    self.string_opt(record.description.as_deref()),
+                    self.reference(record.of_shape),
+                    self.bool_opt(record.product_definitional),
+                    self.string_opt(record.datum_name.as_deref()),
+                    self.string_opt(record.datum_description.as_deref()),
+                    self.reference(record.datum_of_shape),
+                    self.bool_opt(record.datum_product_definitional),
+                    self.string_opt(record.datum_identification.as_deref())
                 )
             } else if keyword == "GENERAL_DATUM_REFERENCE" || keyword == "DATUM_REFERENCE_ELEMENT" {
                 let base = if let Some(base) = record.datum_base {
@@ -517,33 +531,84 @@ impl PmiWriter<'_> {
             } else {
                 None
             };
-            let body = match (dimension.is_location, dimension.is_angular, path) {
-                (false, false, Some(path)) => format!(
-                    "DIMENSIONAL_SIZE_WITH_PATH({aspect_ref},{name},{})",
-                    self.reference(Some(path))
-                ),
-                (false, false, None) => format!("DIMENSIONAL_SIZE({aspect_ref},{name})"),
-                (false, true, _) => format!(
-                    "ANGULAR_SIZE({aspect_ref},{name},{})",
-                    self.angular_selection_opt(dimension.angle_selection)?
-                ),
-                (true, false, Some(path)) => format!(
-                    "DIMENSIONAL_LOCATION_WITH_PATH({name},$,{},{},{})",
-                    self.attachment_aspect_ref(dimension.attachments.first()),
-                    self.attachment_aspect_ref(dimension.attachments.get(1)),
-                    self.reference(Some(path))
-                ),
-                (true, false, None) => format!(
-                    "DIMENSIONAL_LOCATION({name},$,{},{})",
-                    self.attachment_aspect_ref(dimension.attachments.first()),
-                    self.attachment_aspect_ref(dimension.attachments.get(1))
-                ),
-                (true, true, _) => format!(
-                    "ANGULAR_LOCATION({name},$,{},{},{})",
-                    self.attachment_aspect_ref(dimension.attachments.first()),
-                    self.attachment_aspect_ref(dimension.attachments.get(1)),
-                    self.angular_selection_opt(dimension.angle_selection)?
-                ),
+            let body = if dimension.keyword == "dimensional_size_with_datum_feature" {
+                let applies_to = if let Some(aspect) = dimension.shape_aspect_applies_to {
+                    self.reference(Some(aspect))
+                } else {
+                    aspect_ref
+                };
+                format!(
+                    "DIMENSIONAL_SIZE_WITH_DATUM_FEATURE({},{},{},{},{applies_to},{name})",
+                    self.string_opt(dimension.shape_aspect_name.as_deref()),
+                    self.string_opt(dimension.shape_aspect_description.as_deref()),
+                    self.reference(dimension.shape_aspect_of_shape),
+                    self.bool_opt(dimension.shape_aspect_product_definitional),
+                )
+            } else if dimension.keyword == "directed_dimensional_location" {
+                let relating = dimension
+                    .relating_aspect
+                    .or_else(|| dimension.attachments.first().map(|item| item.shape_aspect));
+                let related = dimension
+                    .related_aspect
+                    .or_else(|| dimension.attachments.get(1).map(|item| item.shape_aspect));
+                format!(
+                    "DIRECTED_DIMENSIONAL_LOCATION({name},$,{},{})",
+                    self.reference(relating),
+                    self.reference(related)
+                )
+            } else {
+                match (dimension.is_location, dimension.is_angular, path) {
+                    (false, false, Some(path)) => format!(
+                        "DIMENSIONAL_SIZE_WITH_PATH({aspect_ref},{name},{})",
+                        self.reference(Some(path))
+                    ),
+                    (false, false, None) => format!("DIMENSIONAL_SIZE({aspect_ref},{name})"),
+                    (false, true, _) => format!(
+                        "ANGULAR_SIZE({aspect_ref},{name},{})",
+                        self.angular_selection_opt(dimension.angle_selection)?
+                    ),
+                    (true, false, Some(path)) => {
+                        let relating = dimension.relating_aspect.or_else(|| {
+                            dimension.attachments.first().map(|item| item.shape_aspect)
+                        });
+                        let related = dimension
+                            .related_aspect
+                            .or_else(|| dimension.attachments.get(1).map(|item| item.shape_aspect));
+                        format!(
+                            "DIMENSIONAL_LOCATION_WITH_PATH({name},$,{},{},{})",
+                            self.reference(relating),
+                            self.reference(related),
+                            self.reference(Some(path))
+                        )
+                    }
+                    (true, false, None) => {
+                        let relating = dimension.relating_aspect.or_else(|| {
+                            dimension.attachments.first().map(|item| item.shape_aspect)
+                        });
+                        let related = dimension
+                            .related_aspect
+                            .or_else(|| dimension.attachments.get(1).map(|item| item.shape_aspect));
+                        format!(
+                            "DIMENSIONAL_LOCATION({name},$,{},{})",
+                            self.reference(relating),
+                            self.reference(related)
+                        )
+                    }
+                    (true, true, _) => {
+                        let relating = dimension.relating_aspect.or_else(|| {
+                            dimension.attachments.first().map(|item| item.shape_aspect)
+                        });
+                        let related = dimension
+                            .related_aspect
+                            .or_else(|| dimension.attachments.get(1).map(|item| item.shape_aspect));
+                        format!(
+                            "ANGULAR_LOCATION({name},$,{},{},{})",
+                            self.reference(relating),
+                            self.reference(related),
+                            self.angular_selection_opt(dimension.angle_selection)?
+                        )
+                    }
+                }
             };
             self.add_record(dimension.entity_id, body)?;
 
@@ -1024,13 +1089,6 @@ impl PmiWriter<'_> {
         Ok(format!("({})", entries.join(",")))
     }
 
-    fn attachment_aspect_ref(&mut self, attachment: Option<&PmiAttachment>) -> String {
-        match attachment {
-            Some(attachment) => self.reference(Some(attachment.shape_aspect)),
-            None => "$".into(),
-        }
-    }
-
     fn angular_selection_opt(
         &self,
         selection: Option<AngularSelection>,
@@ -1494,6 +1552,17 @@ mod tests {
             assert_eq!(a.entity_id, b.entity_id);
             assert_eq!(a.name, b.name);
             assert_eq!(a.is_location, b.is_location);
+            assert_eq!(a.keyword, b.keyword);
+            assert_eq!(a.shape_aspect_name, b.shape_aspect_name);
+            assert_eq!(a.shape_aspect_description, b.shape_aspect_description);
+            assert_eq!(a.shape_aspect_of_shape, b.shape_aspect_of_shape);
+            assert_eq!(
+                a.shape_aspect_product_definitional,
+                b.shape_aspect_product_definitional
+            );
+            assert_eq!(a.shape_aspect_applies_to, b.shape_aspect_applies_to);
+            assert_eq!(a.relating_aspect, b.relating_aspect);
+            assert_eq!(a.related_aspect, b.related_aspect);
             assert_eq!(a.is_angular, b.is_angular);
             assert_eq!(a.angle_selection, b.angle_selection);
             assert_eq!(a.path, b.path);
@@ -2415,6 +2484,58 @@ ENDSEC;\nEND-ISO-10303-21;\n",
         );
         assert!(
             text.contains("DATUM_REFERENCE_ELEMENT('dre',$,#20,.T.,#23,(#"),
+            "{text}"
+        );
+        let back = parse_text(&text);
+        assert_models_close(pmi, back.pmi());
+    }
+    #[test]
+    fn pmi_common_datum_and_dimension_subtypes_round_trip() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#20=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#21=SHAPE_ASPECT('sa','',#20,.T.);\n\
+#22=SHAPE_ASPECT('sa2','',#20,.T.);\n\
+#23=COMMON_DATUM('cd','desc',#20,.T.,'cdn','cdn-desc',#20,.F.,'C');\n\
+#24=DIMENSIONAL_SIZE_WITH_DATUM_FEATURE('sa','desc',#21,.T.,#22,'dim');\n\
+#25=DIRECTED_DIMENSIONAL_LOCATION('loc','',#21,#22);\n\
+#26=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#24,#27);\n\
+#27=SHAPE_DIMENSION_REPRESENTATION('',(#28),$);\n\
+#29=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#25,#27);\n\
+#28=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.2),#1);\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        let pmi = file.pmi();
+        let common = pmi
+            .shape_aspects
+            .iter()
+            .find(|item| item.entity_id == 23)
+            .unwrap();
+        assert_eq!(common.keyword, "common_datum");
+        assert_eq!(common.datum_name.as_deref(), Some("cdn"));
+        assert_eq!(common.datum_identification.as_deref(), Some("C"));
+        assert_eq!(common.datum_product_definitional, Some(false));
+        let size = pmi
+            .dimensions
+            .iter()
+            .find(|item| item.entity_id == 24)
+            .unwrap();
+        assert_eq!(size.keyword, "dimensional_size_with_datum_feature");
+        assert_eq!(size.shape_aspect_name.as_deref(), Some("sa"));
+        assert_eq!(size.shape_aspect_product_definitional, Some(true));
+        assert_eq!(size.name.as_deref(), Some("dim"));
+        let text = write_pmi_step(pmi, &StepWriteOptions::default()).unwrap();
+        assert!(
+            text.contains("COMMON_DATUM('cd','desc',#20,.T.,'cdn','cdn-desc',#20,.F.,'C');"),
+            "{text}"
+        );
+        assert!(
+            text.contains("DIMENSIONAL_SIZE_WITH_DATUM_FEATURE('sa','desc',#21,.T.,#22,'dim');"),
+            "{text}"
+        );
+        assert!(
+            text.contains("DIRECTED_DIMENSIONAL_LOCATION('loc',$,#21,#22);"),
             "{text}"
         );
         let back = parse_text(&text);

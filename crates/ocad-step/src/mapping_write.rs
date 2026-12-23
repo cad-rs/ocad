@@ -419,7 +419,11 @@ impl MappingWriter<'_> {
             let source = self.reference(record.mapping_source, RefRole::Other);
             let target = self.reference(record.mapping_target, RefRole::Placement);
             let body = if let Some(kind) = &record.camera_image_kind {
-                let kind = kind.to_ascii_uppercase();
+                let kind = match kind.as_str() {
+                    "camera_image_3d_with_scale" => "CAMERA_IMAGE_3D_WITH_SCALE",
+                    "camera_image_2d_with_scale" => "CAMERA_IMAGE_2D_WITH_SCALE",
+                    _ => "CAMERA_IMAGE",
+                };
                 let parent = if kind == "CAMERA_IMAGE" {
                     String::new()
                 } else {

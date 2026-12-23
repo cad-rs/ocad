@@ -175,6 +175,75 @@ fn model_is_empty(model: &KinematicsModel) -> bool {
         && model.rotations.is_empty()
 }
 
+/// Uppercase spellings of the dynamically emitted kinematics keywords.
+const KINEMATIC_KEYWORDS: &[&str] = &[
+    "CYLINDRICAL_PAIR",
+    "CYLINDRICAL_PAIR_VALUE",
+    "CYLINDRICAL_PAIR_WITH_RANGE",
+    "FULLY_CONSTRAINED_PAIR",
+    "GEAR_PAIR",
+    "GEAR_PAIR_VALUE",
+    "GEAR_PAIR_WITH_RANGE",
+    "HOMOKINETIC_PAIR",
+    "KINEMATIC_LINK_REPRESENTATION",
+    "LINEAR_FLEXIBLE_LINK_REPRESENTATION",
+    "LOW_ORDER_KINEMATIC_PAIR",
+    "LOW_ORDER_KINEMATIC_PAIR_VALUE",
+    "LOW_ORDER_KINEMATIC_PAIR_WITH_RANGE",
+    "PLANAR_CURVE_PAIR",
+    "PLANAR_CURVE_PAIR_RANGE",
+    "PLANAR_PAIR",
+    "PLANAR_PAIR_VALUE",
+    "PLANAR_PAIR_WITH_RANGE",
+    "POINT_ON_PLANAR_CURVE_PAIR",
+    "POINT_ON_PLANAR_CURVE_PAIR_VALUE",
+    "POINT_ON_PLANAR_CURVE_PAIR_WITH_RANGE",
+    "POINT_ON_SURFACE_PAIR",
+    "POINT_ON_SURFACE_PAIR_VALUE",
+    "POINT_ON_SURFACE_PAIR_WITH_RANGE",
+    "PRISMATIC_PAIR",
+    "PRISMATIC_PAIR_VALUE",
+    "PRISMATIC_PAIR_WITH_RANGE",
+    "PRODUCT_DEFINITION_KINEMATICS",
+    "PRODUCT_DEFINITION_RELATIONSHIP_KINEMATICS",
+    "REVOLUTE_PAIR",
+    "REVOLUTE_PAIR_VALUE",
+    "REVOLUTE_PAIR_WITH_RANGE",
+    "RIGID_LINK_REPRESENTATION",
+    "ROLLING_CURVE_PAIR",
+    "ROLLING_CURVE_PAIR_VALUE",
+    "ROLLING_SURFACE_PAIR",
+    "ROLLING_SURFACE_PAIR_VALUE",
+    "ROLLING_SURFACE_PAIR_WITH_RANGE",
+    "SCREW_PAIR",
+    "SCREW_PAIR_VALUE",
+    "SCREW_PAIR_WITH_RANGE",
+    "SLIDING_CURVE_PAIR",
+    "SLIDING_CURVE_PAIR_VALUE",
+    "SLIDING_SURFACE_PAIR",
+    "SLIDING_SURFACE_PAIR_VALUE",
+    "SLIDING_SURFACE_PAIR_WITH_RANGE",
+    "SPHERICAL_PAIR",
+    "SPHERICAL_PAIR_VALUE",
+    "SPHERICAL_PAIR_WITH_PIN",
+    "SPHERICAL_PAIR_WITH_RANGE",
+    "SURFACE_PAIR",
+    "SURFACE_PAIR_WITH_RANGE",
+    "UNCONSTRAINED_PAIR",
+    "UNCONSTRAINED_PAIR_VALUE",
+    "UNIVERSAL_PAIR",
+    "UNIVERSAL_PAIR_VALUE",
+    "UNIVERSAL_PAIR_WITH_RANGE",
+];
+
+fn kinematic_keyword(kind: &str) -> String {
+    KINEMATIC_KEYWORDS
+        .iter()
+        .find(|known| known.eq_ignore_ascii_case(kind))
+        .map(|known| (*known).to_string())
+        .unwrap_or_else(|| kind.to_ascii_uppercase())
+}
+
 impl KinematicsWriter<'_> {
     fn emit_records(&mut self, model: &KinematicsModel) -> Result<(), WriteError> {
         for link in &model.links {
@@ -272,7 +341,7 @@ impl KinematicsWriter<'_> {
         for property in &model.properties {
             let body = format!(
                 "{}({},{},{})",
-                property.kind.to_ascii_uppercase(),
+                kinematic_keyword(&property.kind),
                 self.string_opt(property.name.as_deref()),
                 self.string_opt(property.description.as_deref()),
                 self.reference(property.definition, RefRole::Other)
@@ -326,7 +395,7 @@ impl KinematicsWriter<'_> {
     fn format_link_representation(&mut self, rep: &KinematicLinkRepresentationRecord) -> String {
         format!(
             "{}({},{},{},{})",
-            rep.kind.to_ascii_uppercase(),
+            kinematic_keyword(&rep.kind),
             self.string_opt(rep.name.as_deref()),
             self.reference_list(&rep.items, RefRole::Other),
             self.reference(rep.context, RefRole::Context),
@@ -351,7 +420,7 @@ impl KinematicsWriter<'_> {
 
     fn format_pair(&mut self, pair: &KinematicPairRecord) -> Result<String, WriteError> {
         let kind = pair.kind.to_ascii_lowercase();
-        let keyword = pair.kind.to_ascii_uppercase();
+        let keyword = kinematic_keyword(&pair.kind);
         let mut params = vec![
             self.string_opt(pair.name.as_deref()),
             self.string_opt(pair.transformation_name.as_deref()),
@@ -431,7 +500,7 @@ impl KinematicsWriter<'_> {
         value: &KinematicPairValueRecord,
     ) -> Result<String, WriteError> {
         let kind = value.kind.to_ascii_lowercase();
-        let keyword = value.kind.to_ascii_uppercase();
+        let keyword = kinematic_keyword(&value.kind);
         let mut params = vec![
             self.string_opt(value.name.as_deref()),
             self.reference(value.applies_to_pair, RefRole::Other),

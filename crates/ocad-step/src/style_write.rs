@@ -835,13 +835,24 @@ impl StyleWriter<'_> {
                 None => "$".into(),
             };
             let name = format!("'{}'", escape_text(&record.name));
-            self.put(
-                record.id,
-                format!(
-                    "{}({name},{items},{context})",
-                    record.keyword.to_ascii_uppercase()
-                ),
-            )?;
+            let keyword = match record.keyword.as_str() {
+                "mechanical_design_geometric_presentation_representation" => {
+                    "MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION"
+                }
+                "mechanical_design_geometric_presentation_area" => {
+                    "MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_AREA"
+                }
+                "draughting_model" => "DRAUGHTING_MODEL",
+                "presentation_representation" => "PRESENTATION_REPRESENTATION",
+                other => {
+                    self.put(
+                        record.id,
+                        format!("{}({name},{items},{context})", other.to_ascii_uppercase()),
+                    )?;
+                    continue;
+                }
+            };
+            self.put(record.id, format!("{keyword}({name},{items},{context})"))?;
         }
         for record in &model.pre_defined_items {
             self.put(

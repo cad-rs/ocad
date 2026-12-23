@@ -141,13 +141,11 @@ impl GroupWriter<'_> {
                 .map(|&item| self.reference(item, RefRole::Item))
                 .collect::<Vec<_>>()
                 .join(",");
-            self.add_record(
-                assignment.id,
-                format!(
-                    "{}({group},({items}))",
-                    assignment.keyword.to_ascii_uppercase()
-                ),
-            )?;
+            let keyword = match assignment.keyword.as_str() {
+                "group_assignment" => "GROUP_ASSIGNMENT".to_string(),
+                _ => assignment.keyword.to_ascii_uppercase(),
+            };
+            self.add_record(assignment.id, format!("{keyword}({group},({items}))"))?;
         }
         for relationship in &model.group_relationships {
             let name = self.text(relationship.name.as_deref().unwrap_or(""))?;
@@ -163,12 +161,13 @@ impl GroupWriter<'_> {
                 Some(group) => self.reference(group, RefRole::Group),
                 None => "$".to_string(),
             };
+            let keyword = match relationship.keyword.as_str() {
+                "group_relationship" => "GROUP_RELATIONSHIP".to_string(),
+                _ => relationship.keyword.to_ascii_uppercase(),
+            };
             self.add_record(
                 relationship.id,
-                format!(
-                    "{}({name},{description},{relating},{related})",
-                    relationship.keyword.to_ascii_uppercase()
-                ),
+                format!("{keyword}({name},{description},{relating},{related})"),
             )?;
         }
         Ok(())

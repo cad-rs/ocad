@@ -56,8 +56,24 @@ pub struct PmiAttachment {
 pub struct PmiDimension {
     /// Dimension characteristic entity id (`DIMENSIONAL_SIZE` / location).
     pub entity_id: u64,
+    /// Lowercase source keyword.
+    pub keyword: String,
     /// Characteristic name (dimension type carrier).
     pub name: Option<String>,
+    /// Shape-aspect name for `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE`.
+    pub shape_aspect_name: Option<String>,
+    /// Shape-aspect description for `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE`.
+    pub shape_aspect_description: Option<String>,
+    /// Shape-aspect of_shape reference for `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE`.
+    pub shape_aspect_of_shape: Option<u64>,
+    /// Shape-aspect product-definitional flag for `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE`.
+    pub shape_aspect_product_definitional: Option<bool>,
+    /// Applied shape-aspect reference for `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE`.
+    pub shape_aspect_applies_to: Option<u64>,
+    /// Relating shape-aspect reference of a dimensional location.
+    pub relating_aspect: Option<u64>,
+    /// Related shape-aspect reference of a dimensional location.
+    pub related_aspect: Option<u64>,
     /// Whether the characteristic is a `DIMENSIONAL_LOCATION`.
     pub is_location: bool,
     /// Whether the characteristic is an angular size or location.
@@ -233,6 +249,16 @@ pub struct PmiShapeAspect {
     pub datum_base_elements: Vec<u64>,
     /// General-datum-reference datum modifiers.
     pub datum_modifiers: Vec<PmiDatumModifier>,
+    /// Common-datum embedded datum name.
+    pub datum_name: Option<String>,
+    /// Common-datum embedded datum description.
+    pub datum_description: Option<String>,
+    /// Common-datum embedded datum of_shape reference.
+    pub datum_of_shape: Option<u64>,
+    /// Common-datum embedded datum product-definitional flag.
+    pub datum_product_definitional: Option<bool>,
+    /// Common-datum embedded datum identification.
+    pub datum_identification: Option<String>,
 }
 
 /// One shape-aspect relationship record.
@@ -1667,6 +1693,7 @@ fn parse_shape_aspect(
             | "perpendicular_to"
             | "parallel_offset" => ShapeAspectKind::ShapeAspect,
             "general_datum_reference" | "datum_reference_element" => ShapeAspectKind::ShapeAspect,
+            "common_datum" => ShapeAspectKind::Composite,
             _ if is_shape_aspect_subtype(keyword) => ShapeAspectKind::ShapeAspect,
             _ => return None,
         };
@@ -1718,6 +1745,7 @@ fn parse_shape_aspect(
         } else {
             (None, Vec::new(), Vec::new())
         };
+    let common = keyword == "common_datum";
     Some(PmiShapeAspect {
         entity_id: entity.id,
         keyword,
@@ -1730,6 +1758,15 @@ fn parse_shape_aspect(
         datum_base,
         datum_base_elements,
         datum_modifiers,
+        datum_name: if common { string_at(params, 4) } else { None },
+        datum_description: if common { string_at(params, 5) } else { None },
+        datum_of_shape: if common {
+            params.get(6).and_then(reference)
+        } else {
+            None
+        },
+        datum_product_definitional: if common { boolean_at(params, 7) } else { None },
+        datum_identification: if common { string_at(params, 8) } else { None },
     })
 }
 
@@ -1928,6 +1965,7 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
     let mut out = PmiModel::default();
 
     for (&id, entity) in instances {
+        let is_with_datum_feature = simple_keyword(entity, "dimensional_size_with_datum_feature");
         let is_angular =
             simple_keyword(entity, "angular_size") || simple_keyword(entity, "angular_location");
         let is_size = simple_keyword(entity, "dimensional_size")
@@ -1941,6 +1979,16 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
         if !is_size && !is_location {
             continue;
         }
+        let relating_aspect = if is_location {
+            entity.params.get(2).and_then(reference)
+        } else {
+            None
+        };
+        let related_aspect = if is_location {
+            entity.params.get(3).and_then(reference)
+        } else {
+            None
+        };
         let aspects: Vec<u64> = if simple_keyword(entity, "dimensional_size_with_datum_feature") {
             let mut aspects = Vec::new();
             if let Some(aspect) = entity.params.get(4).and_then(reference) {
@@ -1959,7 +2007,28 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
                 .filter_map(|index| entity.params.get(*index).and_then(reference))
                 .collect()
         };
-        let name = first_string(&entity.params);
+        let name = if is_with_datum_feature {
+            string_at(&entity.params, 5).or_else(|| string_at(&entity.params, 0))
+        } else {
+            first_string(&entity.params)
+        };
+        let (
+            shape_aspect_name,
+            shape_aspect_description,
+            shape_aspect_of_shape,
+            shape_aspect_product_definitional,
+            shape_aspect_applies_to,
+        ) = if is_with_datum_feature {
+            (
+                string_at(&entity.params, 0),
+                string_at(&entity.params, 1),
+                entity.params.get(2).and_then(reference),
+                boolean_at(&entity.params, 3),
+                entity.params.get(4).and_then(reference),
+            )
+        } else {
+            (None, None, None, None, None)
+        };
         let path = if simple_keyword(entity, "dimensional_size_with_path") {
             entity.params.get(2).and_then(reference)
         } else if simple_keyword(entity, "dimensional_location_with_path") {
@@ -2047,7 +2116,15 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
             .unwrap_or_default();
         out.dimensions.push(PmiDimension {
             entity_id: id,
+            keyword: entity.keyword.to_string(),
             name,
+            shape_aspect_name,
+            shape_aspect_description,
+            shape_aspect_of_shape,
+            shape_aspect_product_definitional,
+            shape_aspect_applies_to,
+            relating_aspect,
+            related_aspect,
             is_location,
             is_angular,
             angle_selection,
