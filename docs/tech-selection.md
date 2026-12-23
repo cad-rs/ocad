@@ -11353,3 +11353,29 @@ unknown panic 类失败清零）。
 
 - 500 MB 合成点文件峰值仍约 2.39 GB，距需求 §5.2 的 2 GB 仍差约 0.4 GB；剩余主要为 raw `Entity` 结构（`Cow` 关键字 + `Vec<Param>` 头）、`BTreeMap` 节点与 mapped geometry 表，下一步可继续紧凑 Entity 头/实体索引或避免重复 mapped 表。
 - 真实重型 B-rep/装配/PMI 500 MB 基准仍未建立。
+
+
+## 159. 真实重型 B-rep/装配/PMI 500 MB 基准 (0.409, 2026-12-24)
+
+### 159.1 参考 (规则 6, 只读)
+
+无外部参考：复用本仓 `step-assembly-bench` 的装配记录布局、`write_step` 生成的 B-rep 箱体模板与 AP214 产品/PMI 记录契约，按需求 §5.2 的 500 MB 文件规模建立重型基准。
+
+### 159.2 决策
+
+- **`step-bench --profile heavy`**：新增 `xtask/src/step_bench_heavy.rs`，生成确定性 AP214 重型文件：每个 prototype 产品定义包含 16 个 B-rep 实体体（由本仓 `write_step` 生成的箱体几何模板按 ID 偏移复制，保留面/边/顶点/解析曲面记录）、1 个尺寸（`DIMENSIONAL_SIZE` + `SHAPE_DIMENSION_REPRESENTATION` + `PLUS_MINUS_TOLERANCE`）与 1 个几何公差（`FLATNESS_TOLERANCE`），并由根装配产品通过 2 个 `NEXT_ASSEMBLY_USAGE_OCCURRENCE` 引用；保留 `synthetic` 点文件 `--profile points` 路径。`--bodies` 可额外逐件构建 `solid_body` 并报告构建耗时。
+- **基准基线先固化**：先记录未优化基线（含 50 MB/500 MB 数字、实体/面/实体体/产品/occurrence/PMI 计数），便于与后续优化复跑直接对照；本次不改变内核行为。
+
+### 159.3 实现与验证
+
+- 代码: `xtask/src/{step_bench_heavy.rs, step_bench.rs, main.rs}`。
+- 基线（release, arm64 macOS，未优化其余内核路径）：
+  - 50 MB：49.2 MB，entities=1,178,374，faces=68,064，solids=11,344，products=710，occurrences=1,418，pmi_dimensions=709，pmi_tolerances=709；parse **2.725 s / 18.1 MB/s**，write **0.190 s / 259.8 MB/s**，peak RSS **509.9 MB**；
+  - 500 MB：499.1 MB，entities=11,289,982，faces=652,128，solids=108,688，products=6,794，occurrences=13,586，pmi_dimensions=6,793，pmi_tolerances=6,793；parse **156.850 s / 3.2 MB/s**，write **1.988 s / 251.1 MB/s**，peak RSS **4,559.4 MB**。
+- 采样（100 MB 重型文件）：parse 栈几乎全部落在 `pmi::build_pmi` 的 `attachment_anchor`（`face_vertex_centroid`/`edge_endpoints` 对拓扑向量线性查找，PMI 附件数 × 拓扑数呈二次增长），50 MB 验证 100 MB 规模即可复现，500 MB 基线耗时主要来自该热点。
+- 验证：1 MB 重型小文件 `--bodies` 逐件构建 91/91 成功（后续多实体体原型改为 16 箱体/原型，几何体构建通过），语义/格式解析与 `ocad-step` 单测保持；`xtask` 50 passed、`cargo xtask ci` 通过。
+
+### 159.4 限制与后续
+
+- 基线 parse 3.2 MB/s 与 4.56 GB peak RSS 尚未达到需求 §5.2 的 2 GB 内存目标；首要优化项是 PMI 附件锚点查询预索引（消除线性扫描），随后再评估 raw 实体表与 mapped geometry 表。
+- 500 MB 重型基准未构建 108,688 个实体体（`--bodies` 为可选）；按 50 MB 单箱体基准约 11 ms/体估算全量构建耗时过长，后续基准可增加限量构建或先优化体构建路径。

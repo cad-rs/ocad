@@ -60,6 +60,7 @@ mod ssi_corpus;
 mod ssi_score;
 mod step_assembly_bench;
 mod step_bench;
+mod step_bench_heavy;
 mod step_check;
 mod step_corpus;
 mod step_coverage;
