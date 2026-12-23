@@ -1423,11 +1423,23 @@ pub fn framed_cone_body(
     r2: f64,
     height: f64,
 ) -> Result<Body, String> {
-    if r1 <= 0.0 || r2 <= 0.0 {
-        return Err("framed cone needs positive radii".to_string());
+    if r1 < 0.0 || r2 < 0.0 || (r1 == 0.0 && r2 == 0.0) {
+        return Err("framed cone needs non-negative, not both zero radii".to_string());
     }
     if height <= 0.0 || (r1 - r2).abs() <= 1.0e-12 {
         return Err("framed cone needs a positive height and distinct radii".to_string());
+    }
+    if r1 == 0.0 {
+        let local = cone_body(0.0, 0.0, r2, 0.0, 0.0, height)?;
+        let rotation = nalgebra::Matrix3::from_columns(&[x_dir, -y_dir, -axis]);
+        let transform = ocad_math::Rigid3::new(rotation, (origin + axis * height).coords);
+        return Ok(ocad_build::transformed_body(&local, &transform));
+    }
+    if r2 == 0.0 {
+        let local = cone_body(0.0, 0.0, r1, 0.0, 0.0, height)?;
+        let rotation = nalgebra::Matrix3::from_columns(&[x_dir, y_dir, axis]);
+        let transform = ocad_math::Rigid3::new(rotation, origin.coords);
+        return Ok(ocad_build::transformed_body(&local, &transform));
     }
     let t = t();
     let delta_r = r2 - r1;

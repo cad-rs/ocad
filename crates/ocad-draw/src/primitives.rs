@@ -120,9 +120,6 @@ pub fn pcone(session: &mut Session, args: &[String]) -> Result<String, String> {
             place_on_plane(local, &plane)
         }
         (Some(plane), None) => {
-            if r2 <= 0.0 {
-                return Err("pcone: the plane form needs both radii positive".to_string());
-            }
             framed_cone_body(
                 plane.origin(),
                 plane.normal(),
