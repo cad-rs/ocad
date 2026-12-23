@@ -255,7 +255,10 @@ pub fn bsection(session: &mut Session, args: &[String]) -> Result<String, String
         _ => return Ok(" Null shapes are not allowed \n".to_string()),
     };
     if a_s1.topo().len_faces() != 1 || a_s2.topo().len_faces() != 1 {
-        return Err("bsection: only the face-face form is carried by this slice".to_string());
+        let result = ocad_modeling::section_with_builder(&a_s1, &a_s2, &t())
+            .map_err(|e| format!("bsection: {e}"))?;
+        session.set_shape(&args[0], result);
+        return Ok(String::new());
     }
     // The flag tail: every token is consumed silently (the approximation
     // and pcurve flags have no ocad carrier effect yet).
