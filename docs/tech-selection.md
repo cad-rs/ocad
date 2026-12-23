@@ -11126,3 +11126,31 @@ unknown panic 类失败清零）。
 - 多域写回仍由各域 writer 各自输出共享实体，靠文本一致合并；若后续引入第三套共享实体写法，建议收敛到共享 canonical 行生成器；
 - 空名称/空描述在 `string_opt` 下仍输出 `$`，只修复了确认必填的 `DRAUGHTING_MODEL.name`；后续可按 schema 属性可选性统一必填字符串输出策略；
 - 其他语义域（如 tessellated/csg）尚未纳入 `DocumentDomain` 合并写回，保持后续能力项.
+
+
+## 151. STEP 写侧直写与提取器/解析热点优化 (0.401, 2026-12-23)
+
+### 151.1 参考 (规则 6, 只读)
+
+无外部参考：继续以 `step-bench` 50 MB 合成文件和临时分阶段计时定位写侧与 `finalize` 热点，行为以 `ocad-step` 453 单测与语料门为契约。
+
+### 151.2 决策
+
+- **写侧直写**：`write.rs` 新增 `push_real`/`push_escaped_text` 把确定性实数与字符串转义直接追加到 `String`；`document.rs` 的 `write_keyword` 按 ASCII 字节大写输出、`write_param` 改用直写 helper、`stream_document` 复用单行缓冲避免逐实体 `body`/`format!` 分配（去重分支同样复用行缓冲），输出字节与 `write_document` 保持一致。
+- **PMI 候选过滤**：`pmi_record_keywords` 预计算循环相关关键字（显式 PMI/公差/形位关键字 + schema 推导的 4 属性 shape aspect 子类型）；`build_pmi` 先做一次 `is_pmi_keyword` 过滤得到候选列表，之后各趟只遍历候选；复杂实例仍由 `&` 关键路径处理。
+- **几何叶子快路径**：`GeometryMapper::resolve_and_flush` 对 `CARTESIAN_POINT`/`DIRECTION` 直接解析参数写入模型（复用 `cartesian_point_from_params`/`direction_from_params`，原 `map_point`/`map_direction` 调用同一 helper）；未被子实体引用的叶子不再写入 `resolved` 集合，`resolve` 入口对已写入模型映射的叶子补记 `resolved` 保持缓存语义；环路检测从每实体分配节点的 `BTreeSet` 改为复用 `Vec<u64>` 栈。
+- **访问助手快路径**：`access::keyword_has_group`/`group_params_with` 先比较简单关键字相等再决定是否扫描 `&` 分割，避免每实体反复 `contains('&')`；`lexer::lex_entity_id` 直接按 ASCII 数字累加并保留溢出错误。
+
+### 151.3 实现与验证
+
+- 代码: `crates/ocad-step/src/{write.rs, document.rs, pmi.rs, geom.rs, access.rs, lexer.rs}`。
+- 性能 (`step-bench --size-mb 50`, release, arm64 macOS；5 次运行含 1 次首跑 2.078 s 抖动，其余 1.224–1.269 s)：
+  - 中位 parse **1.261 s / 39.6 MB/s**；write **0.197 s / 253.5 MB/s**；peak RSS **462.8 MB**（相对 `21a3826` 50 MB 基线 3.099 s / 16.1 MB/s、0.666 s / 75.1 MB/s、778.9 MB：parse 约 2.46×，write 约 3.4×，峰值内存约 −41%）；
+  - 临时分阶段计时（修复中，50 MB）：`pmi` 0.222 → 0.092 s，`resolve` 0.315 → 0.24–0.29 s，写侧 0.667 → 0.17–0.20 s。
+- 测试: `ocad-step` 453 passed；`cargo xtask ci` 通过；`fixture-corpus step` 21/21 clean；`conformance step` 14 pass / 0 fail / 4 unsupported；主库/NIST import、write-roundtrip、document-roundtrip 全绿。
+
+### 151.4 限制与后续
+
+- 合成文件仍以点实体为主；真实 CAD 的几何/拓扑解析与装配提取各自耗时比例不同，后续用真实重型文件补测；
+- 原始实体表 `Vec<Param>` 仍是峰值内存主体（50 MB 文件约 9× 内存放大），进一步的紧凑参数表示或流式旁路留待后续切片；
+- 500 MB 完整规模基准与文档数字更新在最终批次统一复跑记录.

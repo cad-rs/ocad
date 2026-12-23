@@ -4091,29 +4091,57 @@ fn unit_corner_normal(normal: [f64; 3]) -> [f64; 3] {
 }
 
 pub(crate) fn real(value: f64) -> Result<String, WriteError> {
+    let mut out = String::new();
+    push_real(&mut out, value)?;
+    Ok(out)
+}
+
+/// Appends the deterministic STEP real spelling for `value` directly to `out`.
+pub(crate) fn push_real(out: &mut String, value: f64) -> Result<(), WriteError> {
     if !value.is_finite() {
         return Err(WriteError::NonFinite("number"));
     }
     if value == 0.0 {
-        return Ok("0.".to_string());
+        out.push_str("0.");
+        return Ok(());
     }
-    let text = format!("{value:?}");
-    Ok(match text.split_once(['e', 'E']) {
-        Some((mantissa, exponent)) => {
-            let mantissa = if mantissa.contains('.') {
-                mantissa.to_string()
-            } else {
-                format!("{mantissa}.")
-            };
-            format!("{mantissa}E{exponent}")
+    let start = out.len();
+    let _ = write!(out, "{value:?}");
+    let end = out.len();
+    let bytes = out.as_bytes();
+    let mut exponent = None;
+    let mut dot = false;
+    for (offset, &byte) in bytes[start..end].iter().enumerate() {
+        match byte {
+            b'.' => dot = true,
+            b'e' | b'E' => {
+                exponent = Some(start + offset);
+                break;
+            }
+            _ => {}
         }
-        None if text.contains('.') => text,
-        None => format!("{text}."),
-    })
+    }
+    if let Some(exponent) = exponent {
+        if !dot {
+            out.insert(exponent, '.');
+            out.replace_range(exponent + 1..exponent + 2, "E");
+        } else {
+            out.replace_range(exponent..exponent + 1, "E");
+        }
+    } else if !dot {
+        out.push('.');
+    }
+    Ok(())
 }
 
 pub(crate) fn escape_text(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
+    push_escaped_text(&mut out, value);
+    out
+}
+
+/// Appends the escaped STEP string body for `value` directly to `out`.
+pub(crate) fn push_escaped_text(out: &mut String, value: &str) {
     let mut encoded = Vec::new();
     let flush = |out: &mut String, encoded: &mut Vec<u16>| {
         if !encoded.is_empty() {
@@ -4127,23 +4155,23 @@ pub(crate) fn escape_text(value: &str) -> String {
     for ch in value.chars() {
         match ch {
             '\'' => {
-                flush(&mut out, &mut encoded);
+                flush(out, &mut encoded);
                 out.push_str("''");
             }
             '\\' => {
-                flush(&mut out, &mut encoded);
+                flush(out, &mut encoded);
                 out.push_str("\\\\");
             }
             '\n' => {
-                flush(&mut out, &mut encoded);
+                flush(out, &mut encoded);
                 out.push_str("\\N\\");
             }
             '\t' => {
-                flush(&mut out, &mut encoded);
+                flush(out, &mut encoded);
                 out.push_str("\\T\\");
             }
             c if (' '..='~').contains(&c) => {
-                flush(&mut out, &mut encoded);
+                flush(out, &mut encoded);
                 out.push(c);
             }
             _ => {
@@ -4152,8 +4180,7 @@ pub(crate) fn escape_text(value: &str) -> String {
             }
         }
     }
-    flush(&mut out, &mut encoded);
-    out
+    flush(out, &mut encoded);
 }
 
 fn validate_text(value: &str) -> Result<(), WriteError> {

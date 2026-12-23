@@ -253,10 +253,14 @@ impl Lexer {
         if self.need_more(end) {
             return Ok(None);
         }
-        let id = std::str::from_utf8(&self.buf[start..end])
-            .ok()
-            .and_then(|text| text.parse::<u64>().ok())
-            .ok_or(StepError::BadEntityReference(self.offset()))?;
+        let mut id = 0u64;
+        for &byte in &self.buf[start..end] {
+            let digit = u64::from(byte - b'0');
+            id = id
+                .checked_mul(10)
+                .and_then(|value| value.checked_add(digit))
+                .ok_or(StepError::BadEntityReference(self.offset()))?;
+        }
         self.pos = end;
         Ok(Some(Token::EntityId(id)))
     }

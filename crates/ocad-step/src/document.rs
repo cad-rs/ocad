@@ -12,8 +12,8 @@ use std::fmt::Write as _;
 use crate::geom::MappedFile;
 use crate::parser::Param;
 use crate::write::{
-    StepWriteOptions, WriteError, escape_text, real, validate_write_options, write_file_footer,
-    write_file_header,
+    StepWriteOptions, WriteError, push_escaped_text, push_real, validate_write_options,
+    write_file_footer, write_file_header,
 };
 
 /// Structured semantic domains that can be re-emitted inside a preserved
@@ -69,14 +69,20 @@ pub fn stream_document(
     if options.deduplicate_entities {
         let mut bodies = raw_entity_bodies(file)?;
         deduplicate_bodies(&mut bodies);
+        let mut line = String::new();
         for (id, body) in bodies {
-            emit(&format!("#{id}={body};\n"))?;
+            line.clear();
+            let _ = writeln!(line, "#{id}={body};");
+            emit(&line)?;
         }
     } else {
+        let mut line = String::new();
         for (id, entity) in &file.entities {
-            let mut body = String::new();
-            write_entity_body(file, entity, &mut body)?;
-            emit(&format!("#{id}={body};\n"))?;
+            line.clear();
+            let _ = write!(line, "#{id}=");
+            write_entity_body(file, entity, &mut line)?;
+            line.push_str(";\n");
+            emit(&line)?;
         }
     }
     emit("ENDSEC;\nEND-ISO-10303-21;\n")
@@ -748,7 +754,13 @@ fn write_entity_body(
 }
 
 fn write_keyword(out: &mut String, keyword: &str) {
-    out.push_str(&keyword.to_ascii_uppercase());
+    if keyword.is_ascii() {
+        for byte in keyword.bytes() {
+            out.push(byte.to_ascii_uppercase() as char);
+        }
+    } else {
+        out.push_str(&keyword.to_ascii_uppercase());
+    }
 }
 
 fn write_param_list(out: &mut String, params: &[Param]) -> Result<(), WriteError> {
@@ -771,13 +783,13 @@ fn write_param(out: &mut String, param: &Param) -> Result<(), WriteError> {
         Param::Int(value) => {
             let _ = write!(out, "{value}");
         }
-        Param::Real(value) => out.push_str(&real(*value)?),
+        Param::Real(value) => push_real(out, *value)?,
         Param::Str(value) => {
             if value.contains('\0') {
                 return Err(WriteError::Invalid("string contains NUL"));
             }
             out.push('\'');
-            out.push_str(&escape_text(value));
+            push_escaped_text(out, value);
             out.push('\'');
         }
         Param::Binary(value) => {

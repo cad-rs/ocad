@@ -13,7 +13,7 @@
 //! resolve the identified edge or face geometry, and every length measure is
 //! scaled to millimetres through its cited unit entity.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nalgebra::{Point3, Vector3};
 
@@ -1660,11 +1660,10 @@ fn expand_value_range_items(instances: &BTreeMap<u64, Entity>, items: Vec<u64>) 
     out
 }
 
-fn is_shape_aspect_subtype(keyword: &str) -> bool {
-    use std::collections::BTreeSet;
+fn shape_aspect_subtypes() -> &'static BTreeSet<&'static str> {
     use std::sync::OnceLock;
     static SUBTYPES: OnceLock<BTreeSet<&'static str>> = OnceLock::new();
-    let subtypes = SUBTYPES.get_or_init(|| {
+    SUBTYPES.get_or_init(|| {
         let mut subtypes = BTreeSet::new();
         for schema in [crate::schema::ap214(), crate::schema::ap242()] {
             let Some(base) = schema.entity("shape_aspect") else {
@@ -1677,8 +1676,90 @@ fn is_shape_aspect_subtype(keyword: &str) -> bool {
             }
         }
         subtypes
-    });
-    subtypes.contains(keyword)
+    })
+}
+
+fn is_shape_aspect_subtype(keyword: &str) -> bool {
+    shape_aspect_subtypes().contains(keyword)
+}
+
+/// Keywords that can hold any PMI record consumed by the extractor; files
+/// are dominated by unrelated geometry records that these loops otherwise
+/// scan and parse repeatedly.
+fn pmi_record_keywords() -> &'static BTreeSet<&'static str> {
+    use std::sync::OnceLock;
+    static KEYWORDS: OnceLock<BTreeSet<&'static str>> = OnceLock::new();
+    KEYWORDS.get_or_init(|| {
+        let mut keywords = shape_aspect_subtypes().clone();
+        keywords.extend([
+            "shape_aspect",
+            "composite_shape_aspect",
+            "composite_group_shape_aspect",
+            "all_around_shape_aspect",
+            "datum_feature",
+            "apex",
+            "between_shape_aspect",
+            "continuos_shape_aspect",
+            "continuous_shape_aspect",
+            "derived_shape_aspect",
+            "geometric_alignment",
+            "geometric_node",
+            "perpendicular_to",
+            "parallel_offset",
+            "general_datum_reference",
+            "datum_reference_element",
+            "common_datum",
+            "geometric_item_specific_usage",
+            "dimensional_characteristic_representation",
+            "plus_minus_tolerance",
+            "shape_aspect_relationship",
+            "shape_aspect_deriving_relationship",
+            "shape_aspect_transition",
+            "feature_for_datum_target_relationship",
+            "shape_definition_representation",
+            "tolerance_zone",
+            "annotation_plane",
+            "property_definition",
+            "dimensional_size",
+            "dimensional_size_with_path",
+            "dimensional_size_with_datum_feature",
+            "angular_size",
+            "dimensional_location",
+            "dimensional_location_with_path",
+            "directed_dimensional_location",
+            "angular_location",
+            "datum",
+            "limits_and_fits",
+            "value_range",
+            "measure_qualification",
+            "geometric_tolerance_relationship",
+            "item_identified_representation_usage",
+            "characterized_item_within_representation",
+            "draughting_model_item_association",
+            "draughting_model_item_association_with_placeholder",
+            "qualified_representation_item",
+            "angularity_tolerance",
+            "circular_runout_tolerance",
+            "roundness_tolerance",
+            "coaxiality_tolerance",
+            "concentricity_tolerance",
+            "cylindricity_tolerance",
+            "flatness_tolerance",
+            "parallelism_tolerance",
+            "perpendicularity_tolerance",
+            "position_tolerance",
+            "line_profile_tolerance",
+            "surface_profile_tolerance",
+            "straightness_tolerance",
+            "symmetry_tolerance",
+            "total_runout_tolerance",
+        ]);
+        keywords
+    })
+}
+
+fn is_pmi_keyword(keyword: &str) -> bool {
+    keyword.contains('&') || pmi_record_keywords().contains(keyword)
 }
 
 fn parse_shape_aspect(
@@ -1838,8 +1919,13 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
     let mut plane_item_by_callout: BTreeMap<u64, u64> = BTreeMap::new();
     let qri_qualifiers = collect_qualified_item_qualifiers(instances);
     let mq_qualifiers = collect_measure_qualification_qualifiers(instances);
+    let candidates: Vec<&Entity> = instances
+        .values()
+        .filter(|entity| is_pmi_keyword(&entity.keyword))
+        .collect();
 
-    for (&id, entity) in instances {
+    for &entity in &candidates {
+        let id = entity.id;
         if simple_keyword(entity, "geometric_item_specific_usage") {
             let Some(definition) = entity.params.get(2).and_then(reference) else {
                 continue;
@@ -1937,7 +2023,8 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
     // feature and a shape-definition representation carries the target's
     // length/width/axis items.
     let mut target_params: BTreeMap<u64, TargetParameters> = BTreeMap::new();
-    for (&property_id, entity) in instances {
+    for &entity in &candidates {
+        let property_id = entity.id;
         if !simple_keyword(entity, "property_definition") {
             continue;
         }
@@ -1975,7 +2062,8 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
 
     let mut out = PmiModel::default();
 
-    for (&id, entity) in instances {
+    for &entity in &candidates {
+        let id = entity.id;
         let is_with_datum_feature = simple_keyword(entity, "dimensional_size_with_datum_feature");
         let is_angular =
             simple_keyword(entity, "angular_size") || simple_keyword(entity, "angular_location");
@@ -2160,7 +2248,8 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
         });
     }
 
-    for (&id, entity) in instances {
+    for &entity in &candidates {
+        let id = entity.id;
         let Some(parsed) = parse_tolerance(entity) else {
             continue;
         };
@@ -2215,7 +2304,8 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
         });
     }
 
-    for (&id, entity) in instances {
+    for &entity in &candidates {
+        let id = entity.id;
         if !simple_keyword(entity, "datum") {
             continue;
         }
@@ -2264,7 +2354,7 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
         });
     }
 
-    for entity in instances.values() {
+    for &entity in &candidates {
         let id = entity.id;
         if simple_keyword(entity, "limits_and_fits") {
             out.limits_and_fits.push(PmiLimitsAndFits {
@@ -2337,7 +2427,7 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
         }
     }
 
-    for entity in instances.values() {
+    for &entity in &candidates {
         if entity.keyword != "draughting_model_item_association"
             && entity.keyword != "draughting_model_item_association_with_placeholder"
         {

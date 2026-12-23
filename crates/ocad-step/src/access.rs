@@ -13,6 +13,12 @@ pub(crate) fn simple_keyword(entity: &Entity, keyword: &str) -> bool {
 
 /// Whether `keyword` (simple or `&`-joined complex groups) contains `group`.
 pub(crate) fn keyword_has_group(keyword: &str, group: &str) -> bool {
+    if keyword == group {
+        return true;
+    }
+    if !keyword.contains('&') {
+        return false;
+    }
     keyword.split('&').any(|item| item == group)
 }
 
@@ -232,8 +238,11 @@ pub(crate) fn group_params_with<'a>(
     wanted: &str,
     arity: impl Fn(&str) -> Option<usize>,
 ) -> Option<&'a [Param]> {
+    if keyword == wanted {
+        return Some(params);
+    }
     if !keyword.contains('&') {
-        return (keyword == wanted).then_some(params);
+        return None;
     }
     let mut offset = 0usize;
     for group in keyword.split('&') {
