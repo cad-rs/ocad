@@ -662,10 +662,10 @@ impl PmiWriter<'_> {
                     "TOLERANCE_ZONE('',$, $, .F., (#{}),{form})",
                     tolerance.entity_id
                 ));
-                match tolerance.zone_definition {
+                match &tolerance.zone_definition {
                     Some(ZoneDefinition::Projected { length_mm }) => {
                         let length = match length_mm {
-                            Some(mm) => self.length_measure_simple(mm)?,
+                            Some(mm) => self.length_measure_simple(*mm)?,
                             None => "$".into(),
                         };
                         self.alloc_extra(format!(
@@ -674,7 +674,7 @@ impl PmiWriter<'_> {
                     }
                     Some(ZoneDefinition::Runout { angle_deg }) => match angle_deg {
                         Some(deg) => {
-                            let measure = self.angle_measure_simple(deg)?;
+                            let measure = self.angle_measure_simple(*deg)?;
                             let orientation =
                                 self.alloc_extra(format!("RUNOUT_ZONE_ORIENTATION('',{measure})"));
                             self.alloc_extra(format!(
@@ -685,6 +685,26 @@ impl PmiWriter<'_> {
                             self.alloc_extra(format!("RUNOUT_ZONE_DEFINITION(#{zone},(),$)"));
                         }
                     },
+                    Some(ZoneDefinition::NonUniform { boundaries }) => {
+                        let refs: Vec<String> = boundaries
+                            .iter()
+                            .map(|id| self.reference(Some(*id)))
+                            .collect();
+                        self.alloc_extra(format!(
+                            "NON_UNIFORM_ZONE_DEFINITION(#{zone},({}))",
+                            refs.join(",")
+                        ));
+                    }
+                    Some(ZoneDefinition::ToleranceZone { boundaries }) => {
+                        let refs: Vec<String> = boundaries
+                            .iter()
+                            .map(|id| self.reference(Some(*id)))
+                            .collect();
+                        self.alloc_extra(format!(
+                            "TOLERANCE_ZONE_DEFINITION(#{zone},({}))",
+                            refs.join(",")
+                        ));
+                    }
                     None => {}
                 }
             }
@@ -1441,6 +1461,22 @@ mod tests {
                     Some(ZoneDefinition::Runout { angle_deg: a_deg }),
                     Some(ZoneDefinition::Runout { angle_deg: b_deg }),
                 ) => assert_close(*a_deg, *b_deg),
+                (
+                    Some(ZoneDefinition::NonUniform {
+                        boundaries: a_boundaries,
+                    }),
+                    Some(ZoneDefinition::NonUniform {
+                        boundaries: b_boundaries,
+                    }),
+                ) => assert_eq!(a_boundaries, b_boundaries),
+                (
+                    Some(ZoneDefinition::ToleranceZone {
+                        boundaries: a_boundaries,
+                    }),
+                    Some(ZoneDefinition::ToleranceZone {
+                        boundaries: b_boundaries,
+                    }),
+                ) => assert_eq!(a_boundaries, b_boundaries),
                 (left, right) => panic!("zone mismatch: {left:?} vs {right:?}"),
             }
             assert_eq!(a.datum_references, b.datum_references);
@@ -1672,6 +1708,45 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             "{written}"
         );
         assert!(!written.contains("DATUM_REFERENCE(1,#"), "{written}");
+        assert_models_close(&original, &converted);
+    }
+
+    #[test]
+    fn pmi_non_uniform_and_generic_zone_definitions_round_trip() {
+        let fixture = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#2=( PLANE_ANGLE_UNIT() NAMED_UNIT(*) SI_UNIT($,.RADIAN.) );\n\
+#20=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#21=SHAPE_ASPECT('','',#20,.T.);\n\
+#30=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.2),#1);\n\
+#40=( GEOMETRIC_TOLERANCE('t','',#30,#21) FLATNESS_TOLERANCE() );\n\
+#42=TOLERANCE_ZONE('',$,#21,.F.,(#40),$);\n\
+#43=NON_UNIFORM_ZONE_DEFINITION(#42,(#21));\n\
+#50=( GEOMETRIC_TOLERANCE('t2','',#30,#21) FLATNESS_TOLERANCE() );\n\
+#52=TOLERANCE_ZONE('',$,#21,.F.,(#50),$);\n\
+#53=TOLERANCE_ZONE_DEFINITION(#52,(#21));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let parsed = parse_text(fixture);
+        let pmi = parsed.pmi();
+        assert_eq!(pmi.geometric_tolerances.len(), 2);
+        assert_eq!(
+            pmi.geometric_tolerances[0].zone_definition,
+            Some(ZoneDefinition::NonUniform {
+                boundaries: vec![21],
+            })
+        );
+        assert_eq!(
+            pmi.geometric_tolerances[1].zone_definition,
+            Some(ZoneDefinition::ToleranceZone {
+                boundaries: vec![21],
+            })
+        );
+        let (original, converted, written) = roundtrip(fixture, &StepWriteOptions::default());
+        assert!(
+            written.contains("NON_UNIFORM_ZONE_DEFINITION(")
+                && written.contains("TOLERANCE_ZONE_DEFINITION("),
+            "{written}"
+        );
         assert_models_close(&original, &converted);
     }
 

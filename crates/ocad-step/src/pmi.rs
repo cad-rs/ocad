@@ -366,7 +366,7 @@ pub enum ZoneShape {
 }
 
 /// One tolerance-zone definition.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ZoneDefinition {
     /// Projected zone definition with its projection length in millimetres.
     Projected {
@@ -377,6 +377,16 @@ pub enum ZoneDefinition {
     Runout {
         /// Aperture angle in degrees.
         angle_deg: Option<f64>,
+    },
+    /// Non-uniform zone definition with its boundary shape aspects.
+    NonUniform {
+        /// Boundary shape aspect references in written order.
+        boundaries: Vec<u64>,
+    },
+    /// Generic tolerance-zone definition with its boundary shape aspects.
+    ToleranceZone {
+        /// Boundary shape aspect references in written order.
+        boundaries: Vec<u64>,
     },
 }
 
@@ -1367,6 +1377,22 @@ fn resolve_zone_chain(
                         })
                     });
                 zone_definition = Some(ZoneDefinition::Runout { angle_deg });
+                break;
+            }
+            "non_uniform_zone_definition" => {
+                if entity.params.first().and_then(reference) != Some(zone_id) {
+                    continue;
+                }
+                let boundaries = entity.params.get(1).map(references_of).unwrap_or_default();
+                zone_definition = Some(ZoneDefinition::NonUniform { boundaries });
+                break;
+            }
+            "tolerance_zone_definition" => {
+                if entity.params.first().and_then(reference) != Some(zone_id) {
+                    continue;
+                }
+                let boundaries = entity.params.get(1).map(references_of).unwrap_or_default();
+                zone_definition = Some(ZoneDefinition::ToleranceZone { boundaries });
                 break;
             }
             _ => {}
