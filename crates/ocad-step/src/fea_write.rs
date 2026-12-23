@@ -12,6 +12,7 @@ use std::fmt::Write as _;
 
 use crate::fea::{
     FeaFieldValueRecord, FeaFieldVariableKind, FeaMaterialPropertyKind, FeaModel, FeaStateKind,
+    FeaValue,
 };
 use crate::write::{
     StepWriteOptions, WriteError, WriterUnits, add_writer_units, escape_text, real,
@@ -174,18 +175,24 @@ fn model_is_empty(model: &FeaModel) -> bool {
         && model.constraints.is_empty()
         && model.constraint_values.is_empty()
         && model.mass_measures.is_empty()
+        && model.auxiliaries.is_empty()
 }
 
 impl FeaWriter<'_> {
     fn emit_records(&mut self, model: &FeaModel) -> Result<(), WriteError> {
         for rec in &model.models {
+            let keyword = if rec.model_3d {
+                "FEA_MODEL_3D"
+            } else {
+                "FEA_MODEL"
+            };
             let body = format!(
-                "FEA_MODEL_3D({},{},{},{},{},{},{})",
+                "{keyword}({},{},{},{},{},{},{})",
                 self.string_opt(rec.name.as_deref()),
                 self.reference_list(&rec.items, RefRole::Other),
                 self.reference(rec.context, RefRole::Context),
                 self.string_opt(rec.creating_software.as_deref()),
-                self.select_list(&rec.intended_analysis_codes),
+                self.string_list(&rec.intended_analysis_codes),
                 self.string_opt(rec.description.as_deref()),
                 self.string_opt(rec.analysis_type.as_deref())
             );
@@ -641,6 +648,15 @@ impl FeaWriter<'_> {
             );
             self.add_record(rec.entity_id, body)?;
         }
+        for rec in &model.auxiliaries {
+            let keyword = fea_aux_keyword(&rec.keyword)?;
+            let mut parts = Vec::with_capacity(rec.params.len());
+            for param in &rec.params {
+                parts.push(self.fea_value(param)?);
+            }
+            let body = format!("{keyword}({})", parts.join(","));
+            self.add_record(rec.entity_id, body)?;
+        }
         Ok(())
     }
 
@@ -796,6 +812,31 @@ impl FeaWriter<'_> {
         }
     }
 
+    fn fea_value(&mut self, value: &FeaValue) -> Result<String, WriteError> {
+        match value {
+            FeaValue::Unset => Ok("$".into()),
+            FeaValue::Derived => Ok("*".into()),
+            FeaValue::Str(text) => Ok(format!("'{}'", escape_text(text))),
+            FeaValue::Binary(text) => Ok(format!("\"{text}\"")),
+            FeaValue::Int(value) => Ok(format!("{value}")),
+            FeaValue::Real(value) => real(*value),
+            FeaValue::Enumeration(token) => Ok(format!(".{}.", token.to_ascii_uppercase())),
+            FeaValue::Reference(id) => Ok(self.remember(*id, RefRole::Other)),
+            FeaValue::Typed(name, inner) => Ok(format!(
+                "{}({})",
+                name.to_ascii_uppercase(),
+                self.fea_value(inner)?
+            )),
+            FeaValue::List(items) => {
+                let mut parts = Vec::with_capacity(items.len());
+                for item in items {
+                    parts.push(self.fea_value(item)?);
+                }
+                Ok(format!("({})", parts.join(",")))
+            }
+        }
+    }
+
     fn remember(&mut self, id: u64, role: RefRole) -> String {
         self.roles
             .entry(id)
@@ -914,6 +955,51 @@ impl FeaWriter<'_> {
     }
 }
 
+/// Uppercase keywords of the generic FEA auxiliary entities, in the same
+/// order as `FEA_AUX_ENTITIES` in the extractor.
+const FEA_AUX_KEYWORDS: &[&str] = &[
+    "ALIGNED_CURVE_3D_ELEMENT_COORDINATE_SYSTEM",
+    "ALIGNED_SURFACE_3D_ELEMENT_COORDINATE_SYSTEM",
+    "CONSTANT_SURFACE_3D_ELEMENT_COORDINATE_SYSTEM",
+    "CURVE_3D_ELEMENT_PROPERTY",
+    "CURVE_3D_ELEMENT_REPRESENTATION",
+    "CURVE_ELEMENT_END_OFFSET",
+    "CURVE_ELEMENT_END_RELEASE",
+    "CURVE_ELEMENT_INTERVAL",
+    "CURVE_ELEMENT_INTERVAL_CONSTANT",
+    "CURVE_ELEMENT_INTERVAL_LINEARLY_VARYING",
+    "CURVE_ELEMENT_LOCATION",
+    "ELEMENT_REPRESENTATION",
+    "FEA_AREA_DENSITY",
+    "FEA_CURVE_SECTION_GEOMETRIC_RELATIONSHIP",
+    "FEA_GROUP",
+    "FEA_MATERIAL_PROPERTY_REPRESENTATION_ITEM",
+    "FEA_MOISTURE_ABSORPTION",
+    "FEA_REPRESENTATION_ITEM",
+    "FEA_SECANT_COEFFICIENT_OF_LINEAR_THERMAL_EXPANSION",
+    "FEA_SHELL_BENDING_STIFFNESS",
+    "FEA_SHELL_MEMBRANE_BENDING_COUPLING_STIFFNESS",
+    "FEA_SHELL_MEMBRANE_STIFFNESS",
+    "FEA_SHELL_SHEAR_STIFFNESS",
+    "FEA_SURFACE_SECTION_GEOMETRIC_RELATIONSHIP",
+    "NODE_DEFINITION",
+    "NODE_REPRESENTATION",
+    "NODE_WITH_SOLUTION_COORDINATE_SYSTEM",
+    "NODE_WITH_VECTOR",
+    "PARAMETRIC_CURVE_3D_ELEMENT_COORDINATE_DIRECTION",
+    "PARAMETRIC_CURVE_3D_ELEMENT_COORDINATE_SYSTEM",
+    "PARAMETRIC_SURFACE_3D_ELEMENT_COORDINATE_SYSTEM",
+    "SURFACE_3D_ELEMENT_REPRESENTATION",
+];
+
+fn fea_aux_keyword(keyword: &str) -> Result<&'static str, WriteError> {
+    FEA_AUX_KEYWORDS
+        .iter()
+        .copied()
+        .find(|known| known.eq_ignore_ascii_case(keyword))
+        .ok_or(WriteError::Invalid("unknown FEA auxiliary keyword"))
+}
+
 /// One select token: an uppercase identifier becomes an enumeration, anything
 /// else a quoted string (the extractor reads both into the same text).
 fn select_token(value: &str) -> String {
@@ -933,6 +1019,7 @@ fn select_token(value: &str) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::fea::FEA_AUX_ENTITIES;
     use crate::test_support::parse_text;
 
     const FIXTURE: &str = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
@@ -1026,5 +1113,44 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let empty = FeaModel::default();
         let result = write_fea_step(&empty, &StepWriteOptions::default());
         assert!(matches!(result, Err(WriteError::Invalid(_))));
+    }
+    #[test]
+    fn fea_auxiliary_entity_lists_agree() {
+        assert_eq!(FEA_AUX_ENTITIES.len(), FEA_AUX_KEYWORDS.len());
+        for (lower, upper) in FEA_AUX_ENTITIES.iter().zip(FEA_AUX_KEYWORDS) {
+            assert_eq!(lower.to_ascii_uppercase(), *upper);
+        }
+    }
+
+    #[test]
+    fn fea_model_alias_and_auxiliary_records_round_trip() {
+        let mut text = String::from(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AP242'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=( GEOMETRIC_REPRESENTATION_CONTEXT(3) REPRESENTATION_CONTEXT('C','3D') );\n\
+#6=AXIS2_PLACEMENT_3D('',#1,#2,#2);\n\
+#10=FEA_MODEL('model',(#6),#3,'software',('CODE'),'desc','LINEAR_STATIC');\n",
+        );
+        for (index, keyword) in FEA_AUX_ENTITIES.iter().enumerate() {
+            let id = 100 + index;
+            text.push_str(&format!(
+                "#{id}={}('a{index}',#6,(1.,2.5),.SOME_ENUM.,TYPED(FEA_VALUE(3)),\"00FF\",$,*);\n",
+                keyword.to_ascii_uppercase()
+            ));
+        }
+        text.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
+        let file = parse_text(&text);
+        let fea = file.fea();
+        assert_eq!(fea.models.len(), 1);
+        assert!(!fea.models[0].model_3d);
+        assert_eq!(fea.auxiliaries.len(), FEA_AUX_ENTITIES.len());
+        for (record, keyword) in fea.auxiliaries.iter().zip(FEA_AUX_ENTITIES) {
+            assert_eq!(record.keyword, *keyword);
+        }
+        let written = write_fea_step(fea, &StepWriteOptions::default()).unwrap();
+        assert!(written.contains("FEA_MODEL('model'"));
+        let back = parse_text(&written);
+        assert_eq!(back.fea(), fea);
     }
 }

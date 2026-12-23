@@ -16,6 +16,8 @@ use crate::parser::{Entity, Param};
 pub struct FeaModelRecord {
     /// Entity id.
     pub entity_id: u64,
+    /// Whether the entity is `FEA_MODEL_3D` rather than `FEA_MODEL`.
+    pub model_3d: bool,
     /// Model name.
     pub name: Option<String>,
     /// Representation item references.
@@ -677,6 +679,101 @@ pub struct FeaMassMeasureRecord {
     pub unit: Option<u64>,
 }
 
+/// One parameter value of a generic FEA auxiliary record.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FeaValue {
+    /// `$`.
+    Unset,
+    /// `*`.
+    Derived,
+    /// Quoted string.
+    Str(String),
+    /// Binary literal contents.
+    Binary(String),
+    /// Integer literal.
+    Int(i64),
+    /// Real literal.
+    Real(f64),
+    /// Enumeration token without dots, lowercased.
+    Enumeration(String),
+    /// `#id`.
+    Reference(u64),
+    /// Typed parameter `KEYWORD(value)`.
+    Typed(String, Box<FeaValue>),
+    /// Parenthesized parameter list.
+    List(Vec<FeaValue>),
+}
+
+impl FeaValue {
+    fn from_param(param: &Param) -> Self {
+        match param {
+            Param::Unset => Self::Unset,
+            Param::Derived => Self::Derived,
+            Param::Str(value) => Self::Str(value.clone()),
+            Param::Binary(value) => Self::Binary(value.clone()),
+            Param::Int(value) => Self::Int(*value),
+            Param::Real(value) => Self::Real(*value),
+            Param::Enumeration(value) => Self::Enumeration(value.clone()),
+            Param::Reference(id) => Self::Reference(*id),
+            Param::Typed(name, inner) => {
+                Self::Typed(name.clone(), Box::new(Self::from_param(inner)))
+            }
+            Param::List(items) => Self::List(items.iter().map(Self::from_param).collect()),
+        }
+    }
+}
+
+/// One FEA entity preserved with its original parameter layout.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FeaAuxRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Lowercase entity keyword.
+    pub keyword: String,
+    /// Parameters in written order.
+    pub params: Vec<FeaValue>,
+}
+
+/// FEA entity keywords preserved as generic parameter records.
+pub(crate) const FEA_AUX_ENTITIES: &[&str] = &[
+    "aligned_curve_3d_element_coordinate_system",
+    "aligned_surface_3d_element_coordinate_system",
+    "constant_surface_3d_element_coordinate_system",
+    "curve_3d_element_property",
+    "curve_3d_element_representation",
+    "curve_element_end_offset",
+    "curve_element_end_release",
+    "curve_element_interval",
+    "curve_element_interval_constant",
+    "curve_element_interval_linearly_varying",
+    "curve_element_location",
+    "element_representation",
+    "fea_area_density",
+    "fea_curve_section_geometric_relationship",
+    "fea_group",
+    "fea_material_property_representation_item",
+    "fea_moisture_absorption",
+    "fea_representation_item",
+    "fea_secant_coefficient_of_linear_thermal_expansion",
+    "fea_shell_bending_stiffness",
+    "fea_shell_membrane_bending_coupling_stiffness",
+    "fea_shell_membrane_stiffness",
+    "fea_shell_shear_stiffness",
+    "fea_surface_section_geometric_relationship",
+    "node_definition",
+    "node_representation",
+    "node_with_solution_coordinate_system",
+    "node_with_vector",
+    "parametric_curve_3d_element_coordinate_direction",
+    "parametric_curve_3d_element_coordinate_system",
+    "parametric_surface_3d_element_coordinate_system",
+    "surface_3d_element_representation",
+];
+
+pub(crate) fn is_fea_aux_entity(keyword: &str) -> bool {
+    FEA_AUX_ENTITIES.contains(&keyword)
+}
+
 /// All finite-element analysis records extracted from one file.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FeaModel {
@@ -760,6 +857,8 @@ pub struct FeaModel {
     pub constraint_values: Vec<FeaConstraintValuesRecord>,
     /// Standalone mass measures in entity-id order.
     pub mass_measures: Vec<FeaMassMeasureRecord>,
+    /// Auxiliary FEA records preserved generically in entity-id order.
+    pub auxiliaries: Vec<FeaAuxRecord>,
 }
 
 impl MappedFile {
@@ -876,9 +975,10 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> FeaModel {
     for entity in instances.values() {
         let id = entity.id;
         let params = &entity.params;
-        if simple_keyword(entity, "fea_model_3d") {
+        if simple_keyword(entity, "fea_model_3d") || simple_keyword(entity, "fea_model") {
             out.models.push(FeaModelRecord {
                 entity_id: id,
+                model_3d: simple_keyword(entity, "fea_model_3d"),
                 name: string_at(params, 0),
                 items: references_at(params, 1),
                 context: reference_at(params, 2),
@@ -1021,7 +1121,9 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> FeaModel {
                 model: reference_at(params, 2),
                 nodes: references_at(params, 3),
             });
-        } else if simple_keyword(entity, "fea_axis2_placement_3d") {
+        } else if simple_keyword(entity, "fea_axis2_placement_3d")
+            || simple_keyword(entity, "fea_axis_2_placement_3d")
+        {
             out.coordinate_systems.push(FeaCoordinateSystemRecord {
                 entity_id: id,
                 name: string_at(params, 0),
@@ -1424,6 +1526,12 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> FeaModel {
                 entity_id: id,
                 value: number_at(params, 0),
                 unit: reference_at(params, 1),
+            });
+        } else if is_fea_aux_entity(&entity.keyword) {
+            out.auxiliaries.push(FeaAuxRecord {
+                entity_id: id,
+                keyword: entity.keyword.to_string(),
+                params: params.iter().map(FeaValue::from_param).collect(),
             });
         }
     }

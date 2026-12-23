@@ -163,6 +163,8 @@ fn model_is_empty(model: &AnnotationModel) -> bool {
         && model.cameras.is_empty()
         && model.view_volumes.is_empty()
         && model.planar_boxes.is_empty()
+        && model.fill_areas.is_empty()
+        && model.fill_area_occurrences.is_empty()
         && model.callouts.is_empty()
         && model.callout_relationships.is_empty()
         && model.occurrences.is_empty()
@@ -200,6 +202,8 @@ fn model_max_id(model: &AnnotationModel) -> u64 {
         cameras,
         view_volumes,
         planar_boxes,
+        fill_areas,
+        fill_area_occurrences,
         callouts,
         callout_relationships,
         occurrences,
@@ -299,6 +303,24 @@ impl AnnotationWriter<'_> {
                 self.number_opt(record.width)?,
                 self.number_opt(record.height)?,
                 self.reference(record.placement, RefRole::Placement)
+            );
+            self.add_record(record.entity_id, body)?;
+        }
+        for record in &model.fill_areas {
+            let body = format!(
+                "ANNOTATION_FILL_AREA({},{})",
+                self.string_opt(record.name.as_deref()),
+                self.reference_list(&record.boundaries, RefRole::Other)
+            );
+            self.add_record(record.entity_id, body)?;
+        }
+        for record in &model.fill_area_occurrences {
+            let body = format!(
+                "ANNOTATION_FILL_AREA_OCCURRENCE({},{},{},{})",
+                self.string_opt(record.name.as_deref()),
+                self.reference_list(&record.styles, RefRole::Style),
+                self.reference(record.item, RefRole::Other),
+                self.reference(record.fill_style_target, RefRole::Other)
             );
             self.add_record(record.entity_id, body)?;
         }
@@ -978,5 +1000,27 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let empty = AnnotationModel::default();
         let result = write_annotation_step(&empty, &StepWriteOptions::default());
         assert!(matches!(result, Err(WriteError::Invalid(_))));
+    }
+    #[test]
+    fn annotation_fill_area_records_round_trip() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=ANNOTATION_FILL_AREA('fill',(#5));\n\
+#2=ANNOTATION_FILL_AREA_OCCURRENCE('fillocc',(#7),#1,#5);\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        let model = file.annotations();
+        assert_eq!(model.fill_areas.len(), 1);
+        assert_eq!(model.fill_areas[0].name.as_deref(), Some("fill"));
+        assert_eq!(model.fill_areas[0].boundaries, vec![5]);
+        assert_eq!(model.fill_area_occurrences.len(), 1);
+        assert_eq!(model.fill_area_occurrences[0].styles, vec![7]);
+        assert_eq!(model.fill_area_occurrences[0].item, Some(1));
+        assert_eq!(model.fill_area_occurrences[0].fill_style_target, Some(5));
+        let text = write_annotation_step(model, &StepWriteOptions::default()).unwrap();
+        assert!(text.contains("ANNOTATION_FILL_AREA('fill',(#5));"));
+        assert!(text.contains("ANNOTATION_FILL_AREA_OCCURRENCE('fillocc',(#7),#1,#5);"));
+        let back = parse_text(&text);
+        assert_eq!(back.annotations(), model);
     }
 }

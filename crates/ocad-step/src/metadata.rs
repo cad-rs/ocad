@@ -216,6 +216,15 @@ pub struct SurfaceTextureRepresentationRecord {
     pub context: Option<u64>,
 }
 
+/// One `PRE_DEFINED_ITEM` record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreDefinedItemRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Pre-defined item name.
+    pub name: String,
+}
+
 /// One `MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PresentationRepresentationRecord {
@@ -425,6 +434,8 @@ pub struct MetadataModel {
     /// Mechanical design geometric presentation representations in entity-id
     /// order.
     pub presentation_representations: Vec<PresentationRepresentationRecord>,
+    /// Pre-defined presentation items in entity-id order.
+    pub pre_defined_items: Vec<PreDefinedItemRecord>,
     /// Mechanical design and draughting relationships in entity-id order.
     pub presentation_relationships: Vec<PresentationRelationshipRecord>,
     /// Named `GROUP` records in entity-id order.
@@ -1410,7 +1421,7 @@ pub(crate) fn extract_metadata_with_context(
                     );
                 }
             }
-            "draughting_pre_defined_colour" => {
+            "draughting_pre_defined_colour" | "pre_defined_colour" => {
                 let name = text_or_empty(params.first());
                 let rgb = pre_defined_colour_rgb(&name);
                 if let Some([red, green, blue]) = rgb {
@@ -1433,6 +1444,12 @@ pub(crate) fn extract_metadata_with_context(
                         pre_defined: true,
                     },
                 );
+            }
+            "pre_defined_item" => {
+                metadata.pre_defined_items.push(PreDefinedItemRecord {
+                    entity_id: id,
+                    name: text_or_empty(params.first()),
+                });
             }
             "fill_area_style_colour" => {
                 if let Some(colour) = reference_param(params.get(1)) {

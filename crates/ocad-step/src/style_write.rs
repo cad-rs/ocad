@@ -148,6 +148,7 @@ fn model_is_empty(model: &MetadataModel) -> bool {
         && model.surface_texture_representations.is_empty()
         && model.presentation_representations.is_empty()
         && model.presentation_relationships.is_empty()
+        && model.pre_defined_items.is_empty()
 }
 
 fn bump(max: &mut u64, id: u64) {
@@ -291,6 +292,9 @@ fn model_max_id(model: &MetadataModel, prepared: &PreparedStyleModel) -> u64 {
         bump(&mut max, record.id);
         bump_opt(&mut max, record.rep_1);
         bump_opt(&mut max, record.rep_2);
+    }
+    for record in &model.pre_defined_items {
+        bump(&mut max, record.entity_id);
     }
     for layer in &model.layers {
         bump(&mut max, layer.id);
@@ -815,6 +819,12 @@ impl StyleWriter<'_> {
                 ),
             )?;
         }
+        for record in &model.pre_defined_items {
+            self.put(
+                record.entity_id,
+                format!("PRE_DEFINED_ITEM('{}')", escape_text(&record.name)),
+            )?;
+        }
         for record in &model.presentation_relationships {
             let rep_1 = match record.rep_1 {
                 Some(rep_1) => self.reference(rep_1, RefRole::Other)?,
@@ -1157,5 +1167,27 @@ ENDSEC;\nEND-ISO-10303-21;\n",
             box_characteristics: vec!["BOX_HEIGHT(3);".into()],
         });
         assert!(write_style_step(&bad_token, &StepWriteOptions::default()).is_err());
+    }
+    #[test]
+    fn pre_defined_items_and_colour_alias_round_trip() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=PRE_DEFINED_ITEM('grid');\n\
+#2=PRE_DEFINED_COLOUR('red');\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        let model = file.metadata();
+        assert_eq!(model.pre_defined_items.len(), 1);
+        assert_eq!(model.pre_defined_items[0].name, "grid");
+        assert_eq!(model.style_colours.len(), 1);
+        let colour = model.style_colours.get(&2).unwrap();
+        assert!(colour.pre_defined);
+        assert_eq!(colour.rgb, Some([1.0, 0.0, 0.0]));
+        let text = write_style_step(model, &StepWriteOptions::default()).unwrap();
+        assert!(text.contains("PRE_DEFINED_ITEM('grid');"));
+        let reread = parse_text(&text);
+        let round = reread.metadata();
+        assert_eq!(round.pre_defined_items, model.pre_defined_items);
+        assert_eq!(round.style_colours, model.style_colours);
     }
 }

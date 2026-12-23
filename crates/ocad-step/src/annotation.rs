@@ -188,6 +188,32 @@ pub struct AnnotationOccurrenceRecord {
     pub scale: Option<f64>,
 }
 
+/// One annotation fill area (`ANNOTATION_FILL_AREA`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnotationFillAreaRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Fill area name.
+    pub name: Option<String>,
+    /// Boundary curve/element references in written order.
+    pub boundaries: Vec<u64>,
+}
+
+/// One annotation fill area occurrence (`ANNOTATION_FILL_AREA_OCCURRENCE`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnotationFillAreaOccurrenceRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Occurrence name.
+    pub name: Option<String>,
+    /// Presentation style assignment references.
+    pub styles: Vec<u64>,
+    /// Styled fill area item reference.
+    pub item: Option<u64>,
+    /// Fill style target geometric item reference.
+    pub fill_style_target: Option<u64>,
+}
+
 /// One text literal.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnnotationTextRecord {
@@ -576,6 +602,10 @@ pub struct AnnotationModel {
     pub view_volumes: Vec<ViewVolumeRecord>,
     /// Planar boxes in entity-id order.
     pub planar_boxes: Vec<PlanarBoxRecord>,
+    /// Annotation fill areas in entity-id order.
+    pub fill_areas: Vec<AnnotationFillAreaRecord>,
+    /// Annotation fill area occurrences in entity-id order.
+    pub fill_area_occurrences: Vec<AnnotationFillAreaOccurrenceRecord>,
     /// Callouts in entity-id order.
     pub callouts: Vec<CalloutRecord>,
     /// Callout relationships in entity-id order.
@@ -1652,6 +1682,21 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> AnnotationModel {
                 height: number_param(entity.params.get(2)),
                 placement: reference_param(entity.params.get(3)),
             });
+        } else if entity.keyword == "annotation_fill_area" {
+            out.fill_areas.push(AnnotationFillAreaRecord {
+                entity_id: id,
+                name: string_param(entity.params.first()),
+                boundaries: deep_list_references(entity.params.get(1)),
+            });
+        } else if entity.keyword == "annotation_fill_area_occurrence" {
+            out.fill_area_occurrences
+                .push(AnnotationFillAreaOccurrenceRecord {
+                    entity_id: id,
+                    name: string_param(entity.params.first()),
+                    styles: deep_list_references(entity.params.get(1)),
+                    item: reference_param(entity.params.get(2)),
+                    fill_style_target: reference_param(entity.params.get(3)),
+                });
         } else if let Some(callout) = parse_callout(entity) {
             out.callouts.push(callout);
         } else if entity.keyword == "draughting_callout_relationship"
@@ -1719,6 +1764,7 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> AnnotationModel {
             out.associations.push(association);
         } else if entity.keyword == "draughting_pre_defined_curve_font"
             || entity.keyword == "draughting_pre_defined_text_font"
+            || entity.keyword == "pre_defined_curve_font"
         {
             out.fonts.push(AnnotationFontRecord {
                 entity_id: id,
