@@ -431,6 +431,16 @@ pub struct PmiGeometricTolerance {
     pub other_modifiers: Vec<String>,
     /// Maximum tolerance value in millimetres, when present.
     pub max_value_mm: Option<f64>,
+    /// Defined unit size in millimetres (`GEOMETRIC_TOLERANCE_WITH_DEFINED_UNIT`).
+    pub defined_unit_size_mm: Option<f64>,
+    /// Area unit type token (`CIRCULAR`, `RECTANGULAR`, `SQUARE`).
+    pub area_unit_type: Option<String>,
+    /// Second unit size in millimetres for an area-unit tolerance.
+    pub second_unit_size_mm: Option<f64>,
+    /// Limit condition of a modified geometric tolerance.
+    pub limit_condition: Option<String>,
+    /// Unequally disposed displacement in millimetres.
+    pub displacement_mm: Option<f64>,
     /// Qualifiers attached to the magnitude measure.
     pub magnitude_qualifiers: Vec<PmiQualifier>,
     /// Qualifiers attached to the maximum-tolerance value measure.
@@ -1170,6 +1180,16 @@ fn tolerance_kind(entity: &Entity) -> Option<ToleranceKind> {
     None
 }
 
+fn select_token_text(param: &Param) -> Option<String> {
+    match param {
+        Param::Enumeration(token) => Some(token.to_ascii_uppercase()),
+        Param::Str(value) if !value.is_empty() => Some(value.clone()),
+        Param::Typed(_, inner) => select_token_text(inner),
+        Param::List(items) => items.iter().find_map(select_token_text),
+        _ => None,
+    }
+}
+
 struct ParsedTolerance<'a> {
     kind: ToleranceKind,
     magnitude: Option<&'a Param>,
@@ -1177,6 +1197,11 @@ struct ParsedTolerance<'a> {
     datum_system_refs: Vec<u64>,
     modifiers: Vec<String>,
     max_value: Option<&'a Param>,
+    defined_unit: Option<&'a Param>,
+    area_type: Option<String>,
+    second_unit_size: Option<&'a Param>,
+    limit_condition: Option<String>,
+    displacement: Option<&'a Param>,
 }
 
 fn parse_tolerance(entity: &Entity) -> Option<ParsedTolerance<'_>> {
@@ -1192,17 +1217,24 @@ fn parse_tolerance(entity: &Entity) -> Option<ParsedTolerance<'_>> {
             datum_system_refs = references_of(param);
         }
         let mut modifiers = Vec::new();
-        for group in [
-            "geometric_tolerance_with_modifiers",
-            "modified_geometric_tolerance",
-        ] {
-            if let Some(slice) = group_slice(entity, group) {
-                for param in slice {
-                    collect_enumerations(param, &mut modifiers);
-                }
+        if let Some(slice) = group_slice(entity, "geometric_tolerance_with_modifiers") {
+            for param in slice {
+                collect_enumerations(param, &mut modifiers);
             }
         }
         let max_value = group_slice(entity, "geometric_tolerance_with_maximum_tolerance")
+            .and_then(|slice| slice.first());
+        let defined_unit = group_slice(entity, "geometric_tolerance_with_defined_unit")
+            .and_then(|slice| slice.first());
+        let area_slice = group_slice(entity, "geometric_tolerance_with_defined_area_unit");
+        let area_type = area_slice
+            .and_then(|slice| slice.first())
+            .and_then(select_token_text);
+        let second_unit_size = area_slice.and_then(|slice| slice.get(1));
+        let limit_condition = group_slice(entity, "modified_geometric_tolerance")
+            .and_then(|slice| slice.first())
+            .and_then(select_token_text);
+        let displacement = group_slice(entity, "unequally_disposed_geometric_tolerance")
             .and_then(|slice| slice.first());
         Some(ParsedTolerance {
             kind,
@@ -1211,6 +1243,11 @@ fn parse_tolerance(entity: &Entity) -> Option<ParsedTolerance<'_>> {
             datum_system_refs,
             modifiers,
             max_value,
+            defined_unit,
+            area_type,
+            second_unit_size,
+            limit_condition,
+            displacement,
         })
     } else {
         let params = &entity.params;
@@ -1224,6 +1261,11 @@ fn parse_tolerance(entity: &Entity) -> Option<ParsedTolerance<'_>> {
             datum_system_refs,
             modifiers: Vec::new(),
             max_value: None,
+            defined_unit: None,
+            area_type: None,
+            second_unit_size: None,
+            limit_condition: None,
+            displacement: None,
         })
     }
 }
@@ -1925,6 +1967,12 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
             }
         }
         let max_value_mm = measure_param_mm(instances, file.units.length_to_mm, parsed.max_value);
+        let defined_unit_size_mm =
+            measure_param_mm(instances, file.units.length_to_mm, parsed.defined_unit);
+        let second_unit_size_mm =
+            measure_param_mm(instances, file.units.length_to_mm, parsed.second_unit_size);
+        let displacement_mm =
+            measure_param_mm(instances, file.units.length_to_mm, parsed.displacement);
         let magnitude_qualifiers =
             qualifiers_for_param(parsed.magnitude, &qri_qualifiers, &mq_qualifiers);
         let max_value_qualifiers =
@@ -1941,6 +1989,11 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
             material_requirement,
             other_modifiers,
             max_value_mm,
+            defined_unit_size_mm,
+            area_unit_type: parsed.area_type,
+            second_unit_size_mm,
+            limit_condition: parsed.limit_condition,
+            displacement_mm,
             magnitude_qualifiers,
             max_value_qualifiers,
             zone_shape,

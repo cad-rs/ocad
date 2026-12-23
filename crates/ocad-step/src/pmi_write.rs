@@ -642,6 +642,28 @@ impl PmiWriter<'_> {
                     self.length_measure_with_qualifiers(mm, &tolerance.max_value_qualifiers)?;
                 groups.push(format!("GEOMETRIC_TOLERANCE_WITH_MAXIMUM_TOLERANCE({max})"));
             }
+            if let Some(mm) = tolerance.defined_unit_size_mm {
+                let unit = self.length_measure_simple(mm)?;
+                groups.push(format!("GEOMETRIC_TOLERANCE_WITH_DEFINED_UNIT({unit})"));
+            }
+            if let Some(area_type) = &tolerance.area_unit_type {
+                let second = match tolerance.second_unit_size_mm {
+                    Some(mm) => self.length_measure_simple(mm)?,
+                    None => "$".into(),
+                };
+                groups.push(format!(
+                    "GEOMETRIC_TOLERANCE_WITH_DEFINED_AREA_UNIT(.{area_type}.,{second})"
+                ));
+            }
+            if let Some(condition) = &tolerance.limit_condition {
+                groups.push(format!("MODIFIED_GEOMETRIC_TOLERANCE(.{condition}.)"));
+            }
+            if let Some(mm) = tolerance.displacement_mm {
+                let displacement = self.length_measure_simple(mm)?;
+                groups.push(format!(
+                    "UNEQUALLY_DISPOSED_GEOMETRIC_TOLERANCE({displacement})"
+                ));
+            }
             let body = format!("( {} )", groups.join(" "));
             self.add_record(tolerance.entity_id, body)?;
 
@@ -1448,6 +1470,11 @@ mod tests {
             assert_eq!(a.material_requirement, b.material_requirement);
             assert_eq!(a.other_modifiers, b.other_modifiers);
             assert_close(a.max_value_mm, b.max_value_mm);
+            assert_close(a.defined_unit_size_mm, b.defined_unit_size_mm);
+            assert_eq!(a.area_unit_type, b.area_unit_type);
+            assert_close(a.second_unit_size_mm, b.second_unit_size_mm);
+            assert_eq!(a.limit_condition, b.limit_condition);
+            assert_close(a.displacement_mm, b.displacement_mm);
             assert_eq!(a.magnitude_qualifiers, b.magnitude_qualifiers);
             assert_eq!(a.max_value_qualifiers, b.max_value_qualifiers);
             assert_eq!(a.zone_shape, b.zone_shape);
@@ -2111,5 +2138,65 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert!(written.contains("PRECISION_QUALIFIER(4)"));
         assert!(written.contains("QUALIFIED_REPRESENTATION_ITEM((#6))"));
         assert_models_close(&original, &converted);
+    }
+    const ADVANCED_TOLERANCE_FIXTURE: &str = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#20=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#21=SHAPE_ASPECT('','',#20,.T.);\n\
+#30=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.2),#1);\n\
+#31=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.05),#1);\n\
+#32=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.01),#1);\n\
+#40=( GEOMETRIC_TOLERANCE('t','',#30,#21) GEOMETRIC_TOLERANCE_WITH_DEFINED_UNIT(#31) FLATNESS_TOLERANCE() );\n\
+#41=( GEOMETRIC_TOLERANCE('a','',#30,#21) GEOMETRIC_TOLERANCE_WITH_DEFINED_UNIT(#31) GEOMETRIC_TOLERANCE_WITH_DEFINED_AREA_UNIT(.CIRCULAR.,#32) FLATNESS_TOLERANCE() );\n\
+#42=( GEOMETRIC_TOLERANCE('m','',#30,#21) MODIFIED_GEOMETRIC_TOLERANCE(.MAXIMUM_MATERIAL_CONDITION.) FLATNESS_TOLERANCE() );\n\
+#43=( GEOMETRIC_TOLERANCE('u','',#30,#21) UNEQUALLY_DISPOSED_GEOMETRIC_TOLERANCE(#31) FLATNESS_TOLERANCE() );\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+
+    #[test]
+    fn pmi_advanced_tolerance_subtypes_round_trip() {
+        let options = StepWriteOptions {
+            schema: crate::write::StepSchema::Ap242,
+            ..StepWriteOptions::default()
+        };
+        let file = parse_text(ADVANCED_TOLERANCE_FIXTURE);
+        let tolerance = &file.pmi().geometric_tolerances[0];
+        assert_eq!(tolerance.defined_unit_size_mm, Some(0.05));
+        assert_eq!(
+            file.pmi().geometric_tolerances[1].area_unit_type.as_deref(),
+            Some("CIRCULAR")
+        );
+        assert_eq!(
+            file.pmi().geometric_tolerances[1].second_unit_size_mm,
+            Some(0.01)
+        );
+        assert_eq!(
+            file.pmi().geometric_tolerances[2]
+                .limit_condition
+                .as_deref(),
+            Some("MAXIMUM_MATERIAL_CONDITION")
+        );
+        assert_eq!(
+            file.pmi().geometric_tolerances[3].displacement_mm,
+            Some(0.05)
+        );
+        let written = write_pmi_step(file.pmi(), &options).unwrap();
+        assert!(
+            written.contains("GEOMETRIC_TOLERANCE_WITH_DEFINED_UNIT(#"),
+            "{written}"
+        );
+        assert!(
+            written.contains("GEOMETRIC_TOLERANCE_WITH_DEFINED_AREA_UNIT(.CIRCULAR.,#"),
+            "{written}"
+        );
+        assert!(
+            written.contains("MODIFIED_GEOMETRIC_TOLERANCE(.MAXIMUM_MATERIAL_CONDITION.)"),
+            "{written}"
+        );
+        assert!(
+            written.contains("UNEQUALLY_DISPOSED_GEOMETRIC_TOLERANCE(#"),
+            "{written}"
+        );
+        let back = parse_text(&written);
+        assert_models_close(file.pmi(), back.pmi());
     }
 }
