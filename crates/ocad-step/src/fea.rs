@@ -704,6 +704,129 @@ pub struct FeaMassMeasureRecord {
     pub unit: Option<u64>,
 }
 
+/// One FEA element coordinate-system or parametric-direction record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FeaElementCoordinateSystemRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Lowercase source keyword.
+    pub keyword: String,
+    /// Item name.
+    pub name: Option<String>,
+    /// Referenced coordinate system, orientation or direction.
+    pub reference: Option<u64>,
+    /// Axis index for surface coordinate systems.
+    pub axis: Option<i64>,
+    /// Rotation angle in file units for surface coordinate systems.
+    pub angle: Option<f64>,
+}
+
+/// One curve element property (`CURVE_3D_ELEMENT_PROPERTY`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaCurveElementPropertyRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Property identifier.
+    pub property_id: Option<String>,
+    /// Property description.
+    pub description: Option<String>,
+    /// Interval definition references.
+    pub intervals: Vec<u64>,
+    /// End offset references.
+    pub end_offsets: Vec<u64>,
+    /// End release references.
+    pub end_releases: Vec<u64>,
+}
+
+/// One curve element location (`CURVE_ELEMENT_LOCATION`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaCurveElementLocationRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Referenced parametric point.
+    pub coordinate: Option<u64>,
+}
+
+/// One curve element interval (`CURVE_ELEMENT_INTERVAL*`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FeaCurveElementIntervalRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Lowercase source keyword.
+    pub keyword: String,
+    /// Finish position reference.
+    pub finish_position: Option<u64>,
+    /// Euler angles reference.
+    pub eu_angles: Option<u64>,
+    /// Constant-section definition reference.
+    pub section: Option<u64>,
+    /// Linearly-varying section definition references.
+    pub sections: Vec<u64>,
+}
+
+/// One curve element end offset (`CURVE_ELEMENT_END_OFFSET`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FeaCurveElementEndOffsetRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Coordinate-system select token.
+    pub coordinate_system: Option<String>,
+    /// Offset vector components.
+    pub offset_vector: Vec<f64>,
+}
+
+/// One curve element end release (`CURVE_ELEMENT_END_RELEASE`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaCurveElementEndReleaseRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Coordinate-system select token.
+    pub coordinate_system: Option<String>,
+    /// Release packet references.
+    pub releases: Vec<u64>,
+}
+
+/// One curve/surface section geometric relationship.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaSectionRelationshipRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Lowercase source keyword.
+    pub keyword: String,
+    /// Section definition reference.
+    pub section: Option<u64>,
+    /// Analysis item reference.
+    pub item: Option<u64>,
+}
+
+/// One FEAgroup (`FEA_GROUP`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaGroupRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Group name.
+    pub name: Option<String>,
+    /// Group description.
+    pub description: Option<String>,
+    /// Owning model reference.
+    pub model: Option<u64>,
+}
+
+/// One node definition (`NODE_DEFINITION`, a shape aspect).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaNodeDefinitionRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Shape aspect name.
+    pub name: Option<String>,
+    /// Shape aspect description.
+    pub description: Option<String>,
+    /// Owning shape reference.
+    pub of_shape: Option<u64>,
+    /// Product-definitional flag.
+    pub product_definitional: Option<bool>,
+}
+
 /// One parameter value of a generic FEA auxiliary record.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FeaValue {
@@ -761,25 +884,8 @@ pub struct FeaAuxRecord {
 
 /// FEA entity keywords preserved as generic parameter records.
 pub(crate) const FEA_AUX_ENTITIES: &[&str] = &[
-    "aligned_curve_3d_element_coordinate_system",
-    "aligned_surface_3d_element_coordinate_system",
-    "constant_surface_3d_element_coordinate_system",
-    "curve_3d_element_property",
-    "curve_element_end_offset",
-    "curve_element_end_release",
-    "curve_element_interval",
-    "curve_element_interval_constant",
-    "curve_element_interval_linearly_varying",
-    "curve_element_location",
-    "fea_curve_section_geometric_relationship",
-    "fea_group",
     "fea_material_property_representation_item",
     "fea_representation_item",
-    "fea_surface_section_geometric_relationship",
-    "node_definition",
-    "parametric_curve_3d_element_coordinate_direction",
-    "parametric_curve_3d_element_coordinate_system",
-    "parametric_surface_3d_element_coordinate_system",
 ];
 
 pub(crate) fn is_fea_aux_entity(keyword: &str) -> bool {
@@ -869,6 +975,24 @@ pub struct FeaModel {
     pub constraint_values: Vec<FeaConstraintValuesRecord>,
     /// Standalone mass measures in entity-id order.
     pub mass_measures: Vec<FeaMassMeasureRecord>,
+    /// Element coordinate systems and parametric directions in entity-id order.
+    pub element_coordinate_systems: Vec<FeaElementCoordinateSystemRecord>,
+    /// Curve element properties in entity-id order.
+    pub curve_element_properties: Vec<FeaCurveElementPropertyRecord>,
+    /// Curve element locations in entity-id order.
+    pub curve_element_locations: Vec<FeaCurveElementLocationRecord>,
+    /// Curve element intervals in entity-id order.
+    pub curve_element_intervals: Vec<FeaCurveElementIntervalRecord>,
+    /// Curve element end offsets in entity-id order.
+    pub curve_element_end_offsets: Vec<FeaCurveElementEndOffsetRecord>,
+    /// Curve element end releases in entity-id order.
+    pub curve_element_end_releases: Vec<FeaCurveElementEndReleaseRecord>,
+    /// Curve/surface section geometric relationships in entity-id order.
+    pub section_relationships: Vec<FeaSectionRelationshipRecord>,
+    /// FEAgroups in entity-id order.
+    pub groups: Vec<FeaGroupRecord>,
+    /// Node definitions in entity-id order.
+    pub node_definitions: Vec<FeaNodeDefinitionRecord>,
     /// Auxiliary FEA records preserved generically in entity-id order.
     pub auxiliaries: Vec<FeaAuxRecord>,
 }
@@ -1627,6 +1751,118 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> FeaModel {
                 constraint: reference_at(params, 1),
                 freedoms: reference_at(params, 2),
                 values: measured_values(params.get(3)),
+            });
+        } else if simple_keyword(entity, "aligned_curve_3d_element_coordinate_system")
+            || simple_keyword(entity, "aligned_surface_3d_element_coordinate_system")
+        {
+            out.element_coordinate_systems
+                .push(FeaElementCoordinateSystemRecord {
+                    entity_id: id,
+                    keyword: entity.keyword.to_string(),
+                    name: string_at(params, 0),
+                    reference: reference_at(params, 1),
+                    axis: None,
+                    angle: None,
+                });
+        } else if simple_keyword(entity, "constant_surface_3d_element_coordinate_system")
+            || simple_keyword(entity, "parametric_surface_3d_element_coordinate_system")
+        {
+            out.element_coordinate_systems
+                .push(FeaElementCoordinateSystemRecord {
+                    entity_id: id,
+                    keyword: entity.keyword.to_string(),
+                    name: string_at(params, 0),
+                    reference: None,
+                    axis: integer_at(params, 1),
+                    angle: number_at(params, 2),
+                });
+        } else if simple_keyword(entity, "parametric_curve_3d_element_coordinate_direction")
+            || simple_keyword(entity, "parametric_curve_3d_element_coordinate_system")
+        {
+            out.element_coordinate_systems
+                .push(FeaElementCoordinateSystemRecord {
+                    entity_id: id,
+                    keyword: entity.keyword.to_string(),
+                    name: string_at(params, 0),
+                    reference: reference_at(params, 1),
+                    axis: None,
+                    angle: None,
+                });
+        } else if simple_keyword(entity, "curve_3d_element_property") {
+            out.curve_element_properties
+                .push(FeaCurveElementPropertyRecord {
+                    entity_id: id,
+                    property_id: string_at(params, 0),
+                    description: string_at(params, 1),
+                    intervals: references_at(params, 2),
+                    end_offsets: references_at(params, 3),
+                    end_releases: references_at(params, 4),
+                });
+        } else if simple_keyword(entity, "curve_element_location") {
+            out.curve_element_locations
+                .push(FeaCurveElementLocationRecord {
+                    entity_id: id,
+                    coordinate: reference_at(params, 0),
+                });
+        } else if simple_keyword(entity, "curve_element_interval")
+            || simple_keyword(entity, "curve_element_interval_constant")
+            || simple_keyword(entity, "curve_element_interval_linearly_varying")
+        {
+            out.curve_element_intervals
+                .push(FeaCurveElementIntervalRecord {
+                    entity_id: id,
+                    keyword: entity.keyword.to_string(),
+                    finish_position: reference_at(params, 0),
+                    eu_angles: reference_at(params, 1),
+                    section: if simple_keyword(entity, "curve_element_interval_constant") {
+                        reference_at(params, 2)
+                    } else {
+                        None
+                    },
+                    sections: if simple_keyword(entity, "curve_element_interval_linearly_varying") {
+                        references_at(params, 2)
+                    } else {
+                        Vec::new()
+                    },
+                });
+        } else if simple_keyword(entity, "curve_element_end_offset") {
+            out.curve_element_end_offsets
+                .push(FeaCurveElementEndOffsetRecord {
+                    entity_id: id,
+                    coordinate_system: select_text_at(params, 0),
+                    offset_vector: numbers_recursive(params.get(1)),
+                });
+        } else if simple_keyword(entity, "curve_element_end_release") {
+            out.curve_element_end_releases
+                .push(FeaCurveElementEndReleaseRecord {
+                    entity_id: id,
+                    coordinate_system: select_text_at(params, 0),
+                    releases: references_at(params, 1),
+                });
+        } else if simple_keyword(entity, "fea_curve_section_geometric_relationship")
+            || simple_keyword(entity, "fea_surface_section_geometric_relationship")
+        {
+            out.section_relationships
+                .push(FeaSectionRelationshipRecord {
+                    entity_id: id,
+                    keyword: entity.keyword.to_string(),
+                    section: reference_at(params, 0),
+                    item: reference_at(params, 1),
+                });
+        } else if simple_keyword(entity, "fea_group") {
+            out.groups.push(FeaGroupRecord {
+                entity_id: id,
+                name: string_at(params, 0),
+                description: string_at(params, 1),
+                model: reference_at(params, 2),
+            });
+        } else if simple_keyword(entity, "node_definition") {
+            out.node_definitions.push(FeaNodeDefinitionRecord {
+                entity_id: id,
+                name: string_at(params, 0),
+                description: string_at(params, 1),
+                of_shape: reference_at(params, 2),
+                product_definitional: boolean_at(params, 3),
             });
         } else if simple_keyword(entity, "mass_measure_with_unit") {
             out.mass_measures.push(FeaMassMeasureRecord {

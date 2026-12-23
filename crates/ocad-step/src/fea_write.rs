@@ -175,6 +175,15 @@ fn model_is_empty(model: &FeaModel) -> bool {
         && model.constraints.is_empty()
         && model.constraint_values.is_empty()
         && model.mass_measures.is_empty()
+        && model.element_coordinate_systems.is_empty()
+        && model.curve_element_properties.is_empty()
+        && model.curve_element_locations.is_empty()
+        && model.curve_element_intervals.is_empty()
+        && model.curve_element_end_offsets.is_empty()
+        && model.curve_element_end_releases.is_empty()
+        && model.section_relationships.is_empty()
+        && model.groups.is_empty()
+        && model.node_definitions.is_empty()
         && model.auxiliaries.is_empty()
 }
 
@@ -704,6 +713,132 @@ impl FeaWriter<'_> {
             );
             self.add_record(rec.entity_id, body)?;
         }
+        for rec in &model.element_coordinate_systems {
+            let name = self.string_opt(rec.name.as_deref());
+            let keyword = match rec.keyword.as_str() {
+                "aligned_curve_3d_element_coordinate_system" => {
+                    "ALIGNED_CURVE_3D_ELEMENT_COORDINATE_SYSTEM"
+                }
+                "aligned_surface_3d_element_coordinate_system" => {
+                    "ALIGNED_SURFACE_3D_ELEMENT_COORDINATE_SYSTEM"
+                }
+                "constant_surface_3d_element_coordinate_system" => {
+                    "CONSTANT_SURFACE_3D_ELEMENT_COORDINATE_SYSTEM"
+                }
+                "parametric_curve_3d_element_coordinate_direction" => {
+                    "PARAMETRIC_CURVE_3D_ELEMENT_COORDINATE_DIRECTION"
+                }
+                "parametric_curve_3d_element_coordinate_system" => {
+                    "PARAMETRIC_CURVE_3D_ELEMENT_COORDINATE_SYSTEM"
+                }
+                _ => "PARAMETRIC_SURFACE_3D_ELEMENT_COORDINATE_SYSTEM",
+            };
+            let body = match keyword {
+                "CONSTANT_SURFACE_3D_ELEMENT_COORDINATE_SYSTEM"
+                | "PARAMETRIC_SURFACE_3D_ELEMENT_COORDINATE_SYSTEM" => format!(
+                    "{keyword}({name},{},{})",
+                    self.int_opt(rec.axis),
+                    self.real_opt(rec.angle)?
+                ),
+                _ => format!(
+                    "{keyword}({name},{})",
+                    self.reference(rec.reference, RefRole::Other)
+                ),
+            };
+            self.add_record(rec.entity_id, body)?;
+        }
+        for rec in &model.curve_element_properties {
+            let body = format!(
+                "CURVE_3D_ELEMENT_PROPERTY({},{},{},{},{})",
+                self.string_opt(rec.property_id.as_deref()),
+                self.string_opt(rec.description.as_deref()),
+                self.reference_list(&rec.intervals, RefRole::Other),
+                self.reference_list(&rec.end_offsets, RefRole::Other),
+                self.reference_list(&rec.end_releases, RefRole::Other)
+            );
+            self.add_record(rec.entity_id, body)?;
+        }
+        for rec in &model.curve_element_locations {
+            let body = format!(
+                "CURVE_ELEMENT_LOCATION({})",
+                self.reference(rec.coordinate, RefRole::Other)
+            );
+            self.add_record(rec.entity_id, body)?;
+        }
+        for rec in &model.curve_element_intervals {
+            let keyword = match rec.keyword.as_str() {
+                "curve_element_interval_constant" => "CURVE_ELEMENT_INTERVAL_CONSTANT",
+                "curve_element_interval_linearly_varying" => {
+                    "CURVE_ELEMENT_INTERVAL_LINEARLY_VARYING"
+                }
+                _ => "CURVE_ELEMENT_INTERVAL",
+            };
+            let finish = self.reference(rec.finish_position, RefRole::Other);
+            let angles = self.reference(rec.eu_angles, RefRole::Other);
+            let body = if keyword == "CURVE_ELEMENT_INTERVAL_CONSTANT" {
+                format!(
+                    "{keyword}({finish},{angles},{})",
+                    self.reference(rec.section, RefRole::Other)
+                )
+            } else if keyword == "CURVE_ELEMENT_INTERVAL_LINEARLY_VARYING" {
+                format!(
+                    "{keyword}({finish},{angles},{})",
+                    self.reference_list(&rec.sections, RefRole::Other)
+                )
+            } else {
+                format!("{keyword}({finish},{angles})")
+            };
+            self.add_record(rec.entity_id, body)?;
+        }
+        for rec in &model.curve_element_end_offsets {
+            let body = format!(
+                "CURVE_ELEMENT_END_OFFSET({},{})",
+                self.select_opt(rec.coordinate_system.as_deref()),
+                self.number_list(&rec.offset_vector)?
+            );
+            self.add_record(rec.entity_id, body)?;
+        }
+        for rec in &model.curve_element_end_releases {
+            let body = format!(
+                "CURVE_ELEMENT_END_RELEASE({},{})",
+                self.select_opt(rec.coordinate_system.as_deref()),
+                self.reference_list(&rec.releases, RefRole::Other)
+            );
+            self.add_record(rec.entity_id, body)?;
+        }
+        for rec in &model.section_relationships {
+            let keyword = match rec.keyword.as_str() {
+                "fea_curve_section_geometric_relationship" => {
+                    "FEA_CURVE_SECTION_GEOMETRIC_RELATIONSHIP"
+                }
+                _ => "FEA_SURFACE_SECTION_GEOMETRIC_RELATIONSHIP",
+            };
+            let body = format!(
+                "{keyword}({},{})",
+                self.reference(rec.section, RefRole::Other),
+                self.reference(rec.item, RefRole::Other)
+            );
+            self.add_record(rec.entity_id, body)?;
+        }
+        for rec in &model.groups {
+            let body = format!(
+                "FEA_GROUP({},{},{})",
+                self.string_opt(rec.name.as_deref()),
+                self.string_opt(rec.description.as_deref()),
+                self.reference(rec.model, RefRole::Other)
+            );
+            self.add_record(rec.entity_id, body)?;
+        }
+        for rec in &model.node_definitions {
+            let body = format!(
+                "NODE_DEFINITION({},{},{},{})",
+                self.string_opt(rec.name.as_deref()),
+                self.string_opt(rec.description.as_deref()),
+                self.reference(rec.of_shape, RefRole::Other),
+                self.bool_opt(rec.product_definitional)
+            );
+            self.add_record(rec.entity_id, body)?;
+        }
         for rec in &model.auxiliaries {
             let keyword = fea_aux_keyword(&rec.keyword)?;
             let mut parts = Vec::with_capacity(rec.params.len());
@@ -1014,25 +1149,8 @@ impl FeaWriter<'_> {
 /// Uppercase keywords of the generic FEA auxiliary entities, in the same
 /// order as `FEA_AUX_ENTITIES` in the extractor.
 const FEA_AUX_KEYWORDS: &[&str] = &[
-    "ALIGNED_CURVE_3D_ELEMENT_COORDINATE_SYSTEM",
-    "ALIGNED_SURFACE_3D_ELEMENT_COORDINATE_SYSTEM",
-    "CONSTANT_SURFACE_3D_ELEMENT_COORDINATE_SYSTEM",
-    "CURVE_3D_ELEMENT_PROPERTY",
-    "CURVE_ELEMENT_END_OFFSET",
-    "CURVE_ELEMENT_END_RELEASE",
-    "CURVE_ELEMENT_INTERVAL",
-    "CURVE_ELEMENT_INTERVAL_CONSTANT",
-    "CURVE_ELEMENT_INTERVAL_LINEARLY_VARYING",
-    "CURVE_ELEMENT_LOCATION",
-    "FEA_CURVE_SECTION_GEOMETRIC_RELATIONSHIP",
-    "FEA_GROUP",
     "FEA_MATERIAL_PROPERTY_REPRESENTATION_ITEM",
     "FEA_REPRESENTATION_ITEM",
-    "FEA_SURFACE_SECTION_GEOMETRIC_RELATIONSHIP",
-    "NODE_DEFINITION",
-    "PARAMETRIC_CURVE_3D_ELEMENT_COORDINATE_DIRECTION",
-    "PARAMETRIC_CURVE_3D_ELEMENT_COORDINATE_SYSTEM",
-    "PARAMETRIC_SURFACE_3D_ELEMENT_COORDINATE_SYSTEM",
 ];
 
 fn fea_aux_keyword(keyword: &str) -> Result<&'static str, WriteError> {
@@ -1269,6 +1387,79 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             "FEA_SHELL_SHEAR_STIFFNESS('shear',FEA_ISOTROPIC_SYMMETRIC_TENSOR2_2D((1.0,2.0,3.0)));",
         ] {
             assert!(written.contains(keyword), "missing {keyword}\n{written}");
+        }
+        let back = parse_text(&written);
+        assert_eq!(back.fea(), fea);
+    }
+    #[test]
+    fn fea_coordinate_curve_group_and_node_records_round_trip() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AP242'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=( GEOMETRIC_REPRESENTATION_CONTEXT(3) REPRESENTATION_CONTEXT('C','3D') );\n\
+#6=AXIS2_PLACEMENT_3D('',#1,#2,#2);\n\
+#10=FEA_MODEL_3D('model',(#6),#3,'software',('CODE'),'desc','LINEAR_STATIC');\n\
+#20=ALIGNED_CURVE_3D_ELEMENT_COORDINATE_SYSTEM('a',#21);\n\
+#21=FEA_AXIS2_PLACEMENT_3D('cs',#1,#2,#2,.CARTESIAN.,'d');\n\
+#22=ALIGNED_SURFACE_3D_ELEMENT_COORDINATE_SYSTEM('b',#21);\n\
+#23=CONSTANT_SURFACE_3D_ELEMENT_COORDINATE_SYSTEM('c',2,0.5);\n\
+#24=PARAMETRIC_CURVE_3D_ELEMENT_COORDINATE_DIRECTION('d',#2);\n\
+#25=PARAMETRIC_CURVE_3D_ELEMENT_COORDINATE_SYSTEM('e',#24);\n\
+#26=PARAMETRIC_SURFACE_3D_ELEMENT_COORDINATE_SYSTEM('f',1,0.25);\n\
+#27=CURVE_3D_ELEMENT_PROPERTY('p','desc',(#28),(#29),(#30));\n\
+#28=CURVE_ELEMENT_INTERVAL(#31,#32);\n\
+#29=CURVE_ELEMENT_END_OFFSET(.CURVE_START.,(1.,2.,3.));\n\
+#30=CURVE_ELEMENT_END_RELEASE(.CURVE_END.,(#33));\n\
+#31=CURVE_ELEMENT_LOCATION(#34);\n\
+#32=EULER_ANGLES((1.,2.,3.));\n\
+#33=CURVE_ELEMENT_END_RELEASE_PACKET(.F.,#32);\n\
+#34=FEA_PARAMETRIC_POINT('pt',(1.,2.,3.,4.));\n\
+#35=CURVE_ELEMENT_INTERVAL_CONSTANT(#31,#32,#36);\n\
+#36=CURVE_ELEMENT_SECTION_DEFINITION('s');\n\
+#37=CURVE_ELEMENT_INTERVAL_LINEARLY_VARYING(#31,#32,(#36,#38));\n\
+#38=CURVE_ELEMENT_SECTION_DEFINITION('s2');\n\
+#39=FEA_CURVE_SECTION_GEOMETRIC_RELATIONSHIP(#36,#40);\n\
+#40=ANALYSIS_ITEM_WITHIN_REPRESENTATION('ai','d',#41,#10);\n\
+#41=ELEMENT_GROUP('eg','desc',#10,());\n\
+#42=FEA_SURFACE_SECTION_GEOMETRIC_RELATIONSHIP(#43,#40);\n\
+#43=SURFACE_SECTION('ss');\n\
+#44=FEA_GROUP('g','desc',#10);\n\
+#45=NODE_DEFINITION('nd','desc',#46,.T.);\n\
+#46=SHAPE_ASPECT('sa','',#10,.T.);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let fea = file.fea();
+        assert_eq!(fea.element_coordinate_systems.len(), 6);
+        assert_eq!(fea.curve_element_properties.len(), 1);
+        assert_eq!(fea.curve_element_locations.len(), 1);
+        assert_eq!(fea.curve_element_intervals.len(), 3);
+        assert_eq!(fea.curve_element_end_offsets.len(), 1);
+        assert_eq!(fea.curve_element_end_releases.len(), 1);
+        assert_eq!(fea.section_relationships.len(), 2);
+        assert_eq!(fea.groups.len(), 1);
+        assert_eq!(fea.node_definitions.len(), 1);
+        assert!(fea.auxiliaries.is_empty());
+        let written = write_fea_step(fea, &StepWriteOptions::default()).unwrap();
+        for snippet in [
+            "ALIGNED_CURVE_3D_ELEMENT_COORDINATE_SYSTEM('a',#21);",
+            "ALIGNED_SURFACE_3D_ELEMENT_COORDINATE_SYSTEM('b',#21);",
+            "CONSTANT_SURFACE_3D_ELEMENT_COORDINATE_SYSTEM('c',2,0.5);",
+            "PARAMETRIC_CURVE_3D_ELEMENT_COORDINATE_DIRECTION('d',#2);",
+            "PARAMETRIC_CURVE_3D_ELEMENT_COORDINATE_SYSTEM('e',#24);",
+            "PARAMETRIC_SURFACE_3D_ELEMENT_COORDINATE_SYSTEM('f',1,0.25);",
+            "CURVE_3D_ELEMENT_PROPERTY('p','desc',(#28),(#29),(#30));",
+            "CURVE_ELEMENT_LOCATION(#34);",
+            "CURVE_ELEMENT_INTERVAL(#31,#32);",
+            "CURVE_ELEMENT_INTERVAL_CONSTANT(#31,#32,#36);",
+            "CURVE_ELEMENT_INTERVAL_LINEARLY_VARYING(#31,#32,(#36,#38));",
+            "CURVE_ELEMENT_END_OFFSET(.CURVE_START.,(1.0,2.0,3.0));",
+            "CURVE_ELEMENT_END_RELEASE(.CURVE_END.,(#33));",
+            "FEA_CURVE_SECTION_GEOMETRIC_RELATIONSHIP(#36,#40);",
+            "FEA_SURFACE_SECTION_GEOMETRIC_RELATIONSHIP(#43,#40);",
+            "FEA_GROUP('g','desc',#10);",
+            "NODE_DEFINITION('nd','desc',#46,.T.);",
+        ] {
+            assert!(written.contains(snippet), "missing {snippet}\n{written}");
         }
         let back = parse_text(&written);
         assert_eq!(back.fea(), fea);
