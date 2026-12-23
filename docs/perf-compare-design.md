@@ -1,7 +1,7 @@
 # 跨内核 CAD 操作与 STEP I/O 性能比较工具设计（暂名 cadperf）
 
 - 日期: 2026-12-23
-- 状态: P0 已完成；P1 进行中（2026-12-23：springrep 与 solidcore 适配器已支持基元、布尔、圆角/倒角、STEP 读写，10 个闭式用例在双内核全部通过，并支持 `--memory` 独立进程峰值 RSS 轮；其余内核、Linux 实测与报告台账待续）。首批只比较已调研的 Rust 内核（不含 ocad；OCCT 参照列后续可能加入，目前不确定）
+- 状态: P0 已完成；P1 进行中（2026-12-23：springrep 与 solidcore 适配器已支持基元、布尔、圆角/倒角、STEP 读写，10 个闭式用例在双内核全部通过，并支持 `--memory` 独立进程峰值 RSS 轮；ocad 适配器已按当前已稳定的基元/布尔/STEP 读写 API 接入（其余操作暂报 unsupported）。其余内核、Linux 实测与报告台账待续）。当前比较已调研的 Rust 内核加上受限 ocad 适配器（OCCT 参照列后续可能加入，目前不确定）
 - 对应需求: `docs/requirements.md` §5.2（性能对标方法、计分规则、单线程基线）、§5.6（语料与基准）、§5.7（许可）；竞品调研见 `docs/competitor-survey.md`
 - 相关工具: `cargo xtask step-bench` / `assembly-bench` / `step-assembly-bench`（ocad 自身回归门，保留）；`xtask/src/conformance_adapter.rs` 与 `brep-conformance`（正确性口径）
 
@@ -10,7 +10,7 @@
 **目标**
 
 1. 独立于 `ocad` 内核依赖图的性能比较工具：在**同一台机器、同一组输入、同一操作层次**下，对多个 CAD 内核的建模操作与 STEP 读写计时、验证结果、比较并产出可复现报告。
-2. 首批覆盖已经调研过的 Rust 内核：`solidcore`、`scx`、`cadrs`、`brepkit`、`popkern`、`springrep`、`Workpiece`；`geop` 作为第二梯队按需接入（`truck` 不比较）。本仓库 `ocad` 的公开 API 尚未稳定，第一批暂不纳入；待接口稳定后再作为单个适配器加入，核心与用例不做改动。
+2. 首批覆盖已经调研过的 Rust 内核：`ocad`（受限：基元/布尔/STEP 读写）、`solidcore`、`scx`、`cadrs`、`brepkit`、`popkern`、`springrep`、`Workpiece`；`geop` 作为第二梯队按需接入（`truck` 不比较）。ocad 的其余操作待其公开 API 稳定后再补充。
 3. **`solidcore` 与 `scx` 是两个完全独立的内核条目**：不同源码 pin、不同适配器、不同构建、不同结果列；报告里不合并、不互相继承成绩，只允许在元数据里标注血缘关系。
 4. 内核可以随时增加或删除：新增一个内核只增加一个适配器目录和一个注册清单，不改核心代码、不改用例定义；删除/禁用同理。
 5. 结果可用于工程决策：给出绝对值与相对比值，同时给出完成率、正确性判定、失败/拒绝/不支持分类、中位数与 99 分位、机器与负载、可复现命令。
@@ -30,7 +30,7 @@
 - **外部内核用 dev-dependencies 接入**：每个内核适配器是 `perf/adapters/<id>/` 下的独立 Cargo 包（各自带 `[workspace]` 与锁文件），内核 crate 写在适配器包的 `[dev-dependencies]` 中，适配器实现为 `[[example]] adapter` 目标——Cargo 的 dev-dependencies 对 examples/tests/benches 可用，对普通构建不可用，因此正常构建不会拉入内核，也不会误发布。
   - 适配器由驱动按 `--manifest-path perf/adapters/<id>/Cargo.toml --example adapter --release` 单独构建；不同内核工具链、依赖版本、git 源互不冲突，一个适配器失败不影响其他内核。
   - 拉取的固定内核源码放在仓库根 `temp/perf/vendor/<id>/`（由 `temp/` 规则 git 忽略），适配器清单用相对路径依赖它；所有下载的内核源码、构建产物、语料缓存与运行结果都在 `temp/perf/{vendor,target,corpus,results}/`，不进入仓库交付物。
-- **`ocad` 暂不进入第一批**（2026-12-23 决定）：ocad 的公开 API 还在演进，先固定外部 7 个内核的适配器与比较口径；待 ocad API 稳定后，再按同样形态增加 `perf/adapters/ocad/`（dev-dependency 指向本仓库 `crates/ocad-*`），核心、用例与报告格式无需改动。
+- **`ocad` 先以受限适配器接入**（2026-12-23 决定）：ocad 公开 API 还在演进，当前只映射已稳定的基元（box/cylinder/sphere）、布尔运算与 STEP 读写（`perf/adapters/ocad/`，dev-dependencies 指向本仓库 `crates/ocad-*`，`local = true`）；其余操作在内核接口稳定后再补，未支持操作按 `unsupported` 统计。
 - 每个内核一个独立适配器包（自己的依赖解析与锁文件），由驱动分别构建；一个适配器构建失败不影响其他内核。
 - **本轮比较范围不含 `truck`**：其上游已不再更新，不纳入性能比较（2026-12-23 决定）。
 - **构建配置口径**：默认按每个内核**官方推荐/文档中的最佳配置**构建并完整记录（profile、LTO、features、RUSTFLAGS、工具链、配置开关等）；可另跑一组统一 stock release 配置单独列出，不与最佳配置列混算。
@@ -70,7 +70,7 @@ ocad/
         Cargo.toml
         examples/adapter.rs
       scx/                      # 与 solidcore 分开的目录、pin、适配器
-      (ocad/ 待 API 稳定后加入；dev-dependencies 指向本仓库 crates/ocad-*)
+      ocad/                     # 本地源码 local=true；dev-dependencies 指向 crates/ocad-*
       cadrs/
       brepkit/
       popkern/
@@ -206,6 +206,7 @@ cargo xtask perf ... (驱动，位于根 workspace)
 
 | id | 上游 / 本地来源 | 许可（按快照 Cargo.toml） | 适配器形态 | 备注 |
 |---|---|---|---|---|
+| `ocad` | 本仓库 working tree（记录运行时 git HEAD） | MIT | `perf/adapters/ocad/`，`local = true`，dev-dependencies 指向 `crates/ocad-*` | 当前仅基元（box/cylinder/sphere）/布尔/STEP 读写；其余操作 unsupported |
 | `solidcore` | `tangency-labs/solidcore`，独立 pin | Apache-2.0 | `perf/adapters/solidcore/`（独立包、`[workspace]`、锁文件） | **独立列**；不与其他内核共享适配器 |
 | `scx` | `tangency-labs/scx`，独立 pin（其内部 pin 的 solidcore 版本不用于替换本行 solidcore） | Apache-2.0 | `perf/adapters/scx/`（与 solidcore 完全分开的包与锁文件） | **独立列**；能力缺口/拒绝按实际统计，不与 solidcore 合并 |
 | `cadrs` | `netrondev/cadrs`，独立 pin | MIT OR Apache-2.0 | `perf/adapters/cadrs/` | 只需 `cadrs_kernel`，避开 Bevy 应用依赖；记录其 nightly 工具链 |
@@ -216,7 +217,7 @@ cargo xtask perf ... (驱动，位于根 workspace)
 
 **第二梯队与后续候选（同样只需加目录与注册，不改核心）**
 
-- `ocad`：本仓库；待 API 稳定后加入，`perf/adapters/ocad/` 的 dev-dependencies 指向 `crates/ocad-*`，记录运行时的 ocad commit。
+- `ocad` 的其余操作：待公开 API 稳定后按同样形态补充到现有 `perf/adapters/ocad/`。
 - `geop`：`MIT OR Apache-2.0`，已有 `ops/geop-ops-step` 与基础操作，可补 STEP/建模组。
 - `rcad-pro`：本地只读参照库，非竞品，能否作为可选参照由用户另行确认；不进入默认列表，也不复制其代码。
 - `Fornjot`：已停止开发、无 STEP，默认不纳入比较。
@@ -287,7 +288,7 @@ temp/perf/results/<run>/
 | P0 契约 | 仓库内骨架：根 workspace `exclude = ["perf"]`；`xtask/src/perf/` 驱动骨架；`perf/crates/{cadperf-protocol,cadperf-adapter-sdk}`；`perf/adapters/` 独立包 + dev-dependencies + `[[example]] adapter` 构建流程；`temp/perf/` 目录约定与语料 manifest 格式 | 两个最小适配器（先 `springrep` 与 `solidcore`）能握手、准备、计时、验证、退出；`cargo xtask ci`、`cargo test --workspace`、`cargo deny` 不受影响 |
 | P1 核心矩阵 | 基元/构造/布尔/圆角/细分/测量 + STEP read/write/roundtrip 的声明式用例与真值（闭式/不变量/有效性）；macOS 与 Linux 运行；单线程、重复统计、超时、内存、报告；摘要写入 `docs/perf-results/` | 同一用例在至少 2 个内核上 `ok` 并产出可复现 TSV/MD/JSON；改 pin/用例后 manifest 可审计；失败类别完整；macOS/Linux 都能跑通 |
 | P2 首批内核 | 独立接入 `solidcore`、`scx`、`cadrs`、`brepkit`、`popkern`、`springrep`、`Workpiece`；每个内核声明支持能力并处理自身 API 特殊点；为 STEP 写出与复杂操作增加独立/交叉读取器验证 | 7 个外部内核同轮运行；solidcore/scx 独立列与独立 pin；任一内核构建失败不阻塞其他内核；交叉验证有明确结论 |
-| P3 扩展与趋势 | `geop` 第二梯队（`truck` 不纳入）；`ocad` API 稳定后按同样适配器接入；SEQ 真实零件序列、大文件 50/500 MB、装配；`compare` 趋势比较；运行手册与周期跑法；OCCT 参照列按后续决定可选加入 | 新增/删除内核只改动 `perf/adapters/<id>/`；报告可对比两次运行的差异并明确环境差异；500 MB 与内存数据可复现 |
+| P3 扩展与趋势 | `geop` 第二梯队（`truck` 不纳入）；扩展 `ocad` 适配器到其余已稳定操作；SEQ 真实零件序列、大文件 50/500 MB、装配；`compare` 趋势比较；运行手册与周期跑法；OCCT 参照列按后续决定可选加入 | 新增/删除内核只改动 `perf/adapters/<id>/`；报告可对比两次运行的差异并明确环境差异；500 MB 与内存数据可复现 |
 
 **已确认项（2026-12-23）**
 
@@ -300,4 +301,4 @@ temp/perf/results/<run>/
 - 平台：macOS 与 Linux 都支持；同一次比较必须同 OS、同架构。
 - 外部语料：只作本机输入，放 `temp/perf/corpus/`，不进入仓库、不随报告发布。
 - 适配器目录：`perf/adapters/<id>` 各自独立 `[workspace]` 与锁文件（避免不同内核依赖/工具链冲突），目前已按此默认写入设计。
-- 首批不含 `ocad`：其 API 尚未稳定，先做外部 7 个已调研的 Rust 内核；API 稳定后再按同样适配器形态接入。
+- `ocad` 以受限适配器接入：先映射已稳定的基元/布尔/STEP 读写 API，其余操作暂不比较。

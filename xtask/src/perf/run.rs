@@ -508,6 +508,7 @@ fn build_manifest(
             "upstream": slot.kernel.manifest.upstream,
             "pin": slot.kernel.manifest.pin,
             "license": slot.kernel.manifest.license,
+            "local": slot.kernel.manifest.local,
             "profile": slot.kernel.manifest.profile,
             "toolchain": slot.kernel.manifest.toolchain,
             "features": slot.kernel.manifest.features,
@@ -533,6 +534,13 @@ fn build_manifest(
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
+    let git_head = crate::corpus_common::git(&repo_root(), &["rev-parse", "HEAD"]).ok();
+    let git_dirty = crate::corpus_common::git(
+        &repo_root(),
+        &["status", "--porcelain", "--untracked-files=no"],
+    )
+    .ok()
+    .map(|status| !status.is_empty());
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -542,6 +550,8 @@ fn build_manifest(
         "version": env!("CARGO_PKG_VERSION"),
         "protocol": PROTOCOL_VERSION,
         "timestamp_unix": timestamp,
+        "git_head": git_head,
+        "git_dirty": git_dirty,
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "uname": uname,

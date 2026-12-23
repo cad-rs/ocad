@@ -17,6 +17,8 @@ pub struct KernelManifest {
     pub license: String,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    #[serde(default)]
+    pub local: bool,
     pub workspace: String,
     #[serde(default)]
     pub toolchain: String,
@@ -159,7 +161,7 @@ pub fn git_head(dir: &Path) -> Result<String, String> {
 
 pub fn build(kernel: &Kernel) -> Result<PathBuf, String> {
     let vendor = vendor_dir(&kernel.manifest.id);
-    if !vendor.exists() {
+    if !kernel.manifest.local && !vendor.exists() {
         return Err(format!(
             "vendor source missing for {} ({}); run `cargo xtask perf fetch --id {}`",
             kernel.manifest.id,

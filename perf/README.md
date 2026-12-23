@@ -7,7 +7,7 @@ The driver is the `perf` subcommand of the repository tooling:
 
 ```sh
 cargo xtask perf list
-cargo xtask perf fetch --id springrep
+cargo xtask perf fetch --id springrep  # ocad is local=true and needs no fetch
 cargo xtask perf doctor
 cargo xtask perf build --id springrep
 cargo xtask perf cases validate

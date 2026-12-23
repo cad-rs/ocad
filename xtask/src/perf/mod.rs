@@ -95,6 +95,13 @@ fn cmd_list(args: &[String]) -> Result<(), String> {
 fn cmd_fetch(args: &[String]) -> Result<(), String> {
     let kernels = selected_kernels(args)?;
     for kernel in kernels {
+        if kernel.manifest.local {
+            println!(
+                "{}: local workspace source, nothing to fetch",
+                kernel.manifest.id
+            );
+            continue;
+        }
         let dest = manifest::vendor_dir(&kernel.manifest.id);
         let sparse = manifest::sparse_patterns(&kernel.manifest);
         let commit = manifest::ensure_checkout(&dest, &kernel.manifest, &sparse)?;
@@ -115,32 +122,36 @@ fn cmd_doctor(args: &[String]) -> Result<(), String> {
         let id = &kernel.manifest.id;
         let vendor = manifest::vendor_dir(id);
         print!("{id}: ");
-        if !vendor.exists() {
-            println!("vendor missing ({})", vendor.display());
-            errors.push(format!("{id}: run `cargo xtask perf fetch --id {id}`"));
-            continue;
-        }
-        if vendor.join(".git").is_dir() {
-            match manifest::git_head(&vendor) {
-                Ok(head) if manifest::pin_matches(&kernel.manifest.pin, &head) => {
-                    print!("pin ok ");
-                }
-                Ok(head) => {
-                    println!(
-                        "pin mismatch: HEAD {head}, manifest {}",
-                        kernel.manifest.pin
-                    );
-                    errors.push(format!("{id}: vendor pin mismatch"));
-                    continue;
-                }
-                Err(err) => {
-                    println!("git check failed: {err}");
-                    errors.push(format!("{id}: {err}"));
-                    continue;
-                }
-            }
+        if kernel.manifest.local {
+            print!("local workspace source ");
         } else {
-            print!("local snapshot (pin unverified) ");
+            if !vendor.exists() {
+                println!("vendor missing ({})", vendor.display());
+                errors.push(format!("{id}: run `cargo xtask perf fetch --id {id}`"));
+                continue;
+            }
+            if vendor.join(".git").is_dir() {
+                match manifest::git_head(&vendor) {
+                    Ok(head) if manifest::pin_matches(&kernel.manifest.pin, &head) => {
+                        print!("pin ok ");
+                    }
+                    Ok(head) => {
+                        println!(
+                            "pin mismatch: HEAD {head}, manifest {}",
+                            kernel.manifest.pin
+                        );
+                        errors.push(format!("{id}: vendor pin mismatch"));
+                        continue;
+                    }
+                    Err(err) => {
+                        println!("git check failed: {err}");
+                        errors.push(format!("{id}: {err}"));
+                        continue;
+                    }
+                }
+            } else {
+                print!("local snapshot (pin unverified) ");
+            }
         }
         let cargo_manifest = kernel.dir.join("Cargo.toml");
         if !kernel.manifest_path.is_file() || !cargo_manifest.is_file() {

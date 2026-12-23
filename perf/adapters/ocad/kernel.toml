@@ -1,0 +1,12 @@
+id = "ocad"
+name = "ocad"
+upstream = "local"
+pin = "working-tree"
+license = "MIT"
+enabled = true
+local = true
+workspace = "perf/adapters/ocad"
+toolchain = ""
+profile = "release"
+features = []
+rustflags = []
