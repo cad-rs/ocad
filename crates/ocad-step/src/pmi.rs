@@ -538,6 +538,9 @@ pub struct PmiAnnotationPlane {
     pub normal: Vector3<f64>,
     /// Unit reference direction in the plane.
     pub x_direction: Vector3<f64>,
+    /// Annotation placeholder reference for
+    /// `DRAUGHTING_MODEL_ITEM_ASSOCIATION_WITH_PLACEHOLDER`.
+    pub placeholder: Option<u64>,
 }
 
 /// Geometry target of a PMI attachment that is not B-rep topology.
@@ -2374,6 +2377,11 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
             origin: frame.origin,
             normal: frame.normal,
             x_direction: frame.x_direction,
+            placeholder: if entity.keyword == "draughting_model_item_association_with_placeholder" {
+                entity.params.get(5).and_then(reference)
+            } else {
+                None
+            },
         });
     }
 

@@ -224,6 +224,7 @@ pub(crate) fn model_max_id(model: &PmiModel) -> u64 {
     for plane in &model.annotation_planes {
         bump(&mut max, plane.entity_id);
         bump(&mut max, plane.owner_entity_id);
+        bump_opt(&mut max, plane.placeholder);
     }
     for record in &model.limits_and_fits {
         bump(&mut max, record.entity_id);
@@ -940,12 +941,17 @@ impl PmiWriter<'_> {
                 self.alloc_extra(format!("ANNOTATION_PLANE('',(),#{item},(#{callout}))"));
             let definition = self.reference(Some(plane.owner_entity_id));
             let _ = annotation_plane;
-            self.add_record(
-                plane.entity_id,
+            let body = if let Some(placeholder) = plane.placeholder {
+                let placeholder = self.reference(Some(placeholder));
+                format!(
+                    "DRAUGHTING_MODEL_ITEM_ASSOCIATION_WITH_PLACEHOLDER('PMI representation to presentation link','',{definition},$,(#{callout}),{placeholder})"
+                )
+            } else {
                 format!(
                     "DRAUGHTING_MODEL_ITEM_ASSOCIATION('PMI representation to presentation link','',{definition},$,(#{callout}))"
-                ),
-            )?;
+                )
+            };
+            self.add_record(plane.entity_id, body)?;
         }
         Ok(())
     }
@@ -1668,6 +1674,7 @@ mod tests {
             .zip(&converted.annotation_planes)
         {
             assert_eq!(a.owner_entity_id, b.owner_entity_id);
+            assert_eq!(a.placeholder, b.placeholder);
             assert_points_close(a.origin, b.origin);
             assert_vectors_close(a.normal, b.normal);
             assert_vectors_close(a.x_direction, b.x_direction);

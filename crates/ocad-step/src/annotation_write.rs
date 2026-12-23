@@ -325,11 +325,20 @@ impl AnnotationWriter<'_> {
             self.add_record(record.entity_id, body)?;
         }
         for record in &model.callouts {
-            let keyword = match record.kind {
-                CalloutKind::Draughting => "DRAUGHTING_CALLOUT",
-                CalloutKind::LeaderDirected => "LEADER_DIRECTED_CALLOUT",
-                CalloutKind::DimensionCurveDirected => "DIMENSION_CURVE_DIRECTED_CALLOUT",
-                CalloutKind::StructuredDimension => "STRUCTURED_DIMENSION_CALLOUT",
+            let keyword = match record.keyword.as_str() {
+                "draughting_callout" => "DRAUGHTING_CALLOUT",
+                "draughting_elements" => "DRAUGHTING_ELEMENTS",
+                "leader_directed_callout" => "LEADER_DIRECTED_CALLOUT",
+                "dimension_curve_directed_callout" => "DIMENSION_CURVE_DIRECTED_CALLOUT",
+                "linear_dimension" => "LINEAR_DIMENSION",
+                "angular_dimension" => "ANGULAR_DIMENSION",
+                "structured_dimension_callout" => "STRUCTURED_DIMENSION_CALLOUT",
+                _ => match record.kind {
+                    CalloutKind::Draughting => "DRAUGHTING_CALLOUT",
+                    CalloutKind::LeaderDirected => "LEADER_DIRECTED_CALLOUT",
+                    CalloutKind::DimensionCurveDirected => "DIMENSION_CURVE_DIRECTED_CALLOUT",
+                    CalloutKind::StructuredDimension => "STRUCTURED_DIMENSION_CALLOUT",
+                },
             };
             let body = format!(
                 "{keyword}({},{})",
@@ -574,6 +583,39 @@ impl AnnotationWriter<'_> {
             record.kind,
             OccurrenceKind::Placeholder | OccurrenceKind::PlaceholderWithLeaderLine
         );
+        let source_keyword = record.keyword.as_str();
+        if matches!(
+            source_keyword,
+            "terminator_symbol" | "leader_terminator" | "dimension_curve_terminator"
+        ) {
+            let annotated_id = record.related.first().copied();
+            let annotated = self.reference(annotated_id, RefRole::Other);
+            params.push(annotated);
+            if source_keyword == "dimension_curve_terminator" {
+                params.push(role);
+            }
+            let keyword = match source_keyword {
+                "leader_terminator" => "LEADER_TERMINATOR",
+                "dimension_curve_terminator" => "DIMENSION_CURVE_TERMINATOR",
+                _ => "TERMINATOR_SYMBOL",
+            };
+            return Ok(format!("{keyword}({})", params.join(",")));
+        }
+        if matches!(
+            source_keyword,
+            "dimension_curve"
+                | "leader_curve"
+                | "projection_curve"
+                | "draughting_annotation_occurrence"
+        ) {
+            let keyword = match source_keyword {
+                "dimension_curve" => "DIMENSION_CURVE",
+                "leader_curve" => "LEADER_CURVE",
+                "projection_curve" => "PROJECTION_CURVE",
+                _ => "DRAUGHTING_ANNOTATION_OCCURRENCE",
+            };
+            return Ok(format!("{keyword}({})", params.join(",")));
+        }
         let keyword = match record.kind {
             OccurrenceKind::Annotation => "ANNOTATION_OCCURRENCE",
             OccurrenceKind::Text => "ANNOTATION_TEXT_OCCURRENCE",
@@ -1041,5 +1083,54 @@ ENDSEC;\nEND-ISO-10303-21;\n",
         assert!(text.contains("PRE_DEFINED_CURVE_FONT('continuous');"));
         let back = parse_text(&text);
         assert_eq!(back.annotations(), file.annotations());
+    }
+    #[test]
+    fn annotation_subtype_simple_entities_round_trip() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=PRESENTATION_STYLE_ASSIGNMENT(());\n\
+#2=DIMENSION_CURVE('dim',(#1),#10);\n\
+#3=LEADER_CURVE('lead',(#1),#10);\n\
+#4=PROJECTION_CURVE('proj',(#1),#10);\n\
+#5=DRAUGHTING_ANNOTATION_OCCURRENCE('ann',(#1),#10);\n\
+#6=TERMINATOR_SYMBOL('term',(#1),#10,#2);\n\
+#7=LEADER_TERMINATOR('lterm',(#1),#10,#2);\n\
+#8=DIMENSION_CURVE_TERMINATOR('dterm',(#1),#10,#2,.ORIGIN.);\n\
+#9=LINEAR_DIMENSION('ld',(#2,#3));\n\
+#11=ANGULAR_DIMENSION('ad',(#2,#3));\n\
+#12=DRAUGHTING_ELEMENTS('de',(#2,#3));\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        let model = file.annotations();
+        assert_eq!(model.occurrences.len(), 7);
+        assert_eq!(model.callouts.len(), 3);
+        assert_eq!(model.occurrences[0].keyword, "dimension_curve");
+        assert_eq!(
+            model.occurrences[3].keyword,
+            "draughting_annotation_occurrence"
+        );
+        assert_eq!(model.occurrences[4].keyword, "terminator_symbol");
+        assert_eq!(model.occurrences[5].keyword, "leader_terminator");
+        assert_eq!(model.occurrences[6].keyword, "dimension_curve_terminator");
+        assert_eq!(model.callouts[0].keyword, "linear_dimension");
+        assert_eq!(model.callouts[1].keyword, "angular_dimension");
+        assert_eq!(model.callouts[2].keyword, "draughting_elements");
+        let text = write_annotation_step(model, &StepWriteOptions::default()).unwrap();
+        for keyword in [
+            "DIMENSION_CURVE('dim'",
+            "LEADER_CURVE('lead'",
+            "PROJECTION_CURVE('proj'",
+            "DRAUGHTING_ANNOTATION_OCCURRENCE('ann'",
+            "TERMINATOR_SYMBOL('term'",
+            "LEADER_TERMINATOR('lterm'",
+            "DIMENSION_CURVE_TERMINATOR('dterm'",
+            "LINEAR_DIMENSION('ld'",
+            "ANGULAR_DIMENSION('ad'",
+            "DRAUGHTING_ELEMENTS('de'",
+        ] {
+            assert!(text.contains(keyword), "missing {keyword}\n{text}");
+        }
+        let back = parse_text(&text);
+        assert_eq!(back.annotations(), model);
     }
 }

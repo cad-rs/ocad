@@ -121,6 +121,8 @@ pub enum CalloutKind {
 pub struct CalloutRecord {
     /// Entity id.
     pub entity_id: u64,
+    /// Source keyword.
+    pub keyword: String,
     /// Callout name.
     pub name: Option<String>,
     /// Callout subtype.
@@ -170,6 +172,8 @@ pub enum OccurrenceKind {
 pub struct AnnotationOccurrenceRecord {
     /// Entity id.
     pub entity_id: u64,
+    /// Source keyword.
+    pub keyword: String,
     /// Occurrence name.
     pub name: Option<String>,
     /// Occurrence subtype.
@@ -1374,9 +1378,11 @@ fn parse_callout(entity: &Entity) -> Option<CalloutRecord> {
     let simple = !entity.keyword.contains('&');
     if simple {
         let kind = match entity.keyword.as_ref() {
-            "draughting_callout" => CalloutKind::Draughting,
+            "draughting_callout" | "draughting_elements" => CalloutKind::Draughting,
             "leader_directed_callout" => CalloutKind::LeaderDirected,
-            "dimension_curve_directed_callout" => CalloutKind::DimensionCurveDirected,
+            "dimension_curve_directed_callout" | "linear_dimension" | "angular_dimension" => {
+                CalloutKind::DimensionCurveDirected
+            }
             "structured_dimension_callout" => CalloutKind::StructuredDimension,
             _ => return None,
         };
@@ -1384,6 +1390,7 @@ fn parse_callout(entity: &Entity) -> Option<CalloutRecord> {
         let contents = deep_list_references(entity.params.get(1));
         return Some(CalloutRecord {
             entity_id: entity.id,
+            keyword: entity.keyword.to_string(),
             name,
             kind,
             contents,
@@ -1406,8 +1413,24 @@ fn parse_callout(entity: &Entity) -> Option<CalloutRecord> {
     };
     let name = first_string(&entity.params);
     let contents = first_list_refs(&entity.params);
+    let keyword = if has_group(entity, "linear_dimension") {
+        "linear_dimension"
+    } else if has_group(entity, "angular_dimension") {
+        "angular_dimension"
+    } else if has_group(entity, "leader_directed_callout") {
+        "leader_directed_callout"
+    } else if has_group(entity, "structured_dimension_callout") {
+        "structured_dimension_callout"
+    } else if has_group(entity, "dimension_curve_directed_callout") {
+        "dimension_curve_directed_callout"
+    } else if has_group(entity, "draughting_elements") {
+        "draughting_elements"
+    } else {
+        "draughting_callout"
+    };
     Some(CalloutRecord {
         entity_id: entity.id,
+        keyword: keyword.to_string(),
         name,
         kind,
         contents,
@@ -1475,8 +1498,25 @@ fn parse_occurrence(entity: &Entity, kind: OccurrenceKind) -> AnnotationOccurren
             }
         }
     }
+    let keyword = if simple {
+        entity.keyword.to_string()
+    } else {
+        match kind {
+            OccurrenceKind::Annotation => "annotation_occurrence",
+            OccurrenceKind::Text => "annotation_text_occurrence",
+            OccurrenceKind::Curve => "annotation_curve_occurrence",
+            OccurrenceKind::Symbol => "annotation_symbol_occurrence",
+            OccurrenceKind::Placeholder => "annotation_placeholder_occurrence",
+            OccurrenceKind::PlaceholderWithLeaderLine => {
+                "annotation_placeholder_occurrence_with_leader_line"
+            }
+            OccurrenceKind::Tessellated => "tessellated_annotation_occurrence",
+        }
+        .to_string()
+    };
     AnnotationOccurrenceRecord {
         entity_id: entity.id,
+        keyword,
         name,
         kind,
         styles,
@@ -1824,7 +1864,11 @@ fn simple_occurrence_kind(entity: &Entity) -> Option<OccurrenceKind> {
             }
             "annotation_text_occurrence" => Some(OccurrenceKind::Text),
             "annotation_curve_occurrence" => Some(OccurrenceKind::Curve),
-            "annotation_symbol_occurrence" => Some(OccurrenceKind::Symbol),
+            "dimension_curve" | "leader_curve" | "projection_curve" => Some(OccurrenceKind::Curve),
+            "annotation_symbol_occurrence"
+            | "terminator_symbol"
+            | "leader_terminator"
+            | "dimension_curve_terminator" => Some(OccurrenceKind::Symbol),
             "annotation_placeholder_occurrence" => Some(OccurrenceKind::Placeholder),
             "annotation_placeholder_occurrence_with_leader_line" => {
                 Some(OccurrenceKind::PlaceholderWithLeaderLine)
