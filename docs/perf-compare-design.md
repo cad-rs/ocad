@@ -1,7 +1,7 @@
 # 跨内核 CAD 操作与 STEP I/O 性能比较工具设计（暂名 cadperf）
 
 - 日期: 2026-12-24
-- 状态: P0 已完成；P1 进行中（2026-12-24：8 个 Rust 内核适配器均已接入：`solidcore`、`springrep`、`scx`（工具链 1.100.0）与 `workpiece` 支持基元/布尔/圆角/倒角/STEP 读写并在 10 个闭式用例全部通过；`brepkit` 与 `cadrs` 缺圆角/倒角（8/10），`popkern` 缺 cone/圆角/倒角（7/10），`ocad` 仅基元/布尔/STEP 读写（6/10）；支持 `--memory` 独立进程峰值 RSS 轮；本机 macOS 全量 8 内核计时与 RSS 摘要已写入 `docs/perf-results/2026-12-24-macos-aarch64.md`；同日新增 OCCT 8.0.2 参考列 `occt`（cadrum 0.9.3 封装），10 个闭式用例全部通过。Linux 实测与 STEP 写出的独立/交叉读取器验证待续）。当前比较已调研的 Rust 内核（含受限 ocad 适配器）与 OCCT 8.0.2 参考列
+- 状态: P0 已完成；P1 进行中（2026-12-24：8 个 Rust 内核适配器均已接入：`solidcore`、`springrep`、`scx`（工具链 1.100.0）与 `workpiece` 支持基元/布尔/圆角/倒角/STEP 读写并在 10 个闭式用例全部通过；`brepkit` 与 `cadrs` 缺圆角/倒角（8/10），`popkern` 缺 cone/圆角/倒角（7/10），`ocad` 仅基元/布尔/STEP 读写（6/10）；支持 `--memory` 独立进程峰值 RSS 轮；本机 macOS 全量 8 内核计时与 RSS 摘要已写入 `docs/perf-results/2026-12-24-macos-aarch64.md`；同日新增 OCCT 8.0.2 参考列 `occt`（cadrum 0.9.3 封装，10 个闭式用例全部通过），9 内核全量计时与 RSS 摘要已写入 `docs/perf-results/2026-12-24-macos-aarch64-nine-kernels.md`。Linux 实测与 STEP 写出的独立/交叉读取器验证待续）。当前比较已调研的 Rust 内核（含受限 ocad 适配器）与 OCCT 8.0.2 参考列
 - 对应需求: `docs/requirements.md` §5.2（性能对标方法、计分规则、单线程基线）、§5.6（语料与基准）、§5.7（许可）；竞品调研见 `docs/competitor-survey.md`
 - 相关工具: `cargo xtask step-bench` / `assembly-bench` / `step-assembly-bench`（ocad 自身回归门，保留）；`xtask/src/conformance_adapter.rs` 与 `brep-conformance`（正确性口径）
 
