@@ -427,7 +427,7 @@ mod probe_tests {
                 for loop_ in body.topo().face_loops(face).unwrap_or_default() {
                     let mut ring: Vec<[f64; 2]> = Vec::new();
                     for use_ in &loop_.uses {
-                        let Ok(eg) = body.edge(use_.edge) else {
+                        let Ok(_) = body.edge(use_.edge) else {
                             continue;
                         };
                         let (Some(s), Some(e)) = (
@@ -442,14 +442,8 @@ mod probe_tests {
                         } else {
                             (p1, p0)
                         };
-                        ring.push([
-                            (a - plane.origin()).dot(&u),
-                            (a - plane.origin()).dot(&v),
-                        ]);
-                        ring.push([
-                            (b - plane.origin()).dot(&u),
-                            (b - plane.origin()).dot(&v),
-                        ]);
+                        ring.push([(a - plane.origin()).dot(&u), (a - plane.origin()).dot(&v)]);
+                        ring.push([(b - plane.origin()).dot(&u), (b - plane.origin()).dot(&v)]);
                     }
                     for w in ring.chunks_exact(2) {
                         area2 += w[0][0] * w[1][1] - w[1][0] * w[0][1];

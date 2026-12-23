@@ -668,10 +668,37 @@ fn face_interior_foot(body: &Body, face: FaceId, query: Point3<f64>) -> Option<P
             if edge_geometry.degenerated {
                 continue;
             }
+            let start_v = body.topo().edge_start(use_.edge)?;
+            let end_v = body.topo().edge_end(use_.edge)?;
+            let start_point = body.point(start_v).ok()?;
+            let end_point = body.point(end_v).ok()?;
+            let curve_start = edge_geometry.curve.point(edge_geometry.range.0).ok()?;
+            let curve_end = edge_geometry.curve.point(edge_geometry.range.1).ok()?;
+            let scale = 1.0
+                + start_point
+                    .coords
+                    .abs()
+                    .max()
+                    .max(end_point.coords.abs().max())
+                    .max(curve_start.coords.abs().max())
+                    .max(curve_end.coords.abs().max());
+            let tol = 1.0e-6 * scale;
+            let range_from_start = if start_v == end_v {
+                true
+            } else {
+                (curve_start - start_point).norm() <= tol && (curve_end - end_point).norm() <= tol
+            };
+            let reverse_sampling = range_from_start != use_.sense.is_forward();
             let steps = 48usize;
             for step in 0..=steps {
-                let parameter = edge_geometry.range.0
-                    + (edge_geometry.range.1 - edge_geometry.range.0) * step as f64 / steps as f64;
+                let fraction = step as f64 / steps as f64;
+                let parameter = if reverse_sampling {
+                    edge_geometry.range.1
+                        + (edge_geometry.range.0 - edge_geometry.range.1) * fraction
+                } else {
+                    edge_geometry.range.0
+                        + (edge_geometry.range.1 - edge_geometry.range.0) * fraction
+                };
                 let point = edge_geometry.curve.point(parameter).ok()?;
                 let (u, v) = ocad_topoalgo::surface_to_uv(&geometry.surface, point).ok()?;
                 if let Some((pu, pv)) = previous {

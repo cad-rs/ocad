@@ -27364,14 +27364,8 @@ fn rebuilt_faces_preserve_orientation(
                 } else {
                     (p1, p0)
                 };
-                ring.push([
-                    (a - plane.origin()).dot(&u),
-                    (a - plane.origin()).dot(&v),
-                ]);
-                ring.push([
-                    (b - plane.origin()).dot(&u),
-                    (b - plane.origin()).dot(&v),
-                ]);
+                ring.push([(a - plane.origin()).dot(&u), (a - plane.origin()).dot(&v)]);
+                ring.push([(b - plane.origin()).dot(&u), (b - plane.origin()).dot(&v)]);
             }
             for w in ring.chunks_exact(2) {
                 area2 += w[0][0] * w[1][1] - w[1][0] * w[0][1];
@@ -36232,6 +36226,14 @@ fn try_blend_planar_chamfer_plan(
                 });
                 continue;
             }
+            if let Err(error) = validate_result_like(&result, body, t) {
+                chamfer_debug(|| {
+                    format!(
+                        "PLANAR-CHAMF edge {edge:?}: cutter {cutter_index} validation failed: {error:?}"
+                    )
+                });
+                continue;
+            }
             cut = Some(result);
             break;
         }
@@ -36240,8 +36242,8 @@ fn try_blend_planar_chamfer_plan(
         };
         current = result;
     }
-    if validate_result_like(&current, body, t).is_err() {
-        chamfer_debug(|| format!("PLANAR-CHAMF edges {edges:?}: validation failed"));
+    if let Err(error) = validate_result_like(&current, body, t) {
+        chamfer_debug(|| format!("PLANAR-CHAMF edges {edges:?}: validation failed: {error:?}"));
         return Ok(None);
     }
     Ok(Some(current))

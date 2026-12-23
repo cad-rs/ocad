@@ -781,9 +781,10 @@ fn plane_cone(p: &Plane, c: &Cone, tol: &Tolerances) -> SurfacePairResult {
         let vo = -shifted / lo;
         let focal = (lo / (4.0 * lambda_t)).abs();
         let vertex = o + e1 * (vt * et.0 + vo * eo.0) + e2 * (vt * et.1 + vo * eo.1);
-        // The focal axis opens away from the apex side.
+        // Completing the square leaves lambda*s^2 + lo*(t - vo) = 0,
+        // so the axis opens along eo with the sign opposite to lo/lambda.
         let open_dir3 = e1 * eo.0 + e2 * eo.1;
-        let sign = (lo / lambda_t).signum();
+        let sign = -(lo / lambda_t).signum();
         let vx = open_dir3 * sign;
         if let Ok(parabola) = ocad_geom::Parabola3::try_new_with_x(vertex, n, vx, focal) {
             return SurfacePairResult::Curves(vec![SectionCurve::Parabola(parabola)]);
@@ -4514,6 +4515,8 @@ mod plane_cone_cases {
             Vector3::new(1.0, 0.0, 0.0),
         )
         .unwrap();
+        let origin = plane.origin();
+        let normal = plane.normal();
         let result = intersect_analytic(
             &ocad_geom::AnalyticSurface::Plane(plane),
             &ocad_geom::AnalyticSurface::Cone(cone45()),
@@ -4524,11 +4527,21 @@ mod plane_cone_cases {
             panic!("parabola section expected, got {result:?}");
         };
         assert_eq!(curves.len(), 1, "{curves:?}");
-        assert!(
-            matches!(curves[0], SectionCurve::Parabola(_)),
-            "{:?}",
-            curves[0]
-        );
+        let SectionCurve::Parabola(parabola) = &curves[0] else {
+            panic!("expected a parabola, got {:?}", curves[0]);
+        };
+        for parameter in [-3.0, -1.0, 0.0, 1.0, 3.0] {
+            let point = parabola.point(parameter);
+            assert!(
+                (point - origin).dot(&normal).abs() < 1.0e-8,
+                "parabola point {parameter} leaves the plane: {point:?}"
+            );
+            let cone_radius = (point.x * point.x + point.y * point.y).sqrt();
+            assert!(
+                (cone_radius + point.z).abs() < 1.0e-8 && point.z <= 1.0e-8,
+                "parabola point {parameter} leaves the cone: {point:?}"
+            );
+        }
     }
 
     #[test]

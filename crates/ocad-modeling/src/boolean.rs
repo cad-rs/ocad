@@ -2444,7 +2444,13 @@ fn section_boundary_breaks(
                         | Curve3::Ellipse(_)
                         | Curve3::Parabola(_)
                         | Curve3::Hyperbola(_),
-                    ) => sampled_pair_points(&section.curve, &geometry.curve, geometry.range, t),
+                    ) => sampled_pair_points(
+                        &section.curve,
+                        &geometry.curve,
+                        geometry.range,
+                        conic_section_window(section, a, b, t),
+                        t,
+                    ),
                     (SectionCurve::Line(_), Curve3::Line(_)) => {
                         let line_t = Tolerances {
                             linear: t.linear,
@@ -2486,6 +2492,7 @@ fn sampled_pair_points(
     a: &SectionCurve,
     b: &Curve3,
     b_range: (f64, f64),
+    a_window: Option<(f64, f64)>,
     t: &Tolerances,
 ) -> Vec<Point3<f64>> {
     let a_curve = match a {
@@ -2514,7 +2521,8 @@ fn sampled_pair_points(
         }
         (points, params)
     };
-    let (a_pts, _a_params) = sample(&a_curve, a_curve.domain());
+    let a_domain = a_window.unwrap_or_else(|| a_curve.domain());
+    let (a_pts, _a_params) = sample(&a_curve, a_domain);
     let (b_pts, _b_params) = sample(b, b_range);
     if a_pts.is_empty() || b_pts.is_empty() {
         return Vec::new();
@@ -2531,7 +2539,6 @@ fn sampled_pair_points(
     };
     let radius = spacing(&a_pts).max(spacing(&b_pts)) * 2.0;
     // Candidate seeds: sample pairs within the radius.
-    let a_domain = a_curve.domain();
     let b_domain = b_range;
     let refine = |u0: f64, v0: f64| -> Option<(f64, f64, Point3<f64>)> {
         let (mut u, mut v) = (u0, v0);
@@ -2733,7 +2740,95 @@ fn raw_section_param(curve: &SectionCurve, p: Point3<f64>, t: &Tolerances) -> Op
             let on = (sp.point(foot).ok()? - p).norm() <= t.linear;
             on.then_some(foot)
         }
-        SectionCurve::Ellipse(_) | SectionCurve::Parabola(_) | SectionCurve::Hyperbola(_) => None,
+        SectionCurve::Ellipse(e) => conic_parameter_ellipse(e, p, t.linear),
+        SectionCurve::Parabola(par) => conic_parameter_parabola(par, p, t.linear),
+        SectionCurve::Hyperbola(h) => conic_parameter_hyperbola(h, p, t.linear),
+    }
+}
+
+/// The eccentric-angle parameter of a point on an ellipse, or `None` when
+/// the point is off the carrier beyond `tol`.
+fn conic_parameter_ellipse(e: &ocad_geom::Ellipse3, p: Point3<f64>, tol: f64) -> Option<f64> {
+    let rel = p - e.center();
+    let x = rel.dot(&e.x_dir()) / e.major_radius();
+    let y = rel.dot(&e.y_dir()) / e.minor_radius();
+    let u = ocad_math::deterministic::atan2(y, x).rem_euclid(std::f64::consts::TAU);
+    ((e.point(u) - p).norm() <= tol).then_some(u)
+}
+
+/// The focal parameter of a point on a parabola (`u = local y`), or `None`
+/// when the point is off the carrier beyond `tol`.
+fn conic_parameter_parabola(par: &ocad_geom::Parabola3, p: Point3<f64>, tol: f64) -> Option<f64> {
+    let rel = p - par.vertex();
+    let u = rel.dot(&par.y_dir());
+    ((par.point(u) - p).norm() <= tol).then_some(u)
+}
+
+/// The hyperbolic-angle parameter of a point on a hyperbola, or `None` when
+/// the point is off the carrier beyond `tol`.
+fn conic_parameter_hyperbola(h: &ocad_geom::Hyperbola3, p: Point3<f64>, tol: f64) -> Option<f64> {
+    let rel = p - h.center();
+    let y = rel.dot(&h.y_dir()) / h.minor_radius();
+    let u = ocad_math::deterministic::log(y + (y * y + 1.0).sqrt());
+    ((h.point(u) - p).norm() <= tol).then_some(u)
+}
+
+/// A finite parameter window covering the section curve's portion inside the
+/// union of its bordering faces' bounding boxes. Conics are unbounded
+/// carriers, so trimming needs the box projection to cut their parameter
+/// axis before the membership scan runs.
+fn conic_section_window(
+    section: &SectionData,
+    a: &Body,
+    b: &Body,
+    t: &Tolerances,
+) -> Option<(f64, f64)> {
+    match &section.curve {
+        SectionCurve::Ellipse(_) => Some((0.0, std::f64::consts::TAU)),
+        SectionCurve::Parabola(par) => {
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for (side, face) in &section.faces {
+                let Some((min, max)) = face_bounds(side.body(a, b), *face, t) else {
+                    continue;
+                };
+                for corner in corners_of(min, max) {
+                    if !corner.iter().all(|c| c.is_finite()) {
+                        continue;
+                    }
+                    let u = (corner - par.vertex()).dot(&par.y_dir());
+                    lo = lo.min(u);
+                    hi = hi.max(u);
+                }
+            }
+            if !lo.is_finite() || !hi.is_finite() {
+                return None;
+            }
+            let margin = (hi - lo).abs().max(1.0) * 1.0e-6 + 10.0 * t.linear;
+            Some((lo - margin, hi + margin))
+        }
+        SectionCurve::Hyperbola(h) => {
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for (side, face) in &section.faces {
+                let Some((min, max)) = face_bounds(side.body(a, b), *face, t) else {
+                    continue;
+                };
+                for corner in corners_of(min, max) {
+                    if !corner.iter().all(|c| c.is_finite()) {
+                        continue;
+                    }
+                    let y = ((corner - h.center()).dot(&h.y_dir())) / h.minor_radius();
+                    let u = ocad_math::deterministic::log(y + (y * y + 1.0).sqrt());
+                    lo = lo.min(u);
+                    hi = hi.max(u);
+                }
+            }
+            if !lo.is_finite() || !hi.is_finite() {
+                return None;
+            }
+            let margin = (hi - lo).abs().max(1.0) * 1.0e-6 + 10.0 * t.linear;
+            Some((lo - margin, hi + margin))
+        }
+        _ => None,
     }
 }
 
@@ -2817,13 +2912,10 @@ fn trim_section(
         .iter()
         .map(|p| match curve {
             SectionCurve::Line(_) => *p,
-            SectionCurve::Circle(_) => p.rem_euclid(std::f64::consts::TAU),
-            // Conic/spline sections are intersection-command outputs;
-            // the boolean trim path never sees them.
-            SectionCurve::Ellipse(_)
-            | SectionCurve::Parabola(_)
-            | SectionCurve::Hyperbola(_)
-            | SectionCurve::Spline(_) => *p,
+            SectionCurve::Circle(_) | SectionCurve::Ellipse(_) => {
+                p.rem_euclid(std::f64::consts::TAU)
+            }
+            SectionCurve::Parabola(_) | SectionCurve::Hyperbola(_) | SectionCurve::Spline(_) => *p,
         })
         .collect();
     cuts.sort_by(|x, y| x.total_cmp(y));
@@ -2834,13 +2926,74 @@ fn trim_section(
         inside_faces_gate(a, b, &section.faces, point_at(param), gate, domains)
     };
     match curve {
-        SectionCurve::Ellipse(_) | SectionCurve::Parabola(_) | SectionCurve::Hyperbola(_) => {
-            // The closed-form conic sections carry no boolean trim window
-            // yet: the sections contribute no pieces (the recorded
-            // divergence — a rejection here turned the corpus's
-            // cone-over-prism cuts red, their imprints riding the
-            // remaining sections).
-            return Ok(pieces);
+        // Conic sections follow the reference interval selection: boundary
+        // breaks and the finite carrier range cut the curve, and each
+        // interval is kept or dropped by its midpoint membership.
+        SectionCurve::Ellipse(_) => {
+            let tau = std::f64::consts::TAU;
+            if cuts.is_empty() {
+                if inside_every(0.0) {
+                    pieces.push(SectionPiece {
+                        section: usize::MAX,
+                        range: (0.0, tau),
+                        ends: (point_at(0.0), point_at(0.0)),
+                        ends_v: (usize::MAX, usize::MAX),
+                        faces: section.faces.clone(),
+                    });
+                }
+                return Ok(pieces);
+            }
+            for pair in cuts.windows(2) {
+                let mid = (pair[0] + pair[1]) / 2.0;
+                if inside_every(mid) {
+                    pieces.push(SectionPiece {
+                        section: usize::MAX,
+                        range: (pair[0], pair[1]),
+                        ends: (point_at(pair[0]), point_at(pair[1])),
+                        ends_v: (usize::MAX, usize::MAX),
+                        faces: section.faces.clone(),
+                    });
+                }
+            }
+            let Some(last) = cuts.last().copied() else {
+                return Ok(pieces);
+            };
+            let first = cuts[0];
+            let mid = (last + first + tau) / 2.0;
+            if inside_every(mid) {
+                pieces.push(SectionPiece {
+                    section: usize::MAX,
+                    range: (last, first + tau),
+                    ends: (point_at(last), point_at(first)),
+                    ends_v: (usize::MAX, usize::MAX),
+                    faces: section.faces.clone(),
+                });
+            }
+        }
+        SectionCurve::Parabola(_) | SectionCurve::Hyperbola(_) => {
+            let Some((lo, hi)) = conic_section_window(section, a, b, t) else {
+                return Ok(pieces);
+            };
+            if hi <= lo {
+                return Ok(pieces);
+            }
+            let mut params = vec![lo];
+            params.extend(cuts.iter().copied().filter(|p| *p > lo && *p < hi));
+            params.push(hi);
+            params.sort_by(|x, y| x.total_cmp(y));
+            dedup_params(&mut params, t);
+            for pair in params.windows(2) {
+                let mid = (pair[0] + pair[1]) / 2.0;
+                if inside_every(mid) {
+                    pieces.push(SectionPiece {
+                        section: usize::MAX,
+                        range: (pair[0], pair[1]),
+                        ends: (point_at(pair[0]), point_at(pair[1])),
+                        ends_v: (usize::MAX, usize::MAX),
+                        faces: section.faces.clone(),
+                    });
+                }
+            }
         }
         SectionCurve::Line(l) => {
             let mut lo = f64::INFINITY;
@@ -3149,8 +3302,8 @@ fn inside_faces_gate(
     saw_side
 }
 
-/// The deterministic u base of a cylinder face: the raw u of the first
-/// ruling (straight edge) in its loop order. All face uv pieces and all
+/// The deterministic u base of a periodic revolved face: the raw u of the
+/// first ruling or arc in its loop order. All face uv pieces and all
 /// point-in-domain queries for this face unwrap against this base, so the
 /// face's parametric frame is single-valued even when its domain crosses
 /// the raw seam. Planes have no periodicity and return 0.
@@ -3158,7 +3311,7 @@ fn cylinder_face_u_base(body: &Body, face: FaceId) -> f64 {
     let Ok(geometry) = body.face(face) else {
         return 0.0;
     };
-    if !matches!(geometry.surface, Surface::Cylinder(_)) {
+    if !matches!(geometry.surface, Surface::Cylinder(_) | Surface::Cone(_)) {
         return 0.0;
     }
     // Arc pieces anchor the frame (see `face_uv_pieces`): the first one's
@@ -3203,7 +3356,7 @@ fn unwrap_near(raw: f64, base: f64) -> f64 {
 fn face_uv_on_branch(body: &Body, face: FaceId, point: Point3<f64>) -> Option<(f64, f64)> {
     let geometry = body.face(face).ok()?;
     let (u, v) = ocad_topoalgo::surface_to_uv(&geometry.surface, point).ok()?;
-    let u = if matches!(geometry.surface, Surface::Cylinder(_)) {
+    let u = if matches!(geometry.surface, Surface::Cylinder(_) | Surface::Cone(_)) {
         unwrap_near(u, cylinder_face_u_base(body, face))
     } else {
         u
@@ -3268,7 +3421,10 @@ fn inside_face_with(
         Some(domain) => domain.classify(u, v, &t),
         None => ocad_topoalgo::point_in_domain(body, face, u, v, &t),
     };
-    !matches!(side, Ok(ocad_topoalgo::DomainSide::Outside))
+    matches!(
+        side,
+        Ok(ocad_topoalgo::DomainSide::Inside | ocad_topoalgo::DomainSide::OnBoundary)
+    )
 }
 
 /// The strict companion of [`inside_face`]: the face's trimmed domain
@@ -4215,7 +4371,26 @@ fn param_on_edge_within(geometry: &EdgeGeometry, p: Point3<f64>, gate: f64) -> O
     // Conic edges answer through the same closest-parameter walk (their
     // parametrizations are smooth and monotone along the arc).
     let param = match &geometry.curve {
-        Curve3::Ellipse(_) | Curve3::Parabola(_) | Curve3::Hyperbola(_) => None,
+        Curve3::Ellipse(e) => {
+            let u = conic_parameter_ellipse(e, p, gate)?;
+            let (r0, r1) = geometry.range;
+            let mid = 0.5 * (r0 + r1);
+            let mut best: Option<f64> = None;
+            for k in -2..=2 {
+                let candidate = u + k as f64 * std::f64::consts::TAU;
+                if candidate >= r0 - gate
+                    && candidate <= r1 + gate
+                    && best.is_none_or(|b| (candidate - mid).abs() < (b - mid).abs())
+                {
+                    best = Some(candidate);
+                }
+            }
+            best
+        }
+        Curve3::Parabola(par) => conic_parameter_parabola(par, p, gate)
+            .filter(|u| *u >= geometry.range.0 - gate && *u <= geometry.range.1 + gate),
+        Curve3::Hyperbola(h) => conic_parameter_hyperbola(h, p, gate)
+            .filter(|u| *u >= geometry.range.0 - gate && *u <= geometry.range.1 + gate),
         Curve3::Trimmed(_) | Curve3::Offset(_) => None,
         Curve3::Spline(_) => project_on_curve(
             &geometry.curve,
@@ -5326,9 +5501,11 @@ fn face_uv_pieces_raw(
         })
     });
     let cursor_face = matches!(surface, Surface::Revolution(_))
-        || (matches!(surface, Surface::Cylinder(_) | Surface::Sphere(_))
-            && (full_turn_ring || has_seam_edge));
-    let seam_fix_face = matches!(surface, Surface::Cylinder(_)) && !cursor_face;
+        || (matches!(
+            surface,
+            Surface::Cylinder(_) | Surface::Cone(_) | Surface::Sphere(_)
+        ) && (full_turn_ring || has_seam_edge));
+    let seam_fix_face = matches!(surface, Surface::Cylinder(_) | Surface::Cone(_)) && !cursor_face;
     let mut assigned: BTreeMap<usize, f64> = BTreeMap::new();
     let mut cursor_u: Option<f64> = None;
     let mut cursor_vertex: Option<usize> = None;
@@ -5416,7 +5593,10 @@ fn face_uv_pieces_raw(
                     // piece's true chord direction). The closed-turn arm
                     // alone is the revolution faces' standing form.
                     let unwrap_arc = !closed_turn
-                        && matches!(surface, Surface::Cylinder(_) | Surface::Sphere(_))
+                        && matches!(
+                            surface,
+                            Surface::Cylinder(_) | Surface::Cone(_) | Surface::Sphere(_)
+                        )
                         && matches!(&piece.curve, Curve3::Circle(_));
                     // A closed full-turn piece unwraps FORWARD from its own
                     // range whatever the loop's use sense — its span is the
@@ -5756,11 +5936,13 @@ fn seam_fix_pieces(
     for piece in pieces.iter_mut() {
         // Keep the piece's own ends close together; arcs wrap around
         // their own 3D midpoint (its lateral angle picks the branch).
-        if let (Curve3::Circle(c), Surface::Cylinder(cyl)) = (&piece.curve, surface) {
+        if let (Curve3::Circle(c), Surface::Cylinder(_) | Surface::Cone(_)) =
+            (&piece.curve, surface)
+        {
             let mid = c.point((piece.range.0 + piece.range.1) / 2.0);
-            let rel = mid - cyl.origin();
-            let mid_u =
-                ocad_math::deterministic::atan2(rel.dot(&cyl.y_dir()), rel.dot(&cyl.x_dir()));
+            let mid_u = ocad_topoalgo::surface_to_uv(surface, mid)
+                .map(|(u, _)| u)
+                .unwrap_or(piece.uv.0.0);
             piece.uv.0.0 = unwrap_near(piece.uv.0.0, mid_u);
             piece.uv.1.0 = unwrap_near(piece.uv.1.0, mid_u);
         } else {
@@ -7382,7 +7564,7 @@ fn region_kept(
             {
                 Some(raw) => {
                     let mid_x = match &geometry.surface {
-                        Surface::Cylinder(_) | Surface::Revolution(_) => {
+                        Surface::Cylinder(_) | Surface::Cone(_) | Surface::Revolution(_) => {
                             let tau = std::f64::consts::TAU;
                             let mut du = (raw.0 - a.0) % tau;
                             if du > std::f64::consts::PI {
@@ -7483,13 +7665,20 @@ fn region_kept(
                 }
                 Ok(own.face_outward_normal(face, radial.normalize()))
             }
-            // The swept kinds the boolean's march tiers carry: the
-            // outward normal at the point's own parametric foot — the
-            // domain mapper answers the foot, the shared derivative
-            // table the frame. The analytic kinds keep their carriers
-            // (widening the arm changed standing classification
-            // behavior in the corpus).
-            (Surface::Extrusion(_) | Surface::Revolution(_) | Surface::Torus(_), _) => {
+            // The swept and conical kinds the boolean's march tiers carry:
+            // the outward normal at the point's own parametric foot — the
+            // domain mapper answers the foot, the shared derivative table
+            // the frame (the derivative frame also follows a left-handed
+            // carrier). The analytic kinds keep their carriers (widening
+            // the arm changed standing classification behavior in the
+            // corpus).
+            (
+                Surface::Cone(_)
+                | Surface::Extrusion(_)
+                | Surface::Revolution(_)
+                | Surface::Torus(_),
+                _,
+            ) => {
                 let (u, v) = ocad_topoalgo::surface_to_uv(&geometry.surface, *p)
                     .map_err(|_| BoolError::UnsupportedGeometry("uv of face".into()))?;
                 let (du, dv) = geometry
@@ -7608,7 +7797,7 @@ fn region_kept(
         {
             Some(raw) => {
                 let mid_x = match &geometry.surface {
-                    Surface::Cylinder(_) | Surface::Revolution(_) => {
+                    Surface::Cylinder(_) | Surface::Cone(_) | Surface::Revolution(_) => {
                         let tau = std::f64::consts::TAU;
                         let mut du = (raw.0 - a.0) % tau;
                         if du > std::f64::consts::PI {
