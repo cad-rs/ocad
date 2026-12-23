@@ -3,7 +3,7 @@
 > 依据: requirements §7 (STEP 读写全自研, 功能对标 OCCT 8.x, 测试对标 OCCT DRAW 测试网格) + 2026-12-17 决定 (STEP 目标定为 OCCT 同等成熟度: 含 tessellated / PMI / annotation / kinematics / FEA 全 schema 域, 不再以"超范围"排除).
 > 更新: 每片落库时改下表数字并在底部"更新记录"加一行; 覆盖报告由 `cargo xtask step-corpus coverage` 随时重生成, 台账中的实体清单以工具报告为准、本文只摘要.
 
-## 0. 当前状态 (0.409, 2026-12-24)
+## 0. 当前状态 (0.410, 2026-12-24)
 
 - **读写门**: 主库 `write-roundtrip` 27/27 clean; NIST 33/33 clean; OCCT flat/assembly 均 325 clean + 11 no_brep + 0 failed (336 件, 2026-12-23 复跑); `document-roundtrip` 主库 27/27、NIST 33/33、OCCT 336/336 clean (1,526,446 实体 / 109,704,604 bytes); OCCT `step-heal` 661 例 647 clean / 14 failed (已知 heal 幅值保真余量, 见 §2.2)。
 - **外部新语料门**: springrep 21 个对抗 STEP 的导入/写回 (`cargo xtask fixture-corpus step`) **21/21 clean**; brep-conformance 手写 STEP 夹具 (`cargo xtask conformance step`, 最小 JSON-line adapter `cargo xtask conformance serve`) **14/14 可执行通过, 4 个 sew 夹具 unsupported**。本轮新语料门暴露并修复 5 项真实内核缺陷: 零长度 `LINE` 边映射与范围保持、隐式 B 样条面别名关键字、非双线性平面样条面的几何平面度量、无界二次曲线线性拉伸面的投影/体积与扫掠面积积分精度、void 壳越出外壳与非正体积检查。
@@ -16,6 +16,7 @@
 - **词法 token 预分配** (2026-12-24): `Lexer::feed` 按 `chunk.len()/3` 预分配 token 缓冲；50 MB 中位 parse 0.861s/58.1 MB/s、peak RSS 322.9 MB (−24.3%)；500 MB 单次 parse 8.658s/57.8 MB/s、write 1.929s、peak RSS 2,941.5 MB (对比 903021d 12.350s/40.5 MB/s/3,357.1 MB，吞吐 +42.7%/峰值 −12.4%)。
 - **坐标参数内联** (2026-12-24): `Param` 新增内联 `Coords2`/`Coords3` 解析点/方向坐标；50 MB 中位 parse 0.791s/63.2 MB/s、peak RSS 266.8 MB (−17.4%)；500 MB 单次 parse 7.999s/62.5 MB/s、write 1.937s、peak RSS 2,389.2 MB (903021d 12.350s/3,357.1 MB，吞吐 +54.4%/峰值 −28.8%)。
 - **重型基准** (2026-12-24): 新增 `step-bench --profile heavy`（B-rep 箱体实体体 + 装配 occurrence + PMI 尺寸/公差）；500 MB 基线 499.1 MB / 11,289,982 实体 / 652,128 面 / 108,688 实体体 / 6,794 产品 / 13,586 occurrence / 6,793 尺寸 / 6,793 公差；parse 156.850s (3.2 MB/s)、write 1.988s、peak RSS 4,559.4 MB；采样定位 PMI 附件锚点二次查找热点。
+- **重型基准优化** (2026-12-24): PMI 附件拓扑预索引、分辨率位集、有序块原始实体表/映射模型表、拓扑向量预分配、`Param` 24 字节 / `Entity` 40 字节；100 MB 重型 parse 37.520s/2.6MB/s/923.3MB → **2.440s/40.7MB/s/557.0MB**；500 MB 重型 parse **156.850s/3.2MB/s/4,559.4MB → 13.600s/36.7MB/s/2,622.8MB**（write 2.214s，峰值 −42.5%）。
 - **网格一致性** (`step-corpus mesh`): 主库 27×4 档 **108/108 pass** (`report/mesh_4tol_20261223.tsv`); NIST 33×4 档 **132/132 pass** (`report/mesh_nist_4tol_20261218.tsv`, 44 file_check pass + 88 skip)。
 - **校验器层**: 0.357 已按用户指示移除 (`document-validation`/`schema-validation`/`gen-step-schema` 不再存在; 0.313-0.356 的校验/WHERE 计数作废)。
 - **大文件基准** (`step-bench`, 2026-12-23 复跑, release arm64 macOS): 500 MB 合成 AP214 文件 8,905,312 实体, `21a3826` 基线 parse 32.871s/15.2 MB/s、write 7.726s/64.7 MB/s、peak RSS 6,540.0 MB；`903021d` parse **12.350s/40.5 MB/s**、write **2.343s/213.4 MB/s**、peak RSS **3,357.1 MB**（parse 2.66×，write 3.30×，峰值 −48.7%）；50 MB 五次中位 parse 1.261s/39.6 MB/s、write 0.197s/253.5 MB/s、peak 462.8 MB。旧 127.251s/26.179s/6,734.9 MB 记录为更早基线，已由本轮同机复测取代。
@@ -438,4 +439,6 @@ assembly 0.87 起无额外失败 (原 `trj4_s1-ai-214` 共享 formation 双定�
 
 | 2026-12-24 | pending | 0.408: 点/方向坐标参数内联 `Coords2`/`Coords3`; 50 MB 中位 parse 0.791s/63.2 MB/s、RSS 266.8 MB (−17.4%); 500 MB 单次 7.999s/62.5 MB/s、write 1.937s、RSS 2,389.2 MB (903021d 3,357.1 MB，吞吐 +54.4%/峰值 −28.8%); 单测/CI/语义门/夹具/核心门全绿 |
 
-| 2026-12-24 | pending | 0.409: 新增 `step-bench --profile heavy` 真实重型 B-rep/装配/PMI 基准；50 MB 49.2MB/1,178,374实体/68,064面/509.9MB RSS parse 2.725s；500 MB 499.1MB/11,289,982实体/652,128面/108,688体/6,794产品/13,586 occurrence/6,793尺寸+公差 parse 156.850s (3.2MB/s)/RSS 4,559.4MB；定位 PMI attachment_anchor 二次扫描热点 |
+| 2026-12-24 | `f3617e6` | 0.409: 新增 `step-bench --profile heavy` 真实重型 B-rep/装配/PMI 基准；50 MB 49.2MB/1,178,374实体/68,064面/509.9MB RSS parse 2.725s；500 MB 499.1MB/11,289,982实体/652,128面/108,688体/6,794产品/13,586 occurrence/6,793尺寸+公差 parse 156.850s (3.2MB/s)/RSS 4,559.4MB；定位 PMI attachment_anchor 二次扫描热点 |
+
+| 2026-12-24 | pending | 0.410: PMI 拓扑预索引 + 分辨率位集 + 有序块原始实体表/映射模型表 + 拓扑向量预分配 + Param 24B/Entity 40B；100 MB 重型 parse 37.520s/923.3MB → 2.440s/557.0MB；500 MB 重型 parse 156.850s/3.2MB/s/4,559.4MB → 13.600s/36.7MB/s/2,622.8MB (write 2.214s, 峰值 −42.5%)；ocad-step 464 passed、ci/语义/夹具门复跑 |

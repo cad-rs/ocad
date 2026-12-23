@@ -21,6 +21,7 @@ pub mod assembly_tree;
 pub mod brep;
 pub mod csg_write;
 pub mod document;
+mod entity_table;
 mod entity_writer;
 pub mod error;
 pub mod fea;
@@ -39,6 +40,7 @@ pub mod lexer;
 pub mod mapping;
 pub mod mapping_write;
 pub mod metadata;
+mod ordered_table;
 pub mod parser;
 pub mod pmi;
 pub mod pmi_write;
@@ -91,6 +93,7 @@ pub use document::{
     DocumentDomain, raw_entity_bodies, raw_entity_body, stream_document, write_document,
     write_document_with_domain, write_document_with_domains, write_document_with_entities,
 };
+pub use entity_table::EntityTable;
 pub use error::StepError;
 pub use fea::{
     FeaAnalysisItemRecord, FeaArbitraryCoordinateSystemRecord, FeaAuxRecord,

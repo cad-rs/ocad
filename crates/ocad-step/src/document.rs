@@ -808,7 +808,7 @@ fn write_entity_body(
         }
         out.push(')');
     } else {
-        write_keyword(out, &entity.keyword);
+        write_keyword(out, entity.keyword);
         write_param_list(out, &entity.params)?;
     }
     Ok(())
@@ -1009,7 +1009,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(back.pmi.dimensions[0].nominal_mm, Some(75.0));
         assert_eq!(back.header, file.header);
         assert_eq!(
-            back.entities.get(&20).map(|entity| entity.keyword.as_ref()),
+            back.entities.get(&20).map(|entity| entity.keyword),
             Some("future_record")
         );
         assert!(!back.entities.contains_key(&7));
@@ -1217,11 +1217,12 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             7,
             crate::parser::Entity {
                 id: 7,
-                keyword: "cartesian_point".into(),
+                keyword: "cartesian_point",
                 params: vec![
                     Param::Str("".into()),
                     Param::List(vec![Param::Real(1.0), Param::Real(2.0), Param::Real(3.0)].into()),
-                ],
+                ]
+                .into(),
             },
         );
         let options = StepWriteOptions::default();

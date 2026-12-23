@@ -2,14 +2,13 @@
 //! nodes and groups, elements and materials, coordinate systems, freedoms,
 //! constraints, loads and analysis results.
 
-use std::collections::BTreeMap;
-
 use crate::access::{
     boolean_at, entities_matching, enum_at, integer_at, number_at, number_of, reference_at,
     references_at, simple_keyword, string_at,
 };
+use crate::entity_table::EntityLookup;
 use crate::geom::MappedFile;
-use crate::parser::{Entity, Param};
+use crate::parser::Param;
 
 /// One finite-element model representation (`FEA_MODEL_3D`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1205,7 +1204,7 @@ fn is_fea_keyword(keyword: &str) -> bool {
     ) || is_fea_aux_entity(keyword)
 }
 
-fn extract_model(instances: &BTreeMap<u64, Entity>) -> FeaModel {
+fn extract_model(instances: &impl EntityLookup) -> FeaModel {
     let mut out = FeaModel::default();
     for entity in entities_matching(instances, is_fea_keyword) {
         let id = entity.id;
@@ -1274,7 +1273,7 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> FeaModel {
             || simple_keyword(entity, "state")
             || simple_keyword(entity, "calculated_state")
         {
-            let kind = match entity.keyword.as_ref() {
+            let kind = match entity.keyword {
                 "specified_state" => FeaStateKind::Specified,
                 "state" => FeaStateKind::State,
                 _ => FeaStateKind::Calculated,
@@ -1969,7 +1968,7 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> FeaModel {
                 value: number_at(params, 0),
                 unit: reference_at(params, 1),
             });
-        } else if is_fea_aux_entity(&entity.keyword) {
+        } else if is_fea_aux_entity(entity.keyword) {
             out.auxiliaries.push(FeaAuxRecord {
                 entity_id: id,
                 keyword: entity.keyword.to_string(),
@@ -1981,7 +1980,7 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> FeaModel {
 }
 
 /// Extracts finite-element analysis records from the buffered instances.
-pub(crate) fn extract_fea(instances: &BTreeMap<u64, Entity>, file: &mut MappedFile) {
+pub(crate) fn extract_fea(instances: &impl EntityLookup, file: &mut MappedFile) {
     let fea = extract_model(instances);
     file.fea = fea;
 }

@@ -15,10 +15,9 @@
 //! files whose representations name no B-rep items (single-context files
 //! keep that fallback).
 
-use std::collections::BTreeMap;
-
 use crate::access::{keyword_has_group, number_of};
-use crate::parser::{Entity, Param};
+use crate::entity_table::EntityLookup;
+use crate::parser::Param;
 
 /// Length and plane-angle conversion factors of a mapped file.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -152,9 +151,9 @@ fn measure_pair(params: &[Param]) -> Option<(f64, u64)> {
     Some((value, unit))
 }
 
-pub(crate) fn measure_record(entities: &BTreeMap<u64, Entity>, id: u64) -> Option<(f64, u64)> {
+pub(crate) fn measure_record(entities: &impl EntityLookup, id: u64) -> Option<(f64, u64)> {
     let entity = entities.get(&id)?;
-    if let Some(slice) = group_params(&entity.keyword, &entity.params, "measure_with_unit") {
+    if let Some(slice) = group_params(entity.keyword, &entity.params, "measure_with_unit") {
         return measure_pair(slice);
     }
     if !entity.keyword.contains('&')
@@ -168,7 +167,7 @@ pub(crate) fn measure_record(entities: &BTreeMap<u64, Entity>, id: u64) -> Optio
 /// A unit's facet and factor into internal units: millimetres for length
 /// units and radians for plane-angle units.
 pub(crate) fn unit_factor(
-    entities: &BTreeMap<u64, Entity>,
+    entities: &impl EntityLookup,
     id: u64,
     depth: usize,
 ) -> Option<(Facet, f64)> {
@@ -176,12 +175,12 @@ pub(crate) fn unit_factor(
         return None;
     }
     let entity = entities.get(&id)?;
-    let facet = facet_of(&entity.keyword);
+    let facet = facet_of(entity.keyword);
     if facet == Facet::Other {
         return None;
     }
-    if keyword_has_group(&entity.keyword, "si_unit") {
-        let slice = group_params(&entity.keyword, &entity.params, "si_unit")?;
+    if keyword_has_group(entity.keyword, "si_unit") {
+        let slice = group_params(entity.keyword, &entity.params, "si_unit")?;
         let prefix = match slice.first() {
             Some(Param::Enumeration(name)) => si_prefix(name)?,
             _ => 1.0,
@@ -203,8 +202,8 @@ pub(crate) fn unit_factor(
         };
         return (factor.is_finite() && factor > 0.0).then_some((facet, factor));
     }
-    if keyword_has_group(&entity.keyword, "conversion_based_unit") {
-        let slice = group_params(&entity.keyword, &entity.params, "conversion_based_unit")?;
+    if keyword_has_group(entity.keyword, "conversion_based_unit") {
+        let slice = group_params(entity.keyword, &entity.params, "conversion_based_unit")?;
         let measure_ref = match slice.get(1) {
             Some(Param::Reference(reference)) => *reference,
             _ => return None,
@@ -236,12 +235,12 @@ pub(crate) fn is_brep_item(keyword: &str) -> bool {
 }
 
 /// Extracts file units and the largest stated distance uncertainty.
-pub(crate) fn extract(instances: &BTreeMap<u64, Entity>) -> ExtractedUnits {
+pub(crate) fn extract(instances: &impl EntityLookup) -> ExtractedUnits {
     // Contexts in file order: (entity id, unit references).
     let mut contexts: Vec<(u64, Vec<u64>)> = Vec::new();
     for entity in instances.values() {
         let Some(slice) = group_params(
-            &entity.keyword,
+            entity.keyword,
             &entity.params,
             "global_unit_assigned_context",
         ) else {
@@ -269,7 +268,7 @@ pub(crate) fn extract(instances: &BTreeMap<u64, Entity>) -> ExtractedUnits {
     // decides; without one, the last context in file order.
     let mut preferred: Option<u64> = None;
     'reps: for entity in instances.values() {
-        if !is_shape_rep(&entity.keyword) {
+        if !is_shape_rep(entity.keyword) {
             continue;
         }
         let items = match entity.params.get(1) {
@@ -286,7 +285,7 @@ pub(crate) fn extract(instances: &BTreeMap<u64, Entity>) -> ExtractedUnits {
             };
             if instances
                 .get(id)
-                .is_some_and(|record| is_brep_item(&record.keyword))
+                .is_some_and(|record| is_brep_item(record.keyword))
             {
                 preferred = Some(context);
                 break 'reps;
@@ -331,7 +330,7 @@ pub(crate) fn extract(instances: &BTreeMap<u64, Entity>) -> ExtractedUnits {
     let mut uncertainty_mm: Option<f64> = None;
     for entity in instances.values() {
         let pair = group_params(
-            &entity.keyword,
+            entity.keyword,
             &entity.params,
             "uncertainty_measure_with_unit",
         )
@@ -404,26 +403,33 @@ fn schema_derived_group_arity_matches_the_hand_values() {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::parser::Entity;
+    use std::collections::BTreeMap;
 
-    fn entity(id: u64, keyword: &str, params: Vec<Param>) -> (u64, Entity) {
+    fn entity(id: u64, keyword: &'static str, params: Vec<Param>) -> (u64, Entity) {
         (
             id,
             Entity {
                 id,
-                keyword: std::borrow::Cow::Owned(keyword.to_string()),
-                params,
+                keyword,
+                params: params.into(),
             },
         )
     }
 
-    fn si_unit(id: u64, facet: &str, prefix: Option<&str>, name: &str) -> (u64, Entity) {
+    fn si_unit(
+        id: u64,
+        facet: &str,
+        prefix: Option<&'static str>,
+        name: &'static str,
+    ) -> (u64, Entity) {
         let keyword = match facet {
             "length" => "length_unit&named_unit&si_unit",
             "angle" => "named_unit&plane_angle_unit&si_unit",
             _ => "named_unit&si_unit&solid_angle_unit",
         };
         let prefix = match prefix {
-            Some(p) => Param::Enumeration(p.into()),
+            Some(p) => Param::Enumeration(p),
             None => Param::Unset,
         };
         // All three spellings place NAMED_UNIT(*) first and SI_UNIT's two
@@ -431,27 +437,29 @@ mod tests {
         entity(
             id,
             keyword,
-            vec![Param::Derived, prefix, Param::Enumeration(name.into())],
+            vec![Param::Derived, prefix, Param::Enumeration(name)],
         )
     }
 
     #[test]
     fn non_geometric_units_extract_factors() {
         let mut instances = BTreeMap::new();
-        let unit = |id: u64, keyword: &'static str, prefix: Option<&str>, name: &str| {
-            (
-                id,
-                Entity {
+        let unit =
+            |id: u64, keyword: &'static str, prefix: Option<&'static str>, name: &'static str| {
+                (
                     id,
-                    keyword: keyword.into(),
-                    params: vec![
-                        Param::Derived,
-                        prefix.map_or(Param::Unset, |p| Param::Enumeration(p.into())),
-                        Param::Enumeration(name.into()),
-                    ],
-                },
-            )
-        };
+                    Entity {
+                        id,
+                        keyword,
+                        params: vec![
+                            Param::Derived,
+                            prefix.map_or(Param::Unset, Param::Enumeration),
+                            Param::Enumeration(name),
+                        ]
+                        .into(),
+                    },
+                )
+            };
         for (id, entity) in [
             unit(1, "mass_unit&named_unit&si_unit", Some("milli"), "gram"),
             unit(
@@ -467,18 +475,22 @@ mod tests {
         }
         let context = Entity {
             id: 5,
-            keyword: "geometric_representation_context&global_unit_assigned_context&representation_context".into(),
+            keyword: "geometric_representation_context&global_unit_assigned_context&representation_context",
             params: vec![
                 Param::Int(3),
-                Param::List(vec![
-                    Param::Reference(1),
-                    Param::Reference(2),
-                    Param::Reference(3),
-                    Param::Reference(4),
-                ].into()),
+                Param::List(
+                    vec![
+                        Param::Reference(1),
+                        Param::Reference(2),
+                        Param::Reference(3),
+                        Param::Reference(4),
+                    ]
+                    .into(),
+                ),
                 Param::Str("".into()),
                 Param::Str("3D".into()),
-            ],
+            ]
+            .into(),
         };
         instances.insert(5, context);
         let extracted = extract(&instances);
@@ -500,13 +512,21 @@ mod tests {
         }
         let context = Entity {
             id: 4,
-            keyword: "geometric_representation_context&global_unit_assigned_context&representation_context".into(),
+            keyword: "geometric_representation_context&global_unit_assigned_context&representation_context",
             params: vec![
                 Param::Int(3),
-                Param::List(vec![Param::Reference(1), Param::Reference(2), Param::Reference(3)].into()),
+                Param::List(
+                    vec![
+                        Param::Reference(1),
+                        Param::Reference(2),
+                        Param::Reference(3),
+                    ]
+                    .into(),
+                ),
                 Param::Str("".into()),
                 Param::Str("3D".into()),
-            ],
+            ]
+            .into(),
         };
         instances.insert(4, context);
         let extracted = extract(&instances);
@@ -528,59 +548,63 @@ mod tests {
             3,
             Entity {
                 id: 3,
-                keyword: "length_measure_with_unit".into(),
+                keyword: "length_measure_with_unit",
                 params: vec![
                     Param::Typed(
                         "length_measure".to_string().into(),
                         Box::new(Param::Real(25.4)),
                     ),
                     Param::Reference(1),
-                ],
+                ]
+                .into(),
             },
         );
         instances.insert(
             4,
             Entity {
                 id: 4,
-                keyword: "conversion_based_unit&length_unit&named_unit".into(),
+                keyword: "conversion_based_unit&length_unit&named_unit",
                 params: vec![
                     Param::Str("INCH".into()),
                     Param::Reference(3),
                     Param::Derived,
-                ],
+                ]
+                .into(),
             },
         );
         instances.insert(
             5,
             Entity {
                 id: 5,
-                keyword: "plane_angle_measure_with_unit".into(),
+                keyword: "plane_angle_measure_with_unit",
                 params: vec![
                     Param::Typed(
                         "plane_angle_measure".to_string().into(),
                         Box::new(Param::Real(std::f64::consts::PI / 180.0)),
                     ),
                     Param::Reference(2),
-                ],
+                ]
+                .into(),
             },
         );
         instances.insert(
             6,
             Entity {
                 id: 6,
-                keyword: "conversion_based_unit&named_unit&plane_angle_unit".into(),
+                keyword: "conversion_based_unit&named_unit&plane_angle_unit",
                 params: vec![
                     Param::Str("DEGREE".into()),
                     Param::Reference(5),
                     Param::Derived,
-                ],
+                ]
+                .into(),
             },
         );
         instances.insert(
             7,
             Entity {
                 id: 7,
-                keyword: "uncertainty_measure_with_unit".into(),
+                keyword: "uncertainty_measure_with_unit",
                 params: vec![
                     Param::Typed(
                         "length_measure".to_string().into(),
@@ -589,21 +613,22 @@ mod tests {
                     Param::Reference(4),
                     Param::Str("".into()),
                     Param::Str("".into()),
-                ],
+                ]
+                .into(),
             },
         );
         instances.insert(
             8,
             Entity {
                 id: 8,
-                keyword: "geometric_representation_context&global_uncertainty_assigned_context&global_unit_assigned_context&representation_context".into(),
+                keyword: "geometric_representation_context&global_uncertainty_assigned_context&global_unit_assigned_context&representation_context",
                 params: vec![
                     Param::Int(3),
                     Param::List(vec![Param::Reference(7)].into()),
                     Param::List(vec![Param::Reference(4), Param::Reference(6)].into()),
                     Param::Str("".into()),
                     Param::Str("3D".into()),
-                ],
+                ].into(),
             },
         );
         let extracted = extract(&instances);

@@ -777,7 +777,7 @@ pub fn write_mapped_document_step(
     let product_raw: std::collections::BTreeSet<u64> = file
         .entities
         .iter()
-        .filter(|(_, entity)| is_product_structure_keyword(&entity.keyword))
+        .filter(|(_, entity)| is_product_structure_keyword(entity.keyword))
         .map(|(id, _)| *id)
         .collect();
     let mut preserved = std::collections::BTreeMap::new();
@@ -5020,37 +5020,25 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let parsed = parse_text(&written.text);
         for id in &topology.vertices {
             assert_eq!(
-                parsed
-                    .entities
-                    .get(id)
-                    .map(|entity| entity.keyword.as_ref()),
+                parsed.entities.get(id).map(|entity| entity.keyword),
                 Some("vertex_point")
             );
         }
         for id in topology.edges.iter().flatten() {
             assert_eq!(
-                parsed
-                    .entities
-                    .get(id)
-                    .map(|entity| entity.keyword.as_ref()),
+                parsed.entities.get(id).map(|entity| entity.keyword),
                 Some("edge_curve")
             );
         }
         for id in &topology.faces {
             assert_eq!(
-                parsed
-                    .entities
-                    .get(id)
-                    .map(|entity| entity.keyword.as_ref()),
+                parsed.entities.get(id).map(|entity| entity.keyword),
                 Some("advanced_face")
             );
         }
         for id in &topology.solids {
             assert_eq!(
-                parsed
-                    .entities
-                    .get(id)
-                    .map(|entity| entity.keyword.as_ref()),
+                parsed.entities.get(id).map(|entity| entity.keyword),
                 Some("manifold_solid_brep")
             );
         }

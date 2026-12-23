@@ -32,6 +32,7 @@ use crate::access::{
     reference_param, string_at, text_or_empty, top_level_references,
 };
 use crate::assembly::AssemblyModel;
+use crate::entity_table::EntityLookup;
 use crate::geom::MappedFile;
 use crate::parser::{Entity, Param};
 
@@ -881,13 +882,13 @@ impl StyleContextData {
 
     pub(crate) fn populate_links(
         &mut self,
-        instances: &BTreeMap<u64, Entity>,
+        instances: &impl EntityLookup,
         complex_groups: &BTreeMap<u64, Vec<(String, Vec<Param>)>>,
     ) {
         let mut mapped_sources = Vec::new();
         let mut references = Vec::new();
-        for (&id, entity) in instances {
-            let keyword = entity.keyword.as_ref();
+        for (&id, entity) in instances.iter() {
+            let keyword = entity.keyword;
             let simple = !keyword.contains('&');
             let is_face =
                 |name: &str| matches!(name, "advanced_face" | "face_surface" | "oriented_face");
@@ -1136,7 +1137,7 @@ impl StyleContextResolver<'_> {
     }
 }
 
-fn item_is_face(instances: &BTreeMap<u64, Entity>, context: &StyleContextData, item: u64) -> bool {
+fn item_is_face(instances: &impl EntityLookup, context: &StyleContextData, item: u64) -> bool {
     context.is_face_item(item)
         || instances.get(&item).is_some_and(|entity| {
             entity
@@ -1146,7 +1147,7 @@ fn item_is_face(instances: &BTreeMap<u64, Entity>, context: &StyleContextData, i
         })
 }
 
-fn item_is_curve(instances: &BTreeMap<u64, Entity>, context: &StyleContextData, item: u64) -> bool {
+fn item_is_curve(instances: &impl EntityLookup, context: &StyleContextData, item: u64) -> bool {
     context.is_curve_item(item)
         || instances.get(&item).is_some_and(|entity| {
             entity.keyword.split('&').any(|group| {
@@ -1506,7 +1507,7 @@ fn group_kind(keyword: &str) -> Option<GroupKind> {
 }
 
 pub(crate) fn extract_metadata_with_context(
-    instances: &BTreeMap<u64, Entity>,
+    instances: &impl EntityLookup,
     complex_groups: &BTreeMap<u64, Vec<(String, Vec<Param>)>>,
     assembly: &AssemblyModel,
     context: &StyleContextData,
@@ -1542,8 +1543,8 @@ pub(crate) fn extract_metadata_with_context(
     let mut raw_styled_items: Vec<RawStyledItem> = Vec::new();
     let mut invisible: BTreeSet<u64> = BTreeSet::new();
 
-    for (&id, entity) in instances {
-        let keyword = entity.keyword.as_ref();
+    for (&id, entity) in instances.iter() {
+        let keyword = entity.keyword;
         let params = &entity.params;
         if keyword.contains('&') {
             if let Some(groups) = complex_groups.get(&id) {

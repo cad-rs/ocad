@@ -9,7 +9,7 @@
 //! Length-derived figures are converted to millimetres through the item's
 //! derived unit; centroids use the representation context's length unit.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use nalgebra::{Point3, Vector3};
 use ocad_brep::{Body, Curve3, Surface};
@@ -20,6 +20,7 @@ use crate::access::{
     entities_matching, first_string, has_group, keyword_has_group, number_of, reference_at,
     reference_of, simple_keyword, string_at,
 };
+use crate::entity_table::EntityLookup;
 use crate::geom::MappedFile;
 use crate::parser::{Entity, Param};
 use crate::units::{Facet, group_params, unit_factor};
@@ -657,16 +658,16 @@ fn property_representation_pair(entity: &Entity) -> Option<(u64, u64)> {
     let params = if simple_keyword(entity, "property_definition_representation")
         || simple_keyword(entity, "shape_definition_representation")
     {
-        entity.params.as_slice()
-    } else if keyword_has_group(&entity.keyword, "property_definition_representation") {
+        entity.params.as_ref()
+    } else if keyword_has_group(entity.keyword, "property_definition_representation") {
         group_params(
-            &entity.keyword,
+            entity.keyword,
             &entity.params,
             "property_definition_representation",
         )?
-    } else if keyword_has_group(&entity.keyword, "shape_definition_representation") {
+    } else if keyword_has_group(entity.keyword, "shape_definition_representation") {
         group_params(
-            &entity.keyword,
+            entity.keyword,
             &entity.params,
             "shape_definition_representation",
         )?
@@ -687,7 +688,7 @@ fn is_validation_keyword(keyword: &str) -> bool {
 }
 
 /// Extracts geometric validation property records from buffered instances.
-pub(crate) fn extract_validation(instances: &BTreeMap<u64, Entity>, file: &mut MappedFile) {
+pub(crate) fn extract_validation(instances: &impl EntityLookup, file: &mut MappedFile) {
     let fallback_length = file.units.length_to_mm;
     let mut out = ValidationModel::default();
     for entity in entities_matching(instances, is_validation_keyword) {
@@ -759,7 +760,7 @@ pub(crate) fn extract_validation(instances: &BTreeMap<u64, Entity>, file: &mut M
     file.validation = out;
 }
 
-fn resolve_target(instances: &BTreeMap<u64, Entity>, id: u64) -> Option<ValidationTarget> {
+fn resolve_target(instances: &impl EntityLookup, id: u64) -> Option<ValidationTarget> {
     let entity = instances.get(&id)?;
     if has_group(entity, "product_definition_shape") {
         return Some(ValidationTarget::ProductDefinitionShape(id));
@@ -775,7 +776,7 @@ fn resolve_target(instances: &BTreeMap<u64, Entity>, id: u64) -> Option<Validati
 }
 
 fn resolve_product_definition(
-    instances: &BTreeMap<u64, Entity>,
+    instances: &impl EntityLookup,
     target: ValidationTarget,
 ) -> Option<u64> {
     let pds = match target {
@@ -801,10 +802,10 @@ fn resolve_product_definition(
 
 fn representation_items(entity: &Entity) -> Option<(Vec<u64>, Option<u64>)> {
     let params = if entity.keyword.contains('&') {
-        group_params(&entity.keyword, &entity.params, "representation")
-            .or_else(|| group_params(&entity.keyword, &entity.params, "shape_representation"))?
+        group_params(entity.keyword, &entity.params, "representation")
+            .or_else(|| group_params(entity.keyword, &entity.params, "shape_representation"))?
     } else {
-        entity.params.as_slice()
+        entity.params.as_ref()
     };
     let Param::List(items) = params.get(1)? else {
         return None;
@@ -822,12 +823,12 @@ fn representation_items(entity: &Entity) -> Option<(Vec<u64>, Option<u64>)> {
     ))
 }
 
-fn context_length_factor(instances: &BTreeMap<u64, Entity>, context_id: u64, fallback: f64) -> f64 {
+fn context_length_factor(instances: &impl EntityLookup, context_id: u64, fallback: f64) -> f64 {
     let Some(entity) = instances.get(&context_id) else {
         return fallback;
     };
     let Some(slice) = group_params(
-        &entity.keyword,
+        entity.keyword,
         &entity.params,
         "global_unit_assigned_context",
     ) else {
@@ -849,8 +850,8 @@ fn context_length_factor(instances: &BTreeMap<u64, Entity>, context_id: u64, fal
 
 fn item_name(entity: &Entity) -> Option<String> {
     if entity.keyword.contains('&') {
-        if keyword_has_group(&entity.keyword, "representation_item") {
-            group_params(&entity.keyword, &entity.params, "representation_item")
+        if keyword_has_group(entity.keyword, "representation_item") {
+            group_params(entity.keyword, &entity.params, "representation_item")
                 .and_then(|slice| string_at(slice, 0))
         } else {
             first_string(&entity.params)
@@ -861,15 +862,15 @@ fn item_name(entity: &Entity) -> Option<String> {
 }
 
 fn parse_quantity(
-    instances: &BTreeMap<u64, Entity>,
+    instances: &impl EntityLookup,
     entity: &Entity,
     length_mm: f64,
 ) -> Option<ValidationQuantity> {
-    if keyword_has_group(&entity.keyword, "cartesian_point") {
+    if keyword_has_group(entity.keyword, "cartesian_point") {
         let (name, coordinates) = if entity.keyword.contains('&') {
-            let name = group_params(&entity.keyword, &entity.params, "representation_item")
+            let name = group_params(entity.keyword, &entity.params, "representation_item")
                 .and_then(|slice| string_at(slice, 0));
-            let coordinates = group_params(&entity.keyword, &entity.params, "cartesian_point")
+            let coordinates = group_params(entity.keyword, &entity.params, "cartesian_point")
                 .and_then(|slice| slice.first());
             (name, coordinates?)
         } else {
@@ -908,7 +909,7 @@ fn parse_quantity(
             ValidationQuantity::CentroidMm(Point3::from(coords))
         });
     }
-    if !keyword_has_group(&entity.keyword, "measure_representation_item") {
+    if !keyword_has_group(entity.keyword, "measure_representation_item") {
         return None;
     }
     let simple = !entity.keyword.contains('&');
@@ -923,11 +924,11 @@ fn parse_quantity(
             reference_at(&entity.params, 2)?,
         )
     } else {
-        let name = group_params(&entity.keyword, &entity.params, "representation_item")
+        let name = group_params(entity.keyword, &entity.params, "representation_item")
             .and_then(|slice| slice.first())
             .map(|param| raw_name(Some(param)))
             .unwrap_or_default();
-        let measure = group_params(&entity.keyword, &entity.params, "measure_with_unit")?;
+        let measure = group_params(entity.keyword, &entity.params, "measure_with_unit")?;
         (name, measure.first()?, reference_of(measure.get(1)?)?)
     };
     let Param::Typed(kind, inner) = value else {
@@ -954,19 +955,15 @@ fn parse_quantity(
     scaled.is_finite().then(|| make(scaled))
 }
 
-fn derived_unit_scale(
-    instances: &BTreeMap<u64, Entity>,
-    unit_id: u64,
-    dimension: i32,
-) -> Option<f64> {
+fn derived_unit_scale(instances: &impl EntityLookup, unit_id: u64, dimension: i32) -> Option<f64> {
     let entity = instances.get(&unit_id)?;
     let elements = ["derived_unit", "area_unit", "volume_unit"]
         .into_iter()
         .find_map(|keyword| {
             if entity.keyword == keyword {
-                Some(entity.params.as_slice())
+                Some(entity.params.as_ref())
             } else if entity.keyword.contains('&') {
-                group_params(&entity.keyword, &entity.params, keyword)
+                group_params(entity.keyword, &entity.params, keyword)
             } else {
                 None
             }
@@ -985,9 +982,9 @@ fn derived_unit_scale(
                 break;
             };
             let params = if element.keyword.contains('&') {
-                group_params(&element.keyword, &element.params, "derived_unit_element")
+                group_params(element.keyword, &element.params, "derived_unit_element")
             } else if simple_keyword(element, "derived_unit_element") {
-                Some(element.params.as_slice())
+                Some(element.params.as_ref())
             } else {
                 None
             };
@@ -1022,11 +1019,11 @@ fn derived_unit_scale(
     // (`(AREA_UNIT() CONVERSION_BASED_UNIT('INCH', ...) NAMED_UNIT(#))` or
     // `(... SI_UNIT(.MILLI., .METRE.) VOLUME_UNIT())`).
     let base_factor = base_length_factor(instances, entity, 0)?;
-    let implied = if keyword_has_group(&entity.keyword, "area_unit") {
+    let implied = if keyword_has_group(entity.keyword, "area_unit") {
         2
-    } else if keyword_has_group(&entity.keyword, "volume_unit") {
+    } else if keyword_has_group(entity.keyword, "volume_unit") {
         3
-    } else if keyword_has_group(&entity.keyword, "length_unit") {
+    } else if keyword_has_group(entity.keyword, "length_unit") {
         1
     } else {
         dimension
@@ -1035,16 +1032,12 @@ fn derived_unit_scale(
     (implied == dimension && scale.is_finite() && scale > 0.0).then_some(scale)
 }
 
-fn base_length_factor(
-    instances: &BTreeMap<u64, Entity>,
-    entity: &Entity,
-    depth: usize,
-) -> Option<f64> {
+fn base_length_factor(instances: &impl EntityLookup, entity: &Entity, depth: usize) -> Option<f64> {
     if depth > 8 {
         return None;
     }
-    if keyword_has_group(&entity.keyword, "si_unit") {
-        let slice = group_params(&entity.keyword, &entity.params, "si_unit")?;
+    if keyword_has_group(entity.keyword, "si_unit") {
+        let slice = group_params(entity.keyword, &entity.params, "si_unit")?;
         let prefix = match slice.first() {
             Some(Param::Enumeration(name)) => crate::units::si_prefix(name)?,
             _ => 1.0,
@@ -1058,8 +1051,8 @@ fn base_length_factor(
         }
         return None;
     }
-    if keyword_has_group(&entity.keyword, "conversion_based_unit") {
-        let slice = group_params(&entity.keyword, &entity.params, "conversion_based_unit")?;
+    if keyword_has_group(entity.keyword, "conversion_based_unit") {
+        let slice = group_params(entity.keyword, &entity.params, "conversion_based_unit")?;
         let measure_ref = match slice.get(1) {
             Some(Param::Reference(reference)) => *reference,
             _ => return None,

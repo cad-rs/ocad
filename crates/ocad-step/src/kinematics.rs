@@ -11,6 +11,7 @@ use crate::access::{
     boolean_at, collect_references, entities_matching, number_at, number_of, reference_at,
     references_at, simple_keyword, string_at,
 };
+use crate::entity_table::EntityLookup;
 use crate::geom::{AxisFrame, MappedDirection, MappedFile};
 use crate::parser::{Entity, Param};
 use crate::units::FileUnits;
@@ -1381,7 +1382,7 @@ fn parse_pair(entity: &Entity, units: &FileUnits) -> KinematicPairRecord {
     } else {
         (None, None, None, None, None, None, 6)
     };
-    if let Some(layout) = pair_tail_layout(&entity.keyword)
+    if let Some(layout) = pair_tail_layout(entity.keyword)
         && params.len() == tail_start + layout.len()
     {
         let (flag, _) = parse_typed_fields(
@@ -1427,7 +1428,7 @@ fn parse_pair_value(entity: &Entity, units: &FileUnits) -> KinematicPairValueRec
     let mut items = Vec::new();
     let mut tokens = Vec::new();
     let mut orientation = None;
-    if let Some(layout) = pair_value_tail_layout(&entity.keyword)
+    if let Some(layout) = pair_value_tail_layout(entity.keyword)
         && params.len() == 2 + layout.len()
     {
         let (_, select) = parse_typed_fields(
@@ -1706,7 +1707,7 @@ fn is_kinematics_keyword(keyword: &str) -> bool {
 }
 
 fn extract_model(
-    instances: &BTreeMap<u64, Entity>,
+    instances: &impl EntityLookup,
     complex_groups: &BTreeMap<u64, Vec<(String, Vec<Param>)>>,
     units: &FileUnits,
 ) -> KinematicsModel {
@@ -1714,7 +1715,7 @@ fn extract_model(
     for entity in entities_matching(instances, is_kinematics_keyword) {
         let id = entity.id;
         let params = &entity.params;
-        let keyword = entity.keyword.as_ref();
+        let keyword = entity.keyword;
         if let Some(groups) = complex_groups.get(&id) {
             extract_complex_entity(entity, groups, units, &mut out);
             continue;
@@ -1862,7 +1863,7 @@ fn extract_model(
 
 /// Extracts kinematics records from the buffered instances using the file's
 /// length and plane-angle units.
-pub(crate) fn extract_kinematics(instances: &BTreeMap<u64, Entity>, file: &mut MappedFile) {
+pub(crate) fn extract_kinematics(instances: &impl EntityLookup, file: &mut MappedFile) {
     let units = file.units;
     let kinematics = extract_model(instances, &file.complex_groups, &units);
     file.kinematics = kinematics;
@@ -2101,15 +2102,15 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             1,
             Entity {
                 id: 1,
-                keyword: "revolute_pair_value".into(),
-                params: vec![string("rv"), Param::Reference(2), Param::Real(90.0)],
+                keyword: "revolute_pair_value",
+                params: vec![string("rv"), Param::Reference(2), Param::Real(90.0)].into(),
             },
         );
         instances.insert(
             2,
             Entity {
                 id: 2,
-                keyword: "low_order_kinematic_pair_value".into(),
+                keyword: "low_order_kinematic_pair_value",
                 params: vec![
                     string("lv"),
                     Param::Reference(2),
@@ -2119,14 +2120,15 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     Param::Real(30.0),
                     Param::Real(90.0),
                     Param::Real(180.0),
-                ],
+                ]
+                .into(),
             },
         );
         instances.insert(
             3,
             Entity {
                 id: 3,
-                keyword: "gear_pair".into(),
+                keyword: "gear_pair",
                 params: vec![
                     string("g"),
                     string("t"),
@@ -2139,7 +2141,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     Param::Real(0.5),
                     Param::Real(30.0),
                     Param::Real(4.0),
-                ],
+                ]
+                .into(),
             },
         );
         let mut range_params = vec![
@@ -2151,7 +2154,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             Param::Reference(5),
         ];
         for token in ["f", "f", "f", "t", "f", "f"] {
-            range_params.push(Param::Enumeration(token.into()));
+            range_params.push(Param::Enumeration(token));
         }
         range_params.push(Param::Real(-90.0));
         range_params.push(Param::Real(90.0));
@@ -2159,15 +2162,15 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             4,
             Entity {
                 id: 4,
-                keyword: "revolute_pair_with_range".into(),
-                params: range_params,
+                keyword: "revolute_pair_with_range",
+                params: range_params.into(),
             },
         );
         instances.insert(
             5,
             Entity {
                 id: 5,
-                keyword: "point_on_surface_pair_value".into(),
+                keyword: "point_on_surface_pair_value",
                 params: vec![
                     string("psv"),
                     Param::Reference(3),
@@ -2175,15 +2178,16 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     Param::List(
                         vec![Param::Real(0.0), Param::Real(90.0), Param::Real(180.0)].into(),
                     ),
-                ],
+                ]
+                .into(),
             },
         );
         instances.insert(
             6,
             Entity {
                 id: 6,
-                keyword: "rotation_about_direction".into(),
-                params: vec![string("rot"), Param::Reference(7), Param::Real(180.0)],
+                keyword: "rotation_about_direction",
+                params: vec![string("rot"), Param::Reference(7), Param::Real(180.0)].into(),
             },
         );
         let units = FileUnits {

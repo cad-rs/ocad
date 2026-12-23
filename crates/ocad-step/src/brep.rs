@@ -10289,9 +10289,7 @@ ENDSEC;\nEND-ISO-10303-21;\n",
             .of_shape
             .expect("shape aspect keeps a product definition shape");
         assert_eq!(
-            back.entities
-                .get(&of_shape)
-                .map(|entity| entity.keyword.as_ref()),
+            back.entities.get(&of_shape).map(|entity| entity.keyword),
             Some("product_definition_shape")
         );
     }
@@ -10361,9 +10359,7 @@ ENDSEC;\nEND-ISO-10303-21;\n",
             .next_back()
             .expect("definition reference");
         assert_eq!(
-            back.entities
-                .get(&definition)
-                .map(|entity| entity.keyword.as_ref()),
+            back.entities.get(&definition).map(|entity| entity.keyword),
             Some("product_definition")
         );
     }
@@ -10611,11 +10607,7 @@ ENDSEC;\nEND-ISO-10303-21;\n",
             .metadata
             .styled_items
             .iter()
-            .filter_map(|record| {
-                back.entities
-                    .get(&record.item)
-                    .map(|entity| entity.keyword.as_ref())
-            })
+            .filter_map(|record| back.entities.get(&record.item).map(|entity| entity.keyword))
             .collect();
         assert!(
             styled_targets.contains("advanced_face"),
@@ -10631,7 +10623,7 @@ ENDSEC;\nEND-ISO-10303-21;\n",
         assert_eq!(
             back.entities
                 .get(&styled_target)
-                .map(|entity| entity.keyword.as_ref()),
+                .map(|entity| entity.keyword),
             Some("advanced_face")
         );
         let unknown = back.entities.get(&99).expect("unknown raw record kept");

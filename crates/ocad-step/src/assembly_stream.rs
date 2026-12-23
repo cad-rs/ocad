@@ -148,7 +148,7 @@ struct StructurePass {
     complex_groups: BTreeMap<u64, Vec<(String, Vec<Param>)>>,
     frames: Vec<CompactFrame>,
     body_items: BTreeSet<u64>,
-    brep_item_keywords: BTreeMap<u64, std::borrow::Cow<'static, str>>,
+    brep_item_keywords: BTreeMap<u64, &'static str>,
     face_items: Vec<u64>,
     curve_items: Vec<u64>,
     facts: AssemblyFacts,
@@ -209,7 +209,7 @@ impl StructurePass {
             entities.entry(id).or_insert_with(|| Entity {
                 id,
                 keyword,
-                params: Vec::new(),
+                params: Vec::new().into(),
             });
         }
         PreparedStructure {
@@ -260,12 +260,11 @@ impl EntitySink for StructurePass {
             }
             return Ok(());
         }
-        if simple && keyword_builds_body(&entity.keyword) {
+        if simple && keyword_builds_body(entity.keyword) {
             self.body_items.insert(entity.id);
         }
-        if crate::units::is_brep_item(&entity.keyword) {
-            self.brep_item_keywords
-                .insert(entity.id, entity.keyword.clone());
+        if crate::units::is_brep_item(entity.keyword) {
+            self.brep_item_keywords.insert(entity.id, entity.keyword);
         }
         if self.facts.ingest(&entity) {
             return Ok(());
@@ -810,7 +809,7 @@ fn coordinate_values(params: &[Param]) -> Option<Vec<f64>> {
 }
 
 fn parse_point_leaf(entity: &Entity, units: FileUnits) -> Option<MappedPoint> {
-    let keyword = entity.keyword.as_ref();
+    let keyword = entity.keyword;
     if keyword == "cartesian_point" {
         let values = coordinate_values(&entity.params)?;
         return match values.as_slice() {

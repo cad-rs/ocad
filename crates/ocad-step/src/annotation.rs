@@ -9,14 +9,13 @@
 //! path and optional planar extent; symbols resolve their definition and
 //! target placement; leader lines keep their point chains.
 
-use std::collections::BTreeMap;
-
 use nalgebra::{Point2, Point3, Vector2, Vector3};
 
 use crate::access::{
     boolean_param, deep_list_references, entities_matching, enumeration_param, first_string,
     has_group, number_param, raw_string_param, reference_param, string_param, top_level_references,
 };
+use crate::entity_table::EntityLookup;
 use crate::geom::{MappedFile, tessellated_triangle_is_degenerate, triangle_strip_indices};
 use crate::parser::{Entity, Param};
 
@@ -1240,7 +1239,7 @@ fn first_direct_enumeration(params: &[Param]) -> Option<String> {
     })
 }
 
-fn planar_extent(instances: &BTreeMap<u64, Entity>, id: Option<u64>) -> Option<(f64, f64)> {
+fn planar_extent(instances: &impl EntityLookup, id: Option<u64>) -> Option<(f64, f64)> {
     let entity = instances.get(&id?)?;
     if entity.keyword != "planar_extent" {
         return None;
@@ -1377,7 +1376,7 @@ fn parse_complex_triangulated_surface_set(
 fn parse_callout(entity: &Entity) -> Option<CalloutRecord> {
     let simple = !entity.keyword.contains('&');
     if simple {
-        let kind = match entity.keyword.as_ref() {
+        let kind = match entity.keyword {
             "draughting_callout" | "draughting_elements" => CalloutKind::Draughting,
             "leader_directed_callout" => CalloutKind::LeaderDirected,
             "dimension_curve_directed_callout" | "linear_dimension" | "angular_dimension" => {
@@ -1530,7 +1529,7 @@ fn parse_occurrence(entity: &Entity, kind: OccurrenceKind) -> AnnotationOccurren
 
 fn parse_text_record(
     entity: &Entity,
-    instances: &BTreeMap<u64, Entity>,
+    instances: &impl EntityLookup,
     with_extent: bool,
 ) -> AnnotationTextRecord {
     let params = &entity.params;
@@ -1558,7 +1557,7 @@ fn parse_text_record(
 }
 
 fn parse_symbol(entity: &Entity) -> Option<AnnotationSymbolRecord> {
-    let (kind, name, definition, target) = match entity.keyword.as_ref() {
+    let (kind, name, definition, target) = match entity.keyword {
         "defined_symbol" => (
             SymbolKind::Defined,
             raw_string_param(entity.params.first()),
@@ -1607,7 +1606,7 @@ fn parse_symbol(entity: &Entity) -> Option<AnnotationSymbolRecord> {
 }
 
 fn parse_leader(entity: &Entity) -> Option<LeaderLineRecord> {
-    let (kind, points_index, target_index) = match entity.keyword.as_ref() {
+    let (kind, points_index, target_index) = match entity.keyword {
         "annotation_to_model_leader_line" => (LeaderKind::AnnotationToModel, 1, None),
         "auxiliary_leader_line" => (LeaderKind::Auxiliary, 1, Some(2)),
         _ => return None,
@@ -1624,7 +1623,7 @@ fn parse_leader(entity: &Entity) -> Option<LeaderLineRecord> {
 }
 
 fn parse_association(entity: &Entity) -> Option<AnnotationAssociationRecord> {
-    match entity.keyword.as_ref() {
+    match entity.keyword {
         "annotation_occurrence_associativity" => Some(AnnotationAssociationRecord {
             entity_id: entity.id,
             kind: AssociationKind::OccurrenceAssociativity,
@@ -1755,7 +1754,7 @@ fn is_annotation_keyword(keyword: &str) -> bool {
     })
 }
 
-fn extract_model(instances: &BTreeMap<u64, Entity>) -> AnnotationModel {
+fn extract_model(instances: &impl EntityLookup) -> AnnotationModel {
     let mut out = AnnotationModel::default();
     for entity in entities_matching(instances, is_annotation_keyword) {
         let id = entity.id;
@@ -1934,7 +1933,7 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> AnnotationModel {
 
 fn simple_occurrence_kind(entity: &Entity) -> Option<OccurrenceKind> {
     if !entity.keyword.contains('&') {
-        return match entity.keyword.as_ref() {
+        return match entity.keyword {
             "annotation_occurrence" | "draughting_annotation_occurrence" => {
                 Some(OccurrenceKind::Annotation)
             }
@@ -1968,7 +1967,7 @@ fn simple_occurrence_kind(entity: &Entity) -> Option<OccurrenceKind> {
 }
 
 /// Extracts annotation presentation records from the buffered instances.
-pub(crate) fn extract_annotation(instances: &BTreeMap<u64, Entity>, file: &mut MappedFile) {
+pub(crate) fn extract_annotation(instances: &impl EntityLookup, file: &mut MappedFile) {
     let annotation = extract_model(instances);
     file.annotations = annotation;
 }

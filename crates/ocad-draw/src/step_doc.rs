@@ -649,7 +649,7 @@ impl<'a> ShapeGraph<'a> {
                 let schema = ocad_step::schema::schema_for_file(self.file);
                 let of_shape = ocad_step::schema::named_param(
                     schema,
-                    &entity.keyword,
+                    entity.keyword,
                     &entity.params,
                     "of_shape",
                 )
@@ -681,7 +681,7 @@ impl<'a> ShapeGraph<'a> {
                     }
                     let definition = ocad_step::schema::named_param(
                         schema,
-                        &entity.keyword,
+                        entity.keyword,
                         &entity.params,
                         "definition",
                     )
@@ -703,7 +703,7 @@ impl<'a> ShapeGraph<'a> {
                     } else {
                         ocad_step::schema::named_param(
                             ocad_step::schema::ap214(),
-                            &entity.keyword,
+                            entity.keyword,
                             &entity.params,
                             "definition",
                         )
@@ -717,7 +717,7 @@ impl<'a> ShapeGraph<'a> {
                     } else {
                         ocad_step::schema::named_param(
                             ocad_step::schema::ap214(),
-                            &entity.keyword,
+                            entity.keyword,
                             &entity.params,
                             "used_representation",
                         )
@@ -745,14 +745,14 @@ impl<'a> ShapeGraph<'a> {
                 } else {
                     let slice = ocad_step::schema::named_param(
                         schema,
-                        &entity.keyword,
+                        entity.keyword,
                         &entity.params,
                         "definition",
                     )
                     .and_then(param_ref);
                     let used = ocad_step::schema::named_param(
                         schema,
-                        &entity.keyword,
+                        entity.keyword,
                         &entity.params,
                         "used_representation",
                     )
@@ -778,22 +778,14 @@ impl<'a> ShapeGraph<'a> {
             if groups.contains(&"shape_representation_relationship")
                 && !groups.contains(&"representation_relationship_with_transformation")
             {
-                let rep1 = ocad_step::schema::named_param(
-                    schema,
-                    &entity.keyword,
-                    &entity.params,
-                    "rep_1",
-                )
-                .and_then(param_ref)
-                .or_else(|| ref_at(&entity.params, 2));
-                let rep2 = ocad_step::schema::named_param(
-                    schema,
-                    &entity.keyword,
-                    &entity.params,
-                    "rep_2",
-                )
-                .and_then(param_ref)
-                .or_else(|| ref_at(&entity.params, 3));
+                let rep1 =
+                    ocad_step::schema::named_param(schema, entity.keyword, &entity.params, "rep_1")
+                        .and_then(param_ref)
+                        .or_else(|| ref_at(&entity.params, 2));
+                let rep2 =
+                    ocad_step::schema::named_param(schema, entity.keyword, &entity.params, "rep_2")
+                        .and_then(param_ref)
+                        .or_else(|| ref_at(&entity.params, 3));
                 if let (Some(rep1), Some(rep2)) = (rep1, rep2) {
                     relationships.push((entity.id, rep1, rep2));
                 }
@@ -815,11 +807,11 @@ impl<'a> ShapeGraph<'a> {
                 continue;
             }
             let rep1 =
-                ocad_step::schema::named_param(schema, &entity.keyword, &entity.params, "rep_1")
+                ocad_step::schema::named_param(schema, entity.keyword, &entity.params, "rep_1")
                     .and_then(param_ref)
                     .or_else(|| ref_at(&entity.params, 2));
             let rep2 =
-                ocad_step::schema::named_param(schema, &entity.keyword, &entity.params, "rep_2")
+                ocad_step::schema::named_param(schema, entity.keyword, &entity.params, "rep_2")
                     .and_then(param_ref)
                     .or_else(|| ref_at(&entity.params, 3));
             if let (Some(rep1), Some(rep2)) = (rep1, rep2) {

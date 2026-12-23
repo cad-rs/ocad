@@ -11379,3 +11379,36 @@ unknown panic 类失败清零）。
 
 - 基线 parse 3.2 MB/s 与 4.56 GB peak RSS 尚未达到需求 §5.2 的 2 GB 内存目标；首要优化项是 PMI 附件锚点查询预索引（消除线性扫描），随后再评估 raw 实体表与 mapped geometry 表。
 - 500 MB 重型基准未构建 108,688 个实体体（`--bodies` 为可选）；按 50 MB 单箱体基准约 11 ms/体估算全量构建耗时过长，后续基准可增加限量构建或先优化体构建路径。
+
+## 160. 重型 STEP PMI 锚点预索引与紧凑读写存储 (0.410, 2026-12-24)
+
+### 160.1 参考 (规则 6, 只读)
+
+无外部参考：基于 0.409 重型 500 MB 基线的 `sample` 采样、0.410 开发期间的 100 MB 分阶段 RSS / macOS `heap` 分配类别观测，以及本仓已有的实体表、`Param`、`MappedModel` 和语义提取器契约；未引入新行为，正确性由既有 `ocad-step` 单测、语义门禁和语料门验证。
+
+### 160.2 决策
+
+- **PMI 附件拓扑预索引** (`pmi.rs`)：`build_pmi` 先从 `GEOMETRIC_ITEM_SPECIFIC_USAGE` 收集所有被标识条目 id，再单遍按需索引只从这些条目可达的 `FaceRecord`、`BoundRecord`、`LoopRecord`、`OrientedEdgeRecord`、`EdgeCurveRecord`、`VertexPointRecord`（缺引用时保持原线性查找的“无结果/跳过”语义）。原来每个附件都对拓扑向量做线性查找，附件数与拓扑数相乘呈二次；索引后每个附件为常数次哈希查找，无附件引用的记录不进入索引，避免给大文件增加全量拓扑索引常驻内存。
+- **分辨率记忆位集** (`geom.rs`)：`GeometryMapper` 的 `resolved`/`failed` 由两个 `BTreeSet<u64>` 改为 `IdSet`：当最大 id 不超过条目数的 16 倍且位数不超过 1M 个 `u64` 时用稠密位集，否则退回 `BTreeSet`；消除百万级集合的树节点开销并加速 `resolve`/`resolve_and_flush` 查询。
+- **紧凑原始实体表** (`entity_table.rs`, `parser.rs`, `lexer.rs`)：
+  - `EntityTable` 用固定 4096 条目的有序块向量替代 `BTreeMap<u64, Entity>`，按 id 升序迭代；顺序追加 O(1)，乱序插入做块内二分/移动，满块对半分裂。`EntityLookup` 只读 trait 让提取器泛型同时接受 `EntityTable` 与测试用 `BTreeMap`。
+  - `Entity.keyword` 改为 `&'static str`，复杂实例关键字经词法驻留表复用；`Entity.params` 改为 `Box<[Param]>`；`Param::Enumeration` 直接保存词法已驻留的 `&'static str` 不再逐条复制；`Param::Coords3` 改为 `Box<[f64; 3]>` 使 `Param` 保持 24 字节；`Entity` 从 56 字节降到 40 字节。`resolve` 用临时占位槽 `take_entity`/`put_taken` 借出实体参数，避免移除再插入有序表。
+- **映射模型有序块表** (`ordered_table.rs`, `geom.rs`)：`MappedModel` 的 `points/directions/vectors/frames/axes1/frames2d/curves/curves2d/surfaces` 九个 `BTreeMap` 改为固定 1024 条目的有序块表 `OrderedTable<T>`，保持按 id 有序迭代与 `get`/`insert` 契约；顺序解析/追加 O(1)，乱序插入块内处理，避免大值（`MappedCurve` 112 B、`MappedSurface` 136 B）的 B 树节点固定容量填充开销。
+- **拓扑向量按计数预分配** (`geom.rs`)：`GeometryMapper::reserve_record_vectors` 在第一阶段 `file.counts` 已统计各关键字数量后，为面、边界、环、方向边、边曲线、顶点等记录向量一次性 `reserve`，消除百万级向量逐次翻倍扩容的容量浪费与搬运。
+- **基准观测** (`step_bench.rs`)：`step-bench` 汇总行增加 `parse_rss`，区分解析阶段峰值与写出后峰值；`step_check.rs` 同步 `Box<[Param]>` 与静态关键字类型。
+
+### 160.3 实现与验证
+
+- 代码: `crates/ocad-step/src/{pmi.rs, geom.rs, entity_table.rs, ordered_table.rs, parser.rs, lexer.rs, access.rs, annotation.rs, assembly.rs, assembly_stream.rs, brep.rs, document.rs, fea.rs, feature.rs, kinematics.rs, lib.rs, mapping.rs, metadata.rs, test_support.rs, units.rs, validation.rs, write.rs}`, `xtask/src/{step_bench.rs, step_check.rs}`。
+- 新增测试: `entity_table` 三例（块分裂有序迭代、乱序插入/替换、借出恢复），`ordered_table` 一例（乱序分裂与逆序迭代）。
+- 性能（release, arm64 macOS，`step-bench --profile heavy`）：
+  - 100 MB：0.409 首轮 37.520 s / 2.6 MB/s，peak RSS 923.3 MB；本轮最终 **2.440 s / 40.7 MB/s**，parse_rss / peak RSS **557.0 MB**，write 0.370 s / 268.1 MB/s；
+  - 500 MB（499.1 MB，11,289,982 实体，652,128 面，108,688 实体体，6,794 产品，13,586 occurrence，6,793 尺寸 + 6,793 公差）：基线 parse **156.850 s / 3.2 MB/s**、write **1.988 s / 251.1 MB/s**、peak RSS **4,559.4 MB**；本轮最终 parse **13.600 s / 36.7 MB/s**、write **2.214 s / 225.4 MB/s**、peak RSS **2,622.8 MB**（parse 吞吐约 11.5×，峰值 −42.5%）。
+- 热点定位记录：100 MB 重型文件 `sample` 显示 PMI 预索引前绝大多数采样落在 `pmi::build_pmi → attachment_anchor`；分阶段 RSS 显示原始实体表占解析期约 539.5 MB（BTreeMap 节点约 283 MB、参数堆约 243 MB）、`finalize` 增加的映射/拓扑模型约 321 MB。macOS `heap` 观测用于确认 `BTreeMap` 固定容量节点与参数小块分配是主要结构性开销。
+- 门禁：`ocad-step` 464 passed、`cargo xtask ci` 通过；`fixture-corpus step` **21/21 clean**、`conformance step` **14 passed / 0 failed / 4 unsupported**；`step-corpus semantic-roundtrip` 主库 **27/27 clean**、`--nist` **33/33 clean**（本轮复跑）。
+
+### 160.4 限制与后续
+
+- 500 MB 重型峰值 2,622.8 MB 仍高于需求 §5.2 的 2 GB 目标；剩余主要来自逐实体参数堆（平均约 3.4 个 24 字节参数及 allocator 开销）、`MappedCurve`/`MappedSurface` 大枚举（112/136 字节）与语义模型。
+- 后续可评估参数值更紧凑表示（或按实体类型复用参数布局）、装箱大几何枚举变体、以及 `MetadataModel`/`AssemblyModel` 的紧凑表；真实重型基准的全量 108,688 实体体构建（`--bodies`）仍待限量或加速体构建路径。
+

@@ -221,7 +221,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     report.flush().map_err(|e| format!("flush report: {e}"))?;
 
     println!(
-        "step-bench: size={size_mb_f:.1} MB entities={} parse={parse_s:.3}s ({parse_mb_s:.1} MB/s) write={write_s:.3}s ({write_mb_s:.1} MB/s) peak_rss={peak_rss:.1} MB",
+        "step-bench: size={size_mb_f:.1} MB entities={} parse={parse_s:.3}s ({parse_mb_s:.1} MB/s) parse_rss={rss_after_parse:.1} MB write={write_s:.3}s ({write_mb_s:.1} MB/s) peak_rss={peak_rss:.1} MB",
         file.entities.len()
     );
     println!("wrote {}", out_path.display());

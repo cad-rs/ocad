@@ -58,7 +58,7 @@ pub struct Lexer {
 /// string. Lookups hash the lowered bytes directly, avoiding UTF-8 validation
 /// on every repeated spelling; the vocabulary is bounded, so tokens stop
 /// allocating after the first occurrence.
-fn intern_lowercase_bytes(bytes: &[u8]) -> &'static str {
+pub(crate) fn intern_lowercase_bytes(bytes: &[u8]) -> &'static str {
     use std::collections::HashMap;
     use std::sync::{OnceLock, RwLock};
     static TABLE: OnceLock<RwLock<HashMap<Vec<u8>, &'static str>>> = OnceLock::new();

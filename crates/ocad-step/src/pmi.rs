@@ -13,7 +13,7 @@
 //! resolve the identified edge or face geometry, and every length measure is
 //! scaled to millimetres through its cited unit entity.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use nalgebra::{Point3, Vector3};
 
@@ -21,6 +21,7 @@ use crate::access::{
     boolean_at, collect_enumerations, collect_references, enum_at, first_string, has_group,
     number_of as number, reference_of as reference, references_of, simple_keyword, string_at,
 };
+use crate::entity_table::EntityLookup;
 use crate::geom::{MappedFile, MappedPoint};
 use crate::parser::{Entity, Param};
 use crate::source::{MappedBody, SourceTopology};
@@ -771,17 +772,17 @@ fn group_arity(group: &str) -> Option<usize> {
 }
 
 fn group_slice<'a>(entity: &'a Entity, wanted: &str) -> Option<&'a [Param]> {
-    crate::access::group_params_with(&entity.keyword, &entity.params, wanted, group_arity)
+    crate::access::group_params_with(entity.keyword, &entity.params, wanted, group_arity)
 }
 
-fn length_factor(entities: &BTreeMap<u64, Entity>, unit: u64) -> f64 {
+fn length_factor(entities: &impl EntityLookup, unit: u64) -> f64 {
     match unit_factor(entities, unit, 0) {
         Some((Facet::Length, factor)) => factor,
         _ => 1.0,
     }
 }
 
-fn angle_factor(entities: &BTreeMap<u64, Entity>, unit: u64) -> f64 {
+fn angle_factor(entities: &impl EntityLookup, unit: u64) -> f64 {
     if let Some((Facet::PlaneAngle, factor)) = unit_factor(entities, unit, 0) {
         return factor;
     }
@@ -793,7 +794,7 @@ fn angle_factor(entities: &BTreeMap<u64, Entity>, unit: u64) -> f64 {
     if !has_group(entity, "plane_angle_unit") {
         return 1.0;
     }
-    let Some(slice) = group_params(&entity.keyword, &entity.params, "si_unit") else {
+    let Some(slice) = group_params(entity.keyword, &entity.params, "si_unit") else {
         return 1.0;
     };
     let prefix = match slice.first() {
@@ -820,20 +821,20 @@ fn measure_raw_and_unit(params: &[Param]) -> Option<(f64, Option<u64>)> {
     Some((value, unit))
 }
 
-fn length_measure_params(entities: &BTreeMap<u64, Entity>, params: &[Param]) -> Option<f64> {
+fn length_measure_params(entities: &impl EntityLookup, params: &[Param]) -> Option<f64> {
     let (value, unit) = measure_raw_and_unit(params)?;
     let factor = unit.map_or(1.0, |unit| length_factor(entities, unit));
     Some(value * factor)
 }
 
-fn angle_measure_params(entities: &BTreeMap<u64, Entity>, params: &[Param]) -> Option<f64> {
+fn angle_measure_params(entities: &impl EntityLookup, params: &[Param]) -> Option<f64> {
     let (value, unit) = measure_raw_and_unit(params)?;
     let factor = unit.map_or(1.0, |unit| angle_factor(entities, unit));
     Some(value * factor * 180.0 / std::f64::consts::PI)
 }
 
 /// Resolve a `*_MEASURE_WITH_UNIT` record id to millimetres.
-fn measure_record_mm(entities: &BTreeMap<u64, Entity>, id: u64) -> Option<f64> {
+fn measure_record_mm(entities: &impl EntityLookup, id: u64) -> Option<f64> {
     let entity = entities.get(&id)?;
     if entity.keyword.contains('&') {
         let slice = group_slice(entity, "measure_with_unit")?;
@@ -846,7 +847,7 @@ fn measure_record_mm(entities: &BTreeMap<u64, Entity>, id: u64) -> Option<f64> {
 }
 
 /// Resolve a measure record id to an angle in degrees.
-fn measure_record_deg(entities: &BTreeMap<u64, Entity>, id: u64) -> Option<f64> {
+fn measure_record_deg(entities: &impl EntityLookup, id: u64) -> Option<f64> {
     let entity = entities.get(&id)?;
     let (slice, named_angle) = if entity.keyword.contains('&') {
         let named_angle = entity
@@ -856,7 +857,7 @@ fn measure_record_deg(entities: &BTreeMap<u64, Entity>, id: u64) -> Option<f64> 
         (group_slice(entity, "measure_with_unit")?, named_angle)
     } else if entity.keyword.ends_with("measure_with_unit") {
         (
-            entity.params.as_slice(),
+            entity.params.as_ref(),
             entity.keyword == "plane_angle_measure_with_unit",
         )
     } else {
@@ -875,7 +876,7 @@ fn measure_record_deg(entities: &BTreeMap<u64, Entity>, id: u64) -> Option<f64> 
 }
 
 /// A measure representation item's name and millimetre value.
-fn measure_item_value_mm(entities: &BTreeMap<u64, Entity>, id: u64) -> Option<(String, f64)> {
+fn measure_item_value_mm(entities: &impl EntityLookup, id: u64) -> Option<(String, f64)> {
     let entity = entities.get(&id)?;
     if entity.keyword.contains('&') {
         let name = group_slice(entity, "representation_item")
@@ -909,7 +910,7 @@ fn measure_item_value_mm(entities: &BTreeMap<u64, Entity>, id: u64) -> Option<(S
 }
 
 fn measure_param_mm(
-    entities: &BTreeMap<u64, Entity>,
+    entities: &impl EntityLookup,
     fallback_length: f64,
     param: Option<&Param>,
 ) -> Option<f64> {
@@ -921,7 +922,7 @@ fn measure_param_mm(
 
 /// Resolve a measure parameter to degrees, requiring a plane-angle measure.
 fn measure_param_deg(
-    entities: &BTreeMap<u64, Entity>,
+    entities: &impl EntityLookup,
     fallback_angle_to_rad: f64,
     param: Option<&Param>,
 ) -> Option<f64> {
@@ -934,7 +935,7 @@ fn measure_param_deg(
 }
 
 /// A measure representation item's name and plane-angle value in degrees.
-fn measure_item_value_deg(entities: &BTreeMap<u64, Entity>, id: u64) -> Option<(String, f64)> {
+fn measure_item_value_deg(entities: &impl EntityLookup, id: u64) -> Option<(String, f64)> {
     let entity = entities.get(&id)?;
     if entity.keyword.contains('&') {
         let name = group_slice(entity, "representation_item")
@@ -1001,7 +1002,7 @@ fn measure_item_value_deg(entities: &BTreeMap<u64, Entity>, id: u64) -> Option<(
     None
 }
 
-fn parse_qualifier(entities: &BTreeMap<u64, Entity>, id: u64) -> Option<PmiQualifier> {
+fn parse_qualifier(entities: &impl EntityLookup, id: u64) -> Option<PmiQualifier> {
     let qualifier = entities.get(&id)?;
     let kind = qualifier.keyword.to_ascii_uppercase();
     let text = match qualifier.params.first() {
@@ -1091,7 +1092,7 @@ fn parse_value_format(text: &str) -> Option<PmiValueFormat> {
     })
 }
 
-fn resolve_qualifiers(entities: &BTreeMap<u64, Entity>, ids: &[u64]) -> Vec<PmiQualifier> {
+fn resolve_qualifiers(entities: &impl EntityLookup, ids: &[u64]) -> Vec<PmiQualifier> {
     let mut out = Vec::new();
     for &id in ids {
         let Some(qualifier) = parse_qualifier(entities, id) else {
@@ -1105,10 +1106,10 @@ fn resolve_qualifiers(entities: &BTreeMap<u64, Entity>, ids: &[u64]) -> Vec<PmiQ
 }
 
 fn collect_qualified_item_qualifiers(
-    entities: &BTreeMap<u64, Entity>,
+    entities: &impl EntityLookup,
 ) -> BTreeMap<u64, Vec<PmiQualifier>> {
     let mut out = BTreeMap::new();
-    for (&id, entity) in entities {
+    for (&id, entity) in entities.iter() {
         let ids = if entity.keyword.contains('&') {
             let Some(slice) = group_slice(entity, "qualified_representation_item") else {
                 continue;
@@ -1128,7 +1129,7 @@ fn collect_qualified_item_qualifiers(
 }
 
 fn collect_measure_qualification_qualifiers(
-    entities: &BTreeMap<u64, Entity>,
+    entities: &impl EntityLookup,
 ) -> BTreeMap<u64, Vec<PmiQualifier>> {
     let mut out: BTreeMap<u64, Vec<PmiQualifier>> = BTreeMap::new();
     for entity in entities.values() {
@@ -1193,10 +1194,7 @@ fn measure_ref(param: Option<&Param>) -> Option<u64> {
     }
 }
 
-fn qualified_measure_values(
-    entities: &BTreeMap<u64, Entity>,
-    id: u64,
-) -> (Option<f64>, Option<f64>) {
+fn qualified_measure_values(entities: &impl EntityLookup, id: u64) -> (Option<f64>, Option<f64>) {
     if let Some(deg) = measure_record_deg(entities, id) {
         return (None, Some(deg));
     }
@@ -1313,9 +1311,9 @@ fn parse_tolerance(entity: &Entity) -> Option<ParsedTolerance<'_>> {
     }
 }
 
-fn datum_identification(entities: &BTreeMap<u64, Entity>, datum: u64) -> Option<String> {
+fn datum_identification(entities: &impl EntityLookup, datum: u64) -> Option<String> {
     let entity = entities.get(&datum)?;
-    match entity.keyword.as_ref() {
+    match entity.keyword {
         "datum" => string_at(&entity.params, 4),
         "common_datum" => string_at(&entity.params, 8),
         _ => None,
@@ -1323,7 +1321,7 @@ fn datum_identification(entities: &BTreeMap<u64, Entity>, datum: u64) -> Option<
 }
 
 fn parse_datum_modifiers(
-    entities: &BTreeMap<u64, Entity>,
+    entities: &impl EntityLookup,
     param: Option<&Param>,
 ) -> Vec<PmiDatumModifier> {
     let Some(Param::List(items)) = param else {
@@ -1362,7 +1360,7 @@ fn parse_datum_modifiers(
 }
 
 fn resolve_datum_item(
-    entities: &BTreeMap<u64, Entity>,
+    entities: &impl EntityLookup,
     param: &Param,
     inherited_modifiers: Option<&Param>,
     out: &mut Vec<PmiDatumReference>,
@@ -1401,7 +1399,7 @@ fn resolve_datum_item(
 }
 
 fn resolve_datum_references(
-    entities: &BTreeMap<u64, Entity>,
+    entities: &impl EntityLookup,
     dsor_refs: &[u64],
 ) -> Vec<PmiDatumReference> {
     let mut out = Vec::new();
@@ -1442,7 +1440,7 @@ fn resolve_datum_references(
 }
 
 fn resolve_zone_chain(
-    entities: &BTreeMap<u64, Entity>,
+    entities: &impl EntityLookup,
     zone_by_target: &BTreeMap<u64, (u64, Option<u64>)>,
     tolerance_id: u64,
 ) -> (Option<ZoneShape>, Option<ZoneDefinition>) {
@@ -1465,7 +1463,7 @@ fn resolve_zone_chain(
         });
     let mut zone_definition = None;
     for entity in entities.values() {
-        match entity.keyword.as_ref() {
+        match entity.keyword {
             "projected_zone_definition" => {
                 if entity.params.first().and_then(reference) != Some(zone_id) {
                     continue;
@@ -1523,69 +1521,133 @@ fn resolve_zone_chain(
     (zone_shape, zone_definition)
 }
 
-fn vertex_point(file: &MappedFile, vertex_id: u64) -> Option<Point3<f64>> {
-    let vertex = file.vertex_points.iter().find(|v| v.id == vertex_id)?;
-    match file.model.point(vertex.point)? {
-        MappedPoint::P3(point) => Some(*point),
-        MappedPoint::P2(_) => None,
-    }
-}
-
-fn resolve_edge_record(file: &MappedFile, id: u64) -> Option<&crate::geom::EdgeCurveRecord> {
-    if let Some(edge) = file.edge_curves.iter().find(|e| e.id == id) {
-        return Some(edge);
-    }
-    let oriented = file.oriented_edges.iter().find(|o| o.id == id)?;
-    file.edge_curves.iter().find(|e| e.id == oriented.element)
-}
-
-fn edge_endpoints(file: &MappedFile, id: u64) -> Option<(Point3<f64>, Point3<f64>)> {
-    let edge = resolve_edge_record(file, id)?;
-    Some((
-        vertex_point(file, edge.start)?,
-        vertex_point(file, edge.end)?,
-    ))
-}
-
-fn face_vertex_centroid(file: &MappedFile, face_id: u64) -> Option<Point3<f64>> {
-    let face = file.faces.iter().find(|f| f.id == face_id)?;
-    let mut sum = Vector3::zeros();
-    let mut count = 0usize;
-    for bound_id in &face.bounds {
-        let Some(bound) = file.bounds.iter().find(|b| b.id == *bound_id) else {
-            continue;
-        };
-        let Some(loop_record) = file.loops.iter().find(|l| l.id == bound.bound) else {
-            continue;
-        };
-        for oriented_id in &loop_record.edges {
-            let Some(oriented) = file.oriented_edges.iter().find(|o| o.id == *oriented_id) else {
-                continue;
-            };
-            if let Some((v1, v2)) = edge_endpoints(file, oriented.element) {
-                sum += v1.coords;
-                sum += v2.coords;
-                count += 2;
-            }
+fn select_records<'a, T>(
+    records: &'a [T],
+    wanted: &HashSet<u64>,
+    id: impl Fn(&T) -> u64,
+) -> HashMap<u64, &'a T> {
+    let mut out = HashMap::with_capacity(wanted.len().min(records.len()));
+    for record in records {
+        let record_id = id(record);
+        if wanted.contains(&record_id) {
+            out.entry(record_id).or_insert(record);
         }
     }
-    (count > 0).then(|| Point3::from(sum / count as f64))
+    out
 }
 
-fn attachment_anchor(
-    file: &MappedFile,
-    gisu_by_aspect: &BTreeMap<u64, Vec<u64>>,
-    aspect: u64,
-) -> Option<PmiAttachment> {
-    let identified = *gisu_by_aspect.get(&aspect)?.first()?;
-    let edge_vertices = edge_endpoints(file, identified);
-    let face_centroid = face_vertex_centroid(file, identified);
-    Some(PmiAttachment {
-        shape_aspect: aspect,
-        identified_item: identified,
-        edge_vertices,
-        face_centroid,
-    })
+/// Topology records reachable from the PMI identified items, indexed once so
+/// each attachment resolves in constant time instead of scanning the file.
+struct AttachmentTopology<'a> {
+    faces: HashMap<u64, &'a crate::geom::FaceRecord>,
+    bounds: HashMap<u64, &'a crate::geom::BoundRecord>,
+    loops: HashMap<u64, &'a crate::geom::LoopRecord>,
+    oriented_edges: HashMap<u64, &'a crate::geom::OrientedEdgeRecord>,
+    edge_curves: HashMap<u64, &'a crate::geom::EdgeCurveRecord>,
+    vertices: HashMap<u64, &'a crate::geom::VertexPointRecord>,
+}
+
+impl<'a> AttachmentTopology<'a> {
+    fn build(file: &'a MappedFile, identified: &HashSet<u64>) -> Self {
+        let faces = select_records(&file.faces, identified, |face| face.id);
+        let wanted_bounds: HashSet<u64> = faces
+            .values()
+            .flat_map(|face| face.bounds.iter().copied())
+            .collect();
+        let bounds = select_records(&file.bounds, &wanted_bounds, |bound| bound.id);
+        let wanted_loops: HashSet<u64> = bounds.values().map(|bound| bound.bound).collect();
+        let loops = select_records(&file.loops, &wanted_loops, |loop_record| loop_record.id);
+        let mut wanted_oriented = identified.clone();
+        wanted_oriented.extend(
+            loops
+                .values()
+                .flat_map(|loop_record| loop_record.edges.iter().copied()),
+        );
+        let oriented_edges = select_records(&file.oriented_edges, &wanted_oriented, |edge| edge.id);
+        let mut wanted_edges = identified.clone();
+        wanted_edges.extend(oriented_edges.values().map(|edge| edge.element));
+        let edge_curves = select_records(&file.edge_curves, &wanted_edges, |edge| edge.id);
+        let mut wanted_vertices = HashSet::new();
+        for edge in edge_curves.values() {
+            wanted_vertices.insert(edge.start);
+            wanted_vertices.insert(edge.end);
+        }
+        let vertices = select_records(&file.vertex_points, &wanted_vertices, |vertex| vertex.id);
+        Self {
+            faces,
+            bounds,
+            loops,
+            oriented_edges,
+            edge_curves,
+            vertices,
+        }
+    }
+
+    fn vertex_point(&self, file: &MappedFile, vertex_id: u64) -> Option<Point3<f64>> {
+        let vertex = *self.vertices.get(&vertex_id)?;
+        match file.model.point(vertex.point)? {
+            MappedPoint::P3(point) => Some(*point),
+            MappedPoint::P2(_) => None,
+        }
+    }
+
+    fn edge_record(&self, id: u64) -> Option<&crate::geom::EdgeCurveRecord> {
+        if let Some(edge) = self.edge_curves.get(&id) {
+            return Some(*edge);
+        }
+        let oriented = *self.oriented_edges.get(&id)?;
+        self.edge_curves.get(&oriented.element).copied()
+    }
+
+    fn edge_endpoints(&self, file: &MappedFile, id: u64) -> Option<(Point3<f64>, Point3<f64>)> {
+        let edge = self.edge_record(id)?;
+        Some((
+            self.vertex_point(file, edge.start)?,
+            self.vertex_point(file, edge.end)?,
+        ))
+    }
+
+    fn face_vertex_centroid(&self, file: &MappedFile, face_id: u64) -> Option<Point3<f64>> {
+        let face = *self.faces.get(&face_id)?;
+        let mut sum = Vector3::zeros();
+        let mut count = 0usize;
+        for bound_id in &face.bounds {
+            let Some(bound) = self.bounds.get(bound_id) else {
+                continue;
+            };
+            let Some(loop_record) = self.loops.get(&bound.bound) else {
+                continue;
+            };
+            for oriented_id in &loop_record.edges {
+                let Some(oriented) = self.oriented_edges.get(oriented_id) else {
+                    continue;
+                };
+                if let Some((v1, v2)) = self.edge_endpoints(file, oriented.element) {
+                    sum += v1.coords;
+                    sum += v2.coords;
+                    count += 2;
+                }
+            }
+        }
+        (count > 0).then(|| Point3::from(sum / count as f64))
+    }
+
+    fn attachment_anchor(
+        &self,
+        file: &MappedFile,
+        gisu_by_aspect: &BTreeMap<u64, Vec<u64>>,
+        aspect: u64,
+    ) -> Option<PmiAttachment> {
+        let identified = *gisu_by_aspect.get(&aspect)?.first()?;
+        let edge_vertices = self.edge_endpoints(file, identified);
+        let face_centroid = self.face_vertex_centroid(file, identified);
+        Some(PmiAttachment {
+            shape_aspect: aspect,
+            identified_item: identified,
+            edge_vertices,
+            face_centroid,
+        })
+    }
 }
 
 fn representation_items(entity: &Entity) -> Vec<u64> {
@@ -1608,13 +1670,9 @@ fn placement_frame(file: &MappedFile, placement_id: u64) -> Option<PmiFrame> {
     })
 }
 
-fn plane_frame(
-    entities: &BTreeMap<u64, Entity>,
-    file: &MappedFile,
-    plane_id: u64,
-) -> Option<PmiFrame> {
+fn plane_frame(entities: &impl EntityLookup, file: &MappedFile, plane_id: u64) -> Option<PmiFrame> {
     let entity = entities.get(&plane_id)?;
-    let placement = match entity.keyword.as_ref() {
+    let placement = match entity.keyword {
         "plane" => entity.params.get(1).and_then(reference)?,
         "planar_box" => entity.params.get(3).and_then(reference)?,
         _ => return None,
@@ -1645,7 +1703,7 @@ fn angular_selection_at(params: &[Param], index: usize) -> Option<AngularSelecti
     }
 }
 
-fn expand_value_range_items(instances: &BTreeMap<u64, Entity>, items: Vec<u64>) -> Vec<u64> {
+fn expand_value_range_items(instances: &impl EntityLookup, items: Vec<u64>) -> Vec<u64> {
     let mut out = Vec::new();
     for item in items {
         if let Some(entity) = instances.get(&item)
@@ -1762,13 +1820,10 @@ fn is_pmi_keyword(keyword: &str) -> bool {
     keyword.contains('&') || pmi_record_keywords().contains(keyword)
 }
 
-fn parse_shape_aspect(
-    entity: &Entity,
-    instances: &BTreeMap<u64, Entity>,
-) -> Option<PmiShapeAspect> {
+fn parse_shape_aspect(entity: &Entity, instances: &impl EntityLookup) -> Option<PmiShapeAspect> {
     let simple = !entity.keyword.contains('&');
     let (kind, params, keyword) = if simple {
-        let keyword = entity.keyword.as_ref();
+        let keyword = entity.keyword;
         let kind = match keyword {
             "shape_aspect" => ShapeAspectKind::ShapeAspect,
             "composite_shape_aspect" => ShapeAspectKind::Composite,
@@ -1789,7 +1844,7 @@ fn parse_shape_aspect(
             _ if is_shape_aspect_subtype(keyword) => ShapeAspectKind::ShapeAspect,
             _ => return None,
         };
-        (kind, entity.params.as_slice(), keyword.to_string())
+        (kind, entity.params.as_ref(), keyword.to_string())
     } else {
         let kind = if has_group(entity, "composite_group_shape_aspect") {
             ShapeAspectKind::CompositeGroup
@@ -1879,7 +1934,7 @@ fn parse_shape_aspect_relationship(entity: &Entity) -> Option<PmiShapeAspectRela
         return None;
     }
     let (params, keyword) = if simple {
-        (entity.params.as_slice(), entity.keyword.to_string())
+        (entity.params.as_ref(), entity.keyword.to_string())
     } else {
         (
             group_slice(entity, "shape_aspect_relationship")?,
@@ -1908,7 +1963,7 @@ struct TargetParameters {
     axis: Option<PmiFrame>,
 }
 
-fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
+fn build_pmi(instances: &impl EntityLookup, file: &MappedFile) -> PmiModel {
     let mut gisu_by_aspect: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     let mut dcr_by_characteristic: BTreeMap<u64, u64> = BTreeMap::new();
     let mut plus_minus: BTreeMap<u64, DimensionTolerance> = BTreeMap::new();
@@ -1921,7 +1976,7 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
     let mq_qualifiers = collect_measure_qualification_qualifiers(instances);
     let candidates: Vec<&Entity> = instances
         .values()
-        .filter(|entity| is_pmi_keyword(&entity.keyword))
+        .filter(|entity| is_pmi_keyword(entity.keyword))
         .collect();
 
     for &entity in &candidates {
@@ -2060,6 +2115,11 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
         }
     }
 
+    let identified_items: HashSet<u64> = gisu_by_aspect
+        .values()
+        .flat_map(|items| items.iter().copied())
+        .collect();
+    let topology = AttachmentTopology::build(file, &identified_items);
     let mut out = PmiModel::default();
 
     for &entity in &candidates {
@@ -2202,7 +2262,7 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
         }
         let attachments = aspects
             .iter()
-            .filter_map(|aspect| attachment_anchor(file, &gisu_by_aspect, *aspect))
+            .filter_map(|aspect| topology.attachment_anchor(file, &gisu_by_aspect, *aspect))
             .collect();
         let tolerance = plus_minus.get(&id).copied().unwrap_or_default();
         let upper_deviation_qualifiers = tolerance
@@ -2280,7 +2340,8 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
             qualifiers_for_param(parsed.max_value, &qri_qualifiers, &mq_qualifiers);
         let (zone_shape, zone_definition) = resolve_zone_chain(instances, &zone_by_target, id);
         let datum_references = resolve_datum_references(instances, &parsed.datum_system_refs);
-        let attachments = attachment_anchor(file, &gisu_by_aspect, parsed.aspect)
+        let attachments = topology
+            .attachment_anchor(file, &gisu_by_aspect, parsed.aspect)
             .into_iter()
             .collect();
         out.geometric_tolerances.push(PmiGeometricTolerance {
@@ -2336,13 +2397,14 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
                     axis: parameters.axis,
                 });
                 if let Some(aspect) = target_feature_aspect.get(&feature) {
-                    if let Some(anchor) = attachment_anchor(file, &gisu_by_aspect, *aspect) {
+                    if let Some(anchor) = topology.attachment_anchor(file, &gisu_by_aspect, *aspect)
+                    {
                         attachments.push(anchor);
                     }
                 }
                 continue;
             }
-            if let Some(anchor) = attachment_anchor(file, &gisu_by_aspect, feature) {
+            if let Some(anchor) = topology.attachment_anchor(file, &gisu_by_aspect, feature) {
                 attachments.push(anchor);
             }
         }
@@ -2487,7 +2549,7 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
 }
 
 /// Extracts PMI records from the buffered instances into `file`.
-pub(crate) fn extract_pmi(instances: &BTreeMap<u64, Entity>, file: &mut MappedFile) {
+pub(crate) fn extract_pmi(instances: &impl EntityLookup, file: &mut MappedFile) {
     let pmi = build_pmi(instances, file);
     file.pmi = pmi;
 }

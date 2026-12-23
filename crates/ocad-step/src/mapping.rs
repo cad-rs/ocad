@@ -17,8 +17,9 @@ use std::collections::BTreeMap;
 use nalgebra::{Matrix2, Matrix3, Point2, Point3, Vector2, Vector3};
 
 use crate::access::{entities_matching, first_string, has_group, top_level_references};
+use crate::entity_table::EntityLookup;
 use crate::geom::{MappedDirection, MappedFile, MappedPoint};
-use crate::parser::{Entity, Param};
+use crate::parser::Param;
 
 /// A resolved 2D similarity transform: `p' = translation + scale * rotation * p`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -120,7 +121,7 @@ impl MappedFile {
 }
 
 fn placement_frame(
-    instances: &BTreeMap<u64, Entity>,
+    instances: &impl EntityLookup,
     file: &MappedFile,
     id: u64,
 ) -> Option<MappingTransform3D> {
@@ -159,7 +160,7 @@ fn placement_frame(
 }
 
 fn transform_between(
-    instances: &BTreeMap<u64, Entity>,
+    instances: &impl EntityLookup,
     file: &MappedFile,
     origin: u64,
     target: u64,
@@ -194,7 +195,7 @@ fn transform_between(
 }
 
 fn placement_frame_2d(
-    instances: &BTreeMap<u64, Entity>,
+    instances: &impl EntityLookup,
     file: &MappedFile,
     id: u64,
 ) -> Option<MappingTransform2D> {
@@ -264,7 +265,7 @@ fn is_mapping_keyword(keyword: &str) -> bool {
     keyword.split('&').any(|group| group == "mapped_item")
 }
 
-fn extract_model(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> MappingModel {
+fn extract_model(instances: &impl EntityLookup, file: &MappedFile) -> MappingModel {
     let mut out = MappingModel::default();
     let mut by_id: BTreeMap<u64, RepresentationMapRecord> = BTreeMap::new();
     let candidates = entities_matching(instances, is_mapping_keyword);
@@ -325,7 +326,7 @@ fn extract_model(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> Mappin
 }
 
 /// Extracts representation mapping records from the buffered instances.
-pub(crate) fn extract_mappings(instances: &BTreeMap<u64, Entity>, file: &mut MappedFile) {
+pub(crate) fn extract_mappings(instances: &impl EntityLookup, file: &mut MappedFile) {
     let mappings = extract_model(instances, file);
     file.mappings = mappings;
 }

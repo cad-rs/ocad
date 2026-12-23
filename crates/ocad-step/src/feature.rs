@@ -3,12 +3,11 @@
 //! operation sequences, imported references, parametrized extrusions and
 //! blend features.
 
-use std::collections::BTreeMap;
-
 use crate::access::{
     boolean_at, entities_matching, enum_at, integer_at, number_at, number_of, reference_at,
     references_at, simple_keyword, string_at,
 };
+use crate::entity_table::EntityLookup;
 use crate::geom::MappedFile;
 use crate::parser::{Entity, Param};
 
@@ -331,7 +330,7 @@ fn is_feature_keyword(keyword: &str) -> bool {
     )
 }
 
-fn extract_model(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> FeatureModel {
+fn extract_model(instances: &impl EntityLookup, file: &MappedFile) -> FeatureModel {
     let length_factor = file.units.length_to_mm;
     let mut out = FeatureModel::default();
     for entity in entities_matching(instances, is_feature_keyword) {
@@ -484,7 +483,7 @@ fn extract_model(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> Featur
 }
 
 /// Extracts feature and history records from the buffered instances.
-pub(crate) fn extract_features(instances: &BTreeMap<u64, Entity>, file: &mut MappedFile) {
+pub(crate) fn extract_features(instances: &impl EntityLookup, file: &mut MappedFile) {
     let features = extract_model(instances, file);
     file.features = features;
 }

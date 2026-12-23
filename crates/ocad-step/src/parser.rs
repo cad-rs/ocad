@@ -29,14 +29,14 @@ pub enum Param {
     /// Binary literal `"0123ABC"` (contents kept as written, no bit
     /// unpacking yet).
     Binary(Box<str>),
-    /// Enumeration without dots, lowercased.
-    Enumeration(Box<str>),
+    /// Enumeration without dots, lowercased, interned by the lexer.
+    Enumeration(&'static str),
     /// Nested list.
     List(Box<[Param]>),
     /// Inline 2-component coordinate list of a point or direction.
     Coords2([f64; 2]),
     /// Inline 3-component coordinate list of a point or direction.
-    Coords3([f64; 3]),
+    Coords3(Box<[f64; 3]>),
     /// `KEYWORD(param)`.
     Typed(Box<String>, Box<Param>),
     /// `$`.
@@ -51,10 +51,10 @@ pub struct Entity {
     /// `#id`.
     pub id: u64,
     /// Lowercased keyword; complex instances join their groups with `&`.
-    /// Borrowed from the lexer intern table for simple instances.
-    pub keyword: std::borrow::Cow<'static, str>,
+    /// Interned to a static string by the parser/lexer.
+    pub keyword: &'static str,
     /// Parameter list; complex instances concatenate their groups.
-    pub params: Vec<Param>,
+    pub params: Box<[Param]>,
 }
 
 /// Per-group parameter lists of one complex instance.
@@ -307,22 +307,21 @@ impl Driver {
                 Ok((
                     Entity {
                         id,
-                        keyword: std::borrow::Cow::Owned(keyword),
-                        params,
+                        keyword: crate::lexer::intern_lowercase_bytes(keyword.as_bytes()),
+                        params: params.into(),
                     },
                     Some(groups),
                 ))
             }
             Some(Token::Keyword(k)) => {
-                let keyword_text = *k;
-                let keyword = std::borrow::Cow::Borrowed(keyword_text);
+                let keyword = *k;
                 self.pending.pop_front();
-                let params = compact_coordinate_params(keyword_text, self.take_params()?);
+                let params = compact_coordinate_params(keyword, self.take_params()?);
                 Ok((
                     Entity {
                         id,
                         keyword,
-                        params,
+                        params: params.into(),
                     },
                     None,
                 ))
@@ -457,7 +456,7 @@ impl Driver {
             Some(Token::Real(v)) => Ok(Param::Real(v)),
             Some(Token::Str(s)) => Ok(Param::Str(s.into())),
             Some(Token::Binary(s)) => Ok(Param::Binary(s.into())),
-            Some(Token::Enumeration(e)) => Ok(Param::Enumeration(e.into())),
+            Some(Token::Enumeration(e)) => Ok(Param::Enumeration(e)),
             Some(Token::Dollar) => Ok(Param::Unset),
             Some(Token::Asterisk) => Ok(Param::Derived),
             Some(Token::ListOpen) => Ok(Param::List(self.take_list_body()?.into())),
@@ -518,7 +517,7 @@ fn compact_coordinate_params(keyword: &str, mut params: Vec<Param>) -> Vec<Param
     if count == 2 {
         params[1] = Param::Coords2([values[0], values[1]]);
     } else if count == 3 {
-        params[1] = Param::Coords3(values);
+        params[1] = Param::Coords3(Box::new(values));
     }
     params
 }
