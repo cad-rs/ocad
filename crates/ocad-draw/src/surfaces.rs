@@ -899,15 +899,13 @@ fn iso(session: &mut Session, args: &[String], dir: IsoDir) -> Result<String, St
                     + ocad_math::deterministic::sin(par) * c.y_dir();
                 let origin = c.origin() + radial * c.radius();
                 Curve3::Line(
-                    ocad_geom::Line3::try_new(origin, c.axis())
-                        .map_err(|e| format!("iso: {e}"))?,
+                    ocad_geom::Line3::try_new(origin, c.axis()).map_err(|e| format!("iso: {e}"))?,
                 )
             }
             IsoDir::V => {
                 let center = c.origin() + c.axis() * par;
-                let circle =
-                    ocad_geom::Circle3::try_new(center, c.x_dir(), c.y_dir(), c.radius())
-                        .map_err(|e| format!("iso: {e}"))?;
+                let circle = ocad_geom::Circle3::try_new(center, c.x_dir(), c.y_dir(), c.radius())
+                    .map_err(|e| format!("iso: {e}"))?;
                 Curve3::Circle(circle)
             }
         },

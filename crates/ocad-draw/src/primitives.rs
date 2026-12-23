@@ -119,17 +119,15 @@ pub fn pcone(session: &mut Session, args: &[String]) -> Result<String, String> {
             let local = cone_wedge_body(r1, r2, height, angle)?;
             place_on_plane(local, &plane)
         }
-        (Some(plane), None) => {
-            framed_cone_body(
-                plane.origin(),
-                plane.normal(),
-                plane.u_dir(),
-                plane.v_dir(),
-                r1,
-                r2,
-                height,
-            )?
-        }
+        (Some(plane), None) => framed_cone_body(
+            plane.origin(),
+            plane.normal(),
+            plane.u_dir(),
+            plane.v_dir(),
+            r1,
+            r2,
+            height,
+        )?,
         (None, Some(angle)) => cone_wedge_body(r1, r2, height, angle)?,
         (None, None) => cone_body(0.0, 0.0, r1, r2, 0.0, height)?,
     };
