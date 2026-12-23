@@ -1,12 +1,11 @@
-//! Minimal STEP adapter and fixture runner for the conformance suite's
-//! hand-written STEP files.
+//! STEP fixture runner for the conformance suite's hand-written STEP files.
 //!
 //! Invocation:
 //!   cargo xtask conformance step [--dir DIR] [--out FILE] [--filter TEXT]
-//!   cargo xtask conformance serve
 //!
-//! `step` spawns `serve` as a child process, drives it with the suite's
-//! JSON-line protocol, and writes one report row per fixture.
+//! `step` spawns the JSON-line adapter (`conformance serve`) as a child
+//! process, drives it with the suite's protocol, and writes one report row
+//! per fixture.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -14,16 +13,11 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-use ocad_brep::Body;
-use ocad_math::Tolerances;
-use ocad_topo::SolidId;
-use ocad_topoalgo::{face_area, solid_area, solid_volume};
 use serde_json::{Value, json};
 
 use crate::corpus_common::{read_repo_snapshot, repo_root, take_value, verify_head};
 
 const DEFAULT_DIR: &str = "temp/corpus/conformance";
-const PROTOCOL_VERSION: &str = "1.1.0";
 const TIERS: [f64; 4] = [1e-7, 1e-6, 1e-5, 1e-3];
 const TIER_LABELS: [&str; 4] = ["1e-7", "1e-6", "1e-5", "1e-3"];
 
@@ -529,127 +523,4 @@ fn reply_ok(reply: &Value) -> Result<Value, String> {
         .get("ok")
         .cloned()
         .ok_or_else(|| format!("unexpected reply {reply}"))
-}
-
-pub fn serve() -> Result<(), String> {
-    let mut session = Session::default();
-    let stdin = std::io::stdin();
-    let mut out = std::io::stdout().lock();
-    for line in stdin.lock().lines() {
-        let line = line.map_err(|e| format!("read request: {e}"))?;
-        let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(request) => match session.answer(&request) {
-                Ok(value) => json!({"ok": value}),
-                Err((kind, reason)) => json!({"err": reason, "kind": kind}),
-            },
-            Err(error) => json!({"err": format!("not JSON: {error}"), "kind": "invalid"}),
-        };
-        writeln!(out, "{reply}").map_err(|e| format!("write reply: {e}"))?;
-        out.flush().map_err(|e| format!("flush reply: {e}"))?;
-    }
-    Ok(())
-}
-
-#[derive(Default)]
-struct Session {
-    bodies: Vec<Vec<Body>>,
-}
-
-impl Session {
-    fn answer(&mut self, request: &Value) -> Result<Value, (&'static str, String)> {
-        let command = request["cmd"].as_str().unwrap_or("");
-        match command {
-            "hello" => Ok(json!({
-                "name": "ocad",
-                "version": env!("CARGO_PKG_VERSION"),
-                "tolerance": 1.0e-9,
-                "protocol": PROTOCOL_VERSION,
-                "configuration": "STEP fixture adapter",
-                "supports": ["read_step", "volume", "area", "check"],
-            })),
-            "reset" => {
-                self.bodies.clear();
-                Ok(Value::Null)
-            }
-            "read_step" => {
-                let text = request["text"]
-                    .as_str()
-                    .ok_or(("invalid", "`text` is not a string".to_string()))?;
-                let file =
-                    crate::step_parse::parse_mapped(text.as_bytes()).map_err(|e| ("invalid", e))?;
-                let bodies = file
-                    .instantiated_bodies(&Tolerances::spike())
-                    .map_err(|e| ("invalid", format!("instantiate: {e}")))?;
-                if bodies.is_empty() {
-                    return Err(("invalid", "no bodies in file".to_string()));
-                }
-                self.bodies.push(bodies);
-                Ok(json!(self.bodies.len()))
-            }
-            "volume" => {
-                let bodies = self.solid(request)?;
-                let t = Tolerances::spike();
-                let mut total = 0.0;
-                for body in bodies {
-                    for index in 0..body.topo().len_solids() {
-                        let v = solid_volume(body, SolidId(index as u32), &t)
-                            .map_err(|e| ("failed", format!("volume: {e:?}")))?;
-                        total += v;
-                    }
-                }
-                Ok(json!(total))
-            }
-            "area" => {
-                let bodies = self.solid(request)?;
-                let t = Tolerances::spike();
-                let mut total = 0.0;
-                for body in bodies {
-                    if body.topo().len_solids() > 0 {
-                        for index in 0..body.topo().len_solids() {
-                            let a = solid_area(body, SolidId(index as u32), &t)
-                                .map_err(|e| ("failed", format!("area: {e:?}")))?;
-                            total += a;
-                        }
-                    } else {
-                        for index in 0..body.topo().len_faces() {
-                            let face = ocad_topo::FaceId(index as u32);
-                            let use_ = ocad_topo::FaceUse {
-                                face,
-                                sense: ocad_topo::Sense::Forward,
-                            };
-                            let a = face_area(body, &use_, &t)
-                                .map_err(|e| ("failed", format!("area: {e:?}")))?;
-                            total += a;
-                        }
-                    }
-                }
-                Ok(json!(total))
-            }
-            "check" => {
-                let bodies = self.solid(request)?;
-                let options = ocad_healing::HealingOptions::new(Tolerances::spike());
-                let mut issues = Vec::new();
-                for body in bodies {
-                    let analysis = ocad_healing::analyze(body, &options);
-                    for defect in analysis.defects {
-                        if defect.is_validity_failure() {
-                            issues.push(format!("{defect:?}"));
-                        }
-                    }
-                }
-                Ok(json!(issues))
-            }
-            other => Err(("unsupported", format!("command {other} is not supported"))),
-        }
-    }
-
-    fn solid(&self, request: &Value) -> Result<&[Body], (&'static str, String)> {
-        let handle = request["s"]
-            .as_u64()
-            .ok_or(("invalid", "`s` is not a handle".to_string()))?;
-        self.bodies
-            .get(handle.saturating_sub(1) as usize)
-            .map(Vec::as_slice)
-            .ok_or(("invalid", format!("no solid {handle}")))
-    }
 }
