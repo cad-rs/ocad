@@ -467,22 +467,40 @@ impl FeaWriter<'_> {
             self.add_record(rec.entity_id, body)?;
         }
         for rec in &model.material_properties {
+            let name = self.string_opt(rec.name.as_deref());
+            let tensor = self.typed_tensor(rec.tensor_kind.as_deref(), &rec.constants)?;
             let body = match rec.kind {
-                FeaMaterialPropertyKind::MassDensity => format!(
-                    "FEA_MASS_DENSITY({},{})",
-                    self.string_opt(rec.name.as_deref()),
-                    self.real_opt(rec.scalar)?
-                ),
-                FeaMaterialPropertyKind::LinearElasticity => format!(
-                    "FEA_LINEAR_ELASTICITY({},{})",
-                    self.string_opt(rec.name.as_deref()),
-                    self.typed_tensor(rec.tensor_kind.as_deref(), &rec.constants)?
-                ),
+                FeaMaterialPropertyKind::MassDensity => {
+                    format!("FEA_MASS_DENSITY({name},{})", self.real_opt(rec.scalar)?)
+                }
+                FeaMaterialPropertyKind::LinearElasticity => {
+                    format!("FEA_LINEAR_ELASTICITY({name},{tensor})")
+                }
                 FeaMaterialPropertyKind::ThermalExpansion => format!(
-                    "FEA_TANGENTIAL_COEFFICIENT_OF_LINEAR_THERMAL_EXPANSION({},{})",
-                    self.string_opt(rec.name.as_deref()),
-                    self.typed_tensor(rec.tensor_kind.as_deref(), &rec.constants)?
+                    "FEA_TANGENTIAL_COEFFICIENT_OF_LINEAR_THERMAL_EXPANSION({name},{tensor})"
                 ),
+                FeaMaterialPropertyKind::AreaDensity => {
+                    format!("FEA_AREA_DENSITY({name},{})", self.real_opt(rec.scalar)?)
+                }
+                FeaMaterialPropertyKind::MoistureAbsorption => {
+                    format!("FEA_MOISTURE_ABSORPTION({name},{tensor})")
+                }
+                FeaMaterialPropertyKind::SecantThermalExpansion => format!(
+                    "FEA_SECANT_COEFFICIENT_OF_LINEAR_THERMAL_EXPANSION({name},{tensor},{})",
+                    self.real_opt(rec.reference_temperature)?
+                ),
+                FeaMaterialPropertyKind::ShellBendingStiffness => {
+                    format!("FEA_SHELL_BENDING_STIFFNESS({name},{tensor})")
+                }
+                FeaMaterialPropertyKind::ShellMembraneBendingCouplingStiffness => {
+                    format!("FEA_SHELL_MEMBRANE_BENDING_COUPLING_STIFFNESS({name},{tensor})")
+                }
+                FeaMaterialPropertyKind::ShellMembraneStiffness => {
+                    format!("FEA_SHELL_MEMBRANE_STIFFNESS({name},{tensor})")
+                }
+                FeaMaterialPropertyKind::ShellShearStiffness => {
+                    format!("FEA_SHELL_SHEAR_STIFFNESS({name},{tensor})")
+                }
             };
             self.add_record(rec.entity_id, body)?;
         }
@@ -1006,17 +1024,10 @@ const FEA_AUX_KEYWORDS: &[&str] = &[
     "CURVE_ELEMENT_INTERVAL_CONSTANT",
     "CURVE_ELEMENT_INTERVAL_LINEARLY_VARYING",
     "CURVE_ELEMENT_LOCATION",
-    "FEA_AREA_DENSITY",
     "FEA_CURVE_SECTION_GEOMETRIC_RELATIONSHIP",
     "FEA_GROUP",
     "FEA_MATERIAL_PROPERTY_REPRESENTATION_ITEM",
-    "FEA_MOISTURE_ABSORPTION",
     "FEA_REPRESENTATION_ITEM",
-    "FEA_SECANT_COEFFICIENT_OF_LINEAR_THERMAL_EXPANSION",
-    "FEA_SHELL_BENDING_STIFFNESS",
-    "FEA_SHELL_MEMBRANE_BENDING_COUPLING_STIFFNESS",
-    "FEA_SHELL_MEMBRANE_STIFFNESS",
-    "FEA_SHELL_SHEAR_STIFFNESS",
     "FEA_SURFACE_SECTION_GEOMETRIC_RELATIONSHIP",
     "NODE_DEFINITION",
     "PARAMETRIC_CURVE_3D_ELEMENT_COORDINATE_DIRECTION",
@@ -1224,6 +1235,41 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             written
                 .contains("CURVE_3D_ELEMENT_REPRESENTATION('ce',(#6),#3,(#12),#10,#20,#21,#18);")
         );
+        let back = parse_text(&written);
+        assert_eq!(back.fea(), fea);
+    }
+    #[test]
+    fn fea_extended_material_properties_round_trip() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AP242'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=( GEOMETRIC_REPRESENTATION_CONTEXT(3) REPRESENTATION_CONTEXT('C','3D') );\n\
+#6=AXIS2_PLACEMENT_3D('',#1,#2,#2);\n\
+#10=FEA_MODEL_3D('model',(#6),#3,'software',('CODE'),'desc','LINEAR_STATIC');\n\
+#11=FEA_AREA_DENSITY('area',2.5);\n\
+#12=FEA_MOISTURE_ABSORPTION('moist',ANISOTROPIC_SYMMETRIC_TENSOR2_3D((1.,2.,3.,4.,5.,6.)));\n\
+#13=FEA_SECANT_COEFFICIENT_OF_LINEAR_THERMAL_EXPANSION('sec',ANISOTROPIC_SYMMETRIC_TENSOR2_3D((1.,2.,3.,4.,5.,6.)),20.);\n\
+#14=FEA_SHELL_BENDING_STIFFNESS('bend',FEA_ISOTROPIC_SYMMETRIC_TENSOR4_2D((1.,2.,3.,4.,5.,6.,7.)));\n\
+#15=FEA_SHELL_MEMBRANE_BENDING_COUPLING_STIFFNESS('couple',FEA_ISOTROPIC_SYMMETRIC_TENSOR4_2D((1.,2.,3.,4.,5.,6.,7.)));\n\
+#16=FEA_SHELL_MEMBRANE_STIFFNESS('memb',FEA_ISOTROPIC_SYMMETRIC_TENSOR4_2D((1.,2.,3.,4.,5.,6.,7.)));\n\
+#17=FEA_SHELL_SHEAR_STIFFNESS('shear',FEA_ISOTROPIC_SYMMETRIC_TENSOR2_2D((1.,2.,3.)));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let fea = file.fea();
+        assert_eq!(fea.material_properties.len(), 7);
+        assert_eq!(fea.material_properties[2].reference_temperature, Some(20.0));
+        let written = write_fea_step(fea, &StepWriteOptions::default()).unwrap();
+        for keyword in [
+            "FEA_AREA_DENSITY('area',2.5);",
+            "FEA_MOISTURE_ABSORPTION('moist',ANISOTROPIC_SYMMETRIC_TENSOR2_3D((1.0,2.0,3.0,4.0,5.0,6.0)));",
+            "FEA_SECANT_COEFFICIENT_OF_LINEAR_THERMAL_EXPANSION('sec',ANISOTROPIC_SYMMETRIC_TENSOR2_3D((1.0,2.0,3.0,4.0,5.0,6.0)),20.0);",
+            "FEA_SHELL_BENDING_STIFFNESS('bend',FEA_ISOTROPIC_SYMMETRIC_TENSOR4_2D((1.0,2.0,3.0,4.0,5.0,6.0,7.0)));",
+            "FEA_SHELL_MEMBRANE_BENDING_COUPLING_STIFFNESS('couple',FEA_ISOTROPIC_SYMMETRIC_TENSOR4_2D((1.0,2.0,3.0,4.0,5.0,6.0,7.0)));",
+            "FEA_SHELL_MEMBRANE_STIFFNESS('memb',FEA_ISOTROPIC_SYMMETRIC_TENSOR4_2D((1.0,2.0,3.0,4.0,5.0,6.0,7.0)));",
+            "FEA_SHELL_SHEAR_STIFFNESS('shear',FEA_ISOTROPIC_SYMMETRIC_TENSOR2_2D((1.0,2.0,3.0)));",
+        ] {
+            assert!(written.contains(keyword), "missing {keyword}\n{written}");
+        }
         let back = parse_text(&written);
         assert_eq!(back.fea(), fea);
     }

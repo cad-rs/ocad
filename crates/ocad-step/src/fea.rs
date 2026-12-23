@@ -392,6 +392,20 @@ pub enum FeaMaterialPropertyKind {
     MassDensity,
     /// `FEA_TANGENTIAL_COEFFICIENT_OF_LINEAR_THERMAL_EXPANSION`.
     ThermalExpansion,
+    /// `FEA_AREA_DENSITY`.
+    AreaDensity,
+    /// `FEA_MOISTURE_ABSORPTION`.
+    MoistureAbsorption,
+    /// `FEA_SECANT_COEFFICIENT_OF_LINEAR_THERMAL_EXPANSION`.
+    SecantThermalExpansion,
+    /// `FEA_SHELL_BENDING_STIFFNESS`.
+    ShellBendingStiffness,
+    /// `FEA_SHELL_MEMBRANE_BENDING_COUPLING_STIFFNESS`.
+    ShellMembraneBendingCouplingStiffness,
+    /// `FEA_SHELL_MEMBRANE_STIFFNESS`.
+    ShellMembraneStiffness,
+    /// `FEA_SHELL_SHEAR_STIFFNESS`.
+    ShellShearStiffness,
 }
 
 /// One finite-element material property item.
@@ -409,6 +423,8 @@ pub struct FeaMaterialPropertyRecord {
     pub tensor_kind: Option<String>,
     /// Tensor constants in written order.
     pub constants: Vec<f64>,
+    /// Reference temperature of the secant thermal expansion coefficient.
+    pub reference_temperature: Option<f64>,
 }
 
 /// One material property representation (`FEA_MATERIAL_PROPERTY_REPRESENTATION`).
@@ -755,17 +771,10 @@ pub(crate) const FEA_AUX_ENTITIES: &[&str] = &[
     "curve_element_interval_constant",
     "curve_element_interval_linearly_varying",
     "curve_element_location",
-    "fea_area_density",
     "fea_curve_section_geometric_relationship",
     "fea_group",
     "fea_material_property_representation_item",
-    "fea_moisture_absorption",
     "fea_representation_item",
-    "fea_secant_coefficient_of_linear_thermal_expansion",
-    "fea_shell_bending_stiffness",
-    "fea_shell_membrane_bending_coupling_stiffness",
-    "fea_shell_membrane_stiffness",
-    "fea_shell_shear_stiffness",
     "fea_surface_section_geometric_relationship",
     "node_definition",
     "parametric_curve_3d_element_coordinate_direction",
@@ -1217,14 +1226,22 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> FeaModel {
                 entity,
                 "fea_tangential_coefficient_of_linear_thermal_expansion",
             )
+            || simple_keyword(entity, "fea_area_density")
+            || simple_keyword(entity, "fea_moisture_absorption")
+            || simple_keyword(entity, "fea_secant_coefficient_of_linear_thermal_expansion")
+            || simple_keyword(entity, "fea_shell_bending_stiffness")
+            || simple_keyword(entity, "fea_shell_membrane_bending_coupling_stiffness")
+            || simple_keyword(entity, "fea_shell_membrane_stiffness")
+            || simple_keyword(entity, "fea_shell_shear_stiffness")
         {
-            let (kind, scalar, tensor_kind, constants) =
+            let (kind, scalar, tensor_kind, constants, reference_temperature) =
                 if simple_keyword(entity, "fea_linear_elasticity") {
                     (
                         FeaMaterialPropertyKind::LinearElasticity,
                         None,
                         params.get(1).and_then(typed_name),
                         numbers_recursive(params.get(1)),
+                        None,
                     )
                 } else if simple_keyword(entity, "fea_mass_density") {
                     (
@@ -1232,6 +1249,66 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> FeaModel {
                         number_at(params, 1),
                         None,
                         Vec::new(),
+                        None,
+                    )
+                } else if simple_keyword(entity, "fea_area_density") {
+                    (
+                        FeaMaterialPropertyKind::AreaDensity,
+                        number_at(params, 1),
+                        None,
+                        Vec::new(),
+                        None,
+                    )
+                } else if simple_keyword(entity, "fea_moisture_absorption") {
+                    (
+                        FeaMaterialPropertyKind::MoistureAbsorption,
+                        None,
+                        params.get(1).and_then(typed_name),
+                        numbers_recursive(params.get(1)),
+                        None,
+                    )
+                } else if simple_keyword(
+                    entity,
+                    "fea_secant_coefficient_of_linear_thermal_expansion",
+                ) {
+                    (
+                        FeaMaterialPropertyKind::SecantThermalExpansion,
+                        None,
+                        params.get(1).and_then(typed_name),
+                        numbers_recursive(params.get(1)),
+                        number_at(params, 2),
+                    )
+                } else if simple_keyword(entity, "fea_shell_bending_stiffness") {
+                    (
+                        FeaMaterialPropertyKind::ShellBendingStiffness,
+                        None,
+                        params.get(1).and_then(typed_name),
+                        numbers_recursive(params.get(1)),
+                        None,
+                    )
+                } else if simple_keyword(entity, "fea_shell_membrane_bending_coupling_stiffness") {
+                    (
+                        FeaMaterialPropertyKind::ShellMembraneBendingCouplingStiffness,
+                        None,
+                        params.get(1).and_then(typed_name),
+                        numbers_recursive(params.get(1)),
+                        None,
+                    )
+                } else if simple_keyword(entity, "fea_shell_membrane_stiffness") {
+                    (
+                        FeaMaterialPropertyKind::ShellMembraneStiffness,
+                        None,
+                        params.get(1).and_then(typed_name),
+                        numbers_recursive(params.get(1)),
+                        None,
+                    )
+                } else if simple_keyword(entity, "fea_shell_shear_stiffness") {
+                    (
+                        FeaMaterialPropertyKind::ShellShearStiffness,
+                        None,
+                        params.get(1).and_then(typed_name),
+                        numbers_recursive(params.get(1)),
+                        None,
                     )
                 } else {
                     (
@@ -1239,6 +1316,7 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> FeaModel {
                         None,
                         params.get(1).and_then(typed_name),
                         numbers_recursive(params.get(1)),
+                        None,
                     )
                 };
             out.material_properties.push(FeaMaterialPropertyRecord {
@@ -1248,6 +1326,7 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> FeaModel {
                 scalar,
                 tensor_kind,
                 constants,
+                reference_temperature,
             });
         } else if simple_keyword(entity, "fea_material_property_representation") {
             out.material_property_representations
