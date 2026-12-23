@@ -23,13 +23,14 @@ use crate::write::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RefRole {
     Context,
+    MassUnit,
     Other,
 }
 
 impl RefRole {
     fn priority(self) -> u8 {
         match self {
-            Self::Context => 2,
+            Self::Context | Self::MassUnit => 2,
             Self::Other => 1,
         }
     }
@@ -709,7 +710,7 @@ impl FeaWriter<'_> {
             let body = format!(
                 "MASS_MEASURE_WITH_UNIT({},{})",
                 measure,
-                self.reference(rec.unit, RefRole::Other)
+                self.reference(rec.unit, RefRole::MassUnit)
             );
             self.add_record(rec.entity_id, body)?;
         }
@@ -1085,6 +1086,7 @@ impl FeaWriter<'_> {
     fn placeholder(&mut self, role: RefRole) -> Result<String, WriteError> {
         match role {
             RefRole::Context => self.context_body(),
+            RefRole::MassUnit => Ok("(MASS_UNIT() NAMED_UNIT(*) SI_UNIT(.KILO.,.GRAM.))".into()),
             RefRole::Other => {
                 let point = self.ensure_point()?;
                 let z = self.ensure_direction_z()?;
@@ -1252,6 +1254,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let file = parse_text(FIXTURE);
         let options = StepWriteOptions::default();
         let text = write_fea_step(file.fea(), &options).unwrap();
+        assert!(text.contains("MASS_UNIT() NAMED_UNIT(*) SI_UNIT(.KILO.,.GRAM.)"));
         let back = parse_text(&text);
         assert_eq!(back.fea(), file.fea());
     }
