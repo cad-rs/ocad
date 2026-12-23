@@ -639,6 +639,40 @@ pub enum SliceError {
 7. **shell/布尔恒等式**：内缩 = 原体 − 偏移体，外扩 = 偏移体 − 原体；片体加厚走缝合。
 8. **诚实阶段计数**：popkern 的逐阶段进度与取消门——大偏移可中断、可观测。
 
+### 6.9.4 授权分层（2026-12-23 核查，决定移植来源）
+
+| 内核 | 许可 | 档位 |
+|---|---|---|
+| SolidCore / SMLib(usd-brep) / cadrs / truck / Workpiece / fornjot | Apache-2.0 或 MIT/Apache 双许可 | **可移植**（保留署名；SolidCore 为缺口阶段的主移植参照） |
+| OCCT | LGPL-2.1+例外 | 只读（行为规格后自实现） |
+| brepkit / popkern | **AGPL-3.0-only**（brepkit 另有商业授权） | 只读（与 OCCT 同档） |
+| opennurbs | McNeel 专有（openNURBS 许可） | 只读 |
+
+结论：缺口阶段的移植来源 = SolidCore/SMLib（Apache）；brepkit 的九阶段结构与 OCCT 的流程仅作行为规格（自己的话写规格，不抄结构与命名）。
+
+### 6.10 实施计划（每阶段工具先行，2026-12-23）
+
+原则：先把每个阶段的**独立工具**建成带单测的叶子能力，再接线流水线；行为规格用参考内核的话改写，实现自研。
+
+| 工具 | 签名（草案） | 阶段 | 状态 | 算法规格（自述） | 参照 |
+|---|---|---|---|---|---|
+| `classify_edges` | (body, plans, distance, tol) → `BTreeMap<EdgeId, EdgeSector>` | 1 | **缺** | 边中点取两侧面外法向 n1/n2，夹角 < 4·asin(tol/(|d|/2)) 或反平行 → 相切；凸凹 = 源面外环质心方向与对面法向的点积符号 | SolidCore/OCCT Analyse 行为；brepkit 结构作规格 |
+| `vertex_sector` | (edges at vertex) → Tangent/Convex/Concave/Mixed | 1 | **缺** | 顶点类由入射边类聚合 | 同上 |
+| `edge_reach` | (carrier_a, carrier_b, shared_edge) → f64 | 3 | **缺** | 斜接点一阶距离沿边采样 8 站取最大 + 1d（延拓再问一次、行宽收窄缩放） | SolidCore `reach.rs` 行为 |
+| `SectionStore` | 面级影像表：`(面,面) → Vec<Section{curve3d, pcurve_a, pcurve_b}>` | 4 | **缺** | AsDes 同构（BTreeMap 键序确定） | OCCT AsDes；SMLib SSIData |
+| 平面∩平面/挤出对/壁帽截面 | 已有臂收编进 SectionStore | 4 | ✓ | — | — |
+| `surface_foot_seeded` | (surface, p, seed) → (uv, foot_distance) | 4 | **缺（重建）** | 载体投影足点：种子 Newton + 全局扫描回退；**无落地门**（距离场读足点自身距离） | SMLib SSI 的距离场调用形状 |
+| 一般对截面行走 | (carrier_a, carrier_b, shared_edge) → Section | 4 | **缺** | 隐式截面 g(u,v)=dist(A→B)=0 在 A 的 uv 上行走：预测沿切向、校正沿 ∇g；起止 = 源边影像 | OCCT `IntWalk_PWalking` 行为规格；SMLib 交线选取（距源边最近） |
+| `vertices_from_sections` | (store, face) → Vec<(uv, Point3, tol)> | 5 | **缺** | 同面两截面 pcurve 的 2D 交点（最近点残差归零检验 + 细分）；顶点容差 = 两侧 3D 互距最大；已 3D 交过的对排除 | OCCT `Inter2d::Compute`/`EdgeInter` |
+| 2D-2D 曲线求交 | (curve2_a, curve2_b, tol) → Vec<(t_a, t_b)> | 5 | 部分（extrema 最近点 + 细分可构造） | 最近点残差归零检验 | OCCT `Geom2dInt_GInter` 行为 |
+| `split_sections_at_vertices` | (sections, vertex params) → 分段 | 6 | **缺** | paves 分割 | OCCT 交线分割 |
+| 塌缩跨接配对 | lens/strip 事件 | 7 | 部分（塌缩 round ✓） | 面消亡后邻面直接配对；strip 的波前边事件 | SolidCore `empty_lens`/`eliminated_strip` |
+| `self_int_removal` | 结果体 → 合法体 | 9 | 拒斥替代 | 后续设计 | brepkit 自交阶段的**行为** |
+
+**执行顺序**（每工具独立单测先行）：① `classify_edges`（阶段1）→ ② `SectionStore` + `surface_foot_seeded`（阶段4 地基）→ ③ 一般对行走（规格化后实现）→ ④ `vertices_from_sections` + 2D 交 → ⑤ paves 分割 → ⑥ 接线：截面网络替换逐顶点角点解析，loft fixture 转绿。
+
+**接线后语义**（阶段 4/5 替换现状）：`build_generic_sheet` 的边解析改为——每对相邻面先入 SectionStore（快路径臂收编），顶点从每面自己的截面集合提取并写 `resolved_points`/顶点影像；逐顶点角点解析（挤出壁对斜接 + 帽交叉）降级为快路径的等价实现，结果通过同一影像表对账。
+
 ---
 
 ## 7. 验证与验收口径
