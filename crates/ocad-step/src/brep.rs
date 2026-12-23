@@ -6657,28 +6657,11 @@ impl MappedFile {
         definition: u64,
         t: &Tolerances,
     ) -> Result<Vec<Body>, BrepError> {
-        let mut bodies = Vec::new();
-        let mut stack = Vec::new();
-        let mut wireframe = Vec::new();
-        for item in self.connected_definition_items(definition) {
-            if self
-                .edge_based_wireframe_models
-                .iter()
-                .any(|model| model.id == item)
-                || self
-                    .shell_based_wireframe_models
-                    .iter()
-                    .any(|model| model.id == item)
-            {
-                wireframe.push(item);
-            } else {
-                self.append_item_bodies(item, t, &mut stack, &mut bodies)?;
-            }
-        }
-        for item in wireframe {
-            self.append_item_bodies(item, t, &mut stack, &mut bodies)?;
-        }
-        Ok(bodies)
+        Ok(self
+            .definition_bodies_with_sources(definition, t)?
+            .into_iter()
+            .map(|mapped| mapped.body)
+            .collect())
     }
 
     /// Builds the local-coordinate bodies carried by one representation's
@@ -6689,28 +6672,11 @@ impl MappedFile {
         representation: u64,
         t: &Tolerances,
     ) -> Result<Vec<Body>, BrepError> {
-        let mut bodies = Vec::new();
-        let mut stack = Vec::new();
-        let mut wireframe = Vec::new();
-        for item in self.connected_representation_items(representation) {
-            if self
-                .edge_based_wireframe_models
-                .iter()
-                .any(|model| model.id == item)
-                || self
-                    .shell_based_wireframe_models
-                    .iter()
-                    .any(|model| model.id == item)
-            {
-                wireframe.push(item);
-            } else {
-                self.append_item_bodies(item, t, &mut stack, &mut bodies)?;
-            }
-        }
-        for item in wireframe {
-            self.append_item_bodies(item, t, &mut stack, &mut bodies)?;
-        }
-        Ok(bodies)
+        Ok(self
+            .representation_bodies_with_sources(representation, t)?
+            .into_iter()
+            .map(|mapped| mapped.body)
+            .collect())
     }
 
     /// Same as [`Self::definition_bodies`] while also returning the STEP
@@ -6720,19 +6686,29 @@ impl MappedFile {
         definition: u64,
         t: &Tolerances,
     ) -> Result<Vec<MappedBody>, BrepError> {
+        self.connected_bodies_with_sources(self.connected_definition_items(definition), t)
+    }
+
+    /// Same as [`Self::representation_bodies`] while also returning the STEP
+    /// entity ids each body topology entity was built from.
+    pub fn representation_bodies_with_sources(
+        &self,
+        representation: u64,
+        t: &Tolerances,
+    ) -> Result<Vec<MappedBody>, BrepError> {
+        self.connected_bodies_with_sources(self.connected_representation_items(representation), t)
+    }
+
+    fn connected_bodies_with_sources(
+        &self,
+        items: Vec<u64>,
+        t: &Tolerances,
+    ) -> Result<Vec<MappedBody>, BrepError> {
         let mut bodies = Vec::new();
         let mut stack = Vec::new();
         let mut wireframe = Vec::new();
-        for item in self.connected_definition_items(definition) {
-            if self
-                .edge_based_wireframe_models
-                .iter()
-                .any(|model| model.id == item)
-                || self
-                    .shell_based_wireframe_models
-                    .iter()
-                    .any(|model| model.id == item)
-            {
+        for item in items {
+            if self.is_wireframe_model(item) {
                 wireframe.push(item);
             } else {
                 self.append_item_bodies_with_sources(item, t, &mut stack, &mut bodies)?;
@@ -6744,35 +6720,14 @@ impl MappedFile {
         Ok(bodies)
     }
 
-    /// Same as [`Self::representation_bodies`] while also returning the STEP
-    /// entity ids each body topology entity was built from.
-    pub fn representation_bodies_with_sources(
-        &self,
-        representation: u64,
-        t: &Tolerances,
-    ) -> Result<Vec<MappedBody>, BrepError> {
-        let mut bodies = Vec::new();
-        let mut stack = Vec::new();
-        let mut wireframe = Vec::new();
-        for item in self.connected_representation_items(representation) {
-            if self
-                .edge_based_wireframe_models
+    fn is_wireframe_model(&self, item: u64) -> bool {
+        self.edge_based_wireframe_models
+            .iter()
+            .any(|model| model.id == item)
+            || self
+                .shell_based_wireframe_models
                 .iter()
                 .any(|model| model.id == item)
-                || self
-                    .shell_based_wireframe_models
-                    .iter()
-                    .any(|model| model.id == item)
-            {
-                wireframe.push(item);
-            } else {
-                self.append_item_bodies_with_sources(item, t, &mut stack, &mut bodies)?;
-            }
-        }
-        for item in wireframe {
-            self.append_item_bodies_with_sources(item, t, &mut stack, &mut bodies)?;
-        }
-        Ok(bodies)
     }
 
     fn append_item_bodies_with_sources(
@@ -6791,32 +6746,20 @@ impl MappedFile {
             return self.append_mapped_bodies_with_sources(mapped, t, stack, bodies);
         }
         if self.solids.iter().any(|solid| solid.id == item) {
-            match solid_body_with_source(self, item, t) {
-                Ok((body, source)) => bodies.push(MappedBody { body, source }),
-                Err(BrepError::Missing(_)) => {}
-                Err(error) => return Err(error),
-            }
-            return Ok(());
+            return push_sourced_body(solid_body_with_source(self, item, t), bodies);
         }
         if self.shell_models.iter().any(|model| model.id == item) {
-            match shell_model_body_with_source(self, item, t) {
-                Ok((body, source)) => bodies.push(MappedBody { body, source }),
-                Err(BrepError::Missing(_)) => {}
-                Err(error) => return Err(error),
-            }
-            return Ok(());
+            return push_sourced_body(shell_model_body_with_source(self, item, t), bodies);
         }
         if self
             .face_based_surface_models
             .iter()
             .any(|model| model.id == item)
         {
-            match face_based_surface_model_body_with_source(self, item, t) {
-                Ok((body, source)) => bodies.push(MappedBody { body, source }),
-                Err(BrepError::Missing(_)) => {}
-                Err(error) => return Err(error),
-            }
-            return Ok(());
+            return push_sourced_body(
+                face_based_surface_model_body_with_source(self, item, t),
+                bodies,
+            );
         }
         let mut plain = Vec::new();
         self.append_item_bodies(item, t, stack, &mut plain)?;
@@ -6905,168 +6848,69 @@ impl MappedFile {
         {
             return self.append_mapped_bodies(mapped, t, stack, bodies);
         }
-        if self.solids.iter().any(|solid| solid.id == item) {
-            // A solid whose records reference missing entities is dropped
-            // like the reference transfer drops the failed shape, while
-            // the remaining solids still build.
-            match solid_body(self, item, t) {
-                Ok(body) => bodies.push(body),
-                Err(BrepError::Missing(_)) => {}
-                Err(e) => return Err(e),
-            }
-        } else if self.solid_replicas.iter().any(|replica| replica.id == item) {
-            match solid_replica_body(self, item, t) {
-                Ok(body) => bodies.push(body),
-                Err(BrepError::Missing(_)) => {}
-                Err(e) => return Err(e),
-            }
-        } else if self
-            .extruded_area_solids
-            .iter()
-            .any(|record| record.id == item)
-        {
-            match extruded_area_solid_body(self, item, t) {
-                Ok(body) => bodies.push(body),
-                Err(BrepError::Missing(_)) => {}
-                Err(e) => return Err(e),
-            }
-        } else if self
-            .extruded_face_solids
-            .iter()
-            .any(|record| record.id == item)
-        {
-            match extruded_face_solid_body(self, item, t) {
-                Ok(body) => bodies.push(body),
-                Err(BrepError::Missing(_)) => {}
-                Err(e) => return Err(e),
-            }
-        } else if self
-            .revolved_area_solids
-            .iter()
-            .any(|record| record.id == item)
-        {
-            match revolved_area_solid_body(self, item, t) {
-                Ok(body) => bodies.push(body),
-                Err(BrepError::Missing(_)) => {}
-                Err(e) => return Err(e),
-            }
-        } else if self
-            .revolved_face_solids
-            .iter()
-            .any(|record| record.id == item)
-        {
-            match revolved_face_solid_body(self, item, t) {
-                Ok(body) => bodies.push(body),
-                Err(BrepError::Missing(_)) => {}
-                Err(e) => return Err(e),
-            }
+        let built: Result<Option<Body>, BrepError> = if self.solids.iter().any(|s| s.id == item) {
+            solid_body(self, item, t).map(Some)
+        } else if self.solid_replicas.iter().any(|r| r.id == item) {
+            solid_replica_body(self, item, t).map(Some)
+        } else if self.extruded_area_solids.iter().any(|r| r.id == item) {
+            extruded_area_solid_body(self, item, t).map(Some)
+        } else if self.extruded_face_solids.iter().any(|r| r.id == item) {
+            extruded_face_solid_body(self, item, t).map(Some)
+        } else if self.revolved_area_solids.iter().any(|r| r.id == item) {
+            revolved_area_solid_body(self, item, t).map(Some)
+        } else if self.revolved_face_solids.iter().any(|r| r.id == item) {
+            revolved_face_solid_body(self, item, t).map(Some)
         } else if self
             .surface_curve_swept_area_solids
             .iter()
-            .any(|record| record.id == item)
+            .any(|r| r.id == item)
         {
-            match surface_curve_swept_area_solid_body(self, item, t) {
-                Ok(body) => bodies.push(body),
-                Err(BrepError::Missing(_)) => {}
-                Err(e) => return Err(e),
-            }
+            surface_curve_swept_area_solid_body(self, item, t).map(Some)
         } else if self
             .surface_curve_swept_face_solids
             .iter()
-            .any(|record| record.id == item)
+            .any(|r| r.id == item)
         {
-            match surface_curve_swept_face_solid_body(self, item, t) {
-                Ok(body) => bodies.push(body),
-                Err(BrepError::Missing(_)) => {}
-                Err(e) => return Err(e),
-            }
-        } else if self
-            .swept_disk_solids
-            .iter()
-            .any(|record| record.id == item)
+            surface_curve_swept_face_solid_body(self, item, t).map(Some)
+        } else if self.swept_disk_solids.iter().any(|r| r.id == item) {
+            swept_disk_solid_body(self, item, t).map(Some)
+        } else if self.shell_models.iter().any(|m| m.id == item) {
+            shell_model_body(self, item, t).map(Some)
+        } else if self.face_based_surface_models.iter().any(|m| m.id == item) {
+            face_based_surface_model_body(self, item, t).map(Some)
+        } else if self.geometric_sets.iter().any(|s| s.id == item) {
+            geometric_set_body(self, item, t)
+        } else if self.geometric_set_replicas.iter().any(|r| r.id == item) {
+            geometric_set_model_body(self, item, t, 0)
+        } else if self.tessellated_shapes.iter().any(|s| s.id == item)
+            || self.tessellated_faces.iter().any(|f| f.id == item)
         {
-            match swept_disk_solid_body(self, item, t) {
-                Ok(body) => bodies.push(body),
-                Err(BrepError::Missing(_)) => {}
-                Err(e) => return Err(e),
-            }
-        } else if self.shell_models.iter().any(|model| model.id == item) {
-            match shell_model_body(self, item, t) {
-                Ok(body) => bodies.push(body),
-                Err(BrepError::Missing(_)) => {}
-                Err(e) => return Err(e),
-            }
-        } else if self
-            .face_based_surface_models
-            .iter()
-            .any(|model| model.id == item)
-        {
-            match face_based_surface_model_body(self, item, t) {
-                Ok(body) => bodies.push(body),
-                Err(BrepError::Missing(_)) => {}
-                Err(e) => return Err(e),
-            }
-        } else if self.geometric_sets.iter().any(|set| set.id == item) {
-            match geometric_set_body(self, item, t) {
-                Ok(Some(body)) => bodies.push(body),
-                Ok(None) => {}
-                Err(BrepError::Missing(_)) => {}
-                Err(e) => return Err(e),
-            }
-        } else if self
-            .geometric_set_replicas
-            .iter()
-            .any(|replica| replica.id == item)
-        {
-            match geometric_set_model_body(self, item, t, 0) {
-                Ok(Some(body)) => bodies.push(body),
-                Ok(None) => {}
-                Err(BrepError::Missing(_)) => {}
-                Err(e) => return Err(e),
-            }
-        } else if self.tessellated_shapes.iter().any(|shape| shape.id == item)
-            || self.tessellated_faces.iter().any(|face| face.id == item)
-        {
-            match tessellated_body(self, item, t) {
-                Ok(Some(body)) => bodies.push(body),
-                Ok(None) => {}
-                Err(BrepError::Missing(_)) => {}
-                Err(e) => return Err(e),
-            }
+            tessellated_body(self, item, t)
         } else if self
             .edge_based_wireframe_models
             .iter()
-            .any(|model| model.id == item)
+            .any(|m| m.id == item)
         {
-            match edge_based_wireframe_body(self, item, t) {
-                Ok(Some(body)) => bodies.push(body),
-                Ok(None) => {}
-                Err(BrepError::Missing(_)) => {}
-                Err(e) => return Err(e),
-            }
+            edge_based_wireframe_body(self, item, t)
         } else if self
             .shell_based_wireframe_models
             .iter()
-            .any(|model| model.id == item)
+            .any(|m| m.id == item)
         {
-            match shell_based_wireframe_model_body(self, item, t) {
-                Ok(Some(body)) => bodies.push(body),
-                Ok(None) => {}
-                Err(BrepError::Missing(_)) => {}
-                Err(e) => return Err(e),
-            }
-        } else if self
-            .csg_primitives
-            .iter()
-            .any(|primitive| primitive.id == item)
-            || self.boolean_results.iter().any(|result| result.id == item)
+            shell_based_wireframe_model_body(self, item, t)
+        } else if self.csg_primitives.iter().any(|p| p.id == item)
+            || self.boolean_results.iter().any(|r| r.id == item)
         {
-            match csg_body(self, item, t) {
-                Ok(Some(body)) => bodies.push(body),
-                Ok(None) => {}
-                Err(BrepError::Missing(_)) => {}
-                Err(e) => return Err(e),
-            }
+            csg_body(self, item, t)
+        } else {
+            return Ok(());
+        };
+        // A shape whose records reference missing entities is dropped while
+        // the remaining shapes still build.
+        match built {
+            Ok(Some(body)) => bodies.push(body),
+            Ok(None) | Err(BrepError::Missing(_)) => {}
+            Err(error) => return Err(error),
         }
         Ok(())
     }
@@ -7078,52 +6922,25 @@ impl MappedFile {
         stack: &mut Vec<u64>,
         bodies: &mut Vec<Body>,
     ) -> Result<(), BrepError> {
-        let Some(rep) = mapped.mapped_representation else {
-            return Ok(());
-        };
-        if stack.contains(&rep) {
-            return Err(BrepError::Rejected {
-                entity: "mapped representation",
-                reason: "cyclic mapping chain".into(),
-            });
-        }
-        stack.push(rep);
-        let mut inner = Vec::new();
-        let mut failed = None;
-        for item in self.connected_representation_items(rep) {
-            if let Err(error) = self.append_item_bodies(item, t, stack, &mut inner) {
-                failed = Some(error);
-                break;
+        let mut placed = Vec::new();
+        self.append_mapped_bodies_with_sources(mapped, t, stack, &mut placed)?;
+        bodies.extend(placed.into_iter().map(|mapped| mapped.body));
+        Ok(())
+    }
+
+    fn append_uncovered_items(
+        &self,
+        items: impl IntoIterator<Item = u64>,
+        covered: &[u64],
+        t: &Tolerances,
+        out: &mut Vec<Body>,
+    ) -> Result<(), BrepError> {
+        let mut stack = Vec::new();
+        for id in items {
+            if covered.contains(&id) {
+                continue;
             }
-        }
-        stack.pop();
-        if let Some(error) = failed {
-            return Err(error);
-        }
-        if inner.is_empty() {
-            return Ok(());
-        }
-        let transform = match &mapped.transform {
-            Some(MappingTransform::ThreeD(transform)) => transform,
-            Some(MappingTransform::TwoD(_)) => {
-                return Err(BrepError::Rejected {
-                    entity: "mapped item",
-                    reason: "2D mapping cannot place 3D bodies".into(),
-                });
-            }
-            None => {
-                return Err(BrepError::Rejected {
-                    entity: "mapped item",
-                    reason: "mapping transform is unresolved".into(),
-                });
-            }
-        };
-        let rigid = crate::assembly::Rigid3 {
-            rotation: transform.rotation,
-            translation: transform.translation,
-        };
-        for body in inner {
-            bodies.push(replica_body(&body, &rigid, transform.scale)?);
+            self.append_item_bodies(id, t, &mut stack, out)?;
         }
         Ok(())
     }
@@ -7201,138 +7018,88 @@ impl MappedFile {
             // the truth, so append whatever the chain did not cover, in
             // record order (a fully covered or product-less file therefore
             // keeps its previous output).
-            for solid in &self.solids {
-                if covered.contains(&solid.id) {
-                    continue;
-                }
-                match solid_body(self, solid.id, t) {
-                    Ok(body) => out.push(body),
-                    Err(BrepError::Missing(_)) => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            for replica in &self.solid_replicas {
-                if covered.contains(&replica.id) {
-                    continue;
-                }
-                match solid_replica_body(self, replica.id, t) {
-                    Ok(body) => out.push(body),
-                    Err(BrepError::Missing(_)) => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            for record in &self.extruded_area_solids {
-                if covered.contains(&record.id) {
-                    continue;
-                }
-                match extruded_area_solid_body(self, record.id, t) {
-                    Ok(body) => out.push(body),
-                    Err(BrepError::Missing(_)) => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            for record in &self.extruded_face_solids {
-                if covered.contains(&record.id) {
-                    continue;
-                }
-                match extruded_face_solid_body(self, record.id, t) {
-                    Ok(body) => out.push(body),
-                    Err(BrepError::Missing(_)) => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            for record in &self.revolved_area_solids {
-                if covered.contains(&record.id) {
-                    continue;
-                }
-                match revolved_area_solid_body(self, record.id, t) {
-                    Ok(body) => out.push(body),
-                    Err(BrepError::Missing(_)) => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            for record in &self.revolved_face_solids {
-                if covered.contains(&record.id) {
-                    continue;
-                }
-                match revolved_face_solid_body(self, record.id, t) {
-                    Ok(body) => out.push(body),
-                    Err(BrepError::Missing(_)) => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            for record in &self.surface_curve_swept_area_solids {
-                if covered.contains(&record.id) {
-                    continue;
-                }
-                match surface_curve_swept_area_solid_body(self, record.id, t) {
-                    Ok(body) => out.push(body),
-                    Err(BrepError::Missing(_)) => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            for record in &self.surface_curve_swept_face_solids {
-                if covered.contains(&record.id) {
-                    continue;
-                }
-                match surface_curve_swept_face_solid_body(self, record.id, t) {
-                    Ok(body) => out.push(body),
-                    Err(BrepError::Missing(_)) => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            for record in &self.swept_disk_solids {
-                if covered.contains(&record.id) {
-                    continue;
-                }
-                match swept_disk_solid_body(self, record.id, t) {
-                    Ok(body) => out.push(body),
-                    Err(BrepError::Missing(_)) => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            for model in &self.shell_models {
-                if covered.contains(&model.id) {
-                    continue;
-                }
-                match shell_model_body(self, model.id, t) {
-                    Ok(body) => out.push(body),
-                    Err(BrepError::Missing(_)) => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            for model in &self.face_based_surface_models {
-                if covered.contains(&model.id) {
-                    continue;
-                }
-                match face_based_surface_model_body(self, model.id, t) {
-                    Ok(body) => out.push(body),
-                    Err(BrepError::Missing(_)) => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            for set in &self.geometric_sets {
-                if covered.contains(&set.id) {
-                    continue;
-                }
-                match geometric_set_body(self, set.id, t) {
-                    Ok(Some(body)) => out.push(body),
-                    Ok(None) => {}
-                    Err(BrepError::Missing(_)) => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            for replica in &self.geometric_set_replicas {
-                if covered.contains(&replica.id) {
-                    continue;
-                }
-                match geometric_set_model_body(self, replica.id, t, 0) {
-                    Ok(Some(body)) => out.push(body),
-                    Ok(None) => {}
-                    Err(BrepError::Missing(_)) => {}
-                    Err(e) => return Err(e),
-                }
-            }
+            self.append_uncovered_items(
+                self.solids.iter().map(|solid| solid.id),
+                &covered,
+                t,
+                &mut out,
+            )?;
+            self.append_uncovered_items(
+                self.solid_replicas.iter().map(|replica| replica.id),
+                &covered,
+                t,
+                &mut out,
+            )?;
+            self.append_uncovered_items(
+                self.extruded_area_solids.iter().map(|record| record.id),
+                &covered,
+                t,
+                &mut out,
+            )?;
+            self.append_uncovered_items(
+                self.extruded_face_solids.iter().map(|record| record.id),
+                &covered,
+                t,
+                &mut out,
+            )?;
+            self.append_uncovered_items(
+                self.revolved_area_solids.iter().map(|record| record.id),
+                &covered,
+                t,
+                &mut out,
+            )?;
+            self.append_uncovered_items(
+                self.revolved_face_solids.iter().map(|record| record.id),
+                &covered,
+                t,
+                &mut out,
+            )?;
+            self.append_uncovered_items(
+                self.surface_curve_swept_area_solids
+                    .iter()
+                    .map(|record| record.id),
+                &covered,
+                t,
+                &mut out,
+            )?;
+            self.append_uncovered_items(
+                self.surface_curve_swept_face_solids
+                    .iter()
+                    .map(|record| record.id),
+                &covered,
+                t,
+                &mut out,
+            )?;
+            self.append_uncovered_items(
+                self.swept_disk_solids.iter().map(|record| record.id),
+                &covered,
+                t,
+                &mut out,
+            )?;
+            self.append_uncovered_items(
+                self.shell_models.iter().map(|model| model.id),
+                &covered,
+                t,
+                &mut out,
+            )?;
+            self.append_uncovered_items(
+                self.face_based_surface_models.iter().map(|model| model.id),
+                &covered,
+                t,
+                &mut out,
+            )?;
+            self.append_uncovered_items(
+                self.geometric_sets.iter().map(|set| set.id),
+                &covered,
+                t,
+                &mut out,
+            )?;
+            self.append_uncovered_items(
+                self.geometric_set_replicas.iter().map(|replica| replica.id),
+                &covered,
+                t,
+                &mut out,
+            )?;
             let rep_owned: BTreeSet<u64> = self
                 .assembly
                 .rep_items
@@ -7341,60 +7108,40 @@ impl MappedFile {
                 .copied()
                 .collect();
             let include_rep_owned = self.assembly.products.is_empty();
-            for shape in &self.tessellated_shapes {
-                if covered.contains(&shape.id)
-                    || (!include_rep_owned && rep_owned.contains(&shape.id))
-                {
-                    continue;
-                }
-                match tessellated_body(self, shape.id, t) {
-                    Ok(Some(body)) => out.push(body),
-                    Ok(None) => {}
-                    Err(BrepError::Missing(_)) => {}
-                    Err(e) => return Err(e),
-                }
-            }
+            let shapes = self
+                .tessellated_shapes
+                .iter()
+                .map(|shape| shape.id)
+                .filter(|id| include_rep_owned || !rep_owned.contains(id));
+            self.append_uncovered_items(shapes, &covered, t, &mut out)?;
             let owned_faces: BTreeSet<u64> = self
                 .tessellated_shapes
                 .iter()
                 .flat_map(|shape| shape.items.iter().copied())
                 .collect();
-            for face in &self.tessellated_faces {
-                if covered.contains(&face.id)
-                    || owned_faces.contains(&face.id)
-                    || (!include_rep_owned && rep_owned.contains(&face.id))
-                {
-                    continue;
-                }
-                match tessellated_body(self, face.id, t) {
-                    Ok(Some(body)) => out.push(body),
-                    Ok(None) => {}
-                    Err(BrepError::Missing(_)) => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            for model in &self.edge_based_wireframe_models {
-                if covered.contains(&model.id) {
-                    continue;
-                }
-                match edge_based_wireframe_body(self, model.id, t) {
-                    Ok(Some(body)) => out.push(body),
-                    Ok(None) => {}
-                    Err(BrepError::Missing(_)) => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            for model in &self.shell_based_wireframe_models {
-                if covered.contains(&model.id) {
-                    continue;
-                }
-                match shell_based_wireframe_model_body(self, model.id, t) {
-                    Ok(Some(body)) => out.push(body),
-                    Ok(None) => {}
-                    Err(BrepError::Missing(_)) => {}
-                    Err(e) => return Err(e),
-                }
-            }
+            let faces = self
+                .tessellated_faces
+                .iter()
+                .map(|face| face.id)
+                .filter(|id| !owned_faces.contains(id))
+                .filter(|id| include_rep_owned || !rep_owned.contains(id));
+            self.append_uncovered_items(faces, &covered, t, &mut out)?;
+            self.append_uncovered_items(
+                self.edge_based_wireframe_models
+                    .iter()
+                    .map(|model| model.id),
+                &covered,
+                t,
+                &mut out,
+            )?;
+            self.append_uncovered_items(
+                self.shell_based_wireframe_models
+                    .iter()
+                    .map(|model| model.id),
+                &covered,
+                t,
+                &mut out,
+            )?;
             return Ok(out);
         }
         let mut roots = Vec::new();
@@ -7471,6 +7218,20 @@ impl MappedFile {
         stack.pop();
         Ok(())
     }
+}
+
+/// Appends a built body with its source, dropping bodies whose records are
+/// missing while keeping the remaining shapes building.
+fn push_sourced_body(
+    result: Result<(Body, BodySource), BrepError>,
+    bodies: &mut Vec<MappedBody>,
+) -> Result<(), BrepError> {
+    match result {
+        Ok((body, source)) => bodies.push(MappedBody { body, source }),
+        Err(BrepError::Missing(_)) => {}
+        Err(error) => return Err(error),
+    }
+    Ok(())
 }
 
 fn compose_similarity(
@@ -11060,6 +10821,27 @@ ENDSEC;\nEND-ISO-10303-21;\n",
         assert_eq!(source.find(34), Some(SourceTopology::Face(FaceId(0))));
         assert_eq!(source.find(22), Some(SourceTopology::Edge(EdgeId(0))));
         assert_eq!(source.find(5), Some(SourceTopology::Vertex(VertexId(0))));
+    }
+
+    #[test]
+    fn definition_and_representation_bodies_match_sourced_variants() {
+        let file = parse_text(QUAD_SHELLS);
+        let bodies = file.definition_bodies(43, &Tolerances::spike()).unwrap();
+        let sourced = file
+            .definition_bodies_with_sources(43, &Tolerances::spike())
+            .unwrap();
+        assert_eq!(bodies.len(), sourced.len());
+        for (body, mapped) in bodies.iter().zip(&sourced) {
+            assert_eq!(body.topo().len_faces(), mapped.body.topo().len_faces());
+            assert_eq!(body.topo().len_solids(), mapped.body.topo().len_solids());
+        }
+        let bodies = file
+            .representation_bodies(45, &Tolerances::spike())
+            .unwrap();
+        let sourced = file
+            .representation_bodies_with_sources(45, &Tolerances::spike())
+            .unwrap();
+        assert_eq!(bodies.len(), sourced.len());
     }
 
     #[test]

@@ -2393,19 +2393,8 @@ impl GeometryMapper {
                 has("quasi_uniform_curve"),
                 has("bezier_curve"),
             )
-        } else if has("quasi_uniform_surface")
-            || has("uniform_surface")
-            || has("quasi_uniform_b_spline_surface")
-            || has("uniform_b_spline_surface")
-            || has("bezier_surface")
-        {
-            self.map_implicit_spline_surface(
-                id,
-                &params,
-                has("rational_b_spline_surface"),
-                has("quasi_uniform_surface") || has("quasi_uniform_b_spline_surface"),
-                has("bezier_surface"),
-            )
+        } else if is_implicit_spline_surface(&groups) {
+            self.map_implicit_spline_surface_entity(id, &params, &groups)
         } else if has("trimmed_curve") && simple {
             self.map_trimmed_curve(id, &params)
         } else if has("offset_curve_3d") && simple {
@@ -4081,14 +4070,7 @@ impl GeometryMapper {
             MappedPoint::P2(point) => point,
             MappedPoint::P3(_) => return Err(Skip::Bad("2D operator origin is not 2D")),
         };
-        let scale = match attrs.scale.as_ref() {
-            Some(Param::Real(value)) => *value,
-            Some(Param::Int(value)) => *value as f64,
-            _ => 1.0,
-        };
-        if !scale.is_finite() || scale <= 0.0 {
-            return Err(Skip::Bad("invalid 2D operator scale"));
-        }
+        let scale = operator_scale(&attrs, "invalid 2D operator scale")?;
         let axes = crate::assembly::operator_axes_2d(axis1, axis2).map_err(Skip::Bad)?;
         Ok(Similarity2 {
             rotation: Matrix2::from_columns(&axes),
@@ -4155,23 +4137,52 @@ impl GeometryMapper {
         })
     }
 
+    fn live_curve(&self, id: u64) -> Option<MappedCurve> {
+        match self.built.get(&id) {
+            Some(Built::Curve(curve)) => Some(curve.clone()),
+            _ => self.file.model.curve(id).cloned(),
+        }
+    }
+
+    fn live_surface(&self, id: u64) -> Option<MappedSurface> {
+        match self.built.get(&id) {
+            Some(Built::Surface(surface)) => Some(surface.clone()),
+            _ => self.file.model.surface(id).cloned(),
+        }
+    }
+
     fn live_surface_parameter_transform(
         &self,
         surface: &MappedSurface,
         depth: usize,
     ) -> (f64, f64, f64, f64) {
-        let mut curve_of = |id: u64| match self.built.get(&id) {
-            Some(Built::Curve(curve)) => Some(curve.clone()),
-            _ => self.file.model.curve(id).cloned(),
-        };
-        let mut surface_of = |id: u64| match self.built.get(&id) {
-            Some(Built::Surface(surface)) => Some(surface.clone()),
-            _ => self.file.model.surface(id).cloned(),
-        };
+        let mut curve_of = |id: u64| self.live_curve(id);
+        let mut surface_of = |id: u64| self.live_surface(id);
         surface_parameter_transform_with(
             surface,
             &self.units,
             &self.file.model.curve_shifts,
+            depth,
+            &mut curve_of,
+            &mut surface_of,
+        )
+    }
+
+    fn live_surface_reflected_transform(
+        &self,
+        surface: &MappedSurface,
+        transform: (f64, f64, f64, f64),
+        reverse_u: bool,
+        reverse_v: bool,
+        depth: usize,
+    ) -> (f64, f64, f64, f64) {
+        let mut curve_of = |id: u64| self.live_curve(id);
+        let mut surface_of = |id: u64| self.live_surface(id);
+        surface_parameter_transform_reflected_with(
+            surface,
+            transform,
+            reverse_u,
+            reverse_v,
             depth,
             &mut curve_of,
             &mut surface_of,
@@ -4191,14 +4202,8 @@ impl GeometryMapper {
     }
 
     fn live_surface_periodicities(&self, surface: &MappedSurface, depth: usize) -> (bool, bool) {
-        let mut curve_of = |id: u64| match self.built.get(&id) {
-            Some(Built::Curve(curve)) => Some(curve.clone()),
-            _ => self.file.model.curve(id).cloned(),
-        };
-        let mut surface_of = |id: u64| match self.built.get(&id) {
-            Some(Built::Surface(surface)) => Some(surface.clone()),
-            _ => self.file.model.surface(id).cloned(),
-        };
+        let mut curve_of = |id: u64| self.live_curve(id);
+        let mut surface_of = |id: u64| self.live_surface(id);
         mapped_surface_periodicities_with(surface, depth, &mut curve_of, &mut surface_of)
     }
 
@@ -4727,19 +4732,8 @@ impl GeometryMapper {
             self.map_offset_surface(id, &params)?;
         } else if has("b_spline_surface_with_knots") {
             self.map_spline_surface(id, &params, has("rational_b_spline_surface"))?;
-        } else if has("quasi_uniform_surface")
-            || has("uniform_surface")
-            || has("quasi_uniform_b_spline_surface")
-            || has("uniform_b_spline_surface")
-            || has("bezier_surface")
-        {
-            self.map_implicit_spline_surface(
-                id,
-                &params,
-                has("rational_b_spline_surface"),
-                has("quasi_uniform_surface") || has("quasi_uniform_b_spline_surface"),
-                has("bezier_surface"),
-            )?;
+        } else if is_implicit_spline_surface(groups) {
+            self.map_implicit_spline_surface_entity(id, &params, groups)?;
         } else if has("surface_replica") {
             self.map_surface_replica(id, &params)?;
         } else {
@@ -4844,25 +4838,13 @@ impl GeometryMapper {
         } else {
             self.file.model.flipped_surfaces.remove(&id);
         }
-        let reflected = {
-            let mut curve_of = |curve_id: u64| match self.built.get(&curve_id) {
-                Some(Built::Curve(curve)) => Some(curve.clone()),
-                _ => self.file.model.curve(curve_id).cloned(),
-            };
-            let mut surface_of = |surface_id: u64| match self.built.get(&surface_id) {
-                Some(Built::Surface(surface)) => Some(surface.clone()),
-                _ => self.file.model.surface(surface_id).cloned(),
-            };
-            surface_parameter_transform_reflected_with(
-                &surface,
-                basis_transform,
-                reverse_u,
-                reverse_v,
-                0,
-                &mut curve_of,
-                &mut surface_of,
-            )
-        };
+        let reflected = self.live_surface_reflected_transform(
+            &surface,
+            basis_transform,
+            reverse_u,
+            reverse_v,
+            0,
+        );
         self.file.model.surface_transforms.insert(id, reflected);
         self.file.model.surface_windows.insert(id, (u1, u2, v1, v2));
         self.built.insert(id, Built::Surface(surface));
@@ -5306,37 +5288,14 @@ impl GeometryMapper {
         let degree = spline_degree(&params[0])?;
         let points = list(params.get(1))?;
         let n = points.len();
-        let (mults, knots) = if bezier {
-            if degree.checked_add(1) != Some(n) {
-                return Err(Skip::Bad("bezier control count"));
-            }
-            let mult = i64::try_from(n).map_err(|_| Skip::Bad("bezier control count"))?;
-            (vec![mult, mult], vec![0.0, 1.0])
-        } else if quasi {
-            // n - degree + 1 knots one apart, degree + 1 at the two ends.
-            if n <= degree {
-                return Err(Skip::Bad("curve degree above control count"));
-            }
-            let nb_knots = n - degree + 1;
-            let mut mults = vec![1i64; nb_knots];
-            let mult = i64::try_from(degree + 1).map_err(|_| Skip::Bad("spline degree"))?;
-            mults[0] = mult;
-            mults[nb_knots - 1] = mult;
-            let knots = (0..nb_knots).map(|k| k as f64).collect();
-            (mults, knots)
-        } else {
-            // n + degree + 1 knots one apart, multiplicity 1 each.
-            if n <= degree {
-                return Err(Skip::Bad("curve degree above control count"));
-            }
-            let nb_knots = n
-                .checked_add(degree)
-                .and_then(|value| value.checked_add(1))
-                .ok_or(Skip::Bad("curve knot count overflow"))?;
-            let mults = vec![1i64; nb_knots];
-            let knots = (0..nb_knots).map(|k| k as f64).collect();
-            (mults, knots)
-        };
+        let (mults, knots) = implicit_spline_knots(
+            degree,
+            n,
+            quasi,
+            bezier,
+            "curve degree above control count",
+            "curve knot count overflow",
+        )?;
         let weights = if rational { Some(&params[5]) } else { None };
         self.build_spline_curve(id, degree, points, mults, knots, weights)
     }
@@ -5365,36 +5324,15 @@ impl GeometryMapper {
             Some(row) => list(Some(row))?.len(),
             None => return Err(Skip::Bad("surface without control rows")),
         };
-        let rule = |degree: usize, count: usize| -> Result<(Vec<i64>, Vec<f64>), Skip> {
-            if bezier {
-                if degree.checked_add(1) != Some(count) {
-                    return Err(Skip::Bad("bezier control count"));
-                }
-                let mult = i64::try_from(count).map_err(|_| Skip::Bad("bezier control count"))?;
-                Ok((vec![mult, mult], vec![0.0, 1.0]))
-            } else if quasi {
-                if count <= degree {
-                    return Err(Skip::Bad("surface degree above control count"));
-                }
-                let nb_knots = count - degree + 1;
-                let mut mults = vec![1i64; nb_knots];
-                let mult = i64::try_from(degree + 1).map_err(|_| Skip::Bad("spline degree"))?;
-                mults[0] = mult;
-                mults[nb_knots - 1] = mult;
-                let knots = (0..nb_knots).map(|k| k as f64).collect();
-                Ok((mults, knots))
-            } else {
-                if count <= degree {
-                    return Err(Skip::Bad("surface degree above control count"));
-                }
-                let nb_knots = count
-                    .checked_add(degree)
-                    .and_then(|value| value.checked_add(1))
-                    .ok_or(Skip::Bad("surface knot count overflow"))?;
-                let mults = vec![1i64; nb_knots];
-                let knots = (0..nb_knots).map(|k| k as f64).collect();
-                Ok((mults, knots))
-            }
+        let rule = |degree: usize, count: usize| {
+            implicit_spline_knots(
+                degree,
+                count,
+                quasi,
+                bezier,
+                "surface degree above control count",
+                "surface knot count overflow",
+            )
         };
         let (mults_u, knots_u) = rule(degree_u, n_u)?;
         let (mults_v, knots_v) = rule(degree_v, n_v)?;
@@ -5409,6 +5347,24 @@ impl GeometryMapper {
             knots_u,
             knots_v,
             weight_rows,
+        )
+    }
+
+    /// Maps an implicit B-spline surface from its entity groups, deriving
+    /// the rational, quasi-uniform and Bezier flags from the group names.
+    fn map_implicit_spline_surface_entity(
+        &mut self,
+        id: u64,
+        params: &[Param],
+        groups: &[&str],
+    ) -> Result<(), Skip> {
+        let has = |name: &str| groups.contains(&name);
+        self.map_implicit_spline_surface(
+            id,
+            params,
+            has("rational_b_spline_surface"),
+            has("quasi_uniform_surface") || has("quasi_uniform_b_spline_surface"),
+            has("bezier_surface"),
         )
     }
 
@@ -5782,15 +5738,8 @@ impl GeometryMapper {
             MappedPoint::P3(point) => point,
             MappedPoint::P2(_) => return Err(Skip::Bad("replica operator origin is 2D")),
         };
-        let scale = match attrs.scale.as_ref() {
-            Some(Param::Real(value)) => *value,
-            Some(Param::Int(value)) => *value as f64,
-            _ => 1.0,
-        };
         let unit = 1e-9;
-        if !scale.is_finite() || scale <= 0.0 {
-            return Err(Skip::Bad("invalid replica operator scale"));
-        }
+        let scale = operator_scale(&attrs, "invalid replica operator scale")?;
         let axes = crate::assembly::operator_axes_3d(axis1, axis2, axis3).map_err(Skip::Bad)?;
         let rotation = nalgebra::Matrix3::from_columns(&axes);
         if (rotation.determinant() - 1.0).abs() > unit {
@@ -5900,6 +5849,23 @@ impl GeometryMapper {
         }
     }
 
+    fn replicate_basis_curve(
+        &mut self,
+        basis: u64,
+        transform: crate::assembly::Similarity3,
+        depth: usize,
+        failure: &'static str,
+    ) -> Result<u64, Skip> {
+        let mapped = self.mapped_curve_of(basis)?;
+        let replicated = replicate_curve(&mapped, transform, depth).ok_or(Skip::Bad(failure))?;
+        let basis_id = self.synthetic_curve_id(replicated);
+        let shift = self.file.model.curve_shift(basis);
+        if shift != 0.0 {
+            self.file.model.curve_shifts.insert(basis_id, shift);
+        }
+        Ok(basis_id)
+    }
+
     fn replicate_surface(
         &mut self,
         surface: &MappedSurface,
@@ -5983,14 +5949,12 @@ impl GeometryMapper {
                 )
             }
             MappedSurface::Revolution { basis, axis } => {
-                let mapped = self.mapped_curve_of(*basis)?;
-                let replicated = replicate_curve(&mapped, transform, depth + 1)
-                    .ok_or(Skip::Bad("replicated revolution basis failed"))?;
-                let basis_id = self.synthetic_curve_id(replicated);
-                let shift = self.file.model.curve_shift(*basis);
-                if shift != 0.0 {
-                    self.file.model.curve_shifts.insert(basis_id, shift);
-                }
+                let basis_id = self.replicate_basis_curve(
+                    *basis,
+                    transform,
+                    depth + 1,
+                    "replicated revolution basis failed",
+                )?;
                 MappedSurface::Revolution {
                     basis: basis_id,
                     axis: Axis1Frame {
@@ -6004,14 +5968,12 @@ impl GeometryMapper {
                 direction,
                 magnitude,
             } => {
-                let mapped = self.mapped_curve_of(*basis)?;
-                let replicated = replicate_curve(&mapped, transform, depth + 1)
-                    .ok_or(Skip::Bad("replicated extrusion basis failed"))?;
-                let basis_id = self.synthetic_curve_id(replicated);
-                let shift = self.file.model.curve_shift(*basis);
-                if shift != 0.0 {
-                    self.file.model.curve_shifts.insert(basis_id, shift);
-                }
+                let basis_id = self.replicate_basis_curve(
+                    *basis,
+                    transform,
+                    depth + 1,
+                    "replicated extrusion basis failed",
+                )?;
                 MappedSurface::Extrusion {
                     basis: basis_id,
                     direction: direction_or_err(transform.apply_direction(*direction))?,
@@ -6892,6 +6854,20 @@ fn minimize_2d_parameter(lo: f64, hi: f64, cost: impl Fn(f64) -> f64) -> Option<
 /// Recognized geometry forms this slice does not convert (counted, not
 /// mapped): other B-spline variants, swept-surface subtypes, replicas,
 /// and trimmed curves.
+/// Whether the entity groups name an implicit B-spline surface subtype.
+fn is_implicit_spline_surface(groups: &[&str]) -> bool {
+    groups.iter().any(|group| {
+        matches!(
+            *group,
+            "quasi_uniform_surface"
+                | "uniform_surface"
+                | "quasi_uniform_b_spline_surface"
+                | "uniform_b_spline_surface"
+                | "bezier_surface"
+        )
+    })
+}
+
 fn is_unsupported_geometry(groups: &[&str]) -> bool {
     let has = |name: &str| groups.contains(&name);
     // Bare `b_spline_curve` / `b_spline_surface` stay unsupported: the
@@ -6963,6 +6939,63 @@ pub(crate) fn arg_num(params: &[Param], index: usize) -> Result<f64, ParamAccess
 }
 
 /// A B-spline degree attribute: a positive whole number.
+/// Knot multiplicities and knot values synthesized for an implicit
+/// B-spline subtype (`uniform`, `quasi-uniform` or Bezier) with `count`
+/// control points and the given `degree`.
+fn implicit_spline_knots(
+    degree: usize,
+    count: usize,
+    quasi: bool,
+    bezier: bool,
+    degree_error: &'static str,
+    overflow_error: &'static str,
+) -> Result<(Vec<i64>, Vec<f64>), Skip> {
+    if bezier {
+        if degree.checked_add(1) != Some(count) {
+            return Err(Skip::Bad("bezier control count"));
+        }
+        let mult = i64::try_from(count).map_err(|_| Skip::Bad("bezier control count"))?;
+        return Ok((vec![mult, mult], vec![0.0, 1.0]));
+    }
+    if count <= degree {
+        return Err(Skip::Bad(degree_error));
+    }
+    let (mults, nb_knots) = if quasi {
+        // count - degree + 1 knots one apart, degree + 1 at the two ends.
+        let nb_knots = count - degree + 1;
+        let mut mults = vec![1i64; nb_knots];
+        let mult = i64::try_from(degree + 1).map_err(|_| Skip::Bad("spline degree"))?;
+        mults[0] = mult;
+        mults[nb_knots - 1] = mult;
+        (mults, nb_knots)
+    } else {
+        // count + degree + 1 knots one apart, multiplicity 1 each.
+        let nb_knots = count
+            .checked_add(degree)
+            .and_then(|value| value.checked_add(1))
+            .ok_or(Skip::Bad(overflow_error))?;
+        (vec![1i64; nb_knots], nb_knots)
+    };
+    let knots = (0..nb_knots).map(|k| k as f64).collect();
+    Ok((mults, knots))
+}
+
+/// Positive finite scale of a replica transformation operator.
+fn operator_scale(
+    attrs: &crate::assembly::OperatorAttributes,
+    error: &'static str,
+) -> Result<f64, Skip> {
+    let scale = match attrs.scale.as_ref() {
+        Some(Param::Real(value)) => *value,
+        Some(Param::Int(value)) => *value as f64,
+        _ => 1.0,
+    };
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(Skip::Bad(error));
+    }
+    Ok(scale)
+}
+
 fn spline_degree(p: &Param) -> Result<usize, Skip> {
     let value = num(p).map_err(|_| Skip::Bad("spline degree"))?;
     if !value.is_finite() || value < 1.0 || value.fract().abs() > 1e-9 {
@@ -8977,6 +9010,48 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(curve.controls().len(), 3);
         let p = curve.point(2.5).unwrap();
         assert!((p - Point3::new(1.0, 0.0, 0.0)).norm() < 1e-12, "{p:?}");
+    }
+
+    #[test]
+    fn zero_length_edge_between_coincident_vertices_is_degenerated() {
+        let entities = vec![
+            pt(1, 1.0, 2.0, 3.0),
+            pt(2, 1.0, 2.0, 3.0),
+            Entity {
+                id: 3,
+                keyword: "vertex_point".into(),
+                params: vec![Param::Str("".into()), rr(1)],
+            },
+            Entity {
+                id: 4,
+                keyword: "vertex_point".into(),
+                params: vec![Param::Str("".into()), rr(2)],
+            },
+            dir(5, 0.0, 0.0, 1.0),
+            Entity {
+                id: 6,
+                keyword: "vector".into(),
+                params: vec![Param::Str("".into()), rr(5), r(0.0)],
+            },
+            Entity {
+                id: 7,
+                keyword: "line".into(),
+                params: vec![Param::Str("".into()), rr(1), rr(6)],
+            },
+            Entity {
+                id: 8,
+                keyword: "edge_curve".into(),
+                params: vec![
+                    Param::Str("".into()),
+                    rr(3),
+                    rr(4),
+                    rr(7),
+                    Param::Enumeration("t".into()),
+                ],
+            },
+        ];
+        let file = run(&entities).unwrap();
+        assert!(file.edge_curve_degenerated(8));
     }
 
     #[test]
