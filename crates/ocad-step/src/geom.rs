@@ -6876,6 +6876,33 @@ pub(crate) fn num(p: &Param) -> Result<f64, ParamAccess> {
 }
 
 fn cartesian_point_from_params(params: &[Param], length_to_mm: f64) -> Result<MappedPoint, Skip> {
+    if let Some(param) = params.get(1) {
+        match param {
+            Param::Coords2(values) => {
+                if !values.iter().all(|value| value.is_finite()) {
+                    return Err(Skip::Bad("non-finite coordinate"));
+                }
+                return Ok(MappedPoint::P2(Point2::new(values[0], values[1])));
+            }
+            Param::Coords3(values) => {
+                if !values.iter().all(|value| value.is_finite()) {
+                    return Err(Skip::Bad("non-finite coordinate"));
+                }
+                let scaled = [
+                    values[0] * length_to_mm,
+                    values[1] * length_to_mm,
+                    values[2] * length_to_mm,
+                ];
+                if scaled.iter().any(|value| !value.is_finite()) {
+                    return Err(Skip::Bad("non-finite coordinate"));
+                }
+                return Ok(MappedPoint::P3(Point3::new(
+                    scaled[0], scaled[1], scaled[2],
+                )));
+            }
+            _ => {}
+        }
+    }
     let coords = list(params.get(1))?;
     let coordinate = |index: usize| -> Result<f64, Skip> {
         let value = num(&coords[index])?;
@@ -6905,7 +6932,48 @@ fn cartesian_point_from_params(params: &[Param], length_to_mm: f64) -> Result<Ma
     }
 }
 
+fn direction_from_ratios2(x: f64, y: f64) -> Result<MappedDirection, Skip> {
+    let v = Vector2::new(x, y);
+    if !v.iter().all(|value| value.is_finite()) {
+        return Err(Skip::Bad("non-finite direction"));
+    }
+    let norm = v.norm();
+    if !norm.is_finite() {
+        return Err(Skip::Bad("non-finite direction"));
+    }
+    if norm < 1e-12 {
+        return Err(Skip::Bad("zero-length direction"));
+    }
+    Ok(MappedDirection::D2(v / norm))
+}
+
+fn direction_from_ratios3(x: f64, y: f64, z: f64) -> Result<MappedDirection, Skip> {
+    let v = Vector3::new(x, y, z);
+    if !v.iter().all(|value| value.is_finite()) {
+        return Err(Skip::Bad("non-finite direction"));
+    }
+    let norm = v.norm();
+    if !norm.is_finite() {
+        return Err(Skip::Bad("non-finite direction"));
+    }
+    if norm < 1e-12 {
+        return Err(Skip::Bad("zero-length direction"));
+    }
+    Ok(MappedDirection::D3(v / norm))
+}
+
 fn direction_from_params(params: &[Param]) -> Result<MappedDirection, Skip> {
+    if let Some(param) = params.get(1) {
+        match param {
+            Param::Coords2(values) => {
+                return direction_from_ratios2(values[0], values[1]);
+            }
+            Param::Coords3(values) => {
+                return direction_from_ratios3(values[0], values[1], values[2]);
+            }
+            _ => {}
+        }
+    }
     let ratios = list(params.get(1))?;
     // Check the magnitude before normalizing: a zero-length direction
     // normalizes to NaN, which would slip past the finite checks.

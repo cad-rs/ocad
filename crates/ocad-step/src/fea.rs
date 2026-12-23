@@ -867,6 +867,12 @@ impl FeaValue {
                 Self::Typed((**name).clone(), Box::new(Self::from_param(inner)))
             }
             Param::List(items) => Self::List(items.iter().map(Self::from_param).collect()),
+            Param::Coords2(values) => {
+                Self::List(values.iter().map(|value| Self::Real(*value)).collect())
+            }
+            Param::Coords3(values) => {
+                Self::List(values.iter().map(|value| Self::Real(*value)).collect())
+            }
         }
     }
 }

@@ -166,6 +166,8 @@ fn flatten_numbers(params: &[Param], out: &mut Vec<f64>) {
         match p {
             Param::Int(v) => out.push(*v as f64),
             Param::Real(v) => out.push(*v),
+            Param::Coords2(values) => out.extend_from_slice(values),
+            Param::Coords3(values) => out.extend_from_slice(values),
             Param::List(items) => flatten_numbers(items, out),
             Param::Typed(_, inner) => flatten_numbers(std::slice::from_ref(inner), out),
             _ => {}
@@ -183,6 +185,9 @@ fn numbers(rec: &Record) -> Vec<f64> {
 /// `DIRECTION`): the last three-number list among its parameters.
 fn point_like(rec: &Record) -> Option<Point3<f64>> {
     for p in rec.params.iter().rev() {
+        if let Param::Coords3(values) = p {
+            return Some(Point3::new(values[0], values[1], values[2]));
+        }
         if let Param::List(items) = p {
             let mut v = Vec::with_capacity(3);
             let mut ok = true;

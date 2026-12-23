@@ -801,10 +801,12 @@ fn number_value(param: &Param) -> Option<f64> {
 }
 
 fn coordinate_values(params: &[Param]) -> Option<Vec<f64>> {
-    let Some(Param::List(items)) = params.get(1) else {
-        return None;
-    };
-    items.iter().map(number_value).collect()
+    match params.get(1)? {
+        Param::List(items) => items.iter().map(number_value).collect(),
+        Param::Coords2(values) => Some(values.to_vec()),
+        Param::Coords3(values) => Some(values.to_vec()),
+        _ => None,
+    }
 }
 
 fn parse_point_leaf(entity: &Entity, units: FileUnits) -> Option<MappedPoint> {

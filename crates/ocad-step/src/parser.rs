@@ -33,6 +33,10 @@ pub enum Param {
     Enumeration(Box<str>),
     /// Nested list.
     List(Box<[Param]>),
+    /// Inline 2-component coordinate list of a point or direction.
+    Coords2([f64; 2]),
+    /// Inline 3-component coordinate list of a point or direction.
+    Coords3([f64; 3]),
     /// `KEYWORD(param)`.
     Typed(Box<String>, Box<Param>),
     /// `$`.
@@ -310,9 +314,10 @@ impl Driver {
                 ))
             }
             Some(Token::Keyword(k)) => {
-                let keyword = std::borrow::Cow::Borrowed(*k);
+                let keyword_text = *k;
+                let keyword = std::borrow::Cow::Borrowed(keyword_text);
                 self.pending.pop_front();
-                let params = self.take_params()?;
+                let params = compact_coordinate_params(keyword_text, self.take_params()?);
                 Ok((
                     Entity {
                         id,
@@ -485,6 +490,37 @@ impl Driver {
             None => Err(StepError::UnexpectedEnd(self.lexer.offset())),
         }
     }
+}
+
+/// Collapses the coordinate list of a point or direction into an inline
+/// `Param` variant, removing one heap allocation per coordinate record.
+fn compact_coordinate_params(keyword: &str, mut params: Vec<Param>) -> Vec<Param> {
+    if keyword != "cartesian_point" && keyword != "direction" || params.len() < 2 {
+        return params;
+    }
+    let Some(Param::List(items)) = params.get(1) else {
+        return params;
+    };
+    let mut values = [0.0f64; 3];
+    let mut count = 0usize;
+    for item in items.iter() {
+        let value = match item {
+            Param::Real(value) => *value,
+            Param::Int(value) => *value as f64,
+            _ => return params,
+        };
+        if count >= values.len() {
+            return params;
+        }
+        values[count] = value;
+        count += 1;
+    }
+    if count == 2 {
+        params[1] = Param::Coords2([values[0], values[1]]);
+    } else if count == 3 {
+        params[1] = Param::Coords3(values);
+    }
+    params
 }
 
 #[cfg(test)]

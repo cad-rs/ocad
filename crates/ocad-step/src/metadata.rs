@@ -1200,6 +1200,8 @@ fn characteristic_text(param: &Param) -> String {
         ),
         Param::Real(value) => format!("{value}"),
         Param::Int(value) => format!("{value}"),
+        Param::Coords2(values) => format!("({},{})", values[0], values[1]),
+        Param::Coords3(values) => format!("({},{},{})", values[0], values[1], values[2]),
         Param::Str(value) => format!("'{value}'"),
         Param::Enumeration(value) => format!(".{}.", value.to_ascii_uppercase()),
         Param::Reference(id) => format!("#{id}"),

@@ -11327,3 +11327,29 @@ unknown panic 类失败清零）。
 
 - 500 MB 合成点文件峰值仍约 2.94 GB，高于需求 §5.2 的 2 GB；剩余主要在 raw entity 表（Entity + 顶层参数 Vec + BTreeMap 节点）与 mapped geometry 表，需要进一步结构级紧凑存储或流式旁路。
 - 合成文件仍以点实体为主，真实重型 B-rep/装配/PMI 基准尚未建立。
+
+
+## 158. STEP 点/方向坐标参数内联紧凑化 (0.408, 2026-12-24)
+
+### 158.1 参考 (规则 6, 只读)
+
+无外部参考：继续以 `step-bench` 50 MB/500 MB 合成文件和 500 MB peak RSS 为契约，行为以 `ocad-step` 单测、文档往返与语义门禁为验证。
+
+### 158.2 决策
+
+- **内联坐标参数**：`parser::Param` 新增 `Coords2([f64; 2])` / `Coords3([f64; 3])`，解析 `CARTESIAN_POINT`/`DIRECTION` 实体时把第二个参数中的纯实数坐标列表折叠为内联变体，消除每个点/方向一次嵌套 `Box<[Param]>` 堆分配；虽然 `Param` 枚举大小从 24 字节回升到 32 字节，但每个点顶部参数堆从 48+72 字节降到 64 字节并省掉一次 allocator 块与碎片，净下降显著。
+- **全路径兼容**：`geom::cartesian_point_from_params`/`direction_from_params` 同时接受内联 `Coords2`/`Coords3` 与既有 `List`（兼容手工构造和测试夹具），抽出 `direction_from_ratios2/3` 复用方向有限性/零长度校验；`assembly_stream` 的叶子点/方向解析、`validation` 质心坐标解析、`document::write_param` 以及 `FeaValue`/`metadata` 的穷尽匹配同步支持，写出格式与坐标列表一致。
+- **回归保持**：复杂实例/非点实体仍走原 `Param::List` 路径，未改变引用收集、语义提取和文档写出契约。
+
+### 158.3 实现与验证
+
+- 代码: `crates/ocad-step/src/{parser.rs, geom.rs, document.rs, assembly_stream.rs, validation.rs, fea.rs, metadata.rs}`, `xtask/src/step_check.rs`。
+- 性能（release, arm64 macOS）：
+  - 50 MB 三次运行：parse 0.804 / 0.791 / 0.791 s，中位 **0.791 s / 63.2 MB/s**（0.407 中位 0.861 s / 58.1 MB/s，吞吐约 +8.8%）；write 0.174 / 0.190 / 0.173 s（中位 0.174 s）；peak RSS 266.7 / 266.8 / 266.8 MB，中位 **266.8 MB**（0.407 322.9 MB，−17.4%）；
+  - 500 MB 单次：parse **7.999 s / 62.5 MB/s**（0.407 8.658 s / 57.8 MB/s，吞吐 +8.2%；`903021d` 12.350 s / 40.5 MB/s，吞吐 +54.4%），write **1.937 s / 258.2 MB/s**，peak RSS **2,389.2 MB**（0.407 2,941.5 MB，−18.8%；`903021d` 3,357.1 MB，−28.8%）。
+- 门禁: `ocad-step` 460 passed、`xtask` 50 passed、`cargo xtask ci` 通过；新样本/NIST/主库/OCCT 语义门禁、fixture/conformance 与主库/NIST 核心门全绿。
+
+### 158.4 限制与后续
+
+- 500 MB 合成点文件峰值仍约 2.39 GB，距需求 §5.2 的 2 GB 仍差约 0.4 GB；剩余主要为 raw `Entity` 结构（`Cow` 关键字 + `Vec<Param>` 头）、`BTreeMap` 节点与 mapped geometry 表，下一步可继续紧凑 Entity 头/实体索引或避免重复 mapped 表。
+- 真实重型 B-rep/装配/PMI 500 MB 基准仍未建立。

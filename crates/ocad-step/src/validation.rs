@@ -875,15 +875,22 @@ fn parse_quantity(
         } else {
             (string_at(&entity.params, 0), entity.params.get(1)?)
         };
-        let Param::List(values) = coordinates else {
-            return None;
-        };
-        if values.len() != 3 {
-            return None;
-        }
         let mut coords = [0.0f64; 3];
-        for (index, value) in values.iter().enumerate() {
-            coords[index] = number_of(value)? * length_mm;
+        match coordinates {
+            Param::List(values) => {
+                if values.len() != 3 {
+                    return None;
+                }
+                for (index, value) in values.iter().enumerate() {
+                    coords[index] = number_of(value)? * length_mm;
+                }
+            }
+            Param::Coords3(values) => {
+                for (index, value) in values.iter().enumerate() {
+                    coords[index] = value * length_mm;
+                }
+            }
+            _ => return None,
         }
         if !coords.iter().all(|value| value.is_finite()) {
             return None;

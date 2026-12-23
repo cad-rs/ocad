@@ -863,6 +863,22 @@ fn write_param(out: &mut String, param: &Param) -> Result<(), WriteError> {
             out.push_str(&token.to_ascii_uppercase());
             out.push('.');
         }
+        Param::Coords2(values) => {
+            out.push('(');
+            push_real(out, values[0])?;
+            out.push(',');
+            push_real(out, values[1])?;
+            out.push(')');
+        }
+        Param::Coords3(values) => {
+            out.push('(');
+            push_real(out, values[0])?;
+            out.push(',');
+            push_real(out, values[1])?;
+            out.push(',');
+            push_real(out, values[2])?;
+            out.push(')');
+        }
         Param::List(items) => write_param_list(out, items)?,
         Param::Typed(keyword, inner) => {
             write_keyword(out, keyword);
