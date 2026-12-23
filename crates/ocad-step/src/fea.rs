@@ -5,8 +5,8 @@
 use std::collections::BTreeMap;
 
 use crate::access::{
-    boolean_at, enum_at, integer_at, number_at, number_of, reference_at, references_at,
-    simple_keyword, string_at,
+    boolean_at, entities_matching, enum_at, integer_at, number_at, number_of, reference_at,
+    references_at, simple_keyword, string_at,
 };
 use crate::geom::MappedFile;
 use crate::parser::{Entity, Param};
@@ -1106,9 +1106,102 @@ fn measured_values(param: Option<&Param>) -> Vec<Option<f64>> {
         .collect()
 }
 
+fn is_fea_keyword(keyword: &str) -> bool {
+    matches!(
+        keyword,
+        "aligned_curve_3d_element_coordinate_system"
+            | "aligned_surface_3d_element_coordinate_system"
+            | "analysis_item_within_representation"
+            | "arbitrary_volume_3d_element_coordinate_system"
+            | "calculated_state"
+            | "constant_surface_3d_element_coordinate_system"
+            | "control"
+            | "control_linear_static_analysis_step"
+            | "control_linear_static_load_increment_process"
+            | "control_result_relationship"
+            | "curve_3d_element_property"
+            | "curve_3d_element_representation"
+            | "curve_element_end_offset"
+            | "curve_element_end_release"
+            | "curve_element_interval"
+            | "curve_element_interval_constant"
+            | "curve_element_interval_linearly_varying"
+            | "curve_element_location"
+            | "data_environment"
+            | "dummy_node"
+            | "element_geometric_relationship"
+            | "element_group"
+            | "element_material"
+            | "element_representation"
+            | "fea_area_density"
+            | "fea_axis2_placement_3d"
+            | "fea_axis_2_placement_3d"
+            | "fea_curve_section_geometric_relationship"
+            | "fea_group"
+            | "fea_linear_elasticity"
+            | "fea_mass_density"
+            | "fea_material_property_representation"
+            | "fea_model"
+            | "fea_model_3d"
+            | "fea_model_definition"
+            | "fea_moisture_absorption"
+            | "fea_parametric_point"
+            | "fea_secant_coefficient_of_linear_thermal_expansion"
+            | "fea_shell_bending_stiffness"
+            | "fea_shell_membrane_bending_coupling_stiffness"
+            | "fea_shell_membrane_stiffness"
+            | "fea_shell_shear_stiffness"
+            | "fea_surface_section_geometric_relationship"
+            | "freedom_and_coefficient"
+            | "freedoms_list"
+            | "mass_measure_with_unit"
+            | "nodal_freedom_action_definition"
+            | "nodal_freedom_values"
+            | "node"
+            | "node_definition"
+            | "node_group"
+            | "node_representation"
+            | "node_set"
+            | "node_with_solution_coordinate_system"
+            | "node_with_vector"
+            | "output_request_state"
+            | "parametric_curve_3d_element_coordinate_direction"
+            | "parametric_curve_3d_element_coordinate_system"
+            | "parametric_surface_3d_element_coordinate_system"
+            | "result"
+            | "result_linear_static_analysis_sub_step"
+            | "single_point_constraint_element"
+            | "single_point_constraint_element_values"
+            | "specified_state"
+            | "state"
+            | "state_relationship"
+            | "structural_response_property"
+            | "surface_3d_element_representation"
+            | "volume_3d_element_descriptor"
+            | "volume_3d_element_group"
+            | "volume_3d_element_location_point_variable_values"
+            | "volume_3d_element_nodal_specified_variable_values"
+            | "volume_3d_element_representation"
+            | "volume_3d_element_value_and_location"
+            | "volume_3d_whole_element_variable_value"
+            | "volume_element_location"
+            | "fea_tangential_coefficient_of_linear_thermal_expansion"
+            | "structural_response_property_definition_representation"
+            | "volume_3d_element_boundary_constant_specified_variable_value"
+            | "volume_3d_element_boundary_edge_constant_specified_volume_variable_value"
+            | "volume_3d_element_boundary_edge_location_point_volume_variable_values"
+            | "volume_3d_element_boundary_edge_nodal_specified_variable_values"
+            | "volume_3d_element_boundary_edge_whole_edge_variable_value"
+            | "volume_3d_element_boundary_location_point_variable_values"
+            | "volume_3d_element_boundary_nodal_specified_variable_values"
+            | "volume_3d_element_boundary_whole_face_variable_value"
+            | "volume_3d_element_constant_specified_variable_value"
+    ) || is_fea_aux_entity(keyword)
+}
+
 fn extract_model(instances: &BTreeMap<u64, Entity>) -> FeaModel {
     let mut out = FeaModel::default();
-    for entity in instances.values() {
+    for entity in entities_matching(instances, is_fea_keyword) {
         let id = entity.id;
         let params = &entity.params;
         if simple_keyword(entity, "fea_model_3d") || simple_keyword(entity, "fea_model") {

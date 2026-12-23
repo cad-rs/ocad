@@ -14,8 +14,8 @@ use std::collections::BTreeMap;
 use nalgebra::{Point2, Point3, Vector2, Vector3};
 
 use crate::access::{
-    boolean_param, deep_list_references, enumeration_param, first_string, has_group, number_param,
-    raw_string_param, reference_param, string_param, top_level_references,
+    boolean_param, deep_list_references, entities_matching, enumeration_param, first_string,
+    has_group, number_param, raw_string_param, reference_param, string_param, top_level_references,
 };
 use crate::geom::{MappedFile, tessellated_triangle_is_degenerate, triangle_strip_indices};
 use crate::parser::{Entity, Param};
@@ -1679,9 +1679,85 @@ fn parse_draughting_model(entity: &Entity) -> Option<DraughtingModelRecord> {
     })
 }
 
+fn is_annotation_keyword(keyword: &str) -> bool {
+    if !keyword.contains('&') {
+        return matches!(
+            keyword,
+            "draughting_model"
+                | "model_geometric_view"
+                | "default_model_geometric_view"
+                | "camera_model_d3"
+                | "view_volume"
+                | "planar_box"
+                | "annotation_fill_area"
+                | "annotation_fill_area_occurrence"
+                | "draughting_callout"
+                | "draughting_elements"
+                | "leader_directed_callout"
+                | "dimension_curve_directed_callout"
+                | "structured_dimension_callout"
+                | "linear_dimension"
+                | "angular_dimension"
+                | "draughting_callout_relationship"
+                | "dimension_callout_relationship"
+                | "annotation_occurrence"
+                | "draughting_annotation_occurrence"
+                | "annotation_text_occurrence"
+                | "annotation_curve_occurrence"
+                | "dimension_curve"
+                | "leader_curve"
+                | "projection_curve"
+                | "annotation_symbol_occurrence"
+                | "terminator_symbol"
+                | "leader_terminator"
+                | "dimension_curve_terminator"
+                | "annotation_placeholder_occurrence"
+                | "annotation_placeholder_occurrence_with_leader_line"
+                | "tessellated_annotation_occurrence"
+                | "text_literal"
+                | "text_literal_with_extent"
+                | "composite_text"
+                | "composite_text_with_extent"
+                | "tessellated_curve_set"
+                | "tessellated_geometric_set"
+                | "complex_triangulated_surface_set"
+                | "defined_symbol"
+                | "pre_defined_symbol"
+                | "pre_defined_marker"
+                | "pre_defined_point_marker_symbol"
+                | "pre_defined_dimension_symbol"
+                | "pre_defined_terminator_symbol"
+                | "symbol_target"
+                | "symbol_colour"
+                | "symbol_style"
+                | "annotation_to_model_leader_line"
+                | "auxiliary_leader_line"
+                | "annotation_occurrence_associativity"
+                | "dimension_text_associativity"
+                | "draughting_pre_defined_curve_font"
+                | "draughting_pre_defined_text_font"
+                | "pre_defined_curve_font"
+                | "drawing_definition"
+                | "drawing_revision"
+                | "drawing_sheet_revision"
+                | "drawing_sheet_revision_usage"
+                | "draughting_title"
+        );
+    }
+    keyword.split('&').any(|group| {
+        matches!(
+            group,
+            "draughting_model"
+                | "tessellated_geometric_set"
+                | "draughting_callout"
+                | "annotation_occurrence"
+        )
+    })
+}
+
 fn extract_model(instances: &BTreeMap<u64, Entity>) -> AnnotationModel {
     let mut out = AnnotationModel::default();
-    for entity in instances.values() {
+    for entity in entities_matching(instances, is_annotation_keyword) {
         let id = entity.id;
         if let Some(record) = parse_draughting_model(entity) {
             out.models.push(record);

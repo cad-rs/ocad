@@ -8,8 +8,8 @@ use nalgebra::{Matrix3, Vector3};
 use ocad_math::Rigid3;
 
 use crate::access::{
-    boolean_at, collect_references, number_at, number_of, reference_at, references_at,
-    simple_keyword, string_at,
+    boolean_at, collect_references, entities_matching, number_at, number_of, reference_at,
+    references_at, simple_keyword, string_at,
 };
 use crate::geom::{AxisFrame, MappedDirection, MappedFile};
 use crate::parser::{Entity, Param};
@@ -1669,13 +1669,49 @@ fn parse_complex_pair_value(
     })
 }
 
+fn is_kinematics_keyword(keyword: &str) -> bool {
+    if !keyword.contains('&') {
+        return matches!(
+            keyword,
+            "kinematic_link"
+                | "kinematic_joint"
+                | "oriented_joint"
+                | "kinematic_link_representation"
+                | "rigid_link_representation"
+                | "linear_flexible_link_representation"
+                | "kinematic_link_representation_association"
+                | "context_dependent_kinematic_link_representation"
+                | "mechanism_representation"
+                | "mechanism_state_representation"
+                | "kinematic_topology_structure"
+                | "kinematic_topology_directed_structure"
+                | "kinematic_topology_network_structure"
+                | "product_definition_kinematics"
+                | "product_definition_relationship_kinematics"
+                | "kinematic_property_definition_representation"
+                | "kinematic_property_mechanism_representation"
+                | "pair_representation_relationship"
+                | "rotation_about_direction"
+                | "pair_value"
+        ) || keyword.ends_with("_pair_value")
+            || is_pair_keyword(keyword);
+    }
+    keyword.split('&').any(|group| {
+        matches!(
+            group,
+            "kinematic_pair" | "pair_value" | "oriented_joint" | "rotation_about_direction"
+        ) || group.ends_with("_pair_value")
+            || is_pair_keyword(group)
+    })
+}
+
 fn extract_model(
     instances: &BTreeMap<u64, Entity>,
     complex_groups: &BTreeMap<u64, Vec<(String, Vec<Param>)>>,
     units: &FileUnits,
 ) -> KinematicsModel {
     let mut out = KinematicsModel::default();
-    for entity in instances.values() {
+    for entity in entities_matching(instances, is_kinematics_keyword) {
         let id = entity.id;
         let params = &entity.params;
         let keyword = entity.keyword.as_ref();

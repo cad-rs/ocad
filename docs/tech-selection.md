@@ -11213,3 +11213,30 @@ unknown panic 类失败清零）。
 
 - 共享复杂实例冲突时保留源复杂 body，因此对复杂实例两个投影侧的模型修改不会在冲突合写时落地；后续统一文档模型需按 complex group 合并写入。
 - 线框模型没有独立语义域 writer，仍由 raw 保留与几何重建路径覆盖；Tessellated/CSG 重建路径仍写出 B-rep 而不保留原 tessellated/CSG 记录。
+
+
+## 154. STEP 语义提取器候选过滤与样式上下文缓存 (0.404, 2026-12-24)
+
+### 154.1 参考 (规则 6, 只读)
+
+无外部参考：以 `step-bench` 50 MB 合成文件和 OCCT 数据集的慢件 `tr9_r1001-ec.stp` 为性能样本，行为以现有 `ocad-step` 提取器单测、新样本语义提取门禁逐行对比与全量 OCCT 语义门禁为契约。
+
+### 154.2 决策
+
+- **候选关键字过滤**：`access` 新增 `entities_matching`，按 `BTreeMap` id 顺序收集关键字命中谓词的实体；`annotation`/`mapping`/`feature`/`fea`/`kinematics`/`validation` 六个提取器各自增加 `is_*_keyword`（静态关键字集 + 复杂实例分组判断），循环只遍历候选集并保持原记录顺序。annotation 覆盖简单关键字与 `draughting_model`/`tessellated_geometric_set`/`draughting_callout`/`annotation_occurrence` 复杂组；mapping 覆盖 `representation_map`/`camera_usage`/`mapped_item`/`camera_image_*`；kinematics 覆盖全部 pair/pair_value 关键字及复杂 pair 分组；validation 只选 `property_definition_representation`/`shape_definition_representation`；FEA 关键字集由源提取分支全量导出并额外包含 `is_fea_aux_entity` 辅助记录。
+- **样式上下文缓存**：`metadata::StyleContextResolver::occurrence_of` 原来每次递归解析无缓存，OCCT `tr9_r1001-ec.stp` 的样式/装配关系图使 `finalize` 路径在多层深度递归中反复爆炸（语义门禁在该文件 >6 分钟未完成，`sample` 栈停在 `metadata::extract_metadata_with_context` → `StyleContextResolver::occurrence_of`）；增加 `RefCell<BTreeMap<(u64, usize), Option<u64>>>` 以 `(实体 id, 深度)` 记忆化结果，保留原深度上限与所有冲突合并语义，缓存不跨 `extract_metadata_with_context` 调用共享。
+
+### 154.3 实现与验证
+
+- 代码: `crates/ocad-step/src/{access.rs, annotation.rs, mapping.rs, feature.rs, fea.rs, kinematics.rs, validation.rs, metadata.rs}`.
+- 性能 (`step-bench --size-mb 50`, release, arm64 macOS, 5 次连续运行)：
+  - parse 五次 1.053/1.053/1.055/1.057/1.043 s，中位 **1.053 s / 47.5 MB/s**（此前中位 1.261 s / 39.6 MB/s，吞吐约 +20%）；
+  - write 0.200/0.201/0.204/0.203/0.200 s，中位 0.201 s / 249.6 MB/s；peak RSS 438.6/454.9/463.0/463.0/471.0 MB，中位 463.0 MB（与此前 462.8 MB 持平，波动内）。
+  - OCCT `tr9_r1001-ec.stp` 单件 `semantic-roundtrip` 现 0.76 s 完成（此前 >6 min 未完成）。
+- 门禁: 新样本 52 件 `pmi/annotation/mapping/feature/fea/kinematics/geometry` 提取报告优化前后逐行一致（无记录遗漏）；OCCT 全量语义门禁 **336/336 clean**（`--mapped` 324 ok + 12 no_brep）；主库/NIST/新样本语义门禁全绿。
+- 测试: `ocad-step` **460 passed**; `xtask` **50 passed**; `cargo xtask ci` 通过（36/36 geometry grid）。
+
+### 154.4 限制与后续
+
+- 50 MB 合成文件仍以点实体为主；提取器过滤收益主要来自 `finalize` 不再为无关几何实体执行完整提取分支，真实重型 B-rep/装配文件的耗时分布需在下一批真实 500 MB 探针中复测。
+- 语义提取器候选谓词与提取分支关键字表需要保持同步；后续新关键字分支应同时更新 `is_*_keyword` 并补对应提取测试。

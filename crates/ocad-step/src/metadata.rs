@@ -24,6 +24,7 @@
 //! Content problems never fail the read: an unresolved style link simply
 //! leaves the styled item without that style.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::access::{
@@ -1029,6 +1030,7 @@ impl StyleContextData {
 struct StyleContextResolver<'a> {
     assembly: &'a AssemblyModel,
     data: &'a StyleContextData,
+    cache: RefCell<BTreeMap<(u64, usize), Option<u64>>>,
 }
 
 const MAX_CONTEXT_DEPTH: usize = 10;
@@ -1053,6 +1055,16 @@ impl StyleContextResolver<'_> {
         if depth > MAX_CONTEXT_DEPTH {
             return None;
         }
+        let cached = self.cache.borrow().get(&(id, depth)).copied();
+        if let Some(cached) = cached {
+            return cached;
+        }
+        let resolved = self.occurrence_of_uncached(id, depth);
+        self.cache.borrow_mut().insert((id, depth), resolved);
+        resolved
+    }
+
+    fn occurrence_of_uncached(&self, id: u64, depth: usize) -> Option<u64> {
         if self
             .assembly
             .occurrences
@@ -1974,6 +1986,7 @@ pub(crate) fn extract_metadata_with_context(
     let context_resolver = StyleContextResolver {
         assembly,
         data: context,
+        cache: RefCell::new(BTreeMap::new()),
     };
     for record in &metadata.context_dependent_invisibilities {
         let Some(context) = record.presentation_context else {

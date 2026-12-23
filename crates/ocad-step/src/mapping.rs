@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 
 use nalgebra::{Matrix2, Matrix3, Point2, Point3, Vector2, Vector3};
 
-use crate::access::{first_string, has_group, top_level_references};
+use crate::access::{entities_matching, first_string, has_group, top_level_references};
 use crate::geom::{MappedDirection, MappedFile, MappedPoint};
 use crate::parser::{Entity, Param};
 
@@ -250,10 +250,25 @@ fn placement_frame_2d(
     })
 }
 
+fn is_mapping_keyword(keyword: &str) -> bool {
+    if !keyword.contains('&') {
+        return matches!(
+            keyword,
+            "representation_map"
+                | "camera_usage"
+                | "mapped_item"
+                | "camera_image_3d_with_scale"
+                | "camera_image_2d_with_scale"
+        );
+    }
+    keyword.split('&').any(|group| group == "mapped_item")
+}
+
 fn extract_model(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> MappingModel {
     let mut out = MappingModel::default();
     let mut by_id: BTreeMap<u64, RepresentationMapRecord> = BTreeMap::new();
-    for entity in instances.values() {
+    let candidates = entities_matching(instances, is_mapping_keyword);
+    for entity in candidates.iter().copied() {
         let camera_usage = entity.keyword == "camera_usage";
         if entity.keyword != "representation_map" && !camera_usage {
             continue;
@@ -268,7 +283,7 @@ fn extract_model(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> Mappin
         by_id.insert(entity.id, record.clone());
         out.representation_maps.push(record);
     }
-    for entity in instances.values() {
+    for entity in candidates.iter().copied() {
         let simple = !entity.keyword.contains('&');
         let is_mapped_item = if simple {
             entity.keyword == "mapped_item"

@@ -6,8 +6,8 @@
 use std::collections::BTreeMap;
 
 use crate::access::{
-    boolean_at, enum_at, integer_at, number_at, number_of, reference_at, references_at,
-    simple_keyword, string_at,
+    boolean_at, entities_matching, enum_at, integer_at, number_at, number_of, reference_at,
+    references_at, simple_keyword, string_at,
 };
 use crate::geom::MappedFile;
 use crate::parser::{Entity, Param};
@@ -307,10 +307,34 @@ fn parse_feature_relation(entity: &Entity, kind: FeatureRelationKind) -> Feature
     }
 }
 
+fn is_feature_keyword(keyword: &str) -> bool {
+    matches!(
+        keyword,
+        "constructive_geometry_representation"
+            | "constructive_geometry_representation_relationship"
+            | "feature_component_definition"
+            | "feature_component_relationship"
+            | "shape_defining_relationship"
+            | "shape_aspect_associativity"
+            | "path_feature_component"
+            | "hole_bottom"
+            | "centre_of_symmetry"
+            | "operation_sequence"
+            | "imported_reference_element"
+            | "parametric_extruded_face_solid"
+            | "functional_parametric_history_model"
+            | "edge_blend_fillet_fixed_radius"
+            | "make_from_usage_option"
+            | "product_definition_formation_relationship"
+            | "apll_point"
+            | "apll_point_with_surface"
+    )
+}
+
 fn extract_model(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> FeatureModel {
     let length_factor = file.units.length_to_mm;
     let mut out = FeatureModel::default();
-    for entity in instances.values() {
+    for entity in entities_matching(instances, is_feature_keyword) {
         let id = entity.id;
         let params = &entity.params;
         if simple_keyword(entity, "constructive_geometry_representation") {

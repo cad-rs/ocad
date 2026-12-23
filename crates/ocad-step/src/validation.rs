@@ -17,8 +17,8 @@ use ocad_math::Tolerances;
 use ocad_topo::FaceId;
 
 use crate::access::{
-    first_string, has_group, keyword_has_group, number_of, reference_at, reference_of,
-    simple_keyword, string_at,
+    entities_matching, first_string, has_group, keyword_has_group, number_of, reference_at,
+    reference_of, simple_keyword, string_at,
 };
 use crate::geom::MappedFile;
 use crate::parser::{Entity, Param};
@@ -676,11 +676,21 @@ fn property_representation_pair(entity: &Entity) -> Option<(u64, u64)> {
     Some((reference_at(params, 0)?, reference_at(params, 1)?))
 }
 
+fn is_validation_keyword(keyword: &str) -> bool {
+    if !keyword.contains('&') {
+        return keyword == "property_definition_representation"
+            || keyword == "shape_definition_representation";
+    }
+    keyword.split('&').any(|group| {
+        group == "property_definition_representation" || group == "shape_definition_representation"
+    })
+}
+
 /// Extracts geometric validation property records from buffered instances.
 pub(crate) fn extract_validation(instances: &BTreeMap<u64, Entity>, file: &mut MappedFile) {
     let fallback_length = file.units.length_to_mm;
     let mut out = ValidationModel::default();
-    for entity in instances.values() {
+    for entity in entities_matching(instances, is_validation_keyword) {
         let Some((property_id, rep_id)) = property_representation_pair(entity) else {
             continue;
         };

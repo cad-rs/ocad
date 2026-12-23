@@ -4,11 +4,25 @@
 //! simple conversions and list walks so each schema module only carries its
 //! record layout.
 
+use std::collections::BTreeMap;
+
 use crate::parser::{Entity, Param};
 
 /// Whether the entity's simple keyword equals `keyword`.
 pub(crate) fn simple_keyword(entity: &Entity, keyword: &str) -> bool {
     entity.keyword == keyword
+}
+
+/// Entities in id order whose keyword satisfies `predicate`; schema
+/// extractors scan only these candidates instead of every geometry record.
+pub(crate) fn entities_matching(
+    instances: &BTreeMap<u64, Entity>,
+    predicate: impl Fn(&str) -> bool,
+) -> Vec<&Entity> {
+    instances
+        .values()
+        .filter(|entity| predicate(entity.keyword.as_ref()))
+        .collect()
 }
 
 /// Whether `keyword` (simple or `&`-joined complex groups) contains `group`.
