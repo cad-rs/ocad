@@ -308,7 +308,14 @@ pub fn bsection(session: &mut Session, args: &[String]) -> Result<String, String
         b.add_edge_unchecked(curve, (piece.first, piece.last), vs, ve, weld_tol)
             .map_err(|e| format!("bsection: {e}"))?;
     }
-    session.set_shape(&args[0], b.build());
+    let mut body = b.build();
+    if body.topo().len_edges() == 0
+        && let Ok(result) = ocad_modeling::section_with_builder(&a_s1, &a_s2, &t())
+        && result.topo().len_edges() > 0
+    {
+        body = result;
+    }
+    session.set_shape(&args[0], body);
     Ok(String::new())
 }
 
