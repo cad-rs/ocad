@@ -323,6 +323,77 @@ mod probe_tests {
         .unwrap();
         let raw = session.shape("b").unwrap();
 
+        // Dumps the x=1 cap's loop structure: per use, the edge kind,
+        // travel sense, and travel endpoints - pairs against the same
+        // dump for the rebuilt body to localize a winding flip.
+        let dump_cap = |body: &Body, tag: &str| {
+            for i in 0..body.topo().len_faces() as u32 {
+                let face = FaceId(i);
+                let Ok(geometry) = body.face(face) else {
+                    continue;
+                };
+                let ocad_brep::Surface::Plane(plane) = &geometry.surface else {
+                    continue;
+                };
+                let mut on_plane_x1 = true;
+                for loop_ in body.topo().face_loops(face).unwrap_or_default() {
+                    for use_ in &loop_.uses {
+                        let Some(s) = body.topo().edge_start(use_.edge) else {
+                            continue;
+                        };
+                        if let Ok(point) = body.point(s) {
+                            if (point.x - 1.0).abs() > 1.0e-6 {
+                                on_plane_x1 = false;
+                            }
+                        }
+                    }
+                }
+                if !on_plane_x1 {
+                    continue;
+                }
+                for (loop_index, loop_) in body
+                    .topo()
+                    .face_loops(face)
+                    .unwrap_or_default()
+                    .iter()
+                    .enumerate()
+                {
+                    for use_ in &loop_.uses {
+                        let kind = match body.edge(use_.edge).map(|g| g.curve.clone()) {
+                            Ok(ocad_brep::Curve3::Circle(_)) => "circle",
+                            Ok(ocad_brep::Curve3::Line(_)) => "line",
+                            _ => "other",
+                        };
+                        let travel_start = if use_.sense.is_forward() {
+                            body.topo().edge_start(use_.edge)
+                        } else {
+                            body.topo().edge_end(use_.edge)
+                        };
+                        let point = travel_start.and_then(|v| body.point(v).ok());
+                        let stored = || -> Option<(String, String)> {
+                            let s = body.point(body.topo().edge_start(use_.edge)?).ok()?;
+                            let e = body.point(body.topo().edge_end(use_.edge)?).ok()?;
+                            Some((
+                                format!("{:?}", (s.x, s.y, s.z)),
+                                format!("{:?}", (e.x, e.y, e.z)),
+                            ))
+                        };
+                        println!(
+                            "{tag} face {i:?} loop {loop_index} use edge {:?} {kind} sense-forward={} start {:?} stored {} -> {}",
+                            use_.edge,
+                            use_.sense.is_forward(),
+                            point.map(|p| (p.x, p.y, p.z)),
+                            stored().map(|p| p.0).unwrap_or_default(),
+                            stored().map(|p| p.1).unwrap_or_default()
+                        );
+                    }
+                }
+                println!("{tag} face {i:?} carrier-sense {}", geometry.sense);
+                let _ = plane;
+            }
+        };
+        dump_cap(&raw, "RAW");
+
         // The effective normal of the plane x=1 (normal -x): the signed
         // shoelace area about that carrier, orientation included.
         let cap_normal_of = |body: &Body| -> Option<[f64; 3]> {
@@ -391,6 +462,10 @@ mod probe_tests {
             None
         };
         println!("raw cap normal: {:?}", cap_normal_of(&raw));
+        println!(
+            "raw solid volume: {:?}",
+            ocad_topoalgo::solid_volume(&raw, ocad_topo::SolidId(0), &t())
+        );
 
         let circles: Vec<EdgeId> = (0..raw.topo().len_edges() as u32)
             .map(EdgeId)
@@ -412,13 +487,18 @@ mod probe_tests {
             );
             match single {
                 Ok(body) => {
+                    let volume = ocad_topoalgo::solid_volume(&body, ocad_topo::SolidId(0), &t());
                     session.set_shape("b", body);
                     println!(
-                        "after circle blend {} (edge {edge:?}): cap normal {:?} faces {}",
+                        "after circle blend {} (edge {edge:?}): cap normal {:?} faces {} volume {:?}",
                         index + 1,
                         cap_normal_of(&session.shape("b").unwrap()),
-                        session.shape("b").unwrap().topo().len_faces()
+                        session.shape("b").unwrap().topo().len_faces(),
+                        volume
                     );
+                    if index == 0 {
+                        dump_cap(&session.shape("b").unwrap(), "AFTER1");
+                    }
                 }
                 Err(error) => {
                     println!("circle blend {edge:?} ERR: {error:?}");

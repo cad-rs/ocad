@@ -11146,7 +11146,9 @@ fn try_blend_revolved_sector_rims(
     let result = ocad_build::transformed_body(&canonical, &transform);
     // The sector rebuild always writes outward-oriented faces; restored
     // input shells may carry mixed face-use senses whose signed volume is
-    // negative, so its own sign is not a requirement for the canonical body.
+    // negative, so its own sign is not a requirement for the canonical body
+    // and the per-face orientation check is not applicable here - the
+    // input's own face readings are not a consistent reference.
     validate_result_oriented(&result, true, t)?;
     Ok(Some(result))
 }
