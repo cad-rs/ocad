@@ -40,7 +40,7 @@
 //! The geometry is pure and deterministic: inputs are immutable, every
 //! output is a new [`Body`], and failures are typed.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use nalgebra::{Point3, Vector3};
 use ocad_brep::{Body, Curve3, Surface};
@@ -1366,7 +1366,71 @@ pub fn chamfer_edges(
         .copied()
         .filter(|edge| !is_curved(target, *edge))
         .collect();
-    if curved.is_empty() || straight.is_empty() {
+    // Straight claiming, the reference's whole-then-split ladder
+    // (Workpiece blend.rs:1094-1138's whole batch first, springrep
+    // blend.rs:1158-1171's phase split): one pass over all the picks
+    // first; when it fails, the picks re-claim along tangent chains so
+    // one unclaimable edge stops poisoning its neighbours. Chains that
+    // still fail leave their edges unclaimed and the original error
+    // carries, with the unclaimed fingerprints logged.
+    let claim_straight = |body: &Body,
+                          picks: &[EdgeId],
+                          spec: BlendSpec,
+                          pass_plan: &ChamferPlan|
+     -> Result<Body, BlendError> {
+        match single_pass(body, picks, spec, pass_plan, None, None) {
+            Ok(blended) => Ok(blended),
+            Err(whole_error) => {
+                let mut current = body.clone();
+                let mut failed: Vec<EdgeId> = Vec::new();
+                for chain in straight_chain_groups(body, picks) {
+                    let mut rematched = Vec::with_capacity(chain.len());
+                    let mut id_map: BTreeMap<EdgeId, EdgeId> = BTreeMap::new();
+                    for &edge in &chain {
+                        let Ok(geometry) = body.edge(edge) else {
+                            continue;
+                        };
+                        let Some(mapped) =
+                            find_target_edge(&current, &geometry.curve, geometry.range)
+                        else {
+                            continue;
+                        };
+                        rematched.push(mapped);
+                        id_map.insert(edge, mapped);
+                    }
+                    if rematched.is_empty() {
+                        continue;
+                    }
+                    let chain_plan = ChamferPlan {
+                        entries: pass_plan
+                            .entries
+                            .iter()
+                            .filter_map(|(edge, entry)| {
+                                id_map.get(edge).map(|mapped| (*mapped, *entry))
+                            })
+                            .collect(),
+                    };
+                    match single_pass(&current, &rematched, spec, &chain_plan, None, None) {
+                        Ok(next) => current = next,
+                        Err(_) => failed.extend(id_map.keys().copied()),
+                    }
+                }
+                if failed.is_empty() {
+                    return Ok(current);
+                }
+                chamfer_debug(|| {
+                    format!(
+                        "CHAIN-CLAIM: {}/{} straight edges remain unclaimed",
+                        failed.len(),
+                        picks.len()
+                    )
+                });
+                log_unclaimed_edge_fingerprints(&current, &failed);
+                Err(whole_error)
+            }
+        }
+    };
+    if straight.is_empty() {
         let blended = single_pass(
             target,
             &edges,
@@ -1375,6 +1439,10 @@ pub fn chamfer_edges(
             start.map(|face| (0, face)),
             selected_start,
         )?;
+        return Ok(blended);
+    }
+    if curved.is_empty() {
+        let blended = claim_straight(target, &edges, BlendSpec::Chamfer(first.spec), &plan)?;
         return Ok(blended);
     }
     // Mixed curved/straight selection: the rim and sector paths run on the
@@ -1481,20 +1549,93 @@ pub fn chamfer_edges(
     let straight_plan = ChamferPlan {
         entries: remapped_entries,
     };
-    let straight_start = first_face_on_edges(&after_curved, &remapped);
-    let straight_hint = remapped.first().and_then(|edge| {
-        let geometry = after_curved.edge(*edge).ok()?;
-        geometry.curve.point(geometry.range.0).ok()
-    });
-    let blended = single_pass(
+    let blended = claim_straight(
         &after_curved,
         &remapped,
         BlendSpec::Chamfer(first.spec),
         &straight_plan,
-        straight_start.map(|face| (0, face)),
-        straight_hint,
     )?;
     Ok(blended)
+}
+
+/// Partitions straight edges into tangent chains: two picked edges join
+/// when they meet at a vertex and the direction one leaves it by turns
+/// from the other's arrival by at most the reference chain angle
+/// (springrep blend.rs `run_from`, CHAIN_ANGLE = 5 degrees). A corner
+/// ends a chain, so each side claims - and sinks - on its own.
+fn straight_chain_groups(body: &Body, edges: &[EdgeId]) -> Vec<Vec<EdgeId>> {
+    const CHAIN_ANGLE: f64 = std::f64::consts::PI / 36.0;
+    let leaving = |body: &Body, edge: EdgeId, at_start: bool| -> Option<Vector3<f64>> {
+        let geometry = body.edge(edge).ok()?;
+        let t = if at_start {
+            geometry.range.0
+        } else {
+            geometry.range.1
+        };
+        let mut tangent = geometry.curve.derivative(t).ok()?;
+        if !at_start {
+            tangent = -tangent;
+        }
+        tangent.try_normalize(1.0e-9)
+    };
+    let mut parent: Vec<usize> = (0..edges.len()).collect();
+    fn find(parent: &mut Vec<usize>, mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let mut at_vertex: BTreeMap<VertexId, Vec<(usize, bool)>> = BTreeMap::new();
+    for (index, &edge) in edges.iter().enumerate() {
+        let Ok(geometry) = body.edge(edge) else {
+            continue;
+        };
+        if geometry.degenerated {
+            continue;
+        }
+        let (Some(start), Some(end)) = (body.topo().edge_start(edge), body.topo().edge_end(edge))
+        else {
+            continue;
+        };
+        if start == end {
+            continue;
+        }
+        at_vertex.entry(start).or_default().push((index, true));
+        at_vertex.entry(end).or_default().push((index, false));
+    }
+    for members in at_vertex.values() {
+        for slot in 0..members.len() {
+            for &(b, b_at_start) in members[slot + 1..].iter() {
+                let (a, a_at_start) = members[slot];
+                if find(&mut parent, a) == find(&mut parent, b) {
+                    continue;
+                }
+                let (Some(da), Some(db)) = (
+                    leaving(body, edges[a], a_at_start),
+                    leaving(body, edges[b], b_at_start),
+                ) else {
+                    continue;
+                };
+                let turn = da.dot(&-db).clamp(-1.0, 1.0).acos();
+                if turn <= CHAIN_ANGLE {
+                    let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+                    parent[ra] = rb;
+                }
+            }
+        }
+    }
+    let mut groups: Vec<Vec<EdgeId>> = Vec::new();
+    let mut slot_of_root: HashMap<usize, usize> = HashMap::new();
+    for (index, &edge) in edges.iter().enumerate() {
+        let root = find(&mut parent, index);
+        let slot = *slot_of_root.entry(root).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[slot].push(edge);
+    }
+    groups
 }
 
 /// Strips trimmed/offset wrappers down to the bare carrier.
