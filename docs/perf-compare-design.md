@@ -1,7 +1,7 @@
 # 跨内核 CAD 操作与 STEP I/O 性能比较工具设计（暂名 cadperf）
 
 - 日期: 2026-12-24
-- 状态: P0 已完成；P1 进行中（2026-12-24：8 个 Rust 内核适配器均已接入：`solidcore`、`springrep`、`scx`（工具链 1.100.0）与 `workpiece` 支持基元/布尔/圆角/倒角/STEP 读写并在 10 个闭式用例全部通过；`brepkit` 与 `cadrs` 缺圆角/倒角（8/10），`popkern` 缺 cone/圆角/倒角（7/10），`ocad` 仅基元/布尔/STEP 读写（6/10）；支持 `--memory` 独立进程峰值 RSS 轮；本机 macOS 全量 8 内核计时与 RSS 摘要已写入 `docs/perf-results/2026-12-24-macos-aarch64.md`；同日新增 OCCT 8.0.2 参考列 `occt`（cadrum 0.9.3 封装，10 个闭式用例全部通过），9 内核全量计时与 RSS 摘要已写入 `docs/perf-results/2026-12-24-macos-aarch64-nine-kernels.md`。Linux 实测与 STEP 写出的独立/交叉读取器验证待续）。当前比较已调研的 Rust 内核（含受限 ocad 适配器）与 OCCT 8.0.2 参考列
+- 状态: P0 已完成；P1 进行中（2026-12-24：8 个 Rust 内核适配器均已接入：`solidcore`、`springrep`、`scx`（工具链 1.100.0）与 `workpiece` 支持基元/布尔/圆角/倒角/STEP 读写，新增 8 个曲面布尔用例后共 18 个闭式用例全部通过；`brepkit` 与 `cadrs` 缺圆角/倒角（16/18），`popkern` 缺 cone/圆角/倒角（15/18），`ocad` 不支持 cone/torus/圆角/倒角（13/18）；支持 `--memory` 独立进程峰值 RSS 轮；本机 macOS 全量 8 内核计时与 RSS 摘要已写入 `docs/perf-results/2026-12-24-macos-aarch64.md`；同日新增 OCCT 8.0.2 参考列 `occt`（cadrum 0.9.3 封装，18 个闭式用例全部通过），9 内核全量计时与 RSS 摘要已写入 `docs/perf-results/2026-12-24-macos-aarch64-nine-kernels.md`。Linux 实测与 STEP 写出的独立/交叉读取器验证待续）。当前比较已调研的 Rust 内核（含受限 ocad 适配器）与 OCCT 8.0.2 参考列
 - 对应需求: `docs/requirements.md` §5.2（性能对标方法、计分规则、单线程基线）、§5.6（语料与基准）、§5.7（许可）；竞品调研见 `docs/competitor-survey.md`
 - 相关工具: `cargo xtask step-bench` / `assembly-bench` / `step-assembly-bench`（ocad 自身回归门，保留）；`xtask/src/conformance_adapter.rs` 与 `brep-conformance`（正确性口径）
 
@@ -183,7 +183,7 @@ cargo xtask perf ... (驱动，位于根 workspace)
 |---|---|---|---|
 | 基元 | box、cylinder、sphere、cone、torus | 构造调用 | 闭式体积/面积/包围盒/拓扑计数 |
 | 构造特征 | extrude（多边形/圆轮廓）、revolve（矩形/圆轮廓） | 轮廓+拉伸/旋转调用（轮廓准备不计时） | 闭式体积/面积 |
-| 布尔 | box⊕box、box−cylinder、cylinder−cylinder、多孔板（多次 cut 序列） | 单个布尔调用；多步序列另记总耗时 | 闭式体积/面积、有效闭合、`vol` 恒等式 |
+| 布尔 | box−cylinder、cylinder−cylinder（同轴管）、sphere−sphere（union/intersection/difference）、sphere−box（intersection）、sphere−cylinder（intersection/difference）、box−torus（difference） | 单个布尔调用；多步序列另记总耗时 | 闭式体积/面积、有效闭合 |
 | 圆角/倒角 | box 单边/全部边等半径圆角、chamfer | 单个操作 | 有效闭合、体积/面积合理闭式或参考范围、面数区间 |
 | 偏移/抽壳 | 简单 offset/thicken/shell（按内核能力） | 单个操作 | 有效闭合、厚度/体积闭式或参考 |
 | 细分 | box/cylinder/sphere/NURBS 面在固定弦高下的 mesh | 三角化调用 | 三角数非零、水密、体积/面积逼近源几何 |

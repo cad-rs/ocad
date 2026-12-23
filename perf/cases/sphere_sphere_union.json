@@ -1,0 +1,52 @@
+{
+  "id": "boolean/union-sphere-sphere",
+  "group": "boolean",
+  "requires": [
+    "sphere",
+    "union"
+  ],
+  "prepare": [
+    {
+      "let": "a",
+      "op": "sphere",
+      "args": {
+        "center": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius": 10.0
+      }
+    },
+    {
+      "let": "b",
+      "op": "sphere",
+      "args": {
+        "center": [
+          10.0,
+          0.0,
+          0.0
+        ],
+        "radius": 10.0
+      }
+    }
+  ],
+  "timed": {
+    "op": "union",
+    "args": {
+      "a": "$a",
+      "b": "$b"
+    }
+  },
+  "verify": {
+    "expect": {
+      "valid": true,
+      "closed": true,
+      "volume": 7068.583470577035,
+      "volume_rel": 1e-05,
+      "area": 1884.9555921538758,
+      "area_rel": 0.0001
+    }
+  },
+  "timeout_s": 60
+}

@@ -1,0 +1,58 @@
+{
+  "id": "boolean/difference-box-torus",
+  "group": "boolean",
+  "requires": [
+    "box",
+    "torus",
+    "difference"
+  ],
+  "prepare": [
+    {
+      "let": "a",
+      "op": "box",
+      "args": {
+        "origin": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "size": [
+          40.0,
+          30.0,
+          20.0
+        ]
+      }
+    },
+    {
+      "let": "b",
+      "op": "torus",
+      "args": {
+        "center": [
+          20.0,
+          15.0,
+          20.0
+        ],
+        "major_radius": 10.0,
+        "minor_radius": 3.0
+      }
+    }
+  ],
+  "timed": {
+    "op": "difference",
+    "args": {
+      "a": "$a",
+      "b": "$b"
+    }
+  },
+  "verify": {
+    "expect": {
+      "valid": true,
+      "closed": true,
+      "volume": 23111.735603901958,
+      "volume_rel": 1e-05,
+      "area": 5415.185145634587,
+      "area_rel": 0.0001
+    }
+  },
+  "timeout_s": 60
+}
