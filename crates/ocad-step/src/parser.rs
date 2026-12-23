@@ -393,13 +393,36 @@ impl Driver {
         self.take_list_body()
     }
 
+    /// Number of top-level parameters remaining in the current list, used as
+    /// an exact allocation capacity.
+    fn list_param_count(&self) -> usize {
+        let mut depth = 0usize;
+        let mut count = 1usize;
+        for token in self.pending.iter() {
+            match token {
+                Token::ListOpen => depth += 1,
+                Token::ListClose => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                Token::Comma if depth == 0 => count += 1,
+                _ => {}
+            }
+        }
+        count
+    }
+
     /// Comma-separated parameters up to and including the closing `)`.
     fn take_list_body(&mut self) -> Result<Vec<Param>, StepError> {
         if matches!(self.pending.front(), Some(Token::ListClose)) {
             self.pending.pop_front();
             return Ok(Vec::new());
         }
-        let mut params = vec![self.take_param()?];
+        let capacity = self.list_param_count();
+        let mut params = Vec::with_capacity(capacity);
+        params.push(self.take_param()?);
         loop {
             match self.pending.front() {
                 Some(Token::Comma) => {

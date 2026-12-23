@@ -11071,3 +11071,32 @@ unknown panic 类失败清零）。
 
 - 本轮不改变公开 API 与写出文本；峰值内存仍主要由原始实体表与最终 `entities` 表构成，需后续缓冲/结构紧凑化处理；
 - 500 MB 完整规模与 lexer/parser 逐 token 分配优化待下一批复测后记录，未把旧 500 MB 数字写成新结果.
+
+
+## 149. STEP 词法/解析分配缩减与几何解析直写模型 (0.401, 2026-12-23)
+
+### 149.1 参考 (规则 6, 只读)
+
+无外部参考：继续以 `step-bench` 50 MB 合成文件与分阶段计时定位 `feed`（0.76 s）和 `resolve`（0.40 s）热点，行为以 `ocad-step` 451 单测与 fixture/conformance/语料门为契约。
+
+### 149.2 决策
+
+- **词法关键字零分配驻留**：`lexer::intern_keyword` 的调用方不再每次 `to_ascii_lowercase()` 分配 `String`；`intern_ascii_keyword` 在栈缓冲 [u8; 64] 内小写化并查 `RwLock<HashMap<&'static str, &'static str>>`，仅首次新关键字泄漏驻留；关键字/枚举扫描只接受 ASCII，因此跳过重复 UTF-8 校验。
+- **字符串字面量快速路径**：`lex_string` 先扫描无转义、无内部撇号的普通字符串，直接按字节切片构造 `String`（空串零分配），遇到 `\`、双撇号或未闭合规则再回退原逐字节转义状态机；分块边界与闭合判定语义保持一致。
+- **参数列表精确预分配**：`parser::take_list_body` 先通过 `list_param_count` 在同一语句已完整的待处理 token 中按嵌套深度数顶层逗号，按精确元素数 `Vec::with_capacity`，避免 `vec![first]` 的 1→2→4 多次扩容。
+- **几何解析直写映射模型**：删除 `GeometryMapper` 的 `Built` 枚举与 `built` 映射缓存及 finalize 时的二次搬移；解析成功状态改用紧凑 `resolved: BTreeSet<u64>`，构建时直接写入 `MappedModel` 的 points/directions/vectors/frames/axes1/frames2d/curves/curves2d/surfaces；`resolved()` 查询模型映射，合成副本 id 同时记入 `resolved`；未命中类型与错误诊断语义保持（`wrong_kind`/`unresolved reference`/`reference cycle`）。
+- **附带清理**：`GeometryMapper::build` 不再为简单关键字构造组切片，`map_point` 直接按坐标数取值；`metadata`/`pmi` 的缓存分类与去分配改动见 §148。
+
+### 149.3 实现与验证
+
+- 代码: `crates/ocad-step/src/{lexer.rs, parser.rs, geom.rs}`。
+- 性能 (`step-bench --size-mb 50`, release, arm64 macOS)：
+  - 仅词法/解析批次：parse 1.881 s → 1.869 s，peak RSS 772.7 → 709.9 MB；feed 分段约 lex 0.30 s、step 0.23 s、extend 0.05 s；
+  - 叠加几何直写模型：parse **1.549 s / 32.3 MB/s**，write 0.705 s / 70.9 MB/s，peak RSS **465.1 MB**；
+  - 相对 `21a3826` 基线（3.099 s / 16.1 MB/s，778.9 MB）：parse 约 2.0×，峰值内存约 −40%。
+- 测试: `ocad-step` 451 passed；`cargo xtask ci` 通过；`fixture-corpus step` 21/21 clean；`conformance step` 14 pass / 0 fail / 4 unsupported；主库/NIST import、write-roundtrip、document-roundtrip 全绿（27/27、33/33）。
+
+### 149.4 限制与后续
+
+- 解析总时间中 `finalize` 仍约 1.0 s（resolve ~0.3 s，pmi ~0.28 s，各语义提取器逐实体扫描）；后续继续优化提取器预过滤与写侧 `stream_document` 格式分配；
+- 峰值内存仍由 `instances` 原始实体树（`Vec<Param>` + 嵌套 `List`）主导，下一步可评估参数表示紧凑化或流式解析旁路；500 MB 规模复测留待最终批次记录.

@@ -2042,23 +2042,6 @@ impl MappedFile {
     }
 }
 
-/// A built value, kept in the resolution cache. `Other` marks entities that
-/// need no geometry (topology, units, products) so repeated lookups stay
-/// memoized.
-#[derive(Debug, Clone)]
-enum Built {
-    Point(MappedPoint),
-    Direction(MappedDirection),
-    Vector(MappedVector),
-    Frame(AxisFrame),
-    Axis1(Axis1Frame),
-    Frame2(AxisFrame2),
-    Curve(MappedCurve),
-    Curve2(Curve2),
-    Surface(MappedSurface),
-    Other,
-}
-
 /// Outcome of resolving one entity id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Res {
@@ -2113,8 +2096,8 @@ pub struct GeometryMapper {
     instances: BTreeMap<u64, Entity>,
     /// Output accumulator.
     file: MappedFile,
-    /// Phase 2 memoization.
-    built: BTreeMap<u64, Built>,
+    /// Phase 2 memoization of entities already built or skipped.
+    resolved: BTreeSet<u64>,
     /// Entities whose mapping failed; never retried (keeps diamonds cheap).
     failed: BTreeSet<u64>,
     /// Reference-cycle detection during resolution.
@@ -2206,40 +2189,6 @@ impl GeometryMapper {
         for id in ids {
             self.resolve(id);
         }
-        // The built values flush before the assembly extraction: an operator
-        // placement resolves its origin and axes through the mapped model.
-        for (id, built) in std::mem::take(&mut self.built) {
-            match built {
-                Built::Point(p) => {
-                    self.file.model.points.insert(id, p);
-                }
-                Built::Direction(d) => {
-                    self.file.model.directions.insert(id, d);
-                }
-                Built::Vector(v) => {
-                    self.file.model.vectors.insert(id, v);
-                }
-                Built::Frame(f) => {
-                    self.file.model.frames.insert(id, f);
-                }
-                Built::Axis1(a) => {
-                    self.file.model.axes1.insert(id, a);
-                }
-                Built::Frame2(f) => {
-                    self.file.model.frames2d.insert(id, f);
-                }
-                Built::Curve(c) => {
-                    self.file.model.curves.insert(id, c);
-                }
-                Built::Curve2(c) => {
-                    self.file.model.curves2d.insert(id, c);
-                }
-                Built::Surface(s) => {
-                    self.file.model.surfaces.insert(id, s);
-                }
-                Built::Other => {}
-            }
-        }
     }
 
     fn finish_raw_table(&mut self) {
@@ -2254,7 +2203,7 @@ impl GeometryMapper {
     /// failures are remembered, and an in-progress set turns reference cycles
     /// into skip reasons instead of non-termination.
     fn resolve(&mut self, id: u64) -> Res {
-        if self.built.contains_key(&id) {
+        if self.resolved.contains(&id) {
             return Res::Ready;
         }
         if self.in_progress.contains(&id) {
@@ -2271,7 +2220,10 @@ impl GeometryMapper {
         self.instances.insert(id, entity);
         self.in_progress.remove(&id);
         match outcome {
-            Ok(()) => Res::Ready,
+            Ok(()) => {
+                self.resolved.insert(id);
+                Res::Ready
+            }
             Err(Skip::UnsupportedGeometry) => {
                 self.note_skip(id, "unsupported geometry form");
                 Res::Absent
@@ -2287,14 +2239,10 @@ impl GeometryMapper {
         &mut self,
         id: u64,
         wrong_kind: &'static str,
-        get: impl FnOnce(&Built) -> Option<T>,
+        get: impl FnOnce(&MappedModel) -> Option<T>,
     ) -> Result<T, Skip> {
         match self.resolve(id) {
-            Res::Ready => self
-                .built
-                .get(&id)
-                .and_then(get)
-                .ok_or(Skip::Bad(wrong_kind)),
+            Res::Ready => get(&self.file.model).ok_or(Skip::Bad(wrong_kind)),
             Res::Absent => Err(Skip::Bad("unresolved reference")),
             Res::Cyclic => Err(Skip::Bad("reference cycle")),
         }
@@ -2622,7 +2570,7 @@ impl GeometryMapper {
         } else {
             // Products, units, styles, shape representations, ...: no
             // geometry, memoized so repeated references stay cheap.
-            self.built.insert(id, Built::Other);
+
             Ok(())
         }
     }
@@ -2637,7 +2585,6 @@ impl GeometryMapper {
             points: points.clone(),
         });
         if points.len() < 2 {
-            self.built.insert(id, Built::Other);
             return Ok(());
         }
         let mapped = points
@@ -2661,8 +2608,10 @@ impl GeometryMapper {
                 .collect();
             let spline = BSplineCurve::try_new(1, knots, controls)
                 .map_err(|_| Skip::Bad("3D polyline did not validate"))?;
-            self.built
-                .insert(id, Built::Curve(MappedCurve::Spline(spline)));
+            self.file
+                .model
+                .curves
+                .insert(id, MappedCurve::Spline(spline));
         } else if all_p2 {
             let controls = mapped
                 .into_iter()
@@ -2673,7 +2622,7 @@ impl GeometryMapper {
                 .collect();
             let spline = BSplineCurve::try_new(1, knots, controls)
                 .map_err(|_| Skip::Bad("2D polyline did not validate"))?;
-            self.built.insert(id, Built::Curve2(Curve2::Spline(spline)));
+            self.file.model.curves2d.insert(id, Curve2::Spline(spline));
         } else {
             return Err(Skip::Bad("polyline mixes 2D and 3D points"));
         }
@@ -2710,7 +2659,7 @@ impl GeometryMapper {
             parent_curve,
             param_length_mm,
         });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -2732,7 +2681,7 @@ impl GeometryMapper {
             boundary,
             outer,
         });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -2752,7 +2701,7 @@ impl GeometryMapper {
                 boundaries,
                 implicit_outer,
             });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -2772,7 +2721,7 @@ impl GeometryMapper {
             u_sense,
             v_sense,
         });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -2812,7 +2761,7 @@ impl GeometryMapper {
                 name: text_at(params, 0),
                 segments,
             });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -2830,7 +2779,7 @@ impl GeometryMapper {
             },
             scale: transform.scale,
         });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -2862,7 +2811,7 @@ impl GeometryMapper {
                 direction,
                 depth_mm,
             });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -2878,7 +2827,7 @@ impl GeometryMapper {
                 direction,
                 depth_mm,
             });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -2904,7 +2853,7 @@ impl GeometryMapper {
                 axis,
                 angle_rad,
             });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -2920,7 +2869,7 @@ impl GeometryMapper {
                 axis,
                 angle_rad,
             });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -2962,7 +2911,7 @@ impl GeometryMapper {
                 end_param,
                 reference_surface,
             });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -2984,7 +2933,7 @@ impl GeometryMapper {
                 end_param,
                 reference_surface,
             });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -3028,7 +2977,7 @@ impl GeometryMapper {
             start_param,
             end_param,
         });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -3052,7 +3001,7 @@ impl GeometryMapper {
                 },
                 scale: transform.scale,
             });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -3071,7 +3020,7 @@ impl GeometryMapper {
             elements,
             curve_set,
         });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -3098,7 +3047,7 @@ impl GeometryMapper {
         self.file
             .coordinates_lists
             .push(CoordinatesListRecord { id, points });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -3120,7 +3069,7 @@ impl GeometryMapper {
             solid,
             geometric_link,
         });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -3294,7 +3243,7 @@ impl GeometryMapper {
             fans: fans_raw,
             geometric_link,
         });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -3333,7 +3282,7 @@ impl GeometryMapper {
             line_strip_face1,
             line_strip_face2,
         });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -3353,7 +3302,7 @@ impl GeometryMapper {
             items,
             geometric_model_link,
         });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -3368,7 +3317,7 @@ impl GeometryMapper {
                 coordinates,
                 point_list,
             });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -3393,7 +3342,7 @@ impl GeometryMapper {
                 topological_link,
                 point_index,
             });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -3422,7 +3371,7 @@ impl GeometryMapper {
                 parameters,
             },
         );
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -3507,7 +3456,7 @@ impl GeometryMapper {
                 strips,
                 fans,
             });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -3546,7 +3495,7 @@ impl GeometryMapper {
                 });
             }
         }
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -3830,7 +3779,7 @@ impl GeometryMapper {
             placement,
             shape,
         });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -3853,7 +3802,7 @@ impl GeometryMapper {
             first_operand: first,
             second_operand: second,
         });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -3869,7 +3818,7 @@ impl GeometryMapper {
                 of_shape,
                 product_definitional,
             });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -3880,7 +3829,7 @@ impl GeometryMapper {
             name: text_at(params, 0),
             edges,
         });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -3893,7 +3842,7 @@ impl GeometryMapper {
                 name: text_at(params, 0),
                 boundaries,
             });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -3907,7 +3856,7 @@ impl GeometryMapper {
             name: text_at(params, 0),
             loops,
         });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -3918,7 +3867,7 @@ impl GeometryMapper {
             name: text_at(params, 0),
             vertex_loop,
         });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -3938,7 +3887,7 @@ impl GeometryMapper {
                 name: text_at(params, 0),
                 boundaries,
             });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -3959,7 +3908,7 @@ impl GeometryMapper {
                 items,
                 context,
             });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -3986,7 +3935,7 @@ impl GeometryMapper {
             }
             _ => return Err(Skip::Bad("point with unsupported dimension")),
         };
-        self.built.insert(id, Built::Point(point));
+        self.file.model.points.insert(id, point);
         Ok(())
     }
 
@@ -4034,7 +3983,7 @@ impl GeometryMapper {
             }
             _ => return Err(Skip::Bad("unknown derived point type")),
         };
-        self.built.insert(id, Built::Point(point));
+        self.file.model.points.insert(id, point);
         Ok(())
     }
 
@@ -4099,7 +4048,7 @@ impl GeometryMapper {
                 ))
             }
         };
-        self.built.insert(id, Built::Point(point));
+        self.file.model.points.insert(id, point);
         Ok(())
     }
 
@@ -4142,17 +4091,11 @@ impl GeometryMapper {
     }
 
     fn live_curve(&self, id: u64) -> Option<MappedCurve> {
-        match self.built.get(&id) {
-            Some(Built::Curve(curve)) => Some(curve.clone()),
-            _ => self.file.model.curve(id).cloned(),
-        }
+        self.file.model.curve(id).cloned()
     }
 
     fn live_surface(&self, id: u64) -> Option<MappedSurface> {
-        match self.built.get(&id) {
-            Some(Built::Surface(surface)) => Some(surface.clone()),
-            _ => self.file.model.surface(id).cloned(),
-        }
+        self.file.model.surface(id).cloned()
     }
 
     fn live_surface_parameter_transform(
@@ -4249,23 +4192,20 @@ impl GeometryMapper {
             return Err(Skip::Bad("non-finite point-on-curve parameter"));
         }
         self.resolve(curve_id);
-        let built = self.built.get(&curve_id).cloned();
-        let point = match built {
-            Some(Built::Curve(curve)) => {
-                let (factor, shift) = self.mapped_trim_factor(curve_id, &curve);
-                let t = shift + factor * raw;
-                let point = mapped_curve_point(&curve, t)
-                    .ok_or(Skip::Bad("point-on-curve evaluation failed"))?;
-                MappedPoint::P3(point)
-            }
-            Some(Built::Curve2(curve)) => {
-                let (factor, shift) = self.curve2_trim_factor(curve_id, &curve);
-                let t = shift + factor * raw;
-                MappedPoint::P2(curve.point(t))
-            }
-            _ => return Err(Skip::Bad("point-on-curve basis is not a curve")),
+        let point = if let Some(curve) = self.file.model.curve(curve_id).cloned() {
+            let (factor, shift) = self.mapped_trim_factor(curve_id, &curve);
+            let t = shift + factor * raw;
+            let point = mapped_curve_point(&curve, t)
+                .ok_or(Skip::Bad("point-on-curve evaluation failed"))?;
+            MappedPoint::P3(point)
+        } else if let Some(curve) = self.file.model.curve2d(curve_id).cloned() {
+            let (factor, shift) = self.curve2_trim_factor(curve_id, &curve);
+            let t = shift + factor * raw;
+            MappedPoint::P2(curve.point(t))
+        } else {
+            return Err(Skip::Bad("point-on-curve basis is not a curve"));
         };
-        self.built.insert(id, Built::Point(point));
+        self.file.model.points.insert(id, point);
         Ok(())
     }
 
@@ -4274,7 +4214,7 @@ impl GeometryMapper {
         let raw_u = arg_num(params, 2)?;
         let raw_v = arg_num(params, 3)?;
         let point = self.evaluate_surface_step(surface_id, raw_u, raw_v)?;
-        self.built.insert(id, Built::Point(MappedPoint::P3(point)));
+        self.file.model.points.insert(id, MappedPoint::P3(point));
         Ok(())
     }
 
@@ -4293,10 +4233,11 @@ impl GeometryMapper {
             .copied()
             .ok_or(Skip::Bad("degenerate pcurve representation has no curve"))?;
         self.resolve(item);
-        match self.built.get(&item).cloned() {
-            Some(Built::Curve2(curve)) => Ok(curve),
-            _ => Err(Skip::Bad("degenerate pcurve item is not a 2D curve")),
-        }
+        self.file
+            .model
+            .curve2d(item)
+            .cloned()
+            .ok_or(Skip::Bad("degenerate pcurve item is not a 2D curve"))
     }
 
     fn map_degenerate_pcurve(
@@ -4341,7 +4282,7 @@ impl GeometryMapper {
             equivalent_point,
             evaluated,
         });
-        self.built.insert(id, Built::Point(MappedPoint::P3(point)));
+        self.file.model.points.insert(id, MappedPoint::P3(point));
         Ok(())
     }
 
@@ -4380,7 +4321,7 @@ impl GeometryMapper {
             }
             _ => return Err(Skip::Bad("direction with unsupported dimension")),
         };
-        self.built.insert(id, Built::Direction(direction));
+        self.file.model.directions.insert(id, direction);
         Ok(())
     }
 
@@ -4405,12 +4346,12 @@ impl GeometryMapper {
             }
             MappedDirection::D2(_) => magnitude,
         };
-        self.built.insert(
+        self.file.model.vectors.insert(
             id,
-            Built::Vector(MappedVector {
+            MappedVector {
                 orientation: direction,
                 magnitude,
-            }),
+            },
         );
         Ok(())
     }
@@ -4442,7 +4383,7 @@ impl GeometryMapper {
         };
         let frame = AxisFrame::try_new(origin, z, x_hint)
             .map_err(|_| Skip::Bad("placement frame did not validate"))?;
-        self.built.insert(id, Built::Frame(frame));
+        self.file.model.frames.insert(id, frame);
         Ok(())
     }
 
@@ -4463,7 +4404,7 @@ impl GeometryMapper {
         };
         let frame = AxisFrame2::try_new(origin, x_hint)
             .map_err(|_| Skip::Bad("2D placement frame did not validate"))?;
-        self.built.insert(id, Built::Frame2(frame));
+        self.file.model.frames2d.insert(id, frame);
         Ok(())
     }
 
@@ -4479,8 +4420,7 @@ impl GeometryMapper {
                 dir = v;
             }
         }
-        self.built
-            .insert(id, Built::Axis1(Axis1Frame { origin, dir }));
+        self.file.model.axes1.insert(id, Axis1Frame { origin, dir });
         Ok(())
     }
 
@@ -4488,36 +4428,26 @@ impl GeometryMapper {
         self.resolved(
             id,
             "referenced position is not an axis1 placement",
-            |built| match built {
-                Built::Axis1(a) => Some(*a),
-                _ => None,
-            },
+            |model| model.axis1(id).copied(),
         )
     }
 
     /// Resolves a referenced 3D curve entity, cloning the mapped curve.
     fn mapped_curve_of(&mut self, id: u64) -> Result<MappedCurve, Skip> {
-        self.resolved(
-            id,
-            "referenced entity is not a 3D curve",
-            |built| match built {
-                Built::Curve(c) => Some(c.clone()),
-                _ => None,
-            },
-        )
+        self.resolved(id, "referenced entity is not a 3D curve", |model| {
+            model.curve(id).cloned()
+        })
     }
 
     /// Resolves a placement entity that may be either 2D or 3D.
     fn placement_of(&mut self, id: u64) -> Result<Placement, Skip> {
-        self.resolved(
-            id,
-            "referenced position is not a placement",
-            |built| match built {
-                Built::Frame(f) => Some(Placement::Frame3(*f)),
-                Built::Frame2(f) => Some(Placement::Frame2(*f)),
-                _ => None,
-            },
-        )
+        self.resolved(id, "referenced position is not a placement", |model| {
+            if let Some(frame) = model.frame(id) {
+                Some(Placement::Frame3(*frame))
+            } else {
+                model.frame2d(id).map(|frame| Placement::Frame2(*frame))
+            }
+        })
     }
 
     fn map_line(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
@@ -4540,7 +4470,7 @@ impl GeometryMapper {
                 if (vector.magnitude - 1.0).abs() <= 1e-12 {
                     let line = Line2::try_new(origin, direction)
                         .map_err(|_| Skip::Bad("2D line did not validate"))?;
-                    self.built.insert(id, Built::Curve2(Curve2::Line(line)));
+                    self.file.model.curves2d.insert(id, Curve2::Line(line));
                     return Ok(());
                 }
                 let end = origin + direction * vector.magnitude;
@@ -4550,8 +4480,7 @@ impl GeometryMapper {
                 ];
                 let segment = BSplineCurve::try_new(1, vec![0.0, 0.0, 1.0, 1.0], controls)
                     .map_err(|_| Skip::Bad("2D line segment did not validate"))?;
-                self.built
-                    .insert(id, Built::Curve2(Curve2::Spline(segment)));
+                self.file.model.curves2d.insert(id, Curve2::Spline(segment));
                 Ok(())
             }
             MappedPoint::P3(origin) => {
@@ -4563,8 +4492,10 @@ impl GeometryMapper {
                 // a collapsed line carrier so zero-length edges map.
                 let line = Line3::try_new(origin, direction)
                     .map_err(|_| Skip::Bad("line did not validate"))?;
-                self.built
-                    .insert(id, Built::Curve(MappedCurve::Line(line, vector.magnitude)));
+                self.file
+                    .model
+                    .curves
+                    .insert(id, MappedCurve::Line(line, vector.magnitude));
                 Ok(())
             }
         }
@@ -4577,14 +4508,16 @@ impl GeometryMapper {
             Placement::Frame2(frame) => {
                 let circle = Circle2::try_new(frame.origin, frame.x, Some(frame.y), raw_radius)
                     .map_err(|_| Skip::Bad("2D circle did not validate"))?;
-                self.built.insert(id, Built::Curve2(Curve2::Circle(circle)));
+                self.file.model.curves2d.insert(id, Curve2::Circle(circle));
             }
             Placement::Frame3(frame) => {
                 let radius = raw_radius * self.units.length_to_mm;
                 let circle = Circle3::try_new(frame.origin, frame.x, frame.y, radius)
                     .map_err(|_| Skip::Bad("circle did not validate"))?;
-                self.built
-                    .insert(id, Built::Curve(MappedCurve::Circle(circle)));
+                self.file
+                    .model
+                    .curves
+                    .insert(id, MappedCurve::Circle(circle));
             }
         }
         Ok(())
@@ -4613,8 +4546,10 @@ impl GeometryMapper {
                         .curve_shifts
                         .insert(id, 0.5 * std::f64::consts::PI);
                 }
-                self.built
-                    .insert(id, Built::Curve2(Curve2::Ellipse(ellipse)));
+                self.file
+                    .model
+                    .curves2d
+                    .insert(id, Curve2::Ellipse(ellipse));
             }
             Placement::Frame3(frame) => {
                 let axis1 = raw_axis1 * self.units.length_to_mm;
@@ -4637,8 +4572,10 @@ impl GeometryMapper {
                         .curve_shifts
                         .insert(id, 0.5 * std::f64::consts::PI);
                 }
-                self.built
-                    .insert(id, Built::Curve(MappedCurve::Ellipse(ellipse)));
+                self.file
+                    .model
+                    .curves
+                    .insert(id, MappedCurve::Ellipse(ellipse));
             }
         }
         Ok(())
@@ -4659,15 +4596,19 @@ impl GeometryMapper {
             Placement::Frame2(frame) => {
                 let parabola = Parabola2::try_new(frame.origin, frame.x, raw_focal)
                     .map_err(|_| Skip::Bad("2D parabola did not validate"))?;
-                self.built
-                    .insert(id, Built::Curve2(Curve2::Parabola(parabola)));
+                self.file
+                    .model
+                    .curves2d
+                    .insert(id, Curve2::Parabola(parabola));
             }
             Placement::Frame3(frame) => {
                 let focal = raw_focal * self.units.length_to_mm;
                 let parabola = Parabola3::try_new_with_x(frame.origin, frame.z, frame.x, focal)
                     .map_err(|_| Skip::Bad("parabola did not validate"))?;
-                self.built
-                    .insert(id, Built::Curve(MappedCurve::Parabola(parabola)));
+                self.file
+                    .model
+                    .curves
+                    .insert(id, MappedCurve::Parabola(parabola));
             }
         }
         Ok(())
@@ -4689,16 +4630,20 @@ impl GeometryMapper {
                 let hyperbola =
                     Hyperbola2::try_new(frame.origin, frame.x, Some(frame.y), raw_semi, raw_imag)
                         .map_err(|_| Skip::Bad("2D hyperbola did not validate"))?;
-                self.built
-                    .insert(id, Built::Curve2(Curve2::Hyperbola(hyperbola)));
+                self.file
+                    .model
+                    .curves2d
+                    .insert(id, Curve2::Hyperbola(hyperbola));
             }
             Placement::Frame3(frame) => {
                 let semi = raw_semi * self.units.length_to_mm;
                 let imag = raw_imag * self.units.length_to_mm;
                 let hyperbola = Hyperbola3::try_new(frame.origin, frame.x, frame.y, semi, imag)
                     .map_err(|_| Skip::Bad("hyperbola did not validate"))?;
-                self.built
-                    .insert(id, Built::Curve(MappedCurve::Hyperbola(hyperbola)));
+                self.file
+                    .model
+                    .curves
+                    .insert(id, MappedCurve::Hyperbola(hyperbola));
             }
         }
         Ok(())
@@ -4788,8 +4733,10 @@ impl GeometryMapper {
         let frame = self.frame_of(position)?;
         let plane = Plane::try_new(frame.origin, frame.x, frame.y)
             .map_err(|_| Skip::Bad("plane did not validate"))?;
-        self.built
-            .insert(id, Built::Surface(MappedSurface::Plane(plane)));
+        self.file
+            .model
+            .surfaces
+            .insert(id, MappedSurface::Plane(plane));
         Ok(())
     }
 
@@ -4850,7 +4797,7 @@ impl GeometryMapper {
         );
         self.file.model.surface_transforms.insert(id, reflected);
         self.file.model.surface_windows.insert(id, (u1, u2, v1, v2));
-        self.built.insert(id, Built::Surface(surface));
+        self.file.model.surfaces.insert(id, surface);
         Ok(())
     }
 
@@ -4860,8 +4807,10 @@ impl GeometryMapper {
         let frame = self.frame_of(position)?;
         let cylinder = Cylinder::try_new(frame.origin, frame.z, frame.x, frame.y, radius)
             .map_err(|_| Skip::Bad("cylinder did not validate"))?;
-        self.built
-            .insert(id, Built::Surface(MappedSurface::Cylinder(cylinder)));
+        self.file
+            .model
+            .surfaces
+            .insert(id, MappedSurface::Cylinder(cylinder));
         Ok(())
     }
 
@@ -4894,8 +4843,10 @@ impl GeometryMapper {
         let cone = Cone::try_new(apex, frame.z, frame.x, frame.y, semi_angle)
             .map_err(|_| Skip::Bad("cone did not validate"))?
             .with_v_zero(v_zero);
-        self.built
-            .insert(id, Built::Surface(MappedSurface::Cone(cone)));
+        self.file
+            .model
+            .surfaces
+            .insert(id, MappedSurface::Cone(cone));
         Ok(())
     }
 
@@ -4905,8 +4856,10 @@ impl GeometryMapper {
         let frame = self.frame_of(position)?;
         let sphere = Sphere::try_new(frame.origin, frame.x, frame.y, frame.z, radius)
             .map_err(|_| Skip::Bad("sphere did not validate"))?;
-        self.built
-            .insert(id, Built::Surface(MappedSurface::Sphere(sphere)));
+        self.file
+            .model
+            .surfaces
+            .insert(id, MappedSurface::Sphere(sphere));
         Ok(())
     }
 
@@ -4928,8 +4881,10 @@ impl GeometryMapper {
         } else {
             self.file.model.flipped_surfaces.remove(&id);
         }
-        self.built
-            .insert(id, Built::Surface(MappedSurface::Torus(torus)));
+        self.file
+            .model
+            .surfaces
+            .insert(id, MappedSurface::Torus(torus));
         Ok(())
     }
 
@@ -4959,23 +4914,25 @@ impl GeometryMapper {
             let torus = Torus::try_new(frame.origin, frame.x, frame.y, frame.z, major, minor)
                 .map_err(|_| Skip::Bad("torus did not validate"))?;
             self.file.model.flipped_surfaces.remove(&id);
-            self.built
-                .insert(id, Built::Surface(MappedSurface::Torus(torus)));
+            self.file
+                .model
+                .surfaces
+                .insert(id, MappedSurface::Torus(torus));
             return Ok(());
         }
         let profile = Circle3::try_new(frame.origin + frame.x * major, frame.x, frame.z, minor)
             .map_err(|_| Skip::Bad("degenerate torus profile did not validate"))?;
         let basis = self.synthetic_curve_id(MappedCurve::Circle(profile));
         self.file.model.flipped_surfaces.insert(id);
-        self.built.insert(
+        self.file.model.surfaces.insert(
             id,
-            Built::Surface(MappedSurface::Revolution {
+            MappedSurface::Revolution {
                 basis,
                 axis: Axis1Frame {
                     origin: frame.origin,
                     dir: frame.z,
                 },
-            }),
+            },
         );
         Ok(())
     }
@@ -4985,10 +4942,10 @@ impl GeometryMapper {
         let axis_position = ref_id(params.get(2))?;
         let _ = self.mapped_curve_of(basis)?;
         let axis = self.axis1_of(axis_position)?;
-        self.built.insert(
-            id,
-            Built::Surface(MappedSurface::Revolution { basis, axis }),
-        );
+        self.file
+            .model
+            .surfaces
+            .insert(id, MappedSurface::Revolution { basis, axis });
         Ok(())
     }
 
@@ -5010,13 +4967,13 @@ impl GeometryMapper {
                 ));
             }
         }
-        self.built.insert(
+        self.file.model.surfaces.insert(
             id,
-            Built::Surface(MappedSurface::Extrusion {
+            MappedSurface::Extrusion {
                 basis,
                 direction,
                 magnitude: vector.magnitude,
-            }),
+            },
         );
         Ok(())
     }
@@ -5049,10 +5006,10 @@ impl GeometryMapper {
         if let Some(window) = self.file.model.surface_window(basis) {
             self.file.model.surface_windows.insert(id, window);
         }
-        self.built.insert(
-            id,
-            Built::Surface(MappedSurface::Offset { basis, distance }),
-        );
+        self.file
+            .model
+            .surfaces
+            .insert(id, MappedSurface::Offset { basis, distance });
         Ok(())
     }
 
@@ -5142,10 +5099,12 @@ impl GeometryMapper {
         let curve = BSplineCurve::try_new(degree, knot_vector, weighted)
             .map_err(|_| Skip::Bad("curve did not validate"))?;
         if is_2d == Some(true) {
-            self.built.insert(id, Built::Curve2(Curve2::Spline(curve)));
+            self.file.model.curves2d.insert(id, Curve2::Spline(curve));
         } else {
-            self.built
-                .insert(id, Built::Curve(MappedCurve::Spline(curve)));
+            self.file
+                .model
+                .curves
+                .insert(id, MappedCurve::Spline(curve));
         }
         Ok(())
     }
@@ -5264,8 +5223,10 @@ impl GeometryMapper {
         .ok_or(Skip::Bad("surface did not validate"))?;
         let surface = BSplineSurface::try_new(degree_u, degree_v, knots_u, knots_v, controls)
             .map_err(|_| Skip::Bad("surface did not validate"))?;
-        self.built
-            .insert(id, Built::Surface(MappedSurface::Spline(surface)));
+        self.file
+            .model
+            .surfaces
+            .insert(id, MappedSurface::Spline(surface));
         Ok(())
     }
 
@@ -5372,68 +5333,40 @@ impl GeometryMapper {
     }
 
     fn point_of(&mut self, id: u64) -> Result<MappedPoint, Skip> {
-        self.resolved(
-            id,
-            "referenced entity is not a point",
-            |built| match built {
-                Built::Point(p) => Some(*p),
-                _ => None,
-            },
-        )
+        self.resolved(id, "referenced entity is not a point", |model| {
+            model.point(id).copied()
+        })
     }
 
     fn direction_of(&mut self, id: u64) -> Result<MappedDirection, Skip> {
-        self.resolved(
-            id,
-            "referenced entity is not a direction",
-            |built| match built {
-                Built::Direction(d) => Some(*d),
-                _ => None,
-            },
-        )
+        self.resolved(id, "referenced entity is not a direction", |model| {
+            model.direction(id).copied()
+        })
     }
 
     fn resolved_direction(&mut self, id: u64) -> Option<MappedDirection> {
         if !matches!(self.resolve(id), Res::Ready) {
             return None;
         }
-        match self.built.get(&id) {
-            Some(Built::Direction(d)) => Some(*d),
-            _ => None,
-        }
+        self.file.model.direction(id).copied()
     }
 
     fn vector_of(&mut self, id: u64) -> Result<MappedVector, Skip> {
-        self.resolved(
-            id,
-            "referenced entity is not a vector",
-            |built| match built {
-                Built::Vector(v) => Some(*v),
-                _ => None,
-            },
-        )
+        self.resolved(id, "referenced entity is not a vector", |model| {
+            model.vector(id).copied()
+        })
     }
 
     fn frame_of(&mut self, id: u64) -> Result<AxisFrame, Skip> {
-        self.resolved(
-            id,
-            "referenced position is not a placement",
-            |built| match built {
-                Built::Frame(f) => Some(*f),
-                _ => None,
-            },
-        )
+        self.resolved(id, "referenced position is not a placement", |model| {
+            model.frame(id).copied()
+        })
     }
 
     fn surface_of(&mut self, id: u64) -> Result<MappedSurface, Skip> {
-        self.resolved(
-            id,
-            "referenced entity is not a surface",
-            |built| match built {
-                Built::Surface(s) => Some(s.clone()),
-                _ => None,
-            },
-        )
+        self.resolved(id, "referenced entity is not a surface", |model| {
+            model.surface(id).cloned()
+        })
     }
 
     fn record_face(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
@@ -5453,7 +5386,7 @@ impl GeometryMapper {
             same_sense,
             polygon: None,
         });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -5466,7 +5399,7 @@ impl GeometryMapper {
             element,
             orientation,
         });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -5476,7 +5409,7 @@ impl GeometryMapper {
             .map(|p| ref_id(Some(p)))
             .collect::<Result<Vec<u64>, _>>()?;
         self.file.poly_loops.push(PolyLoopRecord { id, points });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -5509,7 +5442,7 @@ impl GeometryMapper {
             same_sense: true,
             polygon: Some(polygon),
         });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -5519,7 +5452,7 @@ impl GeometryMapper {
             .map(|p| ref_id(Some(p)))
             .collect::<Result<Vec<u64>, _>>()?;
         self.file.shells.push(ShellRecord { id, faces, closed });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -5532,7 +5465,7 @@ impl GeometryMapper {
             element,
             orientation,
         });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -5543,7 +5476,7 @@ impl GeometryMapper {
             shell,
             voids: Vec::new(),
         });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -5554,7 +5487,7 @@ impl GeometryMapper {
             .map(|p| ref_id(Some(p)))
             .collect::<Result<Vec<u64>, _>>()?;
         self.file.solids.push(SolidRecord { id, shell, voids });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -5566,7 +5499,7 @@ impl GeometryMapper {
         self.file
             .shell_models
             .push(ShellModelRecord { id, boundaries });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -5588,7 +5521,7 @@ impl GeometryMapper {
         self.file
             .connected_face_sets
             .push(ConnectedFaceSetRecord { id, faces, parent });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -5600,7 +5533,7 @@ impl GeometryMapper {
         self.file
             .face_based_surface_models
             .push(FaceBasedSurfaceModelRecord { id, face_sets });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -5616,7 +5549,7 @@ impl GeometryMapper {
             curve,
             same_sense,
         });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -5630,7 +5563,7 @@ impl GeometryMapper {
             element,
             orientation,
         });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -5639,7 +5572,7 @@ impl GeometryMapper {
         self.file
             .vertex_points
             .push(VertexPointRecord { id, point });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -5665,20 +5598,10 @@ impl GeometryMapper {
         });
         // An edge may name the surface curve directly; expose the mapped 3D
         // basis curve under the surface curve's id as well.
-        let mapped = match self.resolve(curve_3d) {
-            Res::Ready => match self.built.get(&curve_3d) {
-                Some(Built::Curve(c)) => Some(c.clone()),
-                _ => None,
-            },
-            Res::Absent | Res::Cyclic => None,
-        };
-        match mapped {
-            Some(c) => {
-                self.built.insert(id, Built::Curve(c));
-            }
-            None => {
-                self.built.insert(id, Built::Other);
-            }
+        if matches!(self.resolve(curve_3d), Res::Ready)
+            && let Some(curve) = self.file.model.curve(curve_3d).cloned()
+        {
+            self.file.model.curves.insert(id, curve);
         }
         Ok(())
     }
@@ -5686,14 +5609,16 @@ impl GeometryMapper {
     fn synthetic_curve_id(&mut self, curve: MappedCurve) -> u64 {
         let id = self.next_synthetic;
         self.next_synthetic = self.next_synthetic.saturating_add(1);
-        self.built.insert(id, Built::Curve(curve));
+        self.file.model.curves.insert(id, curve);
+        self.resolved.insert(id);
         id
     }
 
     fn synthetic_surface_id(&mut self, surface: MappedSurface) -> u64 {
         let id = self.next_synthetic;
         self.next_synthetic = self.next_synthetic.saturating_add(1);
-        self.built.insert(id, Built::Surface(surface));
+        self.file.model.surfaces.insert(id, surface);
+        self.resolved.insert(id);
         id
     }
 
@@ -5759,14 +5684,16 @@ impl GeometryMapper {
         let parent_id = ref_id(params.get(1))?;
         let operator_id = ref_id(params.get(2))?;
         self.resolve(parent_id);
-        let parent = match self.built.get(&parent_id) {
-            Some(Built::Curve(curve)) => curve.clone(),
-            _ => return Err(Skip::Bad("curve replica parent is not a 3D curve")),
-        };
+        let parent = self
+            .file
+            .model
+            .curve(parent_id)
+            .cloned()
+            .ok_or(Skip::Bad("curve replica parent is not a 3D curve"))?;
         let transform = self.replica_transform(operator_id)?;
         let replicated = replicate_curve(&parent, transform, 0)
             .ok_or(Skip::Bad("curve replica transform failed"))?;
-        self.built.insert(id, Built::Curve(replicated));
+        self.file.model.curves.insert(id, replicated);
         let shift = self.file.model.curve_shift(parent_id);
         if shift != 0.0 {
             self.file.model.curve_shifts.insert(id, shift);
@@ -5778,10 +5705,12 @@ impl GeometryMapper {
         let parent_id = ref_id(params.get(1))?;
         let operator_id = ref_id(params.get(2))?;
         self.resolve(parent_id);
-        let parent = match self.built.get(&parent_id) {
-            Some(Built::Surface(surface)) => surface.clone(),
-            _ => return Err(Skip::Bad("surface replica parent is not a surface")),
-        };
+        let parent = self
+            .file
+            .model
+            .surface(parent_id)
+            .cloned()
+            .ok_or(Skip::Bad("surface replica parent is not a surface"))?;
         let transform = self.replica_transform(operator_id)?;
         let replicated = self.replicate_surface(&parent, transform, 0)?;
         let scaling = self.surface_replica_parameter_scaling(&parent, transform.scale);
@@ -5814,7 +5743,7 @@ impl GeometryMapper {
                 ),
             );
         }
-        self.built.insert(id, Built::Surface(replicated));
+        self.file.model.surfaces.insert(id, replicated);
         Ok(())
     }
 
@@ -6010,10 +5939,12 @@ impl GeometryMapper {
         }
         let direction_id = ref_id(params.get(4))?;
         self.resolve(basis_id);
-        let basis = match self.built.get(&basis_id) {
-            Some(Built::Curve(curve)) => curve.clone(),
-            _ => return Err(Skip::Bad("offset curve basis is not a 3D curve")),
-        };
+        let basis = self
+            .file
+            .model
+            .curve(basis_id)
+            .cloned()
+            .ok_or(Skip::Bad("offset curve basis is not a 3D curve"))?;
         let ref_dir = match self.resolved_direction(direction_id) {
             Some(MappedDirection::D3(direction)) => direction,
             _ => return Err(Skip::Bad("offset curve reference direction unresolved")),
@@ -6022,14 +5953,14 @@ impl GeometryMapper {
         if !norm.is_finite() || norm <= 1e-12 {
             return Err(Skip::Bad("offset curve reference direction is zero"));
         }
-        self.built.insert(
+        self.file.model.curves.insert(
             id,
-            Built::Curve(MappedCurve::Offset {
+            MappedCurve::Offset {
                 basis: Box::new(basis),
                 basis_id,
                 distance,
                 ref_dir: ref_dir / norm,
-            }),
+            },
         );
         let shift = self.file.model.curve_shift(basis_id);
         if shift != 0.0 {
@@ -6052,13 +5983,15 @@ impl GeometryMapper {
             return Err(Skip::Bad("2D offset distance is not finite"));
         }
         self.resolve(basis_id);
-        let basis = match self.built.get(&basis_id).cloned() {
-            Some(Built::Curve2(curve)) => curve,
-            _ => return Err(Skip::Bad("2D offset curve basis is not a 2D curve")),
-        };
-        self.built.insert(
+        let basis = self
+            .file
+            .model
+            .curve2d(basis_id)
+            .cloned()
+            .ok_or(Skip::Bad("2D offset curve basis is not a 2D curve"))?;
+        self.file.model.curves2d.insert(
             id,
-            Built::Curve2(Curve2::Offset(Box::new(OffsetCurve2 { basis, distance }))),
+            Curve2::Offset(Box::new(OffsetCurve2 { basis, distance })),
         );
         let shift = self.file.model.curve_shift(basis_id);
         if shift != 0.0 {
@@ -6077,14 +6010,8 @@ impl GeometryMapper {
             _ => "unspecified",
         };
         self.resolve(basis_id);
-        let basis3 = match self.built.get(&basis_id) {
-            Some(Built::Curve(c)) => Some(c.clone()),
-            _ => None,
-        };
-        let basis2 = match self.built.get(&basis_id) {
-            Some(Built::Curve2(c)) => Some(c.clone()),
-            _ => None,
-        };
+        let basis3 = self.file.model.curve(basis_id).cloned();
+        let basis2 = self.file.model.curve2d(basis_id).cloned();
         if let Some(basis) = basis3 {
             let (factor, shift) = self.mapped_trim_factor(basis_id, &basis);
             let t1 = self.trim_value(trim1, master, factor, shift, |pt| match pt {
@@ -6112,14 +6039,14 @@ impl GeometryMapper {
                 (t1, t2)
             };
             let (u1, u2, sense_out) = normalize_trim(t1, t2, sense, period);
-            self.built.insert(
+            self.file.model.curves.insert(
                 id,
-                Built::Curve(MappedCurve::Trimmed {
+                MappedCurve::Trimmed {
                     basis: Box::new(basis),
                     u1,
                     u2,
                     sense: sense_out,
-                }),
+                },
             );
             let shift = self.file.model.curve_shift(basis_id);
             if shift != 0.0 {
@@ -6182,14 +6109,14 @@ impl GeometryMapper {
                 _ => None,
             };
             let (u1, u2, sense_out) = normalize_trim(t1, t2, sense, period);
-            self.built.insert(
+            self.file.model.curves2d.insert(
                 id,
-                Built::Curve2(Curve2::Trimmed(Box::new(TrimmedCurve2 {
+                Curve2::Trimmed(Box::new(TrimmedCurve2 {
                     basis,
                     u1,
                     u2,
                     sense: sense_out,
-                }))),
+                })),
             );
             let shift = self.file.model.curve_shift(basis_id);
             if shift != 0.0 {
@@ -6344,7 +6271,7 @@ impl GeometryMapper {
             basis_surface,
             representation,
         });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -6361,7 +6288,7 @@ impl GeometryMapper {
         self.file
             .definitional_representations
             .push(DefinitionalRepresentationRecord { id, items, context });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -6374,7 +6301,7 @@ impl GeometryMapper {
             orientation,
             outer,
         });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
@@ -6384,14 +6311,14 @@ impl GeometryMapper {
             .map(|p| ref_id(Some(p)))
             .collect::<Result<Vec<u64>, _>>()?;
         self.file.loops.push(LoopRecord { id, edges });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 
     fn record_vertex_loop(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
         let vertex = ref_id(params.get(1))?;
         self.file.vertex_loops.push(VertexLoopRecord { id, vertex });
-        self.built.insert(id, Built::Other);
+
         Ok(())
     }
 }

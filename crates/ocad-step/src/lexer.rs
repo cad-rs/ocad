@@ -57,21 +57,47 @@ pub struct Lexer {
 /// Interns a lowercased keyword or enumeration spelling to a leaked static
 /// string. The vocabulary of STEP keywords is bounded, so the table stops
 /// growing after the first occurrences; tokens therefore never allocate.
-pub(crate) fn intern_keyword(text: &str) -> &'static str {
+fn intern_lowercase(text: &str) -> &'static str {
     use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static TABLE: OnceLock<Mutex<HashMap<&'static str, &'static str>>> = OnceLock::new();
-    let table = TABLE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut table = match table.lock() {
-        Ok(table) => table,
+    use std::sync::{OnceLock, RwLock};
+    static TABLE: OnceLock<RwLock<HashMap<&'static str, &'static str>>> = OnceLock::new();
+    let table = TABLE.get_or_init(|| RwLock::new(HashMap::new()));
+    {
+        let guard = match table.read() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(interned) = guard.get(text).copied() {
+            return interned;
+        }
+    }
+    let mut guard = match table.write() {
+        Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    if let Some(interned) = table.get(text) {
+    if let Some(interned) = guard.get(text).copied() {
         return interned;
     }
     let leaked: &'static str = Box::leak(text.to_string().into_boxed_str());
-    table.insert(leaked, leaked);
+    guard.insert(leaked, leaked);
     leaked
+}
+
+/// Lowercases and interns an ASCII keyword token without a heap allocation
+/// for the common short spellings.
+fn intern_ascii_keyword(bytes: &[u8]) -> &'static str {
+    let mut stack = [0u8; 64];
+    if bytes.len() <= stack.len() {
+        for (slot, byte) in stack.iter_mut().zip(bytes) {
+            *slot = byte.to_ascii_lowercase();
+        }
+        if let Ok(text) = std::str::from_utf8(&stack[..bytes.len()]) {
+            return intern_lowercase(text);
+        }
+    }
+    let lowered: Vec<u8> = bytes.iter().map(u8::to_ascii_lowercase).collect();
+    let text = String::from_utf8_lossy(&lowered);
+    intern_lowercase(&text)
 }
 
 impl Lexer {
@@ -315,12 +341,9 @@ impl Lexer {
         if self.need_more(end) {
             return Ok(None);
         }
-        let text = std::str::from_utf8(&self.buf[start..end])
-            .map_err(|_| StepError::UnexpectedByte(self.buf[start], self.offset()))?;
+        let token = intern_ascii_keyword(&self.buf[start..end]);
         self.pos = end;
-        Ok(Some(Token::Keyword(intern_keyword(
-            &text.to_ascii_lowercase(),
-        ))))
+        Ok(Some(Token::Keyword(token)))
     }
 
     fn lex_enumeration(&mut self) -> Result<Option<Token>, StepError> {
@@ -340,12 +363,9 @@ impl Lexer {
                 self.offset(),
             ));
         }
-        let text = std::str::from_utf8(&self.buf[start..end])
-            .map_err(|_| StepError::UnexpectedByte(b'.', self.offset()))?;
+        let token = intern_ascii_keyword(&self.buf[start..end]);
         self.pos = end + 1;
-        Ok(Some(Token::Enumeration(intern_keyword(
-            &text.to_ascii_lowercase(),
-        ))))
+        Ok(Some(Token::Enumeration(token)))
     }
 
     fn lex_binary(&mut self) -> Result<Option<Token>, StepError> {
@@ -372,6 +392,47 @@ impl Lexer {
     fn lex_string(&mut self) -> Result<Option<Token>, StepError> {
         let entry = self.pos;
         let error_at = |lexer: &Lexer| StepError::UnterminatedString(lexer.base + entry as u64);
+        let start = entry + 1;
+        let mut scan = start;
+        while scan < self.buf.len() {
+            match self.buf[scan] {
+                b'\\' => break,
+                b'\'' => {
+                    if self.need_more(scan + 1) {
+                        self.pos = entry;
+                        return Ok(None);
+                    }
+                    if scan + 1 < self.buf.len() && self.buf[scan + 1] == b'\'' {
+                        break;
+                    }
+                    let mut next = scan + 1;
+                    while next < self.buf.len()
+                        && matches!(self.buf[next], b' ' | b'\t' | b'\r' | b'\n')
+                    {
+                        next += 1;
+                    }
+                    if next >= self.buf.len() || self.buf[next] == b')' || self.buf[next] == b',' {
+                        let bytes = &self.buf[start..scan];
+                        let text = match std::str::from_utf8(bytes) {
+                            Ok(text) => text.to_owned(),
+                            Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+                        };
+                        self.pos = scan + 1;
+                        return Ok(Some(Token::Str(text)));
+                    }
+                    break;
+                }
+                _ => scan += 1,
+            }
+        }
+        if scan >= self.buf.len() {
+            self.pos = entry;
+            return if self.eof {
+                Err(error_at(self))
+            } else {
+                Ok(None)
+            };
+        }
         self.pos += 1; // opening quote
         let mut out: Vec<u8> = Vec::new();
         let mut code_page = 0u8;
