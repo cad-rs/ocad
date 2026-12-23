@@ -1955,10 +1955,9 @@ impl AssemblyFacts {
     /// Parses one entity into the compact assembly facts, returning whether
     /// the entity was consumed (so streaming passes do not retain it).
     pub(crate) fn ingest(&mut self, entity: &Entity) -> bool {
-        let groups: Vec<&str> = entity.keyword.split('&').collect();
-        let has = |name: &str| groups.contains(&name);
         let params = &entity.params;
-        let simple = groups.len() == 1;
+        let keyword = entity.keyword.as_ref();
+        let simple = !keyword.contains('&');
         if simple && entity.keyword == "product" {
             let identifier = text_at(params, 0);
             let name = first_non_empty([text_at(params, 1), identifier.clone()]);
@@ -2144,10 +2143,15 @@ impl AssemblyFacts {
             }
             return true;
         }
-        if has("representation_relationship")
-            && (has("representation_relationship_with_transformation")
-                || has("shape_representation_relationship_with_transformation"))
-            && !simple
+        if !simple
+            && crate::access::keyword_has_group(keyword, "representation_relationship")
+            && (crate::access::keyword_has_group(
+                keyword,
+                "representation_relationship_with_transformation",
+            ) || crate::access::keyword_has_group(
+                keyword,
+                "shape_representation_relationship_with_transformation",
+            ))
         {
             // Complex groups concatenate their own parameters, so named
             // access walks the groups instead of trusting fixed offsets.

@@ -11046,3 +11046,28 @@ unknown panic 类失败清零）。
 
 - 仅结构调整，未扩展 STEP 读写能力；公开 API 保留；
 - 外部语料的主库/NIST 门以现有语料复跑确认行为不变，未重跑长耗时 OCCT 全量门.
+
+
+## 148. STEP 解析热点修复：Schema 子类缓存与逐实体分配 (0.401, 2026-12-23)
+
+### 148.1 参考 (规则 6, 只读)
+
+无外部参考：热点来自 `step-bench` 50 MB 合成 AP214 复测与 macOS `sample` 采样，行为以既有 `ocad-step` 451 单测与语料门为契约。
+
+### 148.2 决策
+
+- **性能基线复测** (`21a3826`, release, arm64 macOS, `step-bench --size-mb 50`)：parse 3.099 s / 16.1 MB/s，write 0.666 s / 75.1 MB/s，peak RSS 778.9 MB；采样显示 `finalize` 占 parse 约 73%（feed 0.76 s + finalize 1.15 s，临时分阶段计时），其中 metadata 与 pmi 的逐实体 schema 二分查找接近 60%。
+- **Schema 子类型分类缓存**：`metadata::group_kind` 原对每个实体（含 90 万个 `CARTESIAN_POINT`）执行最多 8 次 schema 二分查找；改为 `OnceLock<BTreeMap<&'static str, GroupKind>>` 一次构造（按 AP214→AP242、group→group_assignment→group_relationship 优先级与原子函数等价）。`pmi::is_shape_aspect_subtype` 同理改为预计算 `BTreeSet<&'static str>`，保留 `attributes.len() == 4` 条件。
+- **消除逐实体临时集合**：`GeometryMapper::build` 不再 clone 整条 `Entity`（原每个实体克隆 `Vec<Param>`/嵌套 `List`），改为在 `resolve` 中取出当前实体后以借用构建并复位；`resolve` 将 `in_progress` 判环提前到实例查找前；`build` 简单关键字不再构造 `Vec<&str>`，仅在复杂实例拆分；`map_point` 直接按坐标数量取值，去掉逐点 `Vec<f64>`；`GeometryMapper::entity` 计数先用 `get_mut(&str)` 命中避免每实体 `String` 分配。
+- **元数据/装配扫描去分配**：`metadata::extract_metadata_with_context`、`carries_item_name`、`StyleContextData::populate_links`（拆出 `add_group_links`，`references_of` 改用复用临时 Vec）、`AssemblyFacts::ingest` 与 `access::is_shape_representation_keyword` 不再为每个简单关键字创建 `Vec<&str>` 或 `Box<dyn Iterator>`；`extract_group_record` 接收已判定的 `GroupKind`，避免重复查询。
+
+### 148.3 实现与验证
+
+- 代码: `crates/ocad-step/src/{access.rs, assembly.rs, geom.rs, metadata.rs, pmi.rs}`.
+- 性能 (`step-bench --size-mb 50`, release)：parse 3.099 s / 16.1 MB/s → **1.881 s / 26.6 MB/s**（+65%），write 0.666 s / 75.1 MB/s → 0.692 s / 72.3 MB/s（噪声内），peak RSS 778.9 → 772.7 MB；阶段计时仍显示 feed 0.76 s、resolve 0.40 s、pmi 0.28 s 为后续重点。
+- 测试: `ocad-step` 451 passed；`cargo xtask ci` 通过；`fixture-corpus step` 21/21 clean；`conformance step` 14 pass / 0 fail / 4 unsupported；主库 import 27/27、write-roundtrip 27/27、document-roundtrip 27/27（88,101 实体 / 3,791,896 bytes）；NIST import 33/33、write-roundtrip 33/33、document-roundtrip 33/33（428,094 实体 / 52,846,316 bytes）。
+
+### 148.4 限制与后续
+
+- 本轮不改变公开 API 与写出文本；峰值内存仍主要由原始实体表与最终 `entities` 表构成，需后续缓冲/结构紧凑化处理；
+- 500 MB 完整规模与 lexer/parser 逐 token 分配优化待下一批复测后记录，未把旧 500 MB 数字写成新结果.

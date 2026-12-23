@@ -30,6 +30,10 @@ pub(crate) fn is_shape_representation_name(name: &str) -> bool {
 /// Whether an entity keyword (simple or complex) carries a shape
 /// representation and is not a representation context.
 pub(crate) fn is_shape_representation_keyword(keyword: &str) -> bool {
+    if !keyword.contains('&') {
+        return is_shape_representation_name(keyword)
+            && !keyword.ends_with("representation_context");
+    }
     keyword.split('&').any(is_shape_representation_name)
         && !keyword
             .split('&')

@@ -2257,14 +2257,18 @@ impl GeometryMapper {
         if self.built.contains_key(&id) {
             return Res::Ready;
         }
-        if self.failed.contains(&id) || !self.instances.contains_key(&id) {
-            return Res::Absent;
-        }
         if self.in_progress.contains(&id) {
             return Res::Cyclic;
         }
+        if self.failed.contains(&id) {
+            return Res::Absent;
+        }
+        let Some(entity) = self.instances.remove(&id) else {
+            return Res::Absent;
+        };
         self.in_progress.insert(id);
-        let outcome = self.build(id);
+        let outcome = self.build(id, &entity);
+        self.instances.insert(id, entity);
         self.in_progress.remove(&id);
         match outcome {
             Ok(()) => Res::Ready,
@@ -2307,99 +2311,107 @@ impl GeometryMapper {
 
     /// Maps one entity: geometry into the caches, topology into the record
     /// lists, everything else marked `Other`.
-    fn build(&mut self, id: u64) -> Result<(), Skip> {
-        let entity = self
-            .instances
-            .get(&id)
-            .cloned()
-            .ok_or(Skip::Bad("unresolved reference"))?;
-        let params = entity.params;
-        let groups: Vec<&str> = entity.keyword.split('&').collect();
-        let simple = groups.len() == 1;
-        let has = |name: &str| groups.contains(&name);
+    fn build(&mut self, id: u64, entity: &Entity) -> Result<(), Skip> {
+        let params = entity.params.as_slice();
+        let keyword = entity.keyword.as_ref();
+        let simple = !keyword.contains('&');
+        let complex_groups: Vec<&str> = if simple {
+            Vec::new()
+        } else {
+            keyword.split('&').collect()
+        };
+        let single = [keyword];
+        let groups: &[&str] = if simple { &single } else { &complex_groups };
+        let has = |name: &str| {
+            if simple {
+                keyword == name
+            } else {
+                groups.contains(&name)
+            }
+        };
 
         if has("cartesian_point") && simple {
-            self.map_point(id, &params)
+            self.map_point(id, params)
         } else if (has("cylindrical_point") || has("spherical_point") || has("polar_point"))
             && simple
         {
-            self.map_derived_point(id, &params, &entity.keyword)
+            self.map_derived_point(id, params, &entity.keyword)
         } else if has("point_replica") && simple {
-            self.map_point_replica(id, &params)
+            self.map_point_replica(id, params)
         } else if has("point_on_curve") && simple {
-            self.map_point_on_curve(id, &params)
+            self.map_point_on_curve(id, params)
         } else if has("point_on_surface") && simple {
-            self.map_point_on_surface(id, &params)
+            self.map_point_on_surface(id, params)
         } else if (has("degenerate_pcurve") || has("evaluated_degenerate_pcurve")) && simple {
-            self.map_degenerate_pcurve(id, &params, has("evaluated_degenerate_pcurve"))
+            self.map_degenerate_pcurve(id, params, has("evaluated_degenerate_pcurve"))
         } else if has("direction") && simple {
-            self.map_direction(id, &params)
+            self.map_direction(id, params)
         } else if has("vector") && simple {
-            self.map_vector(id, &params)
+            self.map_vector(id, params)
         } else if has("axis2_placement_3d") && simple {
-            self.map_frame(id, &params)
+            self.map_frame(id, params)
         } else if has("axis2_placement_2d") && simple {
-            self.map_frame2(id, &params)
+            self.map_frame2(id, params)
         } else if has("axis1_placement") && simple {
-            self.map_axis1(id, &params)
+            self.map_axis1(id, params)
         } else if has("line") && simple {
-            self.map_line(id, &params)
+            self.map_line(id, params)
         } else if has("circle") && simple {
-            self.map_circle(id, &params)
+            self.map_circle(id, params)
         } else if has("ellipse") && simple {
-            self.map_ellipse(id, &params)
+            self.map_ellipse(id, params)
         } else if has("parabola") && simple {
-            self.map_parabola(id, &params)
+            self.map_parabola(id, params)
         } else if has("hyperbola") && simple {
-            self.map_hyperbola(id, &params)
+            self.map_hyperbola(id, params)
         } else if has("oriented_surface") && !simple {
-            self.map_oriented_surface(id, &groups)
+            self.map_oriented_surface(id, groups)
         } else if has("plane") && simple {
-            self.map_plane(id, &params)
+            self.map_plane(id, params)
         } else if has("cylindrical_surface") && simple {
-            self.map_cylinder(id, &params)
+            self.map_cylinder(id, params)
         } else if has("conical_surface") && simple {
-            self.map_cone(id, &params)
+            self.map_cone(id, params)
         } else if has("spherical_surface") && simple {
-            self.map_sphere(id, &params)
+            self.map_sphere(id, params)
         } else if has("toroidal_surface") && simple {
-            self.map_torus(id, &params)
+            self.map_torus(id, params)
         } else if has("degenerate_toroidal_surface") && simple {
-            self.map_degenerate_toroidal_surface(id, &params)
+            self.map_degenerate_toroidal_surface(id, params)
         } else if has("rectangular_trimmed_surface") && simple {
-            self.map_rectangular_trimmed_surface(id, &params)
+            self.map_rectangular_trimmed_surface(id, params)
         } else if has("surface_of_revolution") && simple {
-            self.map_revolution(id, &params)
+            self.map_revolution(id, params)
         } else if has("surface_of_linear_extrusion") && simple {
-            self.map_extrusion(id, &params)
+            self.map_extrusion(id, params)
         } else if has("offset_surface") && simple {
-            self.map_offset_surface(id, &params)
+            self.map_offset_surface(id, params)
         } else if has("b_spline_curve_with_knots") {
-            self.map_spline_curve(id, &params, has("rational_b_spline_curve"))
+            self.map_spline_curve(id, params, has("rational_b_spline_curve"))
         } else if has("b_spline_surface_with_knots") {
-            self.map_spline_surface(id, &params, has("rational_b_spline_surface"))
+            self.map_spline_surface(id, params, has("rational_b_spline_surface"))
         } else if has("quasi_uniform_curve") || has("uniform_curve") || has("bezier_curve") {
             self.map_implicit_spline_curve(
                 id,
-                &params,
+                params,
                 has("rational_b_spline_curve"),
                 has("quasi_uniform_curve"),
                 has("bezier_curve"),
             )
-        } else if is_implicit_spline_surface(&groups) {
-            self.map_implicit_spline_surface_entity(id, &params, &groups)
+        } else if is_implicit_spline_surface(groups) {
+            self.map_implicit_spline_surface_entity(id, params, groups)
         } else if has("trimmed_curve") && simple {
-            self.map_trimmed_curve(id, &params)
+            self.map_trimmed_curve(id, params)
         } else if has("offset_curve_3d") && simple {
-            self.map_offset_curve(id, &params)
+            self.map_offset_curve(id, params)
         } else if has("offset_curve_2d") && simple {
-            self.map_offset_curve_2d(id, &params)
+            self.map_offset_curve_2d(id, params)
         } else if has("polyline") && simple {
-            self.record_polyline(id, &params)
+            self.record_polyline(id, params)
         } else if has("reparametrised_composite_curve_segment") && simple {
-            self.record_composite_segment(id, &params, true)
+            self.record_composite_segment(id, params, true)
         } else if has("composite_curve_segment") && simple {
-            self.record_composite_segment(id, &params, false)
+            self.record_composite_segment(id, params, false)
         } else if simple
             && (has("composite_curve")
                 || has("boundary_curve")
@@ -2409,26 +2421,26 @@ impl GeometryMapper {
         {
             self.record_composite_curve(
                 id,
-                &params,
+                params,
                 has("boundary_curve") || has("outer_boundary_curve") || has("inner_boundary_curve"),
                 has("outer_boundary_curve"),
             )
         } else if has("curve_bounded_surface") && simple {
-            self.record_curve_bounded_surface(id, &params)
+            self.record_curve_bounded_surface(id, params)
         } else if has("surface_patch") && simple {
-            self.record_surface_patch(id, &params)
+            self.record_surface_patch(id, params)
         } else if has("rectangular_composite_surface") && simple {
-            self.record_rectangular_composite_surface(id, &params)
+            self.record_rectangular_composite_surface(id, params)
         } else if (has("geometric_set") || has("geometric_curve_set")) && simple {
-            self.record_geometric_set(id, &params, has("geometric_curve_set"))
+            self.record_geometric_set(id, params, has("geometric_curve_set"))
         } else if has("geometric_set_replica") && simple {
-            self.map_geometric_set_replica(id, &params)
+            self.map_geometric_set_replica(id, params)
         } else if has("coordinates_list") && simple {
-            self.record_coordinates_list(id, &params)
+            self.record_coordinates_list(id, params)
         } else if has("tessellated_solid") && simple {
-            self.record_tessellated_shape(id, &params, true)
+            self.record_tessellated_shape(id, params, true)
         } else if has("tessellated_shell") && simple {
-            self.record_tessellated_shape(id, &params, false)
+            self.record_tessellated_shape(id, params, false)
         } else if (has("triangulated_face")
             || has("complex_triangulated_face")
             || has("cubic_bezier_triangulated_face"))
@@ -2436,7 +2448,7 @@ impl GeometryMapper {
         {
             self.record_tessellated_face(
                 id,
-                &params,
+                params,
                 has("complex_triangulated_face"),
                 has("cubic_bezier_triangulated_face"),
             )
@@ -2450,71 +2462,71 @@ impl GeometryMapper {
                 has("cubic_bezier_tessellated_edge") || has("cubic_tessellated_connecting_edge");
             let connecting =
                 has("tessellated_connecting_edge") || has("cubic_tessellated_connecting_edge");
-            self.record_tessellated_edge(id, &params, cubic, connecting)
+            self.record_tessellated_edge(id, params, cubic, connecting)
         } else if has("tessellated_vertex") && simple {
-            self.record_tessellated_vertex(id, &params)
+            self.record_tessellated_vertex(id, params)
         } else if has("tessellated_wire") && simple {
-            self.record_tessellated_wire(id, &params)
+            self.record_tessellated_wire(id, params)
         } else if has("tessellated_point_set") && simple {
-            self.record_tessellated_point_set(id, &params)
+            self.record_tessellated_point_set(id, params)
         } else if (has("triangulated_surface_set") || has("complex_triangulated_surface_set"))
             && simple
         {
             self.record_triangulated_surface_set(
                 id,
-                &params,
+                params,
                 has("complex_triangulated_surface_set"),
             )
         } else if has("tessellated_shape_representation_with_accuracy_parameters") && simple {
-            self.record_tessellated_accuracy_representation(id, &params)
+            self.record_tessellated_accuracy_representation(id, params)
         } else if has("subedge") && simple {
-            self.record_subtopology(id, &params, TopologyRef::Subedge)
+            self.record_subtopology(id, params, TopologyRef::Subedge)
         } else if has("subface") && simple {
-            self.record_subtopology(id, &params, TopologyRef::Subface)
+            self.record_subtopology(id, params, TopologyRef::Subface)
         } else if has("seam_edge") && simple {
-            self.record_subtopology(id, &params, TopologyRef::SeamEdge)
+            self.record_subtopology(id, params, TopologyRef::SeamEdge)
         } else if has("oriented_path") && simple {
-            self.record_subtopology(id, &params, TopologyRef::OrientedPath)
+            self.record_subtopology(id, params, TopologyRef::OrientedPath)
         } else if has("right_circular_cylinder") && simple {
-            self.record_csg_primitive(id, &params, CsgPrimitiveKind::RightCircularCylinder)
+            self.record_csg_primitive(id, params, CsgPrimitiveKind::RightCircularCylinder)
         } else if has("right_circular_cone") && simple {
-            self.record_csg_primitive(id, &params, CsgPrimitiveKind::RightCircularCone)
+            self.record_csg_primitive(id, params, CsgPrimitiveKind::RightCircularCone)
         } else if has("sphere") && simple {
-            self.record_csg_sphere(id, &params)
+            self.record_csg_sphere(id, params)
         } else if has("block") && simple {
-            self.record_csg_block(id, &params)
+            self.record_csg_block(id, params)
         } else if has("right_angular_wedge") && simple {
-            self.record_csg_wedge(id, &params)
+            self.record_csg_wedge(id, params)
         } else if has("rectangular_pyramid") && simple {
-            self.record_csg_rectangular_pyramid(id, &params)
+            self.record_csg_rectangular_pyramid(id, params)
         } else if has("tetrahedron") && simple {
-            self.record_csg_faceted_primitive(id, &params, 4, CsgPrimitiveKind::Tetrahedron)
+            self.record_csg_faceted_primitive(id, params, 4, CsgPrimitiveKind::Tetrahedron)
         } else if has("convex_hexahedron") && simple {
-            self.record_csg_faceted_primitive(id, &params, 8, CsgPrimitiveKind::ConvexHexahedron)
+            self.record_csg_faceted_primitive(id, params, 8, CsgPrimitiveKind::ConvexHexahedron)
         } else if has("torus") && simple {
-            self.record_csg_torus(id, &params)
+            self.record_csg_torus(id, params)
         } else if has("ellipsoid") && simple {
-            self.record_csg_ellipsoid(id, &params)
+            self.record_csg_ellipsoid(id, params)
         } else if has("eccentric_cone") && simple {
-            self.record_csg_eccentric_cone(id, &params)
+            self.record_csg_eccentric_cone(id, params)
         } else if has("boxed_half_space") && simple {
-            self.record_csg_half_space(id, &params, true)
+            self.record_csg_half_space(id, params, true)
         } else if has("half_space_solid") && simple {
-            self.record_csg_half_space(id, &params, false)
+            self.record_csg_half_space(id, params, false)
         } else if has("boolean_result") && simple {
-            self.record_boolean_result(id, &params)
+            self.record_boolean_result(id, params)
         } else if has("circular_closed_profile") && simple {
-            self.record_circular_closed_profile(id, &params)
+            self.record_circular_closed_profile(id, params)
         } else if has("connected_edge_set") && simple {
-            self.record_connected_edge_set(id, &params)
+            self.record_connected_edge_set(id, params)
         } else if has("edge_based_wireframe_model") && simple {
-            self.record_edge_based_wireframe_model(id, &params)
+            self.record_edge_based_wireframe_model(id, params)
         } else if has("wire_shell") && simple {
-            self.record_wire_shell(id, &params)
+            self.record_wire_shell(id, params)
         } else if has("vertex_shell") && simple {
-            self.record_vertex_shell(id, &params)
+            self.record_vertex_shell(id, params)
         } else if has("shell_based_wireframe_model") && simple {
-            self.record_shell_based_wireframe_model(id, &params)
+            self.record_shell_based_wireframe_model(id, params)
         } else if simple
             && (has("geometrically_bounded_2d_wireframe_representation")
                 || has("edge_based_wireframe_shape_representation")
@@ -2527,59 +2539,59 @@ impl GeometryMapper {
             } else {
                 WireframeRepresentationKind::ShellBased
             };
-            self.record_wireframe_representation(id, &params, kind)
+            self.record_wireframe_representation(id, params, kind)
         } else if has("curve_replica") && simple {
-            self.map_curve_replica(id, &params)
+            self.map_curve_replica(id, params)
         } else if has("surface_replica") && simple {
-            self.map_surface_replica(id, &params)
-        } else if is_unsupported_geometry(&groups) {
+            self.map_surface_replica(id, params)
+        } else if is_unsupported_geometry(groups) {
             Err(Skip::UnsupportedGeometry)
         } else if has("advanced_face") || has("face_surface") {
-            self.record_face(id, &params)
+            self.record_face(id, params)
         } else if has("oriented_face") && simple {
-            self.record_oriented_face(id, &params)
+            self.record_oriented_face(id, params)
         } else if has("poly_loop") && simple {
-            self.record_poly_loop(id, &params)
+            self.record_poly_loop(id, params)
         } else if has("face") && simple {
-            self.record_plain_face(id, &params)
+            self.record_plain_face(id, params)
         } else if has("closed_shell") || has("open_shell") {
-            self.record_shell(id, &params, has("closed_shell"))
+            self.record_shell(id, params, has("closed_shell"))
         } else if (has("oriented_closed_shell") || has("oriented_open_shell")) && simple {
-            self.record_oriented_shell(id, &params)
+            self.record_oriented_shell(id, params)
         } else if (has("manifold_solid_brep") || has("faceted_brep")) && simple {
-            self.record_solid(id, &params)
+            self.record_solid(id, params)
         } else if has("brep_with_voids") && simple {
-            self.record_brep_with_voids(id, &params)
+            self.record_brep_with_voids(id, params)
         } else if has("solid_replica") && simple {
-            self.map_solid_replica(id, &params)
+            self.map_solid_replica(id, params)
         } else if has("extruded_area_solid") && simple {
-            self.record_extruded_area_solid(id, &params)
+            self.record_extruded_area_solid(id, params)
         } else if has("extruded_face_solid") && simple {
-            self.record_extruded_face_solid(id, &params)
+            self.record_extruded_face_solid(id, params)
         } else if has("revolved_area_solid") && simple {
-            self.record_revolved_area_solid(id, &params)
+            self.record_revolved_area_solid(id, params)
         } else if has("revolved_face_solid") && simple {
-            self.record_revolved_face_solid(id, &params)
+            self.record_revolved_face_solid(id, params)
         } else if has("surface_curve_swept_area_solid") && simple {
-            self.record_surface_curve_swept_area_solid(id, &params)
+            self.record_surface_curve_swept_area_solid(id, params)
         } else if has("surface_curve_swept_face_solid") && simple {
-            self.record_surface_curve_swept_face_solid(id, &params)
+            self.record_surface_curve_swept_face_solid(id, params)
         } else if has("swept_disk_solid") && simple {
-            self.record_swept_disk_solid(id, &params)
+            self.record_swept_disk_solid(id, params)
         } else if has("shell_based_surface_model") && simple {
-            self.record_shell_model(id, &params)
+            self.record_shell_model(id, params)
         } else if has("connected_face_set") && simple {
-            self.record_connected_face_set(id, &params, false)
+            self.record_connected_face_set(id, params, false)
         } else if has("connected_face_sub_set") && simple {
-            self.record_connected_face_set(id, &params, true)
+            self.record_connected_face_set(id, params, true)
         } else if has("face_based_surface_model") && simple {
-            self.record_face_based_surface_model(id, &params)
+            self.record_face_based_surface_model(id, params)
         } else if has("edge_curve") && simple {
-            self.record_edge_curve(id, &params)
+            self.record_edge_curve(id, params)
         } else if (has("oriented_edge") || has("oriented_joint")) && simple {
-            self.record_oriented_edge(id, &params)
+            self.record_oriented_edge(id, params)
         } else if has("vertex_point") && simple {
-            self.record_vertex_point(id, &params)
+            self.record_vertex_point(id, params)
         } else if has("surface_curve")
             || has("seam_curve")
             || has("intersection_curve")
@@ -2594,19 +2606,19 @@ impl GeometryMapper {
             } else {
                 SurfaceCurveKind::Surface
             };
-            self.record_surface_curve(id, &params, kind)
+            self.record_surface_curve(id, params, kind)
         } else if has("pcurve") && simple {
-            self.record_pcurve(id, &params)
+            self.record_pcurve(id, params)
         } else if has("definitional_representation") && simple {
-            self.record_definitional_representation(id, &params)
+            self.record_definitional_representation(id, params)
         } else if has("face_outer_bound") {
-            self.record_bound(id, &params, true)
+            self.record_bound(id, params, true)
         } else if has("face_bound") {
-            self.record_bound(id, &params, false)
+            self.record_bound(id, params, false)
         } else if has("edge_loop") && simple {
-            self.record_loop(id, &params)
+            self.record_loop(id, params)
         } else if has("vertex_loop") && simple {
-            self.record_vertex_loop(id, &params)
+            self.record_vertex_loop(id, params)
         } else {
             // Products, units, styles, shape representations, ...: no
             // geometry, memoized so repeated references stay cheap.
@@ -3953,21 +3965,20 @@ impl GeometryMapper {
 
     fn map_point(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
         let coords = list(params.get(1))?;
-        let mut values = Vec::with_capacity(coords.len());
-        for coord in coords {
-            let value = num(coord)?;
+        let coordinate = |index: usize| -> Result<f64, Skip> {
+            let value = num(&coords[index])?;
             if !value.is_finite() {
                 return Err(Skip::Bad("non-finite coordinate"));
             }
-            values.push(value);
-        }
-        let point = match values.as_slice() {
+            Ok(value)
+        };
+        let point = match coords.len() {
             // 2D points are pcurve parameters, not lengths: they stay in the
             // surface's own parameter space.
-            [x, y] => MappedPoint::P2(Point2::new(*x, *y)),
-            [x, y, z] => {
+            2 => MappedPoint::P2(Point2::new(coordinate(0)?, coordinate(1)?)),
+            3 => {
                 let f = self.units.length_to_mm;
-                let scaled = [x * f, y * f, z * f];
+                let scaled = [coordinate(0)? * f, coordinate(1)? * f, coordinate(2)? * f];
                 if scaled.iter().any(|value| !value.is_finite()) {
                     return Err(Skip::Bad("non-finite coordinate"));
                 }
@@ -6396,11 +6407,12 @@ impl EntitySink for GeometryMapper {
     fn entity(&mut self, entity: Entity) -> Result<(), StepError> {
         // Phase 1 only: buffer the instance and count it. Resolution happens
         // in `finalize`, so forward references are free during streaming.
-        *self
-            .file
-            .counts
-            .entry(entity.keyword.to_string())
-            .or_insert(0) += 1;
+        let keyword = entity.keyword.as_ref();
+        if let Some(count) = self.file.counts.get_mut(keyword) {
+            *count += 1;
+        } else {
+            self.file.counts.insert(entity.keyword.to_string(), 1);
+        }
         self.instances.insert(entity.id, entity);
         Ok(())
     }

@@ -1661,16 +1661,24 @@ fn expand_value_range_items(instances: &BTreeMap<u64, Entity>, items: Vec<u64>) 
 }
 
 fn is_shape_aspect_subtype(keyword: &str) -> bool {
-    for schema in [crate::schema::ap214(), crate::schema::ap242()] {
-        let (Some(entity), Some(base)) = (schema.entity(keyword), schema.entity("shape_aspect"))
-        else {
-            continue;
-        };
-        if schema.is_subtype(entity, base) && entity.attributes.len() == 4 {
-            return true;
+    use std::collections::BTreeSet;
+    use std::sync::OnceLock;
+    static SUBTYPES: OnceLock<BTreeSet<&'static str>> = OnceLock::new();
+    let subtypes = SUBTYPES.get_or_init(|| {
+        let mut subtypes = BTreeSet::new();
+        for schema in [crate::schema::ap214(), crate::schema::ap242()] {
+            let Some(base) = schema.entity("shape_aspect") else {
+                continue;
+            };
+            for entity in schema.entities {
+                if entity.attributes.len() == 4 && schema.is_subtype(entity, base) {
+                    subtypes.insert(entity.name);
+                }
+            }
         }
-    }
-    false
+        subtypes
+    });
+    subtypes.contains(keyword)
 }
 
 fn parse_shape_aspect(

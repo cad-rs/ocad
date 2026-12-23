@@ -27,8 +27,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::access::{
-    enum_at, list_references, number_param, reference_at, reference_param, references_of,
-    string_at, text_or_empty,
+    enum_at, list_references, number_param, reference_at, reference_param, string_at, text_or_empty,
 };
 use crate::assembly::AssemblyModel;
 use crate::geom::MappedFile;
@@ -747,58 +746,64 @@ pub fn pre_defined_colour_rgb(name: &str) -> Option<[f64; 3]> {
     })
 }
 
-fn carries_item_name(groups: &[&str]) -> bool {
-    let has = |name: &str| groups.contains(&name);
-    has("advanced_face")
-        || has("face_surface")
-        || has("closed_shell")
-        || has("open_shell")
-        || has("oriented_closed_shell")
-        || has("oriented_open_shell")
-        || has("manifold_solid_brep")
-        || has("brep_with_voids")
-        || has("shell_based_surface_model")
-        || has("shell_based_wireframe_model")
-        || has("rectangular_composite_surface")
-        || has("rectangular_pyramid")
-        || has("tetrahedron")
-        || has("convex_hexahedron")
-        || has("ellipsoid")
-        || has("eccentric_cone")
-        || has("extruded_area_solid")
-        || has("extruded_face_solid")
-        || has("revolved_area_solid")
-        || has("revolved_face_solid")
-        || has("surface_curve_swept_area_solid")
-        || has("surface_curve_swept_face_solid")
-        || has("swept_disk_solid")
-        || has("geometric_set")
-        || has("geometric_curve_set")
-        || has("face_based_surface_model")
-        || has("connected_face_set")
-        || has("connected_face_sub_set")
-        || has("tessellated_solid")
-        || has("tessellated_shell")
-        || has("right_circular_cylinder")
-        || has("right_circular_cone")
-        || has("boolean_result")
-        || has("circular_closed_profile")
-        || has("edge_based_wireframe_model")
-        || has("wire_shell")
-        || has("vertex_shell")
-        || has("edge_curve")
-        || has("oriented_edge")
-        || has("vertex_point")
-        || has("edge_loop")
-        || has("vertex_loop")
-        || has("face_bound")
-        || has("face_outer_bound")
-        || has("pcurve")
-        || has("surface_curve")
-        || has("seam_curve")
-        || groups
-            .iter()
-            .any(|g| crate::access::is_shape_representation_name(g))
+fn carries_item_name(keyword: &str) -> bool {
+    let carries = |name: &str| {
+        matches!(
+            name,
+            "advanced_face"
+                | "face_surface"
+                | "closed_shell"
+                | "open_shell"
+                | "oriented_closed_shell"
+                | "oriented_open_shell"
+                | "manifold_solid_brep"
+                | "brep_with_voids"
+                | "shell_based_surface_model"
+                | "shell_based_wireframe_model"
+                | "rectangular_composite_surface"
+                | "rectangular_pyramid"
+                | "tetrahedron"
+                | "convex_hexahedron"
+                | "ellipsoid"
+                | "eccentric_cone"
+                | "extruded_area_solid"
+                | "extruded_face_solid"
+                | "revolved_area_solid"
+                | "revolved_face_solid"
+                | "surface_curve_swept_area_solid"
+                | "surface_curve_swept_face_solid"
+                | "swept_disk_solid"
+                | "geometric_set"
+                | "geometric_curve_set"
+                | "face_based_surface_model"
+                | "connected_face_set"
+                | "connected_face_sub_set"
+                | "tessellated_solid"
+                | "tessellated_shell"
+                | "right_circular_cylinder"
+                | "right_circular_cone"
+                | "boolean_result"
+                | "circular_closed_profile"
+                | "edge_based_wireframe_model"
+                | "wire_shell"
+                | "vertex_shell"
+                | "edge_curve"
+                | "oriented_edge"
+                | "vertex_point"
+                | "edge_loop"
+                | "vertex_loop"
+                | "face_bound"
+                | "face_outer_bound"
+                | "pcurve"
+                | "surface_curve"
+                | "seam_curve"
+        ) || crate::access::is_shape_representation_name(name)
+    };
+    if keyword.contains('&') {
+        keyword.split('&').any(carries)
+    } else {
+        carries(keyword)
+    }
 }
 
 struct CurveStyleRaw {
@@ -877,106 +882,65 @@ impl StyleContextData {
         instances: &BTreeMap<u64, Entity>,
         complex_groups: &BTreeMap<u64, Vec<(String, Vec<Param>)>>,
     ) {
-        let is_presentation_rep = |name: &str| {
-            name.ends_with("presentation_representation")
-                || name.ends_with("presentation_area")
-                || name == "draughting_model"
-        };
-        let is_shape_or_generic_rep = |name: &str| {
-            name == "representation"
-                || crate::access::is_shape_representation_name(name)
-                || is_presentation_rep(name)
-        };
         let mut mapped_sources = Vec::new();
+        let mut references = Vec::new();
         for (&id, entity) in instances {
-            let groups: Vec<&str> = entity.keyword.split('&').collect();
-            let simple = groups.len() == 1;
-            for group in &groups {
-                if matches!(*group, "advanced_face" | "face_surface" | "oriented_face") {
+            let keyword = entity.keyword.as_ref();
+            let simple = !keyword.contains('&');
+            let is_face =
+                |name: &str| matches!(name, "advanced_face" | "face_surface" | "oriented_face");
+            let is_curve = |name: &str| {
+                matches!(
+                    name,
+                    "edge_curve" | "oriented_edge" | "subedge" | "seam_edge"
+                )
+            };
+            if simple {
+                if is_face(keyword) {
                     self.face_items.push(id);
                 }
-                if matches!(
-                    *group,
-                    "edge_curve" | "oriented_edge" | "subedge" | "seam_edge"
-                ) {
+                if is_curve(keyword) {
                     self.curve_items.push(id);
                 }
-            }
-            let params_for_group = |name: &str| -> Option<&[Param]> {
-                if simple && entity.keyword == name {
-                    return Some(&entity.params);
+                self.add_group_links(id, keyword, &entity.params, &mut mapped_sources);
+            } else {
+                for group in keyword.split('&') {
+                    if is_face(group) {
+                        self.face_items.push(id);
+                    }
+                    if is_curve(group) {
+                        self.curve_items.push(id);
+                    }
                 }
-                complex_groups
-                    .get(&id)?
-                    .iter()
-                    .find(|(group, _)| group == name)
-                    .map(|(_, params)| params.as_slice())
-            };
-            for (name, params) in groups.iter().map(|name| {
-                let params = if simple {
-                    entity.params.as_slice()
+                if let Some(groups) = complex_groups.get(&id) {
+                    for (name, params) in groups {
+                        self.add_group_links(id, name, params, &mut mapped_sources);
+                    }
                 } else {
-                    params_for_group(name).unwrap_or(entity.params.as_slice())
-                };
-                (*name, params)
-            }) {
-                if name == "representation_map" || name.ends_with("representation_map") {
-                    if let Some(rep) = reference_at(params, 1) {
-                        self.rep_maps.insert(id, rep);
+                    for name in keyword.split('&') {
+                        self.add_group_links(id, name, &entity.params, &mut mapped_sources);
                     }
                 }
-                if name == "mapped_item" || name.ends_with("mapped_item") {
-                    if let Some(source) = reference_at(params, 1) {
-                        mapped_sources.push((id, source));
-                    }
+            }
+            let mut record_param = |param: &Param| {
+                references.clear();
+                crate::access::collect_references(param, &mut references);
+                if references.len() == 1 {
+                    self.containers.entry(references[0]).or_insert(id);
                 }
-                if name.starts_with("styled_item")
-                    || name.starts_with("over_riding_styled_item")
-                    || name.starts_with("context_dependent_over_riding_styled_item")
-                {
-                    let target = reference_at(params, 2).or_else(|| {
-                        params.iter().find_map(|param| match param {
-                            Param::Reference(reference) => Some(*reference),
-                            _ => None,
-                        })
-                    });
-                    if let Some(target) = target {
-                        self.styled_targets.insert(id, target);
-                    }
-                }
-                if is_presentation_rep(name) {
-                    if let Some(Param::List(items)) = params.get(1) {
-                        let refs: Vec<u64> = items
-                            .iter()
-                            .filter_map(|param| match param {
-                                Param::Reference(reference) => Some(*reference),
-                                _ => None,
-                            })
-                            .collect();
-                        self.presentation_items.insert(id, refs);
-                    }
-                }
-                if is_shape_or_generic_rep(name) {
-                    if let Some(Param::List(items)) = params.get(1) {
-                        for item in items {
-                            if let Param::Reference(reference) = item {
-                                self.item_representations
-                                    .entry(*reference)
-                                    .or_default()
-                                    .push(id);
-                            }
+            };
+            match complex_groups.get(&id) {
+                Some(groups) => {
+                    for (_, params) in groups {
+                        for param in params {
+                            record_param(param);
                         }
                     }
                 }
-            }
-            let all_params: Box<dyn Iterator<Item = &Param>> = match complex_groups.get(&id) {
-                Some(groups) => Box::new(groups.iter().flat_map(|(_, params)| params.iter())),
-                None => Box::new(entity.params.iter()),
-            };
-            for param in all_params {
-                let references = references_of(param);
-                if references.len() == 1 {
-                    self.containers.entry(references[0]).or_insert(id);
+                None => {
+                    for param in &entity.params {
+                        record_param(param);
+                    }
                 }
             }
         }
@@ -990,6 +954,73 @@ impl StyleContextData {
         for reps in self.item_representations.values_mut() {
             reps.sort_unstable();
             reps.dedup();
+        }
+    }
+
+    fn add_group_links(
+        &mut self,
+        id: u64,
+        name: &str,
+        params: &[Param],
+        mapped_sources: &mut Vec<(u64, u64)>,
+    ) {
+        let is_presentation_rep = |name: &str| {
+            name.ends_with("presentation_representation")
+                || name.ends_with("presentation_area")
+                || name == "draughting_model"
+        };
+        let is_shape_or_generic_rep = |name: &str| {
+            name == "representation"
+                || crate::access::is_shape_representation_name(name)
+                || is_presentation_rep(name)
+        };
+        if name == "representation_map" || name.ends_with("representation_map") {
+            if let Some(rep) = reference_at(params, 1) {
+                self.rep_maps.insert(id, rep);
+            }
+        }
+        if name == "mapped_item" || name.ends_with("mapped_item") {
+            if let Some(source) = reference_at(params, 1) {
+                mapped_sources.push((id, source));
+            }
+        }
+        if name.starts_with("styled_item")
+            || name.starts_with("over_riding_styled_item")
+            || name.starts_with("context_dependent_over_riding_styled_item")
+        {
+            let target = reference_at(params, 2).or_else(|| {
+                params.iter().find_map(|param| match param {
+                    Param::Reference(reference) => Some(*reference),
+                    _ => None,
+                })
+            });
+            if let Some(target) = target {
+                self.styled_targets.insert(id, target);
+            }
+        }
+        if is_presentation_rep(name) {
+            if let Some(Param::List(items)) = params.get(1) {
+                let refs: Vec<u64> = items
+                    .iter()
+                    .filter_map(|param| match param {
+                        Param::Reference(reference) => Some(*reference),
+                        _ => None,
+                    })
+                    .collect();
+                self.presentation_items.insert(id, refs);
+            }
+        }
+        if is_shape_or_generic_rep(name) {
+            if let Some(Param::List(items)) = params.get(1) {
+                for item in items {
+                    if let Param::Reference(reference) = item {
+                        self.item_representations
+                            .entry(*reference)
+                            .or_default()
+                            .push(id);
+                    }
+                }
+            }
         }
     }
 }
@@ -1378,9 +1409,15 @@ enum GroupKind {
     Relationship,
 }
 
-fn extract_group_record(metadata: &mut MetadataModel, id: u64, keyword: &str, params: &[Param]) {
-    match group_kind(keyword) {
-        Some(GroupKind::Group) => {
+fn extract_group_record(
+    metadata: &mut MetadataModel,
+    id: u64,
+    keyword: &str,
+    kind: GroupKind,
+    params: &[Param],
+) {
+    match kind {
+        GroupKind::Group => {
             let name = text_or_empty(params.first());
             if !name.is_empty() {
                 let description = match params.get(1) {
@@ -1404,7 +1441,7 @@ fn extract_group_record(metadata: &mut MetadataModel, id: u64, keyword: &str, pa
                 });
             }
         }
-        Some(GroupKind::Assignment) => {
+        GroupKind::Assignment => {
             metadata
                 .group_assignments
                 .push(AppliedGroupAssignmentRecord {
@@ -1414,7 +1451,7 @@ fn extract_group_record(metadata: &mut MetadataModel, id: u64, keyword: &str, pa
                     items: list_references(params.get(1)),
                 });
         }
-        Some(GroupKind::Relationship) => {
+        GroupKind::Relationship => {
             metadata.group_relationships.push(GroupRelationshipRecord {
                 id,
                 keyword: keyword.to_string(),
@@ -1424,28 +1461,33 @@ fn extract_group_record(metadata: &mut MetadataModel, id: u64, keyword: &str, pa
                 related_group: reference_at(params, 3),
             });
         }
-        None => {}
     }
 }
 
 fn group_kind(keyword: &str) -> Option<GroupKind> {
-    for schema in [crate::schema::ap214(), crate::schema::ap242()] {
-        let Some(entity) = schema.entity(keyword) else {
-            continue;
-        };
-        for (name, kind) in [
-            ("group", GroupKind::Group),
-            ("group_assignment", GroupKind::Assignment),
-            ("group_relationship", GroupKind::Relationship),
-        ] {
-            if let Some(base) = schema.entity(name) {
-                if schema.is_subtype(entity, base) {
-                    return Some(kind);
+    use std::sync::OnceLock;
+    static KINDS: OnceLock<BTreeMap<&'static str, GroupKind>> = OnceLock::new();
+    let kinds = KINDS.get_or_init(|| {
+        let mut kinds = BTreeMap::new();
+        for schema in [crate::schema::ap214(), crate::schema::ap242()] {
+            for (name, kind) in [
+                ("group", GroupKind::Group),
+                ("group_assignment", GroupKind::Assignment),
+                ("group_relationship", GroupKind::Relationship),
+            ] {
+                let Some(base) = schema.entity(name) else {
+                    continue;
+                };
+                for entity in schema.entities {
+                    if schema.is_subtype(entity, base) {
+                        kinds.entry(entity.name).or_insert(kind);
+                    }
                 }
             }
         }
-    }
-    None
+        kinds
+    });
+    kinds.get(keyword).copied()
 }
 
 pub(crate) fn extract_metadata_with_context(
@@ -1486,28 +1528,26 @@ pub(crate) fn extract_metadata_with_context(
     let mut invisible: BTreeSet<u64> = BTreeSet::new();
 
     for (&id, entity) in instances {
-        let groups: Vec<&str> = entity.keyword.split('&').collect();
-        let simple = groups.len() == 1;
         let keyword = entity.keyword.as_ref();
         let params = &entity.params;
-        if simple && carries_item_name(&groups) {
-            let name = text_or_empty(params.first());
-            if !name.is_empty() {
-                metadata.item_names.insert(id, name);
-            }
-        }
-        if !simple {
+        if keyword.contains('&') {
             if let Some(groups) = complex_groups.get(&id) {
-                for (keyword, params) in groups {
-                    if group_kind(keyword).is_some() {
-                        extract_group_record(&mut metadata, id, keyword, params);
+                for (group_keyword, group_params) in groups {
+                    if let Some(kind) = group_kind(group_keyword) {
+                        extract_group_record(&mut metadata, id, group_keyword, kind, group_params);
                     }
                 }
             }
             continue;
         }
-        if group_kind(keyword).is_some() {
-            extract_group_record(&mut metadata, id, keyword, params);
+        if carries_item_name(keyword) {
+            let name = text_or_empty(params.first());
+            if !name.is_empty() {
+                metadata.item_names.insert(id, name);
+            }
+        }
+        if let Some(kind) = group_kind(keyword) {
+            extract_group_record(&mut metadata, id, keyword, kind, params);
             continue;
         }
         match keyword {
