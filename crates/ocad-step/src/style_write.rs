@@ -150,6 +150,7 @@ fn model_is_empty(model: &MetadataModel) -> bool {
         && model.presentation_relationships.is_empty()
         && model.pre_defined_items.is_empty()
         && model.context_dependent_invisibilities.is_empty()
+        && model.area_in_sets.is_empty()
 }
 
 fn bump(max: &mut u64, id: u64) {
@@ -296,6 +297,11 @@ fn model_max_id(model: &MetadataModel, prepared: &PreparedStyleModel) -> u64 {
     }
     for record in &model.pre_defined_items {
         bump(&mut max, record.entity_id);
+    }
+    for record in &model.area_in_sets {
+        bump(&mut max, record.entity_id);
+        bump_opt(&mut max, record.area);
+        bump_opt(&mut max, record.in_set);
     }
     for record in &model.context_dependent_invisibilities {
         bump(&mut max, record.entity_id);
@@ -542,6 +548,7 @@ impl StyleWriter<'_> {
         self.emit_styled_items(&model.styled_items)?;
         self.emit_layers(model)?;
         self.emit_context_dependent_invisibilities(model)?;
+        self.emit_area_in_sets(model)?;
         self.emit_fill_style_fallbacks(prepared)?;
         Ok(())
     }
@@ -950,6 +957,21 @@ impl StyleWriter<'_> {
         Ok(())
     }
 
+    fn emit_area_in_sets(&mut self, model: &MetadataModel) -> Result<(), WriteError> {
+        for record in &model.area_in_sets {
+            let area = match record.area {
+                Some(area) => self.reference(area, RefRole::Other)?,
+                None => "$".into(),
+            };
+            let in_set = match record.in_set {
+                Some(in_set) => self.reference(in_set, RefRole::Other)?,
+                None => "$".into(),
+            };
+            self.put(record.entity_id, format!("AREA_IN_SET({area},{in_set})"))?;
+        }
+        Ok(())
+    }
+
     fn emit_fill_style_fallbacks(
         &mut self,
         prepared: &PreparedStyleModel,
@@ -1265,5 +1287,29 @@ ENDSEC;\nEND-ISO-10303-21;\n",
             model.presentation_representations
         );
         assert!(!round.hidden_items.contains(&8));
+    }
+    #[test]
+    fn area_in_set_round_trips_with_presentation_area() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=AREA_IN_SET(#5,#6);\n\
+#5=MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_AREA('area',(#8),$);\n\
+#6=PRESENTATION_SET();\n\
+#8=REPRESENTATION_ITEM('item');\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        let model = file.metadata();
+        assert_eq!(model.area_in_sets.len(), 1);
+        assert_eq!(model.area_in_sets[0].area, Some(5));
+        assert_eq!(model.area_in_sets[0].in_set, Some(6));
+        let text = write_style_step(model, &StepWriteOptions::default()).unwrap();
+        assert!(text.contains("AREA_IN_SET(#5,#6);"), "{text}");
+        let reread = parse_text(&text);
+        let round = reread.metadata();
+        assert_eq!(round.area_in_sets, model.area_in_sets);
+        assert_eq!(
+            round.presentation_representations,
+            model.presentation_representations
+        );
     }
 }

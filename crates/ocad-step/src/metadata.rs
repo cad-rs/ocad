@@ -257,6 +257,17 @@ pub struct PresentationRepresentationRecord {
     pub context: Option<u64>,
 }
 
+/// One `AREA_IN_SET` record joining a presentation area and a presentation set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AreaInSetRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Presentation area reference.
+    pub area: Option<u64>,
+    /// Presentation set reference.
+    pub in_set: Option<u64>,
+}
+
 /// One `MECHANICAL_DESIGN_AND_DRAUGHTING_RELATIONSHIP`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PresentationRelationshipRecord {
@@ -351,6 +362,8 @@ pub struct GroupRecord {
     pub name: String,
     /// Optional description/tag payload.
     pub description: Option<String>,
+    /// Representation-item name carried by `REP_ITEM_GROUP`, when present.
+    pub representation_item_name: Option<String>,
 }
 
 /// One `APPLIED_GROUP_ASSIGNMENT` record.
@@ -460,6 +473,8 @@ pub struct MetadataModel {
     /// Items hidden in one assembly occurrence context by context-dependent
     /// invisibility records.
     pub contextual_hidden_items: BTreeMap<u64, BTreeSet<u64>>,
+    /// `AREA_IN_SET` membership records in entity-id order.
+    pub area_in_sets: Vec<AreaInSetRecord>,
     /// Mechanical design and draughting relationships in entity-id order.
     pub presentation_relationships: Vec<PresentationRelationshipRecord>,
     /// Named `GROUP` records in entity-id order.
@@ -1320,11 +1335,20 @@ fn extract_group_record(metadata: &mut MetadataModel, id: u64, keyword: &str, pa
                     Some(Param::Str(value)) if !value.is_empty() => Some(value.clone()),
                     _ => None,
                 };
+                let representation_item_name = if keyword == "rep_item_group" {
+                    params.get(2).and_then(|param| match param {
+                        Param::Str(value) if !value.is_empty() => Some(value.clone()),
+                        _ => None,
+                    })
+                } else {
+                    None
+                };
                 metadata.groups.push(GroupRecord {
                     id,
                     keyword: keyword.to_string(),
                     name,
                     description,
+                    representation_item_name,
                 });
             }
         }
@@ -1490,6 +1514,13 @@ pub(crate) fn extract_metadata_with_context(
                 metadata.pre_defined_items.push(PreDefinedItemRecord {
                     entity_id: id,
                     name: text_or_empty(params.first()),
+                });
+            }
+            "area_in_set" => {
+                metadata.area_in_sets.push(AreaInSetRecord {
+                    entity_id: id,
+                    area: reference_at(params, 0),
+                    in_set: reference_at(params, 1),
                 });
             }
             "fill_area_style_colour" => {

@@ -115,13 +115,20 @@ impl GroupWriter<'_> {
                 Some(value) if !value.is_empty() => self.text(value)?,
                 _ => "$".to_string(),
             };
-            self.add_record(
-                record.id,
-                format!(
-                    "{}({name},{description})",
-                    record.keyword.to_ascii_uppercase()
-                ),
-            )?;
+            let keyword = match record.keyword.as_str() {
+                "group" => "GROUP".to_string(),
+                "class" => "CLASS".to_string(),
+                "rep_item_group" => "REP_ITEM_GROUP".to_string(),
+                _ => record.keyword.to_ascii_uppercase(),
+            };
+            let body = if record.keyword == "rep_item_group" {
+                let item_name =
+                    self.text(record.representation_item_name.as_deref().unwrap_or(""))?;
+                format!("{keyword}({name},{description},{item_name})")
+            } else {
+                format!("{keyword}({name},{description})")
+            };
+            self.add_record(record.id, body)?;
         }
         for assignment in &model.group_assignments {
             let group = match assignment.group {
@@ -224,5 +231,35 @@ impl GroupWriter<'_> {
             self.rows.insert(id, body);
         }
         self.rows
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::test_support::parse_text;
+
+    #[test]
+    fn rep_item_group_round_trips_three_parameters() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));ENDSEC;\nDATA;\n\
+#1=REP_ITEM_GROUP('group','desc','item');\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        let model = file.metadata();
+        assert_eq!(model.groups.len(), 1);
+        assert_eq!(model.groups[0].keyword, "rep_item_group");
+        assert_eq!(
+            model.groups[0].representation_item_name.as_deref(),
+            Some("item")
+        );
+        let text = write_groups_step(model, &StepWriteOptions::default()).unwrap();
+        assert!(
+            text.contains("REP_ITEM_GROUP('group','desc','item');"),
+            "{text}"
+        );
+        let reread = parse_text(&text);
+        assert_eq!(reread.metadata().groups, model.groups);
     }
 }

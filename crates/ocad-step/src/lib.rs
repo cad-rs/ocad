@@ -165,7 +165,7 @@ pub use mapping::{
 };
 pub use mapping_write::{write_mapping_step, write_mapping_step_with_external};
 pub use metadata::{
-    AppliedGroupAssignmentRecord, AppliedPresentedItemRecord, ColourRgb,
+    AppliedGroupAssignmentRecord, AppliedPresentedItemRecord, AreaInSetRecord, ColourRgb,
     ContextDependentInvisibilityRecord, CurveStyleFontPatternRecord, CurveStyleFontRecord,
     CurveStyleRecord, ExternallyDefinedTextFontRecord, GroupRecord, LayerRecord, MetadataModel,
     PointStyleRecord, PreDefinedItemRecord, PresentationRelationshipRecord,
