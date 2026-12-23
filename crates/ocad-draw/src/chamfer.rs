@@ -357,7 +357,7 @@ mod probe_tests {
             let loops = body.topo().face_loops(face)?;
             for loop_ in loops {
                 for use_ in &loop_.uses {
-                    let Ok(geometry) = body.edge(use_.edge) else {
+                    let Ok(_) = body.edge(use_.edge) else {
                         continue;
                     };
                     let start = body
@@ -435,7 +435,7 @@ mod probe_tests {
                 .map(|(head, _)| head.to_string())
                 .unwrap_or_default();
             match matches.as_slice() {
-                [(raw_signature, raw_face)] => {
+                [(_raw_signature, raw_face)] => {
                     let raw_face_geometry = raw.face(*raw_face).unwrap();
                     let after_face_geometry = after.face(face).unwrap();
                     let raw_sense = raw_face_geometry.sense;
