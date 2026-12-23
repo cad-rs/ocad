@@ -18,8 +18,8 @@ use nalgebra::{Point3, Vector3};
 
 use crate::geom::MappedFile;
 use crate::pmi::{
-    AngularSelection, MaterialRequirement, PmiAttachment, PmiDatumReference, PmiFrame, PmiModel,
-    PmiQualifier, ShapeAspectKind, ToleranceKind, ZoneDefinition, ZoneShape,
+    AngularSelection, MaterialRequirement, PmiAttachment, PmiDatumModifier, PmiDatumReference,
+    PmiFrame, PmiModel, PmiQualifier, ShapeAspectKind, ToleranceKind, ZoneDefinition, ZoneShape,
 };
 use crate::source::MappedBody;
 use crate::write::{
@@ -890,8 +890,29 @@ impl PmiWriter<'_> {
         let mut compartments = Vec::with_capacity(references.len());
         for reference in references {
             let datum = self.reference(Some(reference.datum));
-            let compartment =
-                self.alloc_extra(format!("DATUM_REFERENCE_COMPARTMENT('',$,$,.F.,{datum},$)"));
+            let modifiers = if reference.modifiers.is_empty() {
+                "$".to_string()
+            } else {
+                let mut entries = Vec::with_capacity(reference.modifiers.len());
+                for modifier in &reference.modifiers {
+                    match modifier {
+                        PmiDatumModifier::Simple(token) => {
+                            entries.push(format!(".{token}."));
+                        }
+                        PmiDatumModifier::WithValue { kind, value_mm } => {
+                            let measure = self.length_measure_simple(*value_mm)?;
+                            let id = self.alloc_extra(format!(
+                                "DATUM_REFERENCE_MODIFIER_WITH_VALUE(.{kind}.,{measure})"
+                            ));
+                            entries.push(format!("#{id}"));
+                        }
+                    }
+                }
+                format!("({})", entries.join(","))
+            };
+            let compartment = self.alloc_extra(format!(
+                "DATUM_REFERENCE_COMPARTMENT('',$,$,.F.,{datum},{modifiers})"
+            ));
             compartments.push(format!("#{compartment}"));
         }
         let system = self.alloc_extra(format!(
@@ -1652,6 +1673,56 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         );
         assert!(!written.contains("DATUM_REFERENCE(1,#"), "{written}");
         assert_models_close(&original, &converted);
+    }
+
+    #[test]
+    fn pmi_datum_reference_modifiers_round_trip() {
+        let fixture = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#2=( PLANE_ANGLE_UNIT() NAMED_UNIT(*) SI_UNIT($,.RADIAN.) );\n\
+#20=SHAPE_ASPECT('','',$,.T.);\n\
+#21=SHAPE_ASPECT('','',$,.T.);\n\
+#30=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.2),#1);\n\
+#31=DATUM('',$,#20,.F.,'A');\n\
+#32=DATUM_REFERENCE_COMPARTMENT('',$,#20,.F.,#31,(.FREE_STATE.,#33));\n\
+#33=DATUM_REFERENCE_MODIFIER_WITH_VALUE(.DISTANCE.,#30);\n\
+#34=DATUM_SYSTEM('',$,#20,.F.,(#32));\n\
+#40=( GEOMETRIC_TOLERANCE('t','',#30,#21) GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE((#34)) FLATNESS_TOLERANCE() );\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let parsed = parse_text(fixture);
+        let tolerance = &parsed.pmi().geometric_tolerances[0];
+        assert_eq!(tolerance.datum_references.len(), 1);
+        assert_eq!(
+            tolerance.datum_references[0].modifiers,
+            vec![
+                PmiDatumModifier::Simple("FREE_STATE".into()),
+                PmiDatumModifier::WithValue {
+                    kind: "DISTANCE".into(),
+                    value_mm: 0.2,
+                },
+            ]
+        );
+        let ap242 = StepWriteOptions {
+            schema: crate::write::StepSchema::Ap242,
+            ..StepWriteOptions::default()
+        };
+        let (original, converted, written) = roundtrip(fixture, &ap242);
+        assert!(written.contains(".FREE_STATE."), "{written}");
+        assert!(
+            written.contains("DATUM_REFERENCE_MODIFIER_WITH_VALUE(.DISTANCE.,#"),
+            "{written}"
+        );
+        assert_models_close(&original, &converted);
+        let (_, ap214_back, ap214_written) = roundtrip(fixture, &StepWriteOptions::default());
+        assert!(
+            !ap214_written.contains("DATUM_REFERENCE_MODIFIER_WITH_VALUE"),
+            "{ap214_written}"
+        );
+        assert!(
+            ap214_back.geometric_tolerances[0].datum_references[0]
+                .modifiers
+                .is_empty()
+        );
     }
 
     #[test]

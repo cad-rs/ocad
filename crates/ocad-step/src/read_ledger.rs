@@ -459,6 +459,7 @@ const LEDGER: &[(&str, Status, &str)] = &[
     ("datum", Status::Read, "pmi"),
     ("datum_feature", Status::Read, "pmi"),
     ("datum_reference", Status::Read, "pmi"),
+    ("datum_reference_modifier_with_value", Status::Read, "pmi"),
     ("datum_reference_compartment", Status::Read, "pmi"),
     ("datum_reference_element", Status::Read, "pmi"),
     ("datum_system", Status::Read, "pmi"),

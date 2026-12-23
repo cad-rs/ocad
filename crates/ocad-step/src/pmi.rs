@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use nalgebra::{Point3, Vector3};
 
 use crate::access::{
-    boolean_at, collect_enumerations, collect_references, first_string, has_group,
+    boolean_at, collect_enumerations, collect_references, enum_at, first_string, has_group,
     number_of as number, reference_of as reference, references_of, simple_keyword, string_at,
 };
 use crate::geom::{MappedFile, MappedPoint};
@@ -380,13 +380,30 @@ pub enum ZoneDefinition {
     },
 }
 
+/// One datum-reference modifier of a compartment or element.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PmiDatumModifier {
+    /// Simple enumeration modifier (`FREE_STATE`, `BASIC`, ...).
+    Simple(String),
+    /// Modifier with a length value (`CIRCULAR_OR_CYLINDRICAL`,
+    /// `SPHERICAL`, `DISTANCE`, `PROJECTED`) in millimetres.
+    WithValue {
+        /// Uppercase modifier type token.
+        kind: String,
+        /// Length value in millimetres.
+        value_mm: f64,
+    },
+}
+
 /// One datum reference of a geometric tolerance.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PmiDatumReference {
     /// `DATUM` entity id.
     pub datum: u64,
     /// Datum identification label.
     pub identification: Option<String>,
+    /// Modifiers attached to the reference compartment or element.
+    pub modifiers: Vec<PmiDatumModifier>,
 }
 
 /// One semantic geometric tolerance recovered from the file.
@@ -1208,6 +1225,45 @@ fn datum_identification(entities: &BTreeMap<u64, Entity>, datum: u64) -> Option<
         .flatten()
 }
 
+fn parse_datum_modifiers(
+    entities: &BTreeMap<u64, Entity>,
+    param: Option<&Param>,
+) -> Vec<PmiDatumModifier> {
+    let Some(Param::List(items)) = param else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        match item {
+            Param::Enumeration(token) => {
+                out.push(PmiDatumModifier::Simple(token.to_ascii_uppercase()));
+            }
+            Param::Reference(id) => {
+                let Some(entity) = entities.get(id) else {
+                    continue;
+                };
+                if entity.keyword != "datum_reference_modifier_with_value" {
+                    continue;
+                }
+                let Some(kind) = enum_at(&entity.params, 0) else {
+                    continue;
+                };
+                let Some(value_mm) = entity
+                    .params
+                    .get(1)
+                    .and_then(reference)
+                    .and_then(|measure| measure_record_mm(entities, measure))
+                else {
+                    continue;
+                };
+                out.push(PmiDatumModifier::WithValue { kind, value_mm });
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 fn resolve_datum_references(
     entities: &BTreeMap<u64, Entity>,
     dsor_refs: &[u64],
@@ -1236,6 +1292,7 @@ fn resolve_datum_references(
                 out.push(PmiDatumReference {
                     datum: base,
                     identification: datum_identification(entities, base),
+                    modifiers: parse_datum_modifiers(entities, comp.params.get(5)),
                 });
             }
         } else if entity.keyword == "datum_reference" {
@@ -1245,6 +1302,7 @@ fn resolve_datum_references(
             out.push(PmiDatumReference {
                 datum,
                 identification: datum_identification(entities, datum),
+                modifiers: Vec::new(),
             });
         }
     }

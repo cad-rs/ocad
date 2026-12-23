@@ -84,6 +84,7 @@ pub const WRITE: &[&str] = &[
     "datum_feature",
     "datum_reference",
     "datum_reference_compartment",
+    "datum_reference_modifier_with_value",
     "datum_system",
     "datum_target",
     "default_model_geometric_view",

@@ -176,11 +176,11 @@ pub use metadata::{
 pub use parser::{Driver, Entity, EntitySink, Param};
 pub use pmi::{
     AngularSelection, MaterialRequirement, PmiAnnotationPlane, PmiAttachment, PmiAttachmentAnchor,
-    PmiAttachmentTarget, PmiCharacterizedItem, PmiDatum, PmiDatumReference, PmiDatumTarget,
-    PmiDimension, PmiFrame, PmiGeometricTolerance, PmiGeometricToleranceRelationship,
-    PmiGeometryAnchor, PmiItemUsage, PmiLimitsAndFits, PmiMeasureQualification, PmiModel,
-    PmiQualifier, PmiShapeAspect, PmiShapeAspectRelationship, PmiValueFormat, PmiValueRange,
-    ShapeAspectKind, ToleranceKind, ZoneDefinition, ZoneShape,
+    PmiAttachmentTarget, PmiCharacterizedItem, PmiDatum, PmiDatumModifier, PmiDatumReference,
+    PmiDatumTarget, PmiDimension, PmiFrame, PmiGeometricTolerance,
+    PmiGeometricToleranceRelationship, PmiGeometryAnchor, PmiItemUsage, PmiLimitsAndFits,
+    PmiMeasureQualification, PmiModel, PmiQualifier, PmiShapeAspect, PmiShapeAspectRelationship,
+    PmiValueFormat, PmiValueRange, ShapeAspectKind, ToleranceKind, ZoneDefinition, ZoneShape,
 };
 pub use pmi_write::{write_pmi_step, write_pmi_step_with_external, write_pmi_step_with_file};
 pub use read_ledger::{Status, WRITE, classify, classify_simple};
