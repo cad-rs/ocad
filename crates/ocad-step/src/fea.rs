@@ -229,6 +229,9 @@ pub struct FeaStructuralResponseRepresentationRecord {
 pub struct FeaNodeRecord {
     /// Entity id.
     pub entity_id: u64,
+    /// Lowercase source keyword (`node`, `dummy_node`, `node_representation`,
+    /// `node_with_vector`, `node_with_solution_coordinate_system`).
+    pub keyword: String,
     /// Whether this is a `DUMMY_NODE`.
     pub dummy: bool,
     /// Node name.
@@ -313,6 +316,10 @@ pub struct FeaParametricPointRecord {
 pub struct FeaElementRecord {
     /// Entity id.
     pub entity_id: u64,
+    /// Lowercase source keyword (`volume_3d_element_representation`,
+    /// `surface_3d_element_representation`, `curve_3d_element_representation`
+    /// or `element_representation`).
+    pub keyword: String,
     /// Element name.
     pub name: Option<String>,
     /// Representation item references.
@@ -325,6 +332,8 @@ pub struct FeaElementRecord {
     pub model: Option<u64>,
     /// Element descriptor reference.
     pub descriptor: Option<u64>,
+    /// Surface/curve element property reference, when present.
+    pub property: Option<u64>,
     /// Material reference.
     pub material: Option<u64>,
 }
@@ -740,14 +749,12 @@ pub(crate) const FEA_AUX_ENTITIES: &[&str] = &[
     "aligned_surface_3d_element_coordinate_system",
     "constant_surface_3d_element_coordinate_system",
     "curve_3d_element_property",
-    "curve_3d_element_representation",
     "curve_element_end_offset",
     "curve_element_end_release",
     "curve_element_interval",
     "curve_element_interval_constant",
     "curve_element_interval_linearly_varying",
     "curve_element_location",
-    "element_representation",
     "fea_area_density",
     "fea_curve_section_geometric_relationship",
     "fea_group",
@@ -761,13 +768,9 @@ pub(crate) const FEA_AUX_ENTITIES: &[&str] = &[
     "fea_shell_shear_stiffness",
     "fea_surface_section_geometric_relationship",
     "node_definition",
-    "node_representation",
-    "node_with_solution_coordinate_system",
-    "node_with_vector",
     "parametric_curve_3d_element_coordinate_direction",
     "parametric_curve_3d_element_coordinate_system",
     "parametric_surface_3d_element_coordinate_system",
-    "surface_3d_element_representation",
 ];
 
 pub(crate) fn is_fea_aux_entity(keyword: &str) -> bool {
@@ -1098,9 +1101,15 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> FeaModel {
                     used_representation: reference_at(params, 1),
                 },
             );
-        } else if simple_keyword(entity, "node") || simple_keyword(entity, "dummy_node") {
+        } else if simple_keyword(entity, "node")
+            || simple_keyword(entity, "dummy_node")
+            || simple_keyword(entity, "node_representation")
+            || simple_keyword(entity, "node_with_vector")
+            || simple_keyword(entity, "node_with_solution_coordinate_system")
+        {
             out.nodes.push(FeaNodeRecord {
                 entity_id: id,
+                keyword: entity.keyword.to_string(),
                 dummy: simple_keyword(entity, "dummy_node"),
                 name: string_at(params, 0),
                 items: references_at(params, 1),
@@ -1146,16 +1155,35 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> FeaModel {
                 name: string_at(params, 0),
                 coordinates: numbers_recursive(params.get(1)),
             });
-        } else if simple_keyword(entity, "volume_3d_element_representation") {
+        } else if simple_keyword(entity, "volume_3d_element_representation")
+            || simple_keyword(entity, "surface_3d_element_representation")
+            || simple_keyword(entity, "curve_3d_element_representation")
+            || simple_keyword(entity, "element_representation")
+        {
+            let basic = simple_keyword(entity, "element_representation");
+            let property_element = simple_keyword(entity, "surface_3d_element_representation")
+                || simple_keyword(entity, "curve_3d_element_representation");
             out.elements.push(FeaElementRecord {
                 entity_id: id,
+                keyword: entity.keyword.to_string(),
                 name: string_at(params, 0),
                 items: references_at(params, 1),
                 context: reference_at(params, 2),
                 nodes: references_at(params, 3),
-                model: reference_at(params, 4),
-                descriptor: reference_at(params, 5),
-                material: reference_at(params, 6),
+                model: if basic { None } else { reference_at(params, 4) },
+                descriptor: if basic { None } else { reference_at(params, 5) },
+                property: if property_element {
+                    reference_at(params, 6)
+                } else {
+                    None
+                },
+                material: if basic {
+                    None
+                } else if property_element {
+                    reference_at(params, 7)
+                } else {
+                    reference_at(params, 6)
+                },
             });
         } else if simple_keyword(entity, "volume_3d_element_descriptor") {
             out.element_descriptors.push(FeaElementDescriptorRecord {

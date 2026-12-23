@@ -325,7 +325,14 @@ impl FeaWriter<'_> {
             self.add_record(rec.entity_id, body)?;
         }
         for rec in &model.nodes {
-            let keyword = if rec.dummy { "DUMMY_NODE" } else { "NODE" };
+            let keyword = match rec.keyword.as_str() {
+                "dummy_node" => "DUMMY_NODE",
+                "node_representation" => "NODE_REPRESENTATION",
+                "node_with_vector" => "NODE_WITH_VECTOR",
+                "node_with_solution_coordinate_system" => "NODE_WITH_SOLUTION_COORDINATE_SYSTEM",
+                _ if rec.dummy => "DUMMY_NODE",
+                _ => "NODE",
+            };
             let body = format!(
                 "{keyword}({},{},{},{})",
                 self.string_opt(rec.name.as_deref()),
@@ -382,16 +389,47 @@ impl FeaWriter<'_> {
             self.add_record(rec.entity_id, body)?;
         }
         for rec in &model.elements {
-            let body = format!(
-                "VOLUME_3D_ELEMENT_REPRESENTATION({},{},{},{},{},{},{})",
-                self.string_opt(rec.name.as_deref()),
-                self.reference_list(&rec.items, RefRole::Other),
-                self.reference(rec.context, RefRole::Context),
-                self.reference_list(&rec.nodes, RefRole::Other),
-                self.reference(rec.model, RefRole::Other),
-                self.reference(rec.descriptor, RefRole::Other),
-                self.reference(rec.material, RefRole::Other)
-            );
+            let keyword = match rec.keyword.as_str() {
+                "surface_3d_element_representation" => "SURFACE_3D_ELEMENT_REPRESENTATION",
+                "curve_3d_element_representation" => "CURVE_3D_ELEMENT_REPRESENTATION",
+                "element_representation" => "ELEMENT_REPRESENTATION",
+                _ => "VOLUME_3D_ELEMENT_REPRESENTATION",
+            };
+            let body = if keyword == "ELEMENT_REPRESENTATION" {
+                format!(
+                    "{keyword}({},{},{},{})",
+                    self.string_opt(rec.name.as_deref()),
+                    self.reference_list(&rec.items, RefRole::Other),
+                    self.reference(rec.context, RefRole::Context),
+                    self.reference_list(&rec.nodes, RefRole::Other)
+                )
+            } else if matches!(
+                keyword,
+                "SURFACE_3D_ELEMENT_REPRESENTATION" | "CURVE_3D_ELEMENT_REPRESENTATION"
+            ) {
+                format!(
+                    "{keyword}({},{},{},{},{},{},{},{})",
+                    self.string_opt(rec.name.as_deref()),
+                    self.reference_list(&rec.items, RefRole::Other),
+                    self.reference(rec.context, RefRole::Context),
+                    self.reference_list(&rec.nodes, RefRole::Other),
+                    self.reference(rec.model, RefRole::Other),
+                    self.reference(rec.descriptor, RefRole::Other),
+                    self.reference(rec.property, RefRole::Other),
+                    self.reference(rec.material, RefRole::Other)
+                )
+            } else {
+                format!(
+                    "{keyword}({},{},{},{},{},{},{})",
+                    self.string_opt(rec.name.as_deref()),
+                    self.reference_list(&rec.items, RefRole::Other),
+                    self.reference(rec.context, RefRole::Context),
+                    self.reference_list(&rec.nodes, RefRole::Other),
+                    self.reference(rec.model, RefRole::Other),
+                    self.reference(rec.descriptor, RefRole::Other),
+                    self.reference(rec.material, RefRole::Other)
+                )
+            };
             self.add_record(rec.entity_id, body)?;
         }
         for rec in &model.element_descriptors {
@@ -962,14 +1000,12 @@ const FEA_AUX_KEYWORDS: &[&str] = &[
     "ALIGNED_SURFACE_3D_ELEMENT_COORDINATE_SYSTEM",
     "CONSTANT_SURFACE_3D_ELEMENT_COORDINATE_SYSTEM",
     "CURVE_3D_ELEMENT_PROPERTY",
-    "CURVE_3D_ELEMENT_REPRESENTATION",
     "CURVE_ELEMENT_END_OFFSET",
     "CURVE_ELEMENT_END_RELEASE",
     "CURVE_ELEMENT_INTERVAL",
     "CURVE_ELEMENT_INTERVAL_CONSTANT",
     "CURVE_ELEMENT_INTERVAL_LINEARLY_VARYING",
     "CURVE_ELEMENT_LOCATION",
-    "ELEMENT_REPRESENTATION",
     "FEA_AREA_DENSITY",
     "FEA_CURVE_SECTION_GEOMETRIC_RELATIONSHIP",
     "FEA_GROUP",
@@ -983,13 +1019,9 @@ const FEA_AUX_KEYWORDS: &[&str] = &[
     "FEA_SHELL_SHEAR_STIFFNESS",
     "FEA_SURFACE_SECTION_GEOMETRIC_RELATIONSHIP",
     "NODE_DEFINITION",
-    "NODE_REPRESENTATION",
-    "NODE_WITH_SOLUTION_COORDINATE_SYSTEM",
-    "NODE_WITH_VECTOR",
     "PARAMETRIC_CURVE_3D_ELEMENT_COORDINATE_DIRECTION",
     "PARAMETRIC_CURVE_3D_ELEMENT_COORDINATE_SYSTEM",
     "PARAMETRIC_SURFACE_3D_ELEMENT_COORDINATE_SYSTEM",
-    "SURFACE_3D_ELEMENT_REPRESENTATION",
 ];
 
 fn fea_aux_keyword(keyword: &str) -> Result<&'static str, WriteError> {
@@ -1150,6 +1182,48 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         }
         let written = write_fea_step(fea, &StepWriteOptions::default()).unwrap();
         assert!(written.contains("FEA_MODEL('model'"));
+        let back = parse_text(&written);
+        assert_eq!(back.fea(), fea);
+    }
+    #[test]
+    fn fea_node_and_element_representation_subtypes_round_trip() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AP242'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=( GEOMETRIC_REPRESENTATION_CONTEXT(3) REPRESENTATION_CONTEXT('C','3D') );\n\
+#6=AXIS2_PLACEMENT_3D('',#1,#2,#2);\n\
+#10=FEA_MODEL_3D('model',(#6),#3,'software',('CODE'),'desc','LINEAR_STATIC');\n\
+#11=NODE_REPRESENTATION('n1',(#6),#3,#10);\n\
+#12=NODE_WITH_VECTOR('n2',(#6),#3,#10);\n\
+#13=NODE_WITH_SOLUTION_COORDINATE_SYSTEM('n3',(#6),#3,#10);\n\
+#14=ELEMENT_REPRESENTATION('er',(#6),#3,(#11,#12));\n\
+#15=SURFACE_3D_ELEMENT_REPRESENTATION('se',(#6),#3,(#11),#10,#16,#17,#18);\n\
+#19=CURVE_3D_ELEMENT_REPRESENTATION('ce',(#6),#3,(#12),#10,#20,#21,#18);\n\
+#16=SURFACE_ELEMENT_DESCRIPTOR('d',());\n\
+#17=SURFACE_ELEMENT_PROPERTY('p');\n\
+#18=ELEMENT_MATERIAL('m','desc',());\n\
+#20=CURVE_ELEMENT_DESCRIPTOR('cd',());\n\
+#21=CURVE_ELEMENT_PROPERTY('cp');\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let fea = file.fea();
+        assert_eq!(fea.nodes.len(), 3);
+        assert_eq!(fea.elements.len(), 3);
+        assert_eq!(fea.elements[1].property, Some(17));
+        assert_eq!(fea.elements[2].property, Some(21));
+        let written = write_fea_step(fea, &StepWriteOptions::default()).unwrap();
+        assert!(written.contains("NODE_REPRESENTATION('n1',(#6),#3,#10);"));
+        assert!(written.contains("NODE_WITH_VECTOR('n2',(#6),#3,#10);"));
+        assert!(written.contains("NODE_WITH_SOLUTION_COORDINATE_SYSTEM('n3',(#6),#3,#10);"));
+        assert!(written.contains("ELEMENT_REPRESENTATION('er',(#6),#3,(#11,#12));"));
+        assert!(
+            written
+                .contains("SURFACE_3D_ELEMENT_REPRESENTATION('se',(#6),#3,(#11),#10,#16,#17,#18);")
+        );
+        assert!(
+            written
+                .contains("CURVE_3D_ELEMENT_REPRESENTATION('ce',(#6),#3,(#12),#10,#20,#21,#18);")
+        );
         let back = parse_text(&written);
         assert_eq!(back.fea(), fea);
     }
