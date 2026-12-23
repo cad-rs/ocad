@@ -67,10 +67,10 @@
 | W-5.1 | 布尔语料 runner/评分 | 记录导入 + 按调用运行我们的布尔并对照闭式体积; 先解析面 | W-5.0; B-rep 记录读取 (W-3 前置) | 待开始 |
 | W-5.2 | brep-bench 布尔选案 | 抓取 37 个 md 案例并映射到合成几何/真值 | W-5.1 | 待开始 |
 | W-6.0 | STEP 语料工具 | `cargo xtask step-corpus {fetch,report,diff,import}`; step-conformance + NIST 快照/目录/差分 + 我们的 STEP 导入诊断 | — | 工具完成 (2026-12-15); import 基线段已跑; 细分评分待 tess |
-| W-6.1 | 跨内核一致性套件跟踪工具 | `cargo xtask conformance {fetch,report,diff}`; 版本/内核注册表/family 目录/差分 | — | 完成 (2026-12-15); adapter 待开始 |
+| W-6.1 | 跨内核一致性套件跟踪工具 | `cargo xtask conformance {fetch,report,diff,step,serve}`; 版本/内核注册表/family 目录/差分 + 最小 STEP JSON-line adapter 与手写夹具 runner | — | 完成 (2026-12-15); STEP adapter/夹具门 2026-12-23 接入 |
 | W-6.2 | brep-bench 全量目录工具 | `cargo xtask bench-corpus {fetch,report,diff}`; 612 案 frontmatter 解析/分组/差分 | — | 完成 (2026-12-15) |
 | W-6.3 | Workpiece 布尔基准数据集工具 | `cargo xtask bool-bench {fetch,report,diff,fetch-data}`; 690 数据集清单 + baseline + 下载校验 | — | 完成 (2026-12-15) |
-| W-6.4 | 小型 B-rep/STEP 夹具工具 | `cargo xtask fixture-corpus {fetch,report,diff}`; usd-brep 31 brep + cadrs 期望/夹具 + springrep 夹具 | — | 完成 (2026-12-15) |
+| W-6.4 | 小型 B-rep/STEP 夹具工具 | `cargo xtask fixture-corpus {fetch,report,diff,step}`; usd-brep 31 brep + cadrs 期望/夹具 + springrep 夹具 + springrep STEP 导入/写回门 | — | 完成 (2026-12-15); `step` 门 2026-12-23 接入 |
 | W-6.5 | MFCAD 元数据/子集工具 | `cargo xtask mfcad-corpus {fetch,report,diff,extract}`; 树级目录 + 子集抽取 | — | 完成 (2026-12-15) |
 | W-6.6 | Manifold 网格夹具工具 | `cargo xtask mesh-corpus {fetch,report,diff}`; 55 个网格夹具 | — | 完成 (2026-12-15) |
 
@@ -423,10 +423,10 @@ cargo test --release -p solidcore-ops --test kernel_cases -- --ignored
 | 命令 | 默认目录 | 上游与当前 pin (2026-12-15) | 输出 |
 |---|---|---|---|
 | `cargo xtask step-corpus {fetch,report,diff,import}` | `temp/corpus/step/` | `dan335/step-conformance` @ `3f6d18bc32aa636210e1fd6b1081dfe1ebe3e869`; 可选 NIST 档案 (SHA-256 `8fa78429e6d8d9b0d7681d223b6aa9ec98c3772185c55b1a0e3679b21c181911`) | `report/{summary.json,parts.tsv,nist_files.tsv}` |
-| `cargo xtask conformance {fetch,report,diff}` | `temp/corpus/conformance/` | `springcraft-ai/brep-conformance` @ `0c56dd4ee6cf23b417f9788f2c275a0fb65a8067` | `report/{summary.json,kernels.tsv,families.tsv}` |
+| `cargo xtask conformance {fetch,report,diff,step,serve}` | `temp/corpus/conformance/` | `springcraft-ai/brep-conformance` @ `0c56dd4ee6cf23b417f9788f2c275a0fb65a8067` | `report/{summary.json,kernels.tsv,families.tsv,step_fixtures.tsv}` |
 | `cargo xtask bench-corpus {fetch,report,diff}` | `temp/corpus/bench/` | `bmander/brep-bench` @ `9ea876141a21d450d3aa15a82e8f1dbaf7657fb8` | `report/{summary.json,cases.tsv}` |
 | `cargo xtask bool-bench {fetch,report,diff,fetch-data}` | `temp/corpus/boolbench/` | `geop-cad/Workpiece` @ `50d6dd01f3382ec3c794f80d285311369a7e6e35` | `report/{summary.json,datasets.tsv,baseline_cases.tsv}`; 下载数据在 `data/` |
-| `cargo xtask fixture-corpus {fetch,report,diff}` | `temp/corpus/fixtures/` | `NVIDIA-Omniverse/usd-brep` @ `9701dd0cf4b8f4fe379290b3032e9407deb220df`, `springcraft-ai/springrep` @ `16aac7251446a51c894843c6cf060cf399cde1c0`, `netrondev/cadrs` @ `ab8ddd640ee37b10dc2685bfc239caee9fea5825` | `report/{summary.json,usd_breps.tsv,springrep_fixtures.tsv,cadrs_fixtures.tsv}` |
+| `cargo xtask fixture-corpus {fetch,report,diff,step}` | `temp/corpus/fixtures/` | `NVIDIA-Omniverse/usd-brep` @ `9701dd0cf4b8f4fe379290b3032e9407deb220df`, `springcraft-ai/springrep` @ `16aac7251446a51c894843c6cf060cf399cde1c0`, `netrondev/cadrs` @ `ab8ddd640ee37b10dc2685bfc239caee9fea5825` | `report/{summary.json,usd_breps.tsv,springrep_fixtures.tsv,cadrs_fixtures.tsv,springrep_step.tsv}` |
 | `cargo xtask mfcad-corpus {fetch,report,diff,extract}` | `temp/corpus/mfcad/` | `hducg/MFCAD` @ `ef6d58a40164d5192666821ce98d0cc90e379fac` | `report/{summary.json,files.tsv}`; 子集在 `subset/` |
 | `cargo xtask mesh-corpus {fetch,report,diff}` | `temp/corpus/mesh/` | `elalish/manifold` @ `b34605c60a00466626e3f547a775a36eb8067eb3` | `report/{summary.json,mesh_fixtures.tsv}` |
 
@@ -471,7 +471,8 @@ cargo test --release -p solidcore-ops --test kernel_cases -- --ignored
 
 - 当前快照: `suite=3.0.2`, `contract=3.0.2`, `protocol=2.0.1`, `results_format=1`; `family_blocks=433`, `family_cases=5050`, `extra_cases=86` (TRANSFORMS 40 + STRETCHES 30 + TRANSFORM_LIMITS 16), `base_cases=5136`, `nist_cases=33`, `cases_with_nist=5169` (与官方站点 5,169 一致); 注册内核 9 个; NIST `validation.json` 33 个文件中 15 个带自报 volume/area.
 - `kernels.tsv`: 内核/版本/许可/源仓库/adapter 仓库与 commit; `families.tsv`: family 名/kind (family/feature/numbered)/version/count; `summary.json` 含完整 family 列表与 NIST 文件清单.
-- 用途: 这是最终验收面的跟踪器, **不是当前 runner**: 上游通过 JSON-line adapter 驱动 (协议版本写在 `protocol/Cargo.toml`); 待核心建模面具备后写私有 adapter (规则 5.7/6: 不把 suite 代码/数据复制进发布物), 并按 `--family` 选择先跑解析几何/布尔/STEP 子集; `diff` 负责监测 suite/协议/内核注册表/family 计数变化.
+- 用途: 这是最终验收面的跟踪器, **不是当前 runner**: 上游通过 JSON-line adapter 驱动 (协议版本写在 `protocol/Cargo.toml`); 不执行上游 suite 代码, 不复制 suite 代码/数据进发布物; 按 `--family` 选择先跑解析几何/布尔/STEP 子集; `diff` 负责监测 suite/协议/内核注册表/family 计数变化.
+- **最小 STEP adapter + 手写夹具门 (`cargo xtask conformance step`, 2026-12-23 新增)**: `xtask` 新增 `conformance serve` (JSON-line 协议 wire 版本 v1.1.0 (`PROTOCOL_VERSION`, crate 版本 2.0.1): `hello`/`reset`/`read_step`/`volume`/`area`/`check`; 全部调用 `ocad-step` 与内核测量/`ocad-healing` 检查, 不经过 XDE/DRAW) 与 `conformance step` runner (读取 pinned snapshot 的 `suite/fixtures/step/` 18 个手写对抗 STEP 文本, 按 suite 的 `ReadAs` 模式与闭式体积/面积判定; 不执行上游 runner). 当前结果: **total=18 passed=14 failed=0 unsupported=4** (4 个为要求 `sew` 的松散面壳夹具, kernel 未提供 `sew` 故按协议记 unsupported; 报告 `report/step_fixtures.tsv`). 本轮由该门暴露并修复 5 项内核问题: 零长度 `LINE` 边映射/零长度边范围保持; `UNIFORM_B_SPLINE_SURFACE`/`QUASI_UNIFORM_B_SPLINE_SURFACE` 关键字别名; 非双线性平面样条面的几何平面体积/面积; 无界二次曲线线性拉伸面的投影/体积与扫掠面积积分精度; void 壳越出外壳的合法性检查.
 
 ### 13.3 bench-corpus (brep-bench 全量目录)
 
@@ -491,6 +492,7 @@ cargo test --release -p solidcore-ops --test kernel_cases -- --ignored
 
 - 当前快照: usd-brep `TestFiles/occt_breps` **31** 个 `.brep` (含 seam/pole/稀疏/不一致 pcurve/双圈周期面/NURBS 等); cadrs `usd_brep_files.rs` 期望表 **29** 条 (face/solid 数、volume/area, 闭式或回归值); 差 2 个 (`periodic_nurbs_cylinder_across_seam`, `plane_bspline_bulge`) 待补期望; springrep `tests/fixtures` **26** 文件 (21 STEP + 5 NOTICE, MIT/Apache); cadrs 夹具 **810** 文件 (groups: tests 212 / fixtures 71 / scenarios 527; 18.8 MB + 7.3 MB + 1.7 MB, 含 `.body` 53、`.brep` 31、`.cadrs` 46、场景 527 等).
 - `report/{summary.json,usd_breps.tsv,springrep_fixtures.tsv,cadrs_fixtures.tsv}`: usd 表按文件名合并期望值; springrep 表登记路径/字节/sha256/kind; cadrs 表登记路径/字节/sha256。
+- `cargo xtask fixture-corpus step [--dir DIR] [--out FILE] [--filter TEXT]` (2026-12-23 新增): 读取 pinned snapshot 与 springrep checkout, 对 `springrep/tests/fixtures/*.step` 复用 `step-corpus write-roundtrip` 的导入/写出/重读一致性检查, 输出 `report/springrep_step.tsv` (`.step-corpus` 同版 26 列 TSV) 并汇总 total/clean/no_brep/failed; 当前 21 个对抗 STEP: total=21 clean=21 no_brep=0 failed=0。
 - 用途: 作为 B-rep 读取/查询/极值/求交与 STEP 导入的早期对抗回归输入 (小、许可干净); `diff` 跟踪上游新增文件或期望表变化.
 
 ### 13.6 mfcad-corpus (P3 大标注集, 元数据优先)
@@ -520,10 +522,10 @@ cargo test --release -p solidcore-ops --test kernel_cases -- --ignored
 | `bool-corpus` | 完成 (fetch/report/diff) | rig 394 tracked 布尔调用 + 116 boolean_tagged; pin_tests 1,327; brep-bench 布尔元数据 | `cargo xtask bool-corpus ...` |
 | `ssi-corpus` | 初版 (fetch/list/run/score; 生产代码稳定后重跑) | 119 案 | `cargo xtask ssi-corpus ...` |
 | `step-corpus` | 完成 (fetch/report/diff/import 诊断/mesh 评分) | 27 STEP 部件 (20 truth) + NIST 33; import: 27/27 解析映射, 30/30 solid 建体成功 + 1/1 壳模型片体 (`bowl_01` 5 面); `--nist`: 33/33 解析映射, 32/32 solid 成功 + 31/31 壳模型片体 (一文件纯三角化无 B-rep); mesh: 27×4 档 **108/108 通过** (生成 76/76 + freeform 4/4 + shop 28/28, 见 §13.1), `--nist` 参考网格评分 33/33 可评分 (11/33 全过, 余为结构性缺口, 见 §13.1), `.bin` 可导出 | `cargo xtask step-corpus ...` |
-| `conformance` | 完成跟踪 (fetch/report/diff; adapter 待内核能力) | suite 3.0.2, 5,169 cases, 9 内核 | `cargo xtask conformance ...` |
+| `conformance` | 完成跟踪 (fetch/report/diff) + 最小 STEP adapter/手写夹具门 (`step`/`serve`) | suite 3.0.2, 5,169 cases, 9 内核; STEP 手写夹具 14/14 可执行通过 (4 个 sew unsupported) | `cargo xtask conformance ...` |
 | `bench-corpus` | 完成 (fetch/report/diff) | 612 案 / 23 类; 595 settled | `cargo xtask bench-corpus ...` |
 | `bool-bench` | 完成 (fetch/report/diff/fetch-data) | 690 数据集条目, 1,902 baseline 案 | `cargo xtask bool-bench ...` |
-| `fixture-corpus` | 完成 (fetch/report/diff) | usd-brep 31 brep + 29 期望; springrep 26 文件; cadrs 810 夹具 | `cargo xtask fixture-corpus ...` |
+| `fixture-corpus` | 完成 (fetch/report/diff/step) | usd-brep 31 brep + 29 期望; springrep 26 文件 (21 STEP 导入/写回门 21/21 clean); cadrs 810 夹具 | `cargo xtask fixture-corpus ...` |
 | `mfcad-corpus` | 完成 (fetch/report/diff/extract) | tree 30,983 文件: 15,488 STEP + 15,488 label; 子集抽取验证 | `cargo xtask mfcad-corpus ...` |
 | `mesh-corpus` | 完成 (fetch/report/diff) | Manifold 55 网格夹具 (34.1 MB) | `cargo xtask mesh-corpus ...` |
 

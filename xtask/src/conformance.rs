@@ -48,15 +48,19 @@ pub fn run(args: &[String]) -> Result<(), String> {
         "fetch" => cmd_fetch(&args[1..]),
         "report" => cmd_report(&args[1..]),
         "diff" => cmd_diff(&args[1..]),
+        "step" => crate::conformance_step::cmd_step(&args[1..]),
+        "serve" => crate::conformance_step::serve(),
         other => Err(format!("unknown conformance command {other}; {}", usage())),
     }
 }
 
 fn usage() -> String {
-    "usage: cargo xtask conformance <fetch|report|diff> [...]\
+    "usage: cargo xtask conformance <fetch|report|diff|step|serve> [...]\
      \n  fetch  [--dir DIR] [--rev REV]\
      \n  report [--dir DIR] [--out DIR]\
-     \n  diff   --old DIR --new DIR [--out FILE]"
+     \n  diff   --old DIR --new DIR [--out FILE]\
+     \n  step   [--dir DIR] [--out FILE] [--filter TEXT]\
+     \n  serve  (JSON-line STEP adapter on stdin/stdout)"
         .into()
 }
 

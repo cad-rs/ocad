@@ -199,6 +199,30 @@ pub(crate) fn canonical_curve(curve: &Curve3) -> Option<Curve3> {
     }
 }
 
+/// A finite search window for an unbounded non-periodic extrusion basis:
+/// the parabola parameter is a length scaled by its focal distance, the
+/// hyperbola angle grows only logarithmically with the coordinate radius.
+fn extrusion_u_window(basis: &Curve3, p: Point3<f64>) -> Option<(f64, f64)> {
+    match basis {
+        Curve3::Parabola(parabola) => {
+            let r = (p - parabola.vertex()).norm();
+            let span = (4.0 * parabola.focal() * r.max(1.0)).sqrt().max(2.0) + 2.0;
+            Some((-span, span))
+        }
+        Curve3::Hyperbola(hyperbola) => {
+            let r = (p - hyperbola.center()).norm();
+            let scale = hyperbola
+                .major_radius()
+                .min(hyperbola.minor_radius())
+                .max(1.0e-12);
+            let span = (2.0 * r / scale).max(1.0).ln() + 2.0;
+            Some((-span, span))
+        }
+        Curve3::Offset(offset) => extrusion_u_window(&offset.basis, p),
+        _ => None,
+    }
+}
+
 /// Maps a world point to face (u, v) parameters for the supported surfaces.
 pub fn surface_to_uv(surface: &Surface, p: Point3<f64>) -> Result<(f64, f64), DomainError> {
     surface_to_uv_seeded(surface, p, None)
@@ -289,10 +313,12 @@ pub fn surface_to_uv_seeded(
                 let b = s.basis.point(u).map_err(|_| DomainError::Missing)?;
                 Ok(perp(p - b).norm_squared())
             };
-            let (lo, hi) = s.u_domain();
-            if !(lo.is_finite() && hi.is_finite() && hi > lo) {
-                return Err(DomainError::Unsupported);
-            }
+            let domain = s.u_domain();
+            let (lo, hi) = if domain.0.is_finite() && domain.1.is_finite() && domain.1 > domain.0 {
+                domain
+            } else {
+                extrusion_u_window(&s.basis, p).ok_or(DomainError::Unsupported)?
+            };
             let refine = |mut u: f64| -> Result<(f64, bool), DomainError> {
                 let mut converged = false;
                 for _ in 0..24 {
@@ -2949,6 +2975,7 @@ struct DensityTable {
     x0: f64,
     dx: f64,
     cumulative: Vec<f64>,
+    values: Vec<f64>,
     period: Option<f64>,
 }
 
@@ -2961,34 +2988,60 @@ impl DensityTable {
     ) -> Result<Self, DomainError> {
         const N: usize = 256;
         let dx = (x1 - x0) / N as f64;
+        let mut values = Vec::with_capacity(N + 1);
+        for k in 0..=N {
+            values.push(density(x0 + dx * k as f64)?);
+        }
+        let xs = ocad_math::gauss_points::gauss_points(3);
+        let ws = ocad_math::gauss_points::gauss_weights(3);
         let mut cumulative = Vec::with_capacity(N + 1);
         cumulative.push(0.0);
         let mut acc = 0.0;
-        let mut prev = density(x0)?;
-        for k in 1..=N {
-            let x = x0 + dx * k as f64;
-            let cur = density(x)?;
-            acc += (prev + cur) * 0.5 * dx;
+        for k in 0..N {
+            let a = x0 + dx * k as f64;
+            let mid = a + 0.5 * dx;
+            let half = 0.5 * dx;
+            let mut sum = 0.0;
+            for (&x, &w) in xs.iter().zip(&ws) {
+                sum += w * density(mid + half * x)?;
+            }
+            acc += half * sum;
             cumulative.push(acc);
-            prev = cur;
         }
         Ok(Self {
             x0,
             dx,
             cumulative,
+            values,
             period,
         })
     }
 
     /// The antiderivative at `x`, unwrapped (whole periods accumulate).
+    /// Cubic Hermite interpolation keeps the table's cumulative and node
+    /// densities consistent.
     fn at(&self, x: f64) -> f64 {
         let last = self.cumulative.len().saturating_sub(1);
         let bounded = |y: f64| -> f64 {
-            let steps = (self.cumulative.len() - 1) as f64;
-            let pos = ((y - self.x0) / self.dx).clamp(0.0, steps - 1.0e-9);
-            let i = pos.floor() as usize;
-            let frac = pos - i as f64;
-            self.cumulative[i] + frac * (self.cumulative[i + 1] - self.cumulative[i])
+            let span = self.dx * last as f64;
+            if y <= self.x0 {
+                return 0.0;
+            }
+            if y >= self.x0 + span {
+                return self.cumulative[last];
+            }
+            let pos = (y - self.x0) / self.dx;
+            let i = (pos.floor() as usize).min(last - 1);
+            let t = pos - i as f64;
+            let (t2, t3) = (t * t, t * t * t);
+            let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+            let h10 = t3 - 2.0 * t2 + t;
+            let h01 = -2.0 * t3 + 3.0 * t2;
+            let h11 = t3 - t2;
+            h00 * self.cumulative[i]
+                + h10 * self.dx * self.values[i]
+                + h01 * self.cumulative[i + 1]
+                + h11 * self.dx * self.values[i + 1]
         };
         match self.period {
             None => bounded(x),

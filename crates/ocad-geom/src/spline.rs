@@ -1253,24 +1253,110 @@ impl BSplineSurface {
         crate::Plane::try_new(origin, x_dir, y_dir).ok()
     }
 
-    /// The geometric plane of an affine bilinear patch: degree one in both
-    /// directions, four equal-weight corners forming a parallelogram at
-    /// any angle. The frame is orthonormal with its first axis along the
-    /// patch's `u` direction; unlike [`Self::planar_view`] the parameters
+    /// The geometric plane of a planar spline surface: an affine bilinear
+    /// patch, or any spline whose control points lie in one plane. The frame
+    /// is orthonormal with its normal matching the parameterization's
+    /// `Su x Sv` orientation; unlike [`Self::planar_view`] the parameters
     /// are not preserved.
     pub fn plane_carrier(&self) -> Option<crate::Plane> {
-        let patch = self.affine_patch()?;
-        let x_norm = patch.x.norm();
-        let normal = patch.x.cross(&patch.y);
-        let n_norm = normal.norm();
-        if x_norm <= 1.0e-12 || n_norm <= 1.0e-12 {
+        if let Some(patch) = self.affine_patch() {
+            let x_norm = patch.x.norm();
+            let normal = patch.x.cross(&patch.y);
+            let n_norm = normal.norm();
+            if x_norm <= 1.0e-12 || n_norm <= 1.0e-12 {
+                return None;
+            }
+            let x_dir = patch.x / x_norm;
+            // The frame's second axis lies in the patch, perpendicular to the
+            // first: the frame's normal is then the patch's.
+            let y_dir = normal.cross(&x_dir) / n_norm;
+            return crate::Plane::try_new(patch.origin, x_dir, y_dir).ok();
+        }
+        self.coplanar_plane()
+    }
+
+    /// The plane through all control points of a non-degenerate spline with
+    /// positive weights. This covers planar surfaces whose parameterization
+    /// is not bilinear (for example a degree-two patch with a still row of
+    /// control points).
+    fn coplanar_plane(&self) -> Option<crate::Plane> {
+        let points: Vec<Point3<f64>> = self
+            .controls
+            .iter()
+            .map(|c| {
+                (c.w.is_finite()
+                    && c.w > 0.0
+                    && c.x.is_finite()
+                    && c.y.is_finite()
+                    && c.z.is_finite())
+                .then_some(Point3::new(c.x, c.y, c.z))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let p0 = *points.first()?;
+        let scale = points
+            .iter()
+            .fold(1.0_f64, |acc, p| acc.max(p.coords.norm()));
+        let tol = 1.0e-9 * scale;
+        let e1 = points.iter().map(|p| p - p0).find(|v| v.norm() > tol)?;
+        let normal = points
+            .iter()
+            .filter_map(|p| {
+                let v = p - p0;
+                let n = e1.cross(&v);
+                (n.norm() > tol * e1.norm()).then_some(n)
+            })
+            .next()?
+            .normalize();
+        if points.iter().any(|p| (p - p0).dot(&normal).abs() > tol) {
             return None;
         }
-        let x_dir = patch.x / x_norm;
-        // The frame's second axis lies in the patch, perpendicular to the
-        // first: the frame's normal is then the patch's.
-        let y_dir = normal.cross(&x_dir) / n_norm;
-        crate::Plane::try_new(patch.origin, x_dir, y_dir).ok()
+        let ((u0, u1), (v0, v1)) = self.domain();
+        if !(u0.is_finite()
+            && u1.is_finite()
+            && v0.is_finite()
+            && v1.is_finite()
+            && u1 > u0
+            && v1 > v0)
+        {
+            return None;
+        }
+        let grid = 4usize;
+        let mut alignment = 0.0_f64;
+        'orient: for iu in 0..=grid {
+            for iv in 0..=grid {
+                let u = u0 + (u1 - u0) * iu as f64 / grid as f64;
+                let v = v0 + (v1 - v0) * iv as f64 / grid as f64;
+                let Ok((_, du, dv)) = self.point_and_derivatives(u, v) else {
+                    continue;
+                };
+                let cross = du.cross(&dv);
+                if cross.norm() > 1.0e-12 * du.norm() * dv.norm() {
+                    alignment = cross.dot(&normal);
+                    break 'orient;
+                }
+            }
+        }
+        if alignment == 0.0 {
+            return None;
+        }
+        let normal = if alignment < 0.0 { -normal } else { normal };
+        let (uc, vc) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
+        let origin = self.point(uc, vc).ok()?;
+        let x_dir = self
+            .u_derivative(uc, vc)
+            .ok()
+            .filter(|d| d.norm() > 1.0e-12)
+            .map(|d| d.normalize())
+            .unwrap_or_else(|| {
+                let axis = if normal.x.abs() < 0.9 {
+                    nalgebra::Vector3::x()
+                } else {
+                    nalgebra::Vector3::y()
+                };
+                (axis - normal * axis.dot(&normal)).normalize()
+            });
+        let y_dir = normal.cross(&x_dir);
+        crate::Plane::try_new(origin, x_dir, y_dir).ok()
     }
 
     /// The exact `(u, v)` of a point on a bilinear patch (degree one in
@@ -2934,6 +3020,42 @@ mod tests {
         )
         .unwrap();
         assert!(rational.planar_view().is_none());
+    }
+
+    #[test]
+    fn plane_carrier_accepts_a_planar_quadratic_patch() {
+        // Degree two in u with a still first row; all control points lie
+        // in the plane z = 5 + x / 10 + y / 20.
+        let controls = vec![
+            Vector4::new(0.0, 0.0, 5.0, 1.0),
+            Vector4::new(0.0, 0.0, 5.0, 1.0),
+            Vector4::new(10.0, 0.0, 6.0, 1.0),
+            Vector4::new(20.0, 0.0, 7.0, 1.0),
+            Vector4::new(0.0, 20.0, 6.0, 1.0),
+            Vector4::new(0.0, 20.0, 6.0, 1.0),
+            Vector4::new(10.0, 20.0, 7.0, 1.0),
+            Vector4::new(20.0, 20.0, 8.0, 1.0),
+        ];
+        let surface = BSplineSurface::try_new(
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+            controls,
+        )
+        .unwrap();
+        let plane = surface
+            .plane_carrier()
+            .expect("coplanar quadratic patch has a plane carrier");
+        assert!(surface.planar_view().is_none());
+        assert!((plane.normal() - Vector3::new(-0.1, -0.05, 1.0).normalize()).norm() < 1.0e-12);
+        for k in 0..=4 {
+            let u = k as f64 / 4.0;
+            let v = k as f64 / 4.0;
+            let p = surface.point(u, v).unwrap();
+            let signed = (p - plane.origin()).dot(&plane.normal());
+            assert!(signed.abs() < 1.0e-10, "{p:?} off plane by {signed}");
+        }
     }
 
     #[test]

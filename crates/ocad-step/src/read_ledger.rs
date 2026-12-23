@@ -1121,6 +1121,7 @@ const LEDGER: &[(&str, Status, &str)] = &[
         "other",
     ),
     ("quasi_uniform_surface", Status::Read, "geometry"),
+    ("quasi_uniform_b_spline_surface", Status::Read, "geometry"),
     (
         "quasi_uniform_surface_and_rational_b_spline_surface",
         Status::Read,
@@ -1431,6 +1432,7 @@ const LEDGER: &[(&str, Status, &str)] = &[
         "other",
     ),
     ("uniform_surface", Status::Read, "geometry"),
+    ("uniform_b_spline_surface", Status::Read, "geometry"),
     (
         "uniform_surface_and_rational_b_spline_surface",
         Status::Read,

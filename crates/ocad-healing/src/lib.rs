@@ -138,6 +138,13 @@ pub enum Defect {
         /// Signed volume.
         volume: f64,
     },
+    /// A void shell reaches outside its solid's outer shell.
+    VoidOutsideOuter {
+        /// The solid.
+        solid: SolidId,
+        /// The offending void shell.
+        void: ShellId,
+    },
 }
 
 impl Defect {
@@ -797,12 +804,61 @@ pub fn analyze(body: &Body, options: &HealingOptions) -> HealingAnalysis {
     for index in 0..topo.len_solids() {
         let solid = SolidId(index as u32);
         if let Ok(volume) = ocad_topoalgo::solid_volume(body, solid, &t) {
-            if volume < 0.0 {
+            if volume <= 0.0 {
                 defects.push(Defect::InvertedSolid { solid, volume });
+            }
+        }
+        let Ok(data) = body.solid(solid) else {
+            continue;
+        };
+        let Some((outer_min, outer_max)) = shell_bounds(body, data.shell) else {
+            continue;
+        };
+        let tol = t.linear.max(1.0e-12);
+        for void in data.voids {
+            let Some((void_min, void_max)) = shell_bounds(body, void) else {
+                continue;
+            };
+            if (0..3).any(|k| void_min[k] < outer_min[k] - tol || void_max[k] > outer_max[k] + tol)
+            {
+                defects.push(Defect::VoidOutsideOuter { solid, void });
             }
         }
     }
     HealingAnalysis { defects }
+}
+
+/// Bounding box of all vertices reached by a shell's face loops.
+fn shell_bounds(body: &Body, shell: ShellId) -> Option<([f64; 3], [f64; 3])> {
+    let faces = body.topo().shell_faces(shell)?;
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    let mut any = false;
+    for use_ in faces {
+        let loops = body.topo().face_loops(use_.face)?;
+        for loop_ in loops {
+            for edge in &loop_.uses {
+                for vertex in [
+                    body.topo().edge_start(edge.edge),
+                    body.topo().edge_end(edge.edge),
+                ] {
+                    let Some(vertex) = vertex else {
+                        continue;
+                    };
+                    let Ok(point) = body.point(vertex) else {
+                        continue;
+                    };
+                    any = true;
+                    for k in 0..3 {
+                        let value = point[k];
+                        min[k] = min[k].min(value);
+                        max[k] = max[k].max(value);
+                    }
+                }
+            }
+        }
+    }
+    any.then_some((min, max))
 }
 
 /// Validates a body (H-10): returns `Ok` when no validity failure is found.

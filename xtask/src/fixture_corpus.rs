@@ -1,12 +1,13 @@
 //! Small fixture corpus driver: fetches pinned read-only snapshots of the
 //! NVIDIA usd-brep BRep corner-case files, the expected-value table from the
-//! cadrs test suite, and the springrep STEP fixtures, then catalogs and diffs
-//! them.
+//! cadrs test suite, and the springrep STEP fixtures, then catalogs, diffs,
+//! and runs the kernel import/write-roundtrip gate over the springrep files.
 //!
 //! Invocation:
 //!   cargo xtask fixture-corpus fetch [--dir DIR]
 //!   cargo xtask fixture-corpus report [--dir DIR] [--out DIR]
 //!   cargo xtask fixture-corpus diff --old DIR --new DIR [--out FILE]
+//!   cargo xtask fixture-corpus step [--dir DIR] [--out FILE] [--filter TEXT]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -45,6 +46,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         "fetch" => cmd_fetch(&args[1..]),
         "report" => cmd_report(&args[1..]),
         "diff" => cmd_diff(&args[1..]),
+        "step" => cmd_step(&args[1..]),
         other => Err(format!(
             "unknown fixture-corpus command {other}; {}",
             usage()
@@ -53,10 +55,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
 }
 
 fn usage() -> String {
-    "usage: cargo xtask fixture-corpus <fetch|report|diff> [...]\
+    "usage: cargo xtask fixture-corpus <fetch|report|diff|step> [...]\
      \n  fetch  [--dir DIR]\
      \n  report [--dir DIR] [--out DIR]\
-     \n  diff   --old DIR --new DIR [--out FILE]"
+     \n  diff   --old DIR --new DIR [--out FILE]\
+     \n  step   [--dir DIR] [--out FILE] [--filter TEXT]"
         .into()
 }
 
@@ -468,6 +471,77 @@ fn write_spring_tsv(path: &Path, s: &Summary) -> Result<(), String> {
         let _ = writeln!(out, "{}\t{}\t{}\t{}", f.path, f.bytes, f.sha256, kind);
     }
     fs::write(path, out).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+fn cmd_step(args: &[String]) -> Result<(), String> {
+    let mut dir = default_dir();
+    let mut out: Option<PathBuf> = None;
+    let mut filter: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => dir = PathBuf::from(take_value(args, &mut i, "--dir")?),
+            "--out" => out = Some(PathBuf::from(take_value(args, &mut i, "--out")?)),
+            "--filter" => filter = Some(take_value(args, &mut i, "--filter")?),
+            other => return Err(format!("unknown step argument {other}")),
+        }
+        i += 1;
+    }
+    read_snapshot(&dir)?;
+    let out_path = out.unwrap_or_else(|| dir.join("report").join("springrep_step.tsv"));
+    let fixtures = dir.join("springrep").join("tests").join("fixtures");
+    let mut paths = Vec::new();
+    walk_files(&fixtures, &mut paths)?;
+    paths.sort();
+    let mut rows = Vec::new();
+    for path in paths {
+        let is_step = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("step") || ext.eq_ignore_ascii_case("stp"));
+        if !is_step {
+            continue;
+        }
+        let rel = rel_path(&fixtures, &path);
+        if let Some(filter) = &filter {
+            if !rel.contains(filter.as_str()) {
+                continue;
+            }
+        }
+        rows.push(crate::step_corpus::write_roundtrip_part(
+            &path,
+            &rel,
+            "springrep",
+            false,
+            None,
+        ));
+    }
+    fs::create_dir_all(out_path.parent().unwrap_or_else(|| Path::new(".")))
+        .map_err(|e| format!("cannot create report directory: {e}"))?;
+    crate::step_corpus::write_roundtrip_tsv(&out_path, &rows)?;
+    let clean = rows
+        .iter()
+        .filter(|r| r.error.is_none() && !r.no_brep)
+        .count();
+    let no_brep = rows.iter().filter(|r| r.no_brep).count();
+    let failed = rows.len() - clean - no_brep;
+    println!(
+        "fixture-corpus step: total={} clean={} no_brep={} failed={}",
+        rows.len(),
+        clean,
+        no_brep,
+        failed
+    );
+    for row in rows.iter().filter(|r| r.no_brep) {
+        println!("  no_brep: {}", row.part);
+    }
+    for row in rows.iter().filter(|r| r.error.is_some()) {
+        if let Some(err) = &row.error {
+            println!("  {}: {}", row.part, err);
+        }
+    }
+    println!("wrote {}", out_path.display());
+    Ok(())
 }
 
 fn cmd_diff(args: &[String]) -> Result<(), String> {

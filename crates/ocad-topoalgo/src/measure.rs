@@ -295,11 +295,15 @@ fn extrusion_face_volume(
     surface: &ocad_brep::ExtrusionSurface,
 ) -> Result<f64, MeasureError> {
     let parameterized = Surface::Extrusion(surface.clone());
-    let (domain_lo, domain_hi) = surface.u_domain();
-    if !(domain_lo.is_finite() && domain_hi.is_finite() && domain_hi > domain_lo) {
+    let (raw_lo, raw_hi) = surface.u_domain();
+    let period = extrusion_period(&surface.basis);
+    if period.is_some() && !(raw_lo.is_finite() && raw_hi.is_finite() && raw_hi > raw_lo) {
         return Err(MeasureError::Unsupported);
     }
-    let period = extrusion_period(&surface.basis);
+    // An unbounded non-periodic basis (a parabola or hyperbola) has no
+    // natural left end; any finite anchor works because only potential
+    // differences around a closed loop enter the integral.
+    let domain_lo = if raw_lo.is_finite() { raw_lo } else { 0.0 };
     let period_integral = match period {
         Some(p) => Some(extrusion_integral(
             &surface.basis,
@@ -1298,6 +1302,17 @@ pub fn face_area(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, Me
         let mut area = 0.0;
         for loop_index in 0..loops.len() {
             area += signed_uv_area(body, use_.face, loop_index)?;
+        }
+        return Ok(area.abs());
+    }
+    // A planar spline (or other geometric-plane carrier) whose
+    // parameterization is not the plane's own: integrate the loop in space.
+    if let Some(plane) = crate::domain::geometric_plane(surface) {
+        let n_out = body.face_outward_normal(use_.face, plane.normal());
+        let mut area = 0.0;
+        for loop_index in 0..loops.len() {
+            area +=
+                planar_loop_area_along(body, use_.face, loop_index, n_out).map_err(domain_map)?;
         }
         return Ok(area.abs());
     }

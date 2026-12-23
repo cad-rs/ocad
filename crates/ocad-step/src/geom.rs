@@ -1990,19 +1990,23 @@ impl MappedFile {
         else {
             return false;
         };
-        if edge.start != edge.end {
+        let vertex_point = |id: u64| {
+            self.vertex_points
+                .iter()
+                .find(|vertex| vertex.id == id)
+                .and_then(|vertex| match self.model.point(vertex.point) {
+                    Some(MappedPoint::P3(point)) => Some(point),
+                    _ => None,
+                })
+        };
+        let (Some(start), Some(end)) = (vertex_point(edge.start), vertex_point(edge.end)) else {
+            return false;
+        };
+        let tol = 1.0e-6;
+        if (start - end).norm() > tol {
             return false;
         }
-        let Some(vertex) = self
-            .vertex_points
-            .iter()
-            .find(|vertex| vertex.id == edge.start)
-        else {
-            return false;
-        };
-        let Some(MappedPoint::P3(target)) = self.model.point(vertex.point) else {
-            return false;
-        };
+        let target = start;
         let Some(curve) = self.model.curve(edge.curve) else {
             return false;
         };
@@ -2388,12 +2392,17 @@ impl GeometryMapper {
                 has("quasi_uniform_curve"),
                 has("bezier_curve"),
             )
-        } else if has("quasi_uniform_surface") || has("uniform_surface") || has("bezier_surface") {
+        } else if has("quasi_uniform_surface")
+            || has("uniform_surface")
+            || has("quasi_uniform_b_spline_surface")
+            || has("uniform_b_spline_surface")
+            || has("bezier_surface")
+        {
             self.map_implicit_spline_surface(
                 id,
                 &params,
                 has("rational_b_spline_surface"),
-                has("quasi_uniform_surface"),
+                has("quasi_uniform_surface") || has("quasi_uniform_b_spline_surface"),
                 has("bezier_surface"),
             )
         } else if has("trimmed_curve") && simple {
@@ -4540,9 +4549,8 @@ impl GeometryMapper {
                 let MappedDirection::D3(direction) = vector.orientation else {
                     return Err(Skip::Bad("3D line direction vector is not 3D"));
                 };
-                if vector.magnitude < 1e-12 {
-                    return Err(Skip::Bad("line direction vector has zero magnitude"));
-                }
+                // A zero-magnitude vector still names a direction; keep it as
+                // a collapsed line carrier so zero-length edges map.
                 let line = Line3::try_new(origin, direction)
                     .map_err(|_| Skip::Bad("line did not validate"))?;
                 self.built
@@ -4718,12 +4726,17 @@ impl GeometryMapper {
             self.map_offset_surface(id, &params)?;
         } else if has("b_spline_surface_with_knots") {
             self.map_spline_surface(id, &params, has("rational_b_spline_surface"))?;
-        } else if has("quasi_uniform_surface") || has("uniform_surface") || has("bezier_surface") {
+        } else if has("quasi_uniform_surface")
+            || has("uniform_surface")
+            || has("quasi_uniform_b_spline_surface")
+            || has("uniform_b_spline_surface")
+            || has("bezier_surface")
+        {
             self.map_implicit_spline_surface(
                 id,
                 &params,
                 has("rational_b_spline_surface"),
-                has("quasi_uniform_surface"),
+                has("quasi_uniform_surface") || has("quasi_uniform_b_spline_surface"),
                 has("bezier_surface"),
             )?;
         } else if has("surface_replica") {
@@ -5327,9 +5340,9 @@ impl GeometryMapper {
         self.build_spline_curve(id, degree, points, mults, knots, weights)
     }
 
-    /// `QUASI_UNIFORM_SURFACE`, `UNIFORM_SURFACE`, `BEZIER_SURFACE` (+ the
-    /// rational complex group): the curve rule per direction (see
-    /// `map_implicit_spline_curve`).
+    /// `QUASI_UNIFORM_SURFACE`, `UNIFORM_SURFACE`, `BEZIER_SURFACE`, and
+    /// their `*_B_SPLINE_*` spellings (+ the rational complex group): the
+    /// curve rule per direction (see `map_implicit_spline_curve`).
     fn map_implicit_spline_surface(
         &mut self,
         id: u64,
@@ -8422,6 +8435,88 @@ geometric_representation_item&rational_b_spline_surface&representation_item&surf
         assert_eq!(line.point(0.0), Point3::new(0.0, 0.0, 0.0));
         assert!((line.derivative() - Vector3::new(0.0, 1.0, 0.0)).norm() < 1e-12);
         assert!((param_scale - 5.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn zero_length_line_keeps_a_collapsed_carrier() {
+        let file = run(&[
+            pt(1, 2.0, 3.0, 4.0),
+            dir(2, 0.0, 0.0, 1.0),
+            Entity {
+                id: 3,
+                keyword: "vector".into(),
+                params: vec![Param::Str("".into()), rr(2), r(0.0)],
+            },
+            Entity {
+                id: 4,
+                keyword: "line".into(),
+                params: vec![Param::Str("".into()), rr(1), rr(3)],
+            },
+        ])
+        .unwrap();
+        let MappedCurve::Line(line, param_scale) = file.model.curve(4).unwrap() else {
+            panic!("expected line");
+        };
+        assert!(param_scale.abs() <= 1e-12);
+        assert_eq!(line.point(0.0), Point3::new(2.0, 3.0, 4.0));
+    }
+
+    #[test]
+    fn uniform_b_spline_surface_spelling_maps_like_uniform_surface() {
+        let controls: Vec<Entity> = (0..4)
+            .map(|k| pt(10 + k, (k % 2) as f64, (k / 2) as f64, 0.0))
+            .collect();
+        let rows = Param::List(vec![
+            Param::List(vec![rr(10), rr(11)]),
+            Param::List(vec![rr(12), rr(13)]),
+        ]);
+        for keyword in ["uniform_surface", "uniform_b_spline_surface"] {
+            let surface = Entity {
+                id: 20,
+                keyword: keyword.into(),
+                params: vec![
+                    Param::Str("".into()),
+                    i(1),
+                    i(1),
+                    rows.clone(),
+                    Param::Enumeration("unspecified".into()),
+                    Param::Enumeration("f".into()),
+                    Param::Enumeration("f".into()),
+                    Param::Enumeration("f".into()),
+                ],
+            };
+            let mut entities = controls.clone();
+            entities.push(surface);
+            let file = run(&entities).unwrap();
+            let MappedSurface::Spline(s) = file.model.surface(20).unwrap() else {
+                panic!("expected spline surface");
+            };
+            let ((u0, u1), (v0, v1)) = s.domain();
+            let mid = s.point(0.5 * (u0 + u1), 0.5 * (v0 + v1)).unwrap();
+            assert_eq!(mid, Point3::new(0.5, 0.5, 0.0));
+        }
+        let quasi = Entity {
+            id: 21,
+            keyword: "quasi_uniform_b_spline_surface".into(),
+            params: vec![
+                Param::Str("".into()),
+                i(1),
+                i(1),
+                rows,
+                Param::Enumeration("unspecified".into()),
+                Param::Enumeration("f".into()),
+                Param::Enumeration("f".into()),
+                Param::Enumeration("f".into()),
+            ],
+        };
+        let mut entities = controls;
+        entities.push(quasi);
+        let file = run(&entities).unwrap();
+        let MappedSurface::Spline(s) = file.model.surface(21).unwrap() else {
+            panic!("expected spline surface");
+        };
+        assert_eq!(s.point(0.0, 0.0).unwrap(), Point3::new(0.0, 0.0, 0.0));
+        assert_eq!(s.point(1.0, 1.0).unwrap(), Point3::new(1.0, 1.0, 0.0));
     }
 
     #[test]

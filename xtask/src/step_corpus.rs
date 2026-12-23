@@ -1984,33 +1984,33 @@ fn cmd_write_roundtrip(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-struct RoundtripRow {
-    part: String,
-    kind: String,
-    mode: String,
-    bodies_in: usize,
-    bodies_out: usize,
-    vertices_in: usize,
-    vertices_out: usize,
-    edges_in: usize,
-    edges_out: usize,
-    faces_in: usize,
-    faces_out: usize,
-    solids_in: usize,
-    solids_out: usize,
-    pcurves_in: usize,
-    pcurves_out: usize,
-    windows_in: usize,
-    windows_out: usize,
-    bbox_deviation: f64,
-    volume_deviation: f64,
-    no_brep: bool,
-    occurrences_in: usize,
-    occurrences_out: usize,
-    names_ok: bool,
-    transforms_ok: bool,
-    instances_ok: bool,
-    error: Option<String>,
+pub(crate) struct RoundtripRow {
+    pub(crate) part: String,
+    pub(crate) kind: String,
+    pub(crate) mode: String,
+    pub(crate) bodies_in: usize,
+    pub(crate) bodies_out: usize,
+    pub(crate) vertices_in: usize,
+    pub(crate) vertices_out: usize,
+    pub(crate) edges_in: usize,
+    pub(crate) edges_out: usize,
+    pub(crate) faces_in: usize,
+    pub(crate) faces_out: usize,
+    pub(crate) solids_in: usize,
+    pub(crate) solids_out: usize,
+    pub(crate) pcurves_in: usize,
+    pub(crate) pcurves_out: usize,
+    pub(crate) windows_in: usize,
+    pub(crate) windows_out: usize,
+    pub(crate) bbox_deviation: f64,
+    pub(crate) volume_deviation: f64,
+    pub(crate) no_brep: bool,
+    pub(crate) occurrences_in: usize,
+    pub(crate) occurrences_out: usize,
+    pub(crate) names_ok: bool,
+    pub(crate) transforms_ok: bool,
+    pub(crate) instances_ok: bool,
+    pub(crate) error: Option<String>,
 }
 
 fn parse_step(bytes: &[u8]) -> Result<MappedFile, String> {
@@ -2088,7 +2088,7 @@ fn body_volume_deviation(left: &[ocad_brep::Body], right: &[ocad_brep::Body]) ->
     worst
 }
 
-fn write_roundtrip_part(
+pub(crate) fn write_roundtrip_part(
     path: &Path,
     part: &str,
     kind: &str,
@@ -2480,7 +2480,7 @@ fn definition_body_counts(file: &MappedFile, tolerances: &Tolerances) -> BTreeMa
     counts
 }
 
-fn write_roundtrip_tsv(path: &Path, rows: &[RoundtripRow]) -> Result<(), String> {
+pub(crate) fn write_roundtrip_tsv(path: &Path, rows: &[RoundtripRow]) -> Result<(), String> {
     let mut out = String::from(
         "part\tkind\tmode\tbodies_in\tbodies_out\tvertices_in\tvertices_out\tedges_in\tedges_out\t\
 faces_in\tfaces_out\tsolids_in\tsolids_out\tpcurves_in\tpcurves_out\twindows_in\twindows_out\t\

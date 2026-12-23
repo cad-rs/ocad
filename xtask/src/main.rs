@@ -37,6 +37,7 @@ mod bench_support;
 mod bool_bench;
 mod bool_corpus;
 mod conformance;
+mod conformance_step;
 mod corpus_common;
 mod draw_corpus;
 mod fixture_corpus;

@@ -240,6 +240,8 @@ fn assemble_edge(
             }
             let range = if (t1 - t0).abs() > 1e-12 {
                 (t0, t1)
+            } else if (p1 - p0).norm() <= t.linear.max(1e-12) {
+                (t0, t0)
             } else {
                 (t0, t0 + *magnitude)
             };
