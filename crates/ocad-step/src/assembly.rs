@@ -1903,6 +1903,7 @@ pub(crate) struct AssemblyFacts {
     component_usages: Vec<ComponentUsageRecord>,
     component_usage_substitutes: Vec<ComponentUsageSubstituteRecord>,
     rep_links: Vec<(u64, u64, u64)>,
+    style_context_needed: bool,
 }
 
 impl Default for AssemblyFacts {
@@ -1929,6 +1930,7 @@ impl Default for AssemblyFacts {
             component_usages: Vec::new(),
             component_usage_substitutes: Vec::new(),
             rep_links: Vec::new(),
+            style_context_needed: false,
         }
     }
 }
@@ -1959,6 +1961,9 @@ impl AssemblyFacts {
         let params = &entity.params;
         let keyword = entity.keyword;
         let simple = !keyword.contains('&');
+        if keyword.contains("styled_item") || keyword.contains("context_dependent_invisibility") {
+            self.style_context_needed = true;
+        }
         if simple && entity.keyword == "product" {
             let identifier = text_at(params, 0);
             let name = first_non_empty([text_at(params, 1), identifier.clone()]);
@@ -2331,7 +2336,9 @@ impl AssemblyFacts {
             pds_by_relationship,
             pds_by_representation,
         );
-        context.populate_links(instances, &file.complex_groups);
+        if self.style_context_needed {
+            context.populate_links(instances, &file.complex_groups);
+        }
         Ok(context)
     }
 }
@@ -2358,6 +2365,7 @@ pub(crate) fn extract_assembly(
         component_usages: Vec::new(),
         component_usage_substitutes: Vec::new(),
         rep_links: Vec::new(),
+        style_context_needed: false,
     };
     for entity in instances.values() {
         facts.ingest(entity);
