@@ -1,0 +1,12 @@
+id = "solidcore"
+name = "solidcore"
+upstream = "https://github.com/tangency-labs/solidcore"
+pin = "322d81e9dc9ddb5bb946b9bf71af5c892e441794"
+license = "Apache-2.0"
+enabled = true
+workspace = "perf/adapters/solidcore"
+toolchain = ""
+profile = "release"
+features = []
+rustflags = []
+sparse = ["/Cargo.toml", "/crates/**"]

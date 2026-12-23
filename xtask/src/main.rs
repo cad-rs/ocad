@@ -22,6 +22,7 @@
 //! - `hlr-cases`: compare ocad-hlr screen curve lengths per visibility/kind with OCCT DRAWEXE.
 //! - `hlr-draw`: run the available OCCT `tests/hlr/exact_hlr` DRAW cases against ocad-hlr.
 //! - `draw-corpus`: list, batch-run, report and diff the reference DRAW test corpus.
+//! - `perf`: cross-kernel CAD operation and STEP I/O performance comparison driver.
 //!
 //! The single-session DRAW runtime lives in its own private crate
 //! (`cargo run -p ocad-draw -- ...`); the batched corpus tooling is
@@ -50,6 +51,7 @@ mod mesh_bin;
 mod mesh_corpus;
 mod mesh_metrics;
 mod mfcad_corpus;
+mod perf;
 mod probe_ext;
 mod probe_intss;
 mod probe_nurbs;
@@ -380,9 +382,13 @@ fn main() -> ExitCode {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             draw_corpus::run(&rest)
         }
+        Some("perf") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            perf::run(&rest)
+        }
         _ => {
             eprintln!(
-                "usage: cargo xtask <layers|ci|audit-step|align-props|gen-ref-topology|align-nbshapes|gen-pf-tests|gen-builder-tests|gen-step-write-ledger|ssi-corpus|bool-corpus|step-corpus|step-heal|step-inspect|step-bench|assembly-bench|step-assembly-bench|conformance|bench-corpus|bool-bench|fixture-corpus|mfcad-corpus|mesh-corpus|hlr-cases|hlr-draw|draw-corpus>  (ocad-draw runs standalone: cargo run -p ocad-draw -- <geometry|boolean|run|list-commands>)"
+                "usage: cargo xtask <layers|ci|audit-step|align-props|gen-ref-topology|align-nbshapes|gen-pf-tests|gen-builder-tests|gen-step-write-ledger|ssi-corpus|bool-corpus|step-corpus|step-heal|step-inspect|step-bench|assembly-bench|step-assembly-bench|conformance|bench-corpus|bool-bench|fixture-corpus|mfcad-corpus|mesh-corpus|hlr-cases|hlr-draw|draw-corpus|perf>  (ocad-draw runs standalone: cargo run -p ocad-draw -- <geometry|boolean|run|list-commands>)"
             );
             return ExitCode::from(2);
         }

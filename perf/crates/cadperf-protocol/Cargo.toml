@@ -1,0 +1,11 @@
+[package]
+name = "cadperf-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "JSON-line wire protocol shared by the cadperf driver and kernel adapters."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
