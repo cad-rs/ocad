@@ -1,7 +1,7 @@
 //! The read capability ledger: every entity keyword the STEP reader
 //! recognises, classified into a status and a report family.
 //!
-//! Single source of truth for the corpus coverage tool and the OCCT
+//! Single source of truth for the corpus coverage tool and the corpus
 //! parity check; kept next to the mappers that give it truth. Keywords
 //! absent from the ledger fall through to the prefix and suffix rules
 //! (shape representations, tolerance subtypes) and finally to

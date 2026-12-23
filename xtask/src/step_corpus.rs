@@ -659,7 +659,6 @@ pub(crate) struct CorpusPart {
 }
 
 /// Candidate STEP files of a corpus directory, in sorted order.
-/// Candidate STEP files of a corpus directory, in sorted order.
 pub(crate) fn corpus_parts(dir: &Path, source: &CorpusSource) -> Result<Vec<CorpusPart>, String> {
     let mut out = Vec::new();
     match source {
@@ -831,21 +830,10 @@ fn cmd_document_roundtrip(args: &[String]) -> Result<(), String> {
 
 fn document_roundtrip_part(path: &Path) -> Result<(usize, usize), String> {
     let bytes = fs::read(path).map_err(|e| format!("read: {e}"))?;
-    let parse = |input: &[u8]| -> Result<ocad_step::MappedFile, String> {
-        let mut driver = ocad_step::Driver::new();
-        let mut mapper = ocad_step::GeometryMapper::new();
-        driver
-            .feed(input, &mut mapper)
-            .map_err(|e| format!("parse: {e}"))?;
-        driver
-            .finish(&mut mapper)
-            .map_err(|e| format!("parse: {e}"))?;
-        mapper.finalize().map_err(|e| format!("map: {e}"))
-    };
-    let first = parse(&bytes)?;
+    let first = crate::step_parse::parse_mapped(&bytes)?;
     let written = ocad_step::write_document(&first, &ocad_step::StepWriteOptions::default())
         .map_err(|e| format!("write: {e}"))?;
-    let second = parse(written.as_bytes())?;
+    let second = crate::step_parse::parse_mapped(written.as_bytes())?;
     if first.header != second.header {
         return Err("header changed through document round trip".to_string());
     }
@@ -1017,7 +1005,7 @@ fn cmd_pmi(args: &[String]) -> Result<(), String> {
             }
         }
         let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        let row = match parse_step(&bytes) {
+        let row = match crate::step_parse::parse_mapped(&bytes) {
             Ok(file) => {
                 let pmi = file.pmi();
                 let target_count = pmi.datums.iter().map(|d| d.targets.len()).sum::<usize>();
@@ -1204,7 +1192,7 @@ fn cmd_kinematics(args: &[String]) -> Result<(), String> {
         }
         parts += 1;
         let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        match parse_step(&bytes) {
+        match crate::step_parse::parse_mapped(&bytes) {
             Ok(file) => {
                 let kinematics = file.kinematics();
                 let values = [
@@ -1303,7 +1291,7 @@ fn cmd_fea(args: &[String]) -> Result<(), String> {
         }
         parts += 1;
         let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        match parse_step(&bytes) {
+        match crate::step_parse::parse_mapped(&bytes) {
             Ok(file) => {
                 let features = file.fea();
                 let meshes = file.fea_meshes();
@@ -1485,7 +1473,7 @@ fn cmd_feature(args: &[String]) -> Result<(), String> {
         }
         parts += 1;
         let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        match parse_step(&bytes) {
+        match crate::step_parse::parse_mapped(&bytes) {
             Ok(file) => {
                 let features = file.features();
                 let values = [
@@ -1595,7 +1583,7 @@ fn cmd_geometry(args: &[String]) -> Result<(), String> {
         }
         parts += 1;
         let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        match parse_step(&bytes) {
+        match crate::step_parse::parse_mapped(&bytes) {
             Ok(file) => {
                 let wireframe_2d = file.wireframe_2d_geometries();
                 let values = [
@@ -1698,7 +1686,7 @@ fn cmd_annotation(args: &[String]) -> Result<(), String> {
         }
         parts += 1;
         let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        match parse_step(&bytes) {
+        match crate::step_parse::parse_mapped(&bytes) {
             Ok(file) => {
                 let annotation = file.annotations();
                 let geometries = file.tessellated_annotation_geometries();
@@ -1846,7 +1834,7 @@ fn cmd_mapping(args: &[String]) -> Result<(), String> {
         }
         parts += 1;
         let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        match parse_step(&bytes) {
+        match crate::step_parse::parse_mapped(&bytes) {
             Ok(file) => {
                 let mappings = file.mappings();
                 let camera_images = mappings
@@ -2013,20 +2001,6 @@ pub(crate) struct RoundtripRow {
     pub(crate) error: Option<String>,
 }
 
-fn parse_step(bytes: &[u8]) -> Result<MappedFile, String> {
-    let mut driver = Driver::new();
-    let mut mapper = GeometryMapper::new();
-    for chunk in bytes.chunks(64 * 1024) {
-        driver
-            .feed(chunk, &mut mapper)
-            .map_err(|e| format!("parse: {e}"))?;
-    }
-    driver
-        .finish(&mut mapper)
-        .map_err(|e| format!("parse: {e}"))?;
-    mapper.finalize().map_err(|e| format!("map: {e}"))
-}
-
 fn body_stats(bodies: &[ocad_brep::Body]) -> (usize, usize, usize, usize, usize, usize) {
     let mut vertices = 0;
     let mut edges = 0;
@@ -2130,7 +2104,7 @@ pub(crate) fn write_roundtrip_part(
             return row;
         }
     };
-    let file = match parse_step(&bytes) {
+    let file = match crate::step_parse::parse_mapped(&bytes) {
         Ok(file) => file,
         Err(e) => {
             row.error = Some(e);
@@ -2270,7 +2244,7 @@ pub(crate) fn write_roundtrip_part(
             return row;
         }
     }
-    let back = match parse_step(text.as_bytes()) {
+    let back = match crate::step_parse::parse_mapped(text.as_bytes()) {
         Ok(back) => back,
         Err(e) => {
             row.error = Some(format!("reparse: {e}"));

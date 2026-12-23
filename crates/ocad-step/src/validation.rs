@@ -1060,8 +1060,7 @@ fn base_length_factor(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::geom::GeometryMapper;
-    use crate::parser::Driver;
+    use crate::test_support::parse_text;
     use crate::write::StepWriteOptions;
 
     const FIXTURE: &str = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));ENDSEC;\nDATA;\n\
@@ -1097,21 +1096,13 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             "'geometric validation property'",
             "'geometric_validation_property'",
         );
-        let mut driver = Driver::new();
-        let mut mapper = GeometryMapper::new();
-        driver.feed(fixture.as_bytes(), &mut mapper).unwrap();
-        driver.finish(&mut mapper).unwrap();
-        let file = mapper.finalize().unwrap();
+        let file = parse_text(&fixture);
         assert_eq!(file.validation.properties.len(), 1);
     }
 
     #[test]
     fn reads_validation_properties_in_millimetres() {
-        let mut driver = Driver::new();
-        let mut mapper = GeometryMapper::new();
-        driver.feed(FIXTURE.as_bytes(), &mut mapper).unwrap();
-        driver.finish(&mut mapper).unwrap();
-        let file = mapper.finalize().unwrap();
+        let file = parse_text(FIXTURE);
         assert_eq!(file.validation.properties.len(), 1);
         let record = &file.validation.properties[0];
         assert_eq!(record.pdr_entity, 25);
@@ -1154,17 +1145,9 @@ ENDSEC;\nEND-ISO-10303-21;\n";
 #25=PROPERTY_DEFINITION_REPRESENTATION(#20,#24);\n\
 ENDSEC;\nEND-ISO-10303-21;\n";
 
-    fn parse(text: &str) -> MappedFile {
-        let mut driver = Driver::new();
-        let mut mapper = GeometryMapper::new();
-        driver.feed(text.as_bytes(), &mut mapper).unwrap();
-        driver.finish(&mut mapper).unwrap();
-        mapper.finalize().unwrap()
-    }
-
     #[test]
     fn scales_validation_measures_and_centroids_from_inch_context() {
-        let file = parse(INCH_FIXTURE);
+        let file = parse_text(INCH_FIXTURE);
         let record = &file.validation.properties[0];
         let ValidationQuantity::VolumeMm3(volume) = record.items[0].quantity else {
             panic!("expected volume");
@@ -1179,7 +1162,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
 
     #[test]
     fn validation_writer_round_trips_source_records_with_external() {
-        let file = parse(FIXTURE);
+        let file = parse_text(FIXTURE);
         let raw = crate::document::raw_entity_bodies(&file).unwrap();
         let written = crate::validation_write::write_validation_step_with_external(
             &file.validation,
@@ -1187,19 +1170,19 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             &raw,
         )
         .unwrap();
-        let back = parse(&written);
+        let back = parse_text(&written);
         assert_eq!(back.validation, file.validation);
     }
 
     #[test]
     fn validation_writer_standalone_emits_placeholders_and_values() {
-        let file = parse(FIXTURE);
+        let file = parse_text(FIXTURE);
         let written = crate::validation_write::write_validation_step(
             &file.validation,
             &StepWriteOptions::default(),
         )
         .unwrap();
-        let back = parse(&written);
+        let back = parse_text(&written);
         assert_eq!(back.validation.properties.len(), 1);
         assert_eq!(
             back.validation.properties[0].items[0].quantity,
@@ -1216,7 +1199,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
     fn validation_check_compares_stated_figures_with_measured_box() {
         let body = ocad_build::prim::box_solid([0.0, 0.0, 0.0], 10.0, 20.0, 30.0).unwrap();
         let text = crate::write::write_step(&[&body], &StepWriteOptions::default()).unwrap();
-        let mut file = parse(&text);
+        let mut file = parse_text(&text);
         let (&pds, &definition) = file
             .assembly
             .product_definition_shapes
@@ -1278,7 +1261,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             "ENDSEC;\nEND-ISO-10303-21;\n",
             "#99=FUTURE_RECORD('kept',#25);\nENDSEC;\nEND-ISO-10303-21;\n",
         );
-        let mut file = parse(&text);
+        let mut file = parse_text(&text);
         file.validation.properties[0].items[0].quantity = ValidationQuantity::VolumeMm3(2000.0);
         file.validation.properties[0].description = Some("updated figures".to_string());
         let written = crate::document::write_document_with_domain(
@@ -1292,7 +1275,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         ));
         assert!(written.contains("VOLUME_MEASURE(2000.0)"));
         assert!(written.contains("#99=FUTURE_RECORD('kept',#25);"));
-        let back = parse(&written);
+        let back = parse_text(&written);
         assert_eq!(back.validation, file.validation);
         assert!(back.entities.contains_key(&99));
     }

@@ -1,8 +1,8 @@
 //! Semantic PMI extraction: dimensions, geometric tolerances, datums and
 //! annotation planes recovered from AP242/AP214 STEP records.
 //!
-//! The extractor follows the reference reader's GDT and annotation-plane
-//! chains: dimensions resolve through
+//! The extractor follows the GDT and annotation-plane chains: dimensions
+//! resolve through
 //! `DIMENSIONAL_CHARACTERISTIC_REPRESENTATION` -> `SHAPE_DIMENSION_REPRESENTATION`
 //! items and `PLUS_MINUS_TOLERANCE` / `TOLERANCE_VALUE`; geometric tolerances
 //! resolve their magnitude measure, datum-system references, modifiers and
@@ -785,8 +785,8 @@ fn angle_factor(entities: &BTreeMap<u64, Entity>, unit: u64) -> f64 {
     if let Some((Facet::PlaneAngle, factor)) = unit_factor(entities, unit, 0) {
         return factor;
     }
-    // The reference reader accepts any SI angular carrier, including the
-    // metre-name fallback emitted for a plane-angle measure.
+    // Any SI angular carrier is accepted, including the metre-name fallback
+    // emitted for a plane-angle measure.
     let Some(entity) = entities.get(&unit) else {
         return 1.0;
     };

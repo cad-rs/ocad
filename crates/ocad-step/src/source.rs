@@ -1,12 +1,10 @@
 //! Provenance from imported STEP entity ids to the built body topology.
 //!
-//! The reference readers bind each translated STEP topological item to the
-//! shape they build and keep that map beside the transfer process; the Rust
-//! reference's assembly keeps per-face and per-edge origin ids on the built
-//! record. [`BodySource`] is the equivalent sidecar here: parallel vectors
-//! indexed by the kernel topology id, with `None` for synthetic entities the
-//! reader creates itself (seams, welded tessellation vertices, polygon-loop
-//! edges and transformed replicas).
+//! Each translated STEP topological item is bound to the shape built from
+//! it, and that map stays beside the transfer process. [`BodySource`] is the
+//! sidecar: parallel vectors indexed by the kernel topology id, with `None`
+//! for synthetic entities the reader creates itself (seams, welded
+//! tessellation vertices, polygon-loop edges and transformed replicas).
 
 use std::collections::BTreeMap;
 
@@ -36,8 +34,8 @@ pub struct BodySource {
     /// Source entity id per vertex.
     pub vertices: Vec<Option<u64>>,
     /// Underlying `CARTESIAN_POINT` id per vertex, when the vertex was built
-    /// from a point record (the reference reader binds cartesian points to
-    /// vertices alongside the vertex records).
+    /// from a point record (cartesian points are bound to vertices alongside
+    /// the vertex records).
     pub points: Vec<Option<u64>>,
     /// Source entity id per edge.
     pub edges: Vec<Option<u64>>,

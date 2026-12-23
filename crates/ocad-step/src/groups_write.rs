@@ -7,9 +7,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::entity_writer::{domain_entities, standalone_text, validate_external};
+use crate::entity_writer::{domain_entities, standalone_text, text_literal, validate_external};
 use crate::metadata::MetadataModel;
-use crate::write::{StepWriteOptions, WriteError, escape_text, validate_write_options};
+use crate::write::{StepWriteOptions, WriteError, validate_write_options};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RefRole {
@@ -150,10 +150,7 @@ impl GroupWriter<'_> {
     }
 
     fn text(&self, value: &str) -> Result<String, WriteError> {
-        if value.contains('\0') {
-            return Err(WriteError::Invalid("string contains NUL"));
-        }
-        Ok(format!("'{}'", escape_text(value)))
+        text_literal(value)
     }
 
     fn reference(&mut self, id: u64, role: RefRole) -> String {

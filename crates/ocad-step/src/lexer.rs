@@ -387,8 +387,8 @@ impl Lexer {
             let b = self.buf[self.pos];
             match b {
                 b'\'' => {
-                    // Close rule (aligned with the reference scanner): the
-                    // string ends here when the blanks after this apostrophe
+                    // Close rule: the string ends here when the blanks after
+                    // this apostrophe
                     // are followed by `)` or `,` (or input ends); a doubled
                     // apostrophe is one content quote; anything else is an
                     // undoubled content apostrophe (files carry those inside
@@ -418,8 +418,8 @@ impl Lexer {
                     // Escape dispatch. Every branch either rewinds to `entry`
                     // and returns "need more input" on truncation, or falls
                     // back to keeping the backslash as literal data when the
-                    // form is unknown or malformed — the reference
-                    // implementations never fail a file on a bad escape.
+                    // form is unknown or malformed: a bad escape never fails
+                    // a file.
                     self.pos += 1;
                     if self.need_more(self.pos) {
                         self.pos = entry;
@@ -582,7 +582,7 @@ impl Lexer {
 
     /// Scans a `\X2\/\X4\ ... \X0\` segment of hexadecimal code units:
     /// UTF-16BE groups of four digits (three-digit groups occur in files and
-    /// are accepted like the reference decode does) or UTF-32 groups of
+    /// are accepted) or UTF-32 groups of
     /// eight. A non-hex byte ends the segment where the content stops (files
     /// occur without the `\X0\` terminator before the closing quote),
     /// leaving the rest for ordinary processing. Returns `false` (with the

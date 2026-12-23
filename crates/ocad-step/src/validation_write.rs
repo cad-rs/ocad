@@ -9,13 +9,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::entity_writer::{
-    EntityTable, ReferenceRole, ReferenceRoles, domain_entities, standalone_text, validate_external,
+    EntityTable, ReferenceRole, ReferenceRoles, domain_entities, standalone_text, text_literal,
+    validate_external,
 };
 use crate::validation::{
     ValidationItemRecord, ValidationModel, ValidationPropertyRecord, ValidationQuantity,
     ValidationTarget,
 };
-use crate::write::{StepWriteOptions, WriteError, escape_text, real, validate_write_options};
+use crate::write::{StepWriteOptions, WriteError, real, validate_write_options};
 
 const PROPERTY_NAME: &str = "geometric validation property";
 
@@ -291,10 +292,7 @@ impl ValidationWriter<'_> {
     }
 
     fn text(&self, value: &str) -> Result<String, WriteError> {
-        if value.contains('\0') {
-            return Err(WriteError::Invalid("string contains NUL"));
-        }
-        Ok(format!("'{}'", escape_text(value)))
+        text_literal(value)
     }
 
     fn add_record(&mut self, id: u64, body: String) -> Result<(), WriteError> {

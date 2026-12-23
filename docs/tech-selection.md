@@ -11022,3 +11022,27 @@ unknown panic 类失败清零）。
 - `body_bounds_tight` 的 spline/surface 数值优化是紧致近似而非严格数学保守界，已与 `body_bounds` 分离并注释契约；空间索引默认仍用保守 `body_bounds`；
 - 数值采样为确定性但网格固定 11×11/模式搜索 24 轮；极端窄峰曲面可能需自适应细分/区间算术；缓存仅挂在 `PartData`，独立 `Body` 查询需调用方自行复用结果；
 - 未按 tolerance 扩张紧致盒；如需要 STL/容差外扩可在消费端 `BodyBounds::expanded`.
+
+
+## 147. STEP 代码审查与重构 (0.400, 2026-12-23)
+
+### 147.1 参考 (规则 6, 只读)
+
+无外部参考：纯本仓结构重构，行为以现有语料门与单测为契约。
+
+### 147.2 决策
+
+- **共享语义域 writer 骨架**: 新增 `ocad-step::entity_writer`（私有模块），统一外部实体映射校验、生成占位 id 与几何占位、单位/上下文行、引用解析、记录格式与独立文件装配；各语义域 writer 保留记录语法与角色表，删除重复的 `defined` 状态、重复参数因子 helper 与逐文件复制的上下文/单元逻辑；
+- **几何映射合并**: `geom.rs` 合并隐式 B 样条结点合成与面分派、live 曲线/面查询与反射参数变换、副本基曲线复制、副本算子缩放校验、退化边判定；
+- **B-rep body 聚合合并**: `brep.rs` 统一 sourced/unsourced body 构建入口、mapped item 变换与回退记录遍历，折叠重复的 `match` 错误处理；
+- **工具与运动学复用**: `xtask` 新增共享 `step_parse::parse_mapped`，conformance runner 提取测量查询与档位标签；`kinematics`/`kinematics_scene` 直接使用 `ocad_math::Rigid3::compose`/`inverse`；测试解析 helper 统一为 `test_support::parse_text`；注释改为契约/原因表述，移除参考实现叙述与 `OCCT` 字样.
+
+### 147.3 实现与验证
+
+- 代码: `crates/ocad-step/src/{entity_writer.rs, *_write.rs, geom.rs, brep.rs, write.rs, kinematics.rs, kinematics_scene.rs, document.rs, validation.rs}`, `xtask/src/{step_parse.rs, conformance_step.rs, step_inspect.rs, step_heal.rs, step_mesh.rs, step_corpus.rs, conformance.rs}`.
+- 测试: `ocad-step` 451 passed; `xtask` 39 passed; `cargo xtask ci` 通过 (36/36 geometry grid); `fixture-corpus step` 21/21 clean; `conformance step` 14 pass / 0 fail / 4 unsupported.
+
+### 147.4 限制与后续
+
+- 仅结构调整，未扩展 STEP 读写能力；公开 API 保留；
+- 外部语料的主库/NIST 门以现有语料复跑确认行为不变，未重跑长耗时 OCCT 全量门.

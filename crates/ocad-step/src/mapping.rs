@@ -4,8 +4,7 @@
 //! A mapped item references a representation map whose origin placement and
 //! mapped representation define a local source frame. The target placement
 //! defines where that frame lands in the referring representation, so the
-//! resolved transform is `target * origin^-1` (the same composition the
-//! reference readers apply to mapped items). 3D targets may be an axis
+//! resolved transform is `target * origin^-1`. 3D targets may be an axis
 //! placement or a cartesian transformation operator carrying a positive
 //! uniform scale (simple or split
 //! across complex components, with one, two or three inherited name labels);

@@ -533,7 +533,7 @@ impl MappedFile {
                 let yaw = axis_rotation(Vector3::z(), yaw)?;
                 let pitch = axis_rotation(Vector3::y(), pitch)?;
                 let roll = axis_rotation(Vector3::x(), roll)?;
-                Some(compose(yaw, compose(pitch, roll)))
+                Some(yaw.compose(&pitch.compose(&roll)))
             }
         }
     }
@@ -583,18 +583,12 @@ impl MappedFile {
             "PRISMATIC_PAIR_VALUE" => translation(0.0, 0.0, first),
             "CYLINDRICAL_PAIR_VALUE" => {
                 let angle = *value.values.get(1)?;
-                compose(
-                    translation(0.0, 0.0, first),
-                    axis_rotation(Vector3::z(), angle)?,
-                )
+                translation(0.0, 0.0, first).compose(&axis_rotation(Vector3::z(), angle)?)
             }
             "PLANAR_PAIR_VALUE" => {
                 let tx = *value.values.get(1)?;
                 let ty = *value.values.get(2)?;
-                compose(
-                    translation(tx, ty, 0.0),
-                    axis_rotation(Vector3::z(), first)?,
-                )
+                translation(tx, ty, 0.0).compose(&axis_rotation(Vector3::z(), first)?)
             }
             "LOW_ORDER_KINEMATIC_PAIR_VALUE" => {
                 let tx = first;
@@ -603,30 +597,20 @@ impl MappedFile {
                 let rx = *value.values.get(3)?;
                 let ry = *value.values.get(4)?;
                 let rz = *value.values.get(5)?;
-                let rotation = compose(
-                    axis_rotation(Vector3::z(), rz)?,
-                    compose(
-                        axis_rotation(Vector3::y(), ry)?,
-                        axis_rotation(Vector3::x(), rx)?,
-                    ),
+                let rotation = axis_rotation(Vector3::z(), rz)?.compose(
+                    &axis_rotation(Vector3::y(), ry)?.compose(&axis_rotation(Vector3::x(), rx)?),
                 );
-                compose(translation(tx, ty, tz), rotation)
+                translation(tx, ty, tz).compose(&rotation)
             }
             "UNIVERSAL_PAIR_VALUE" => {
                 let second = *value.values.get(1)?;
-                compose(
-                    axis_rotation(Vector3::x(), first)?,
-                    axis_rotation(Vector3::y(), second)?,
-                )
+                axis_rotation(Vector3::x(), first)?.compose(&axis_rotation(Vector3::y(), second)?)
             }
             "GEAR_PAIR_VALUE" => axis_rotation(Vector3::z(), first)?,
             "SCREW_PAIR_VALUE" => {
                 let pitch = pair.values.first().copied().unwrap_or(0.0);
                 let distance = pitch * first / (2.0 * std::f64::consts::PI);
-                compose(
-                    translation(0.0, 0.0, distance),
-                    axis_rotation(Vector3::z(), first)?,
-                )
+                translation(0.0, 0.0, distance).compose(&axis_rotation(Vector3::z(), first)?)
             }
             "ROLLING_SURFACE_PAIR_VALUE" | "SLIDING_SURFACE_PAIR_VALUE" => {
                 axis_rotation(Vector3::z(), first)?
@@ -657,20 +641,12 @@ impl MappedFile {
             .and_then(|id| self.resolve_rigid_placement(id))
             .unwrap_or_else(Rigid3::identity);
         let local = self.evaluate_kinematic_pair_motion(value)?;
-        Some(compose(base, local))
+        Some(base.compose(&local))
     }
 }
 
 fn rigid_from_frame(frame: &AxisFrame) -> Rigid3 {
     crate::assembly::Rigid3::from_frame(frame).to_math()
-}
-
-/// Returns `first` applied after `second`.
-fn compose(first: Rigid3, second: Rigid3) -> Rigid3 {
-    Rigid3::new(
-        first.rotation * second.rotation,
-        first.translation + first.rotation * second.translation,
-    )
 }
 
 fn translation(x: f64, y: f64, z: f64) -> Rigid3 {

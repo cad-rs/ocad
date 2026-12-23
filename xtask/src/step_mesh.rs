@@ -18,7 +18,7 @@ use std::time::Instant;
 
 use nalgebra::{Point3, Vector3};
 use ocad_math::Tolerances;
-use ocad_step::{Driver, GeometryMapper, MappedFile};
+use ocad_step::MappedFile;
 use ocad_tess::{BodyMesh, TessellationParams, tessellate_body};
 use rayon::prelude::*;
 use serde::Deserialize;
@@ -478,17 +478,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
 fn load_file(path: &Path) -> Result<MappedFile, String> {
     let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let mut driver = Driver::new();
-    let mut mapper = GeometryMapper::new();
-    for chunk in bytes.chunks(64 * 1024) {
-        driver
-            .feed(chunk, &mut mapper)
-            .map_err(|e| format!("parse: {e}"))?;
-    }
-    driver
-        .finish(&mut mapper)
-        .map_err(|e| format!("parse: {e}"))?;
-    mapper.finalize().map_err(|e| format!("map: {e}"))
+    crate::step_parse::parse_mapped(&bytes)
 }
 
 #[derive(Default)]

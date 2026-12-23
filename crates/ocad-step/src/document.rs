@@ -809,14 +809,7 @@ mod tests {
     use super::*;
     use crate::geom::GeometryMapper;
     use crate::parser::Driver;
-
-    fn parse(text: &str) -> MappedFile {
-        let mut driver = Driver::new();
-        let mut mapper = GeometryMapper::new();
-        driver.feed(text.as_bytes(), &mut mapper).unwrap();
-        driver.finish(&mut mapper).unwrap();
-        mapper.finalize().unwrap()
-    }
+    use crate::test_support::parse_text;
 
     #[test]
     fn document_writer_preserves_header_complex_and_unknown_records() {
@@ -833,7 +826,7 @@ DATA;\n\
 #3=ODD_BINARY(\"0ABC\");\n\
 ENDSEC;\n\
 END-ISO-10303-21;\n";
-        let first = parse(text);
+        let first = parse_text(text);
         assert_eq!(first.header.len(), 3);
         assert_eq!(first.entities.len(), 3);
         let written = write_document(&first, &StepWriteOptions::default()).unwrap();
@@ -849,7 +842,7 @@ END-ISO-10303-21;\n";
         );
         assert!(raw_entity_body(&first, 99).unwrap().is_none());
         assert!(written.contains("#2=(GROUP_A() GROUP_B(0.5) LENGTH_MEASURE(1.0));"));
-        let second = parse(&written);
+        let second = parse_text(&written);
         assert_eq!(first.header, second.header);
         assert_eq!(first.entities, second.entities);
         assert_eq!(first.complex_groups, second.complex_groups);
@@ -863,7 +856,7 @@ END-ISO-10303-21;\n";
 
     #[test]
     fn geometry_mapper_can_discard_raw_entities_after_extraction() {
-        let full = parse(PMI_FIXTURE);
+        let full = parse_text(PMI_FIXTURE);
         assert!(!full.entities.is_empty());
         let mut driver = Driver::new();
         let mut mapper = GeometryMapper::new().discard_raw_entities();
@@ -880,13 +873,13 @@ END-ISO-10303-21;\n";
     #[test]
     fn parallel_parsers_and_document_writers_are_independent() {
         let expected =
-            write_document(&parse(COMBINED_FIXTURE), &StepWriteOptions::default()).unwrap();
+            write_document(&parse_text(COMBINED_FIXTURE), &StepWriteOptions::default()).unwrap();
         let handles: Vec<_> = (0..8)
             .map(|_| {
                 let expected = expected.clone();
                 std::thread::spawn(move || {
                     for _ in 0..4 {
-                        let file = parse(COMBINED_FIXTURE);
+                        let file = parse_text(COMBINED_FIXTURE);
                         let written = write_document(&file, &StepWriteOptions::default()).unwrap();
                         assert_eq!(written, expected);
                     }
@@ -913,7 +906,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
 
     #[test]
     fn document_domain_rewrite_preserves_unrelated_records_and_updates_pmi() {
-        let mut file = parse(PMI_FIXTURE);
+        let mut file = parse_text(PMI_FIXTURE);
         assert_eq!(file.pmi.dimensions.len(), 1);
         file.pmi.dimensions[0].nominal_mm = Some(75.0);
         let written =
@@ -922,7 +915,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert!(written.contains("#20=FUTURE_RECORD('kept',#2);"));
         assert!(written.contains("LENGTH_MEASURE(75.0)"));
         assert!(!written.contains("#7=SHAPE_DIMENSION_REPRESENTATION"));
-        let back = parse(&written);
+        let back = parse_text(&written);
         assert_eq!(back.pmi.dimensions.len(), 1);
         assert_eq!(back.pmi.dimensions[0].nominal_mm, Some(75.0));
         assert_eq!(back.header, file.header);
@@ -935,7 +928,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let again =
             write_document_with_domain(&back, DocumentDomain::Pmi, &StepWriteOptions::default())
                 .unwrap();
-        let second = parse(&again);
+        let second = parse_text(&again);
         assert_eq!(second.pmi, back.pmi);
         assert_eq!(second.entities.len(), back.entities.len());
     }
@@ -960,14 +953,14 @@ ENDSEC;\nEND-ISO-10303-21;\n";
 
     #[test]
     fn document_domain_rewrite_respects_source_length_unit() {
-        let file = parse(INCH_PMI_FIXTURE);
+        let file = parse_text(INCH_PMI_FIXTURE);
         assert!((file.units.length_to_mm - 25.4).abs() < 1e-12);
         assert_eq!(file.pmi.dimensions.len(), 1);
         assert!((file.pmi.dimensions[0].nominal_mm.unwrap() - 50.8).abs() < 1e-9);
         let written =
             write_document_with_domain(&file, DocumentDomain::Pmi, &StepWriteOptions::default())
                 .unwrap();
-        let back = parse(&written);
+        let back = parse_text(&written);
         assert!((back.units.length_to_mm - 25.4).abs() < 1e-12);
         assert!(back.entities.contains_key(&7));
         assert_eq!(back.pmi.dimensions.len(), 1);
@@ -996,7 +989,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
 
     #[test]
     fn document_multi_domain_rewrite_merges_pmi_and_annotation_rows() {
-        let mut file = parse(COMBINED_FIXTURE);
+        let mut file = parse_text(COMBINED_FIXTURE);
         assert_eq!(file.pmi.dimensions.len(), 1);
         assert!(!file.annotations.texts.is_empty());
         file.pmi.dimensions[0].nominal_mm = Some(64.0);
@@ -1010,7 +1003,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert!(written.contains("#99=FUTURE_RECORD('kept',#10);"));
         assert!(written.contains("LENGTH_MEASURE(64.0)"));
         assert!(written.contains("UPDATED"));
-        let back = parse(&written);
+        let back = parse_text(&written);
         assert_eq!(back.pmi.dimensions[0].nominal_mm, Some(64.0));
         assert_eq!(back.annotations.texts[0].literal, "UPDATED");
         assert_eq!(back.pmi, file.pmi);
@@ -1050,14 +1043,14 @@ ENDSEC;\nEND-ISO-10303-21;\n";
 
     #[test]
     fn document_domain_rewrite_respects_custom_length_unit() {
-        let file = parse(CUSTOM_UNIT_FIXTURE);
+        let file = parse_text(CUSTOM_UNIT_FIXTURE);
         assert!((file.units.length_to_mm - 2.5).abs() < 1e-12);
         assert_eq!(file.pmi.dimensions.len(), 1);
         assert!((file.pmi.dimensions[0].nominal_mm.unwrap() - 5.0).abs() < 1e-9);
         let written =
             write_document_with_domain(&file, DocumentDomain::Pmi, &StepWriteOptions::default())
                 .unwrap();
-        let back = parse(&written);
+        let back = parse_text(&written);
         assert!((back.units.length_to_mm - 2.5).abs() < 1e-12);
         assert!(back.entities.contains_key(&7));
         assert_eq!(back.pmi.dimensions.len(), 1);
@@ -1066,7 +1059,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
 
     #[test]
     fn document_mapping_rewrite_updates_rows_and_preserves_geometry() {
-        let mut file = parse(MAPPING_FIXTURE);
+        let mut file = parse_text(MAPPING_FIXTURE);
         assert_eq!(file.mappings.mapped_items.len(), 1);
         file.mappings.mapped_items[0].name = Some("moved".to_string());
         let written = write_document_with_domain(
@@ -1077,7 +1070,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         .unwrap();
         assert!(written.contains("MAPPED_ITEM('moved',#8,#6);"));
         assert!(written.contains("#99=FUTURE_RECORD('kept',#9);"));
-        let back = parse(&written);
+        let back = parse_text(&written);
         assert_eq!(back.mappings.mapped_items[0].name.as_deref(), Some("moved"));
         assert!(back.entities.len() >= file.entities.len());
         assert!(back.entities.contains_key(&99));
@@ -1093,7 +1086,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
 #5=UNKNOWN_FUTURE('uses',#4,#1);\n\
 #6=UNKNOWN_FUTURE('alias',#4);\n\
 ENDSEC;\nEND-ISO-10303-21;\n";
-        let file = parse(text);
+        let file = parse_text(text);
         let plain = write_document(&file, &StepWriteOptions::default()).unwrap();
         assert!(plain.contains("#4=COLOUR_RGB"));
         assert!(plain.contains("#5=UNKNOWN_FUTURE('uses',#4,#1);"));
@@ -1106,7 +1099,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert!(deduplicated.contains("#3=COLOUR_RGB"));
         assert!(deduplicated.contains("#5=UNKNOWN_FUTURE('uses',#3,#1);"));
         assert!(deduplicated.contains("#6=UNKNOWN_FUTURE('alias',#3);"));
-        let back = parse(&deduplicated);
+        let back = parse_text(&deduplicated);
         assert!(!back.entities.contains_key(&4));
         assert_eq!(
             back.entities.get(&5).map(|entity| entity.params.len()),
@@ -1116,7 +1109,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
 
     #[test]
     fn streamed_document_matches_buffered_document() {
-        let file = parse(COMBINED_FIXTURE);
+        let file = parse_text(COMBINED_FIXTURE);
         let buffered = write_document(&file, &StepWriteOptions::default()).unwrap();
         let mut chunks = Vec::new();
         stream_document(&file, &StepWriteOptions::default(), |chunk| {

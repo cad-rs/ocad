@@ -6,7 +6,7 @@
 //! with one node per definition and one child edge per occurrence. Every
 //! node carries its definition id as the share key, so the writer emits a
 //! shared definition's product chain and geometry once and lets each
-//! occurrence place it — the reuse contract of the reference writer.
+//! occurrence place it under its own transform.
 //!
 //! Definitions are local-frame geometry only: occurrence placements are not
 //! baked into bodies, they stay on [`StepOccurrence::transform`]. Cyclic

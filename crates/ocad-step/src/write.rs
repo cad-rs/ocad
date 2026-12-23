@@ -12,12 +12,11 @@
 //! loops for degenerated pole edges, oriented shell wrappers for reversed
 //! shells, and the presentation chain for item colours.
 //!
-//! Assembly trees follow the reference writer's reuse contract: a child
-//! product whose [`StepProduct::share_key`] was already written keeps its
-//! single product chain and shape representation, and every occurrence
-//! adds only its own usage record, placement shape, frame transform and
-//! context-dependent relationship. Occurrence usage records get unique
-//! sequential id strings, matching the reference's uniqueness rule.
+//! Assembly trees share a child product whose [`StepProduct::share_key`]
+//! was already written: it keeps one product chain and shape representation,
+//! and every occurrence adds only its own usage record, placement shape,
+//! frame transform and context-dependent relationship. Occurrence usage
+//! records get unique sequential id strings.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -83,9 +82,9 @@ impl StepSchema {
 
 /// The linear unit the written file measures in. Kernel values are
 /// millimetres; the writer divides every length by [`Self::mm_per_unit`]
-/// and describes the unit in the representation context the same way the
-/// reference writer does (SI prefixes for metric units, a
-/// conversion-based unit over the millimetre for INCH and FOOT).
+/// and describes the unit in the representation context (SI prefixes for
+/// metric units, a conversion-based unit over the millimetre for INCH and
+/// FOOT).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StepLengthUnit {
     /// Millimetre (the kernel unit; values pass through unchanged).
@@ -509,8 +508,8 @@ pub fn write_step_with_topology(
 
 /// Writes named and coloured bodies as one deterministic STEP file.
 ///
-/// The bodies share one product and one shape representation, matching the
-/// single-part shape every reference writer emits for a non-assembly file.
+/// The bodies share one product and one shape representation: the single-part
+/// shape emitted for a non-assembly file.
 pub fn write_parts(parts: &[StepPart], options: &StepWriteOptions) -> Result<String, WriteError> {
     write_parts_with_topology(parts, options).map(|written| written.text)
 }
@@ -1277,8 +1276,7 @@ struct Context {
     /// Already-written products by share key: one chain, one representation,
     /// referenced by every occurrence of the same definition.
     written: BTreeMap<u64, WrittenProduct>,
-    /// Unique sequential occurrence id strings (the reference writer's
-    /// uniqueness rule for usage records).
+    /// Unique sequential occurrence id strings.
     occurrence_count: usize,
     /// Written topology maps of each part body.
     topologies: Vec<WrittenTopology>,
@@ -2256,10 +2254,9 @@ struct Builder {
     unit_scale: f64,
     /// Content-level dedup for pure-geometry entities (directions,
     /// vectors, placements, analytic surfaces and curves): a row identical
-    /// to an existing one reuses that entity's id, like the reference
-    /// writers' value-keyed caches. Topology (vertex points, edge curves)
-    /// and product structure stay out of this table — their identity is
-    /// not their text.
+    /// to an existing one reuses that entity's id. Topology (vertex points,
+    /// edge curves) and product structure stay out of this table — their
+    /// identity is not their text.
     dedup: BTreeMap<String, u64>,
 }
 
@@ -2323,8 +2320,8 @@ impl Builder {
         Ok(self.add_dedup(format!("DIRECTION('',({x},{y},{z}))")))
     }
 
-    /// A parameter-space point: exactly two coordinates (the reference
-    /// readers drop a pcurve whose control points carry three).
+    /// A parameter-space point: exactly two coordinates (a pcurve whose
+    /// control points carry three is dropped).
     fn point2(&mut self, point: Point2<f64>) -> Result<u64, WriteError> {
         let key = [canonical_bits(point.x), canonical_bits(point.y)];
         if let Some(&id) = self.point2_ids.get(&key) {
@@ -3202,8 +3199,8 @@ impl<'a> BodyWriter<'a> {
         let face_sense = geometry.sense;
         // The reader reverses loops on a globally inverted cylinder/cone
         // shell because latitude loops have no signed uv area to renormalize.
-        // Writing those bounds inverted cancels that pass on re-read, matching
-        // the reference writer's bound orientation for a reversed face.
+        // Writing those bounds inverted cancels that pass on re-read, keeping
+        // the bound orientation of a reversed face.
         let parity_flip = all_faces_inverted
             && !face_sense
             && matches!(geometry.surface, Surface::Cylinder(_) | Surface::Cone(_));
@@ -3368,7 +3365,7 @@ impl<'a> BodyWriter<'a> {
             }
             Curve3::Parabola(parabola) => {
                 // The placement origin is the vertex, z the plane normal,
-                // x the focal axis (the reference writes the same frame).
+                // x the focal axis.
                 let placement =
                     self.builder
                         .axis2(parabola.vertex(), parabola.normal(), parabola.x_dir())?;
@@ -3560,8 +3557,8 @@ impl<'a> BodyWriter<'a> {
             Surface::Offset(offset) => {
                 let basis = self.write_surface(&offset.basis)?;
                 let distance = self.builder.length_real(offset.distance)?;
-                // The flag says nothing the geometry does not carry; the
-                // reference writers emit an unset value here.
+                // The flag says nothing the geometry does not carry, so the
+                // written value is unset.
                 SurfaceParts::Simple {
                     keyword: "OFFSET_SURFACE",
                     attributes: format!("#{basis},{distance},.F."),
@@ -4276,18 +4273,14 @@ pub(crate) fn add_writer_units(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::geom::GeometryMapper;
     use crate::parser::Driver;
+    use crate::test_support::parse_text;
     use ocad_build::prim::{box_solid, cone_solid, cylinder_solid, sphere_solid};
     use ocad_math::Tolerances;
     use ocad_topo::{Loop, SolidId};
 
     fn read_bodies(text: &str) -> Vec<Body> {
-        let mut driver = Driver::new();
-        let mut mapper = GeometryMapper::new();
-        driver.feed(text.as_bytes(), &mut mapper).unwrap();
-        driver.finish(&mut mapper).unwrap();
-        let file = mapper.finalize().unwrap();
+        let file = parse_text(text);
         assert!(
             file.unsupported.is_empty(),
             "unsupported: {:?}; reasons: {:?}",
@@ -4903,7 +4896,6 @@ ENDSEC;\nEND-ISO-10303-21;\n";
     #[test]
     fn written_topology_maps_kernel_ids_to_emitted_step_entities() {
         use crate::source::SourceTopology;
-        use crate::test_support::parse_text;
         let body = box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
         let written = write_step_with_topology(&[&body], &StepWriteOptions::default()).unwrap();
         assert_eq!(written.bodies.len(), 1);
@@ -4984,11 +4976,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             hidden: false,
         };
         let text = write_parts(&[part], &StepWriteOptions::default()).unwrap();
-        let mut driver = Driver::new();
-        let mut mapper = GeometryMapper::new();
-        driver.feed(text.as_bytes(), &mut mapper).unwrap();
-        driver.finish(&mut mapper).unwrap();
-        let file = mapper.finalize().unwrap();
+        let file = parse_text(&text);
         let solid = file.solids[0].id;
         assert_eq!(file.item_name(solid), Some("plate 'A' Ω"));
         let colour = file.colour_of(solid).unwrap();
@@ -5018,11 +5006,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let written = write_parts_with_topology(&[part], &StepWriteOptions::default()).unwrap();
         assert_eq!(written.text.matches("INVISIBILITY((").count(), 1);
         let faces = &written.bodies[0].faces;
-        let mut driver = Driver::new();
-        let mut mapper = GeometryMapper::new();
-        driver.feed(written.text.as_bytes(), &mut mapper).unwrap();
-        driver.finish(&mut mapper).unwrap();
-        let file = mapper.finalize().unwrap();
+        let file = parse_text(&written.text);
         let colour = |face: u64| {
             file.plain_colour_of(face)
                 .map(|colour| [colour.red, colour.green, colour.blue])
@@ -5150,11 +5134,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let text = write_parts(&[part], &StepWriteOptions::default()).unwrap();
         assert!(text.contains("SURFACE_STYLE_TRANSPARENT("));
         assert!(text.contains("SURFACE_STYLE_RENDERING_WITH_PROPERTIES(.NORMAL_SHADING.,"));
-        let mut driver = Driver::new();
-        let mut mapper = GeometryMapper::new();
-        driver.feed(text.as_bytes(), &mut mapper).unwrap();
-        driver.finish(&mut mapper).unwrap();
-        let file = mapper.finalize().unwrap();
+        let file = parse_text(&text);
         let solid = file.solids[0].id;
         let styled = &file.metadata().styled_items[0];
         assert_eq!(styled.item, solid);
@@ -6039,11 +6019,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert!(text.contains("ITEM_DEFINED_TRANSFORMATION("));
         assert!(text.contains("CONTEXT_DEPENDENT_SHAPE_REPRESENTATION("));
         assert!(text.contains("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION("));
-        let mut driver = Driver::new();
-        let mut mapper = GeometryMapper::new();
-        driver.feed(text.as_bytes(), &mut mapper).unwrap();
-        driver.finish(&mut mapper).unwrap();
-        let file = mapper.finalize().unwrap();
+        let file = parse_text(&text);
         assert_eq!(file.assembly.occurrences.len(), 1);
         let occurrence = &file.assembly.occurrences[0];
         assert_eq!(occurrence.name, "post");
@@ -6114,11 +6090,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             .get(&7)
             .expect("child product definition shape");
         assert_ne!(child_shape, written.root_definition_shape);
-        let mut driver = Driver::new();
-        let mut mapper = GeometryMapper::new();
-        driver.feed(written.text.as_bytes(), &mut mapper).unwrap();
-        driver.finish(&mut mapper).unwrap();
-        let file = mapper.finalize().unwrap();
+        let file = parse_text(&written.text);
         let child_entity = file
             .entities
             .get(&child_shape)
@@ -6166,7 +6138,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             text.contains("CARTESIAN_TRANSFORMATION_OPERATOR_3D("),
             "scaled occurrence was flattened:\n{text}"
         );
-        let file = parse_step_text(&text);
+        let file = parse_text(&text);
         assert_eq!(file.assembly.occurrences.len(), 1);
         let occurrence = &file.assembly.occurrences[0];
         let transform = file
@@ -6191,19 +6163,11 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(tree.children.len(), 1);
         assert!((tree.children[0].scale - 2.0).abs() < 1e-12);
         let written = write_assembly(&tree, &StepWriteOptions::default()).unwrap();
-        let back = parse_step_text(&written);
+        let back = parse_text(&written);
         let back_transform = back
             .occurrence_transform(&back.assembly.occurrences[0])
             .unwrap();
         assert!((back_transform.scale - 2.0).abs() < 1e-12);
-    }
-
-    fn parse_step_text(text: &str) -> crate::geom::MappedFile {
-        let mut driver = Driver::new();
-        let mut mapper = GeometryMapper::new();
-        driver.feed(text.as_bytes(), &mut mapper).unwrap();
-        driver.finish(&mut mapper).unwrap();
-        mapper.finalize().unwrap()
     }
 
     /// A definition placed twice must keep its single product chain and
@@ -6266,7 +6230,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(text.matches("NEXT_ASSEMBLY_USAGE_OCCURRENCE(").count(), 2);
         assert!(text.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','bolt'"));
         assert!(text.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','bolt'"));
-        let file = parse_step_text(&text);
+        let file = parse_text(&text);
         assert_eq!(file.assembly.occurrences.len(), 2);
         let transforms: Vec<_> = file
             .assembly
@@ -6301,11 +6265,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 .text
                 .contains("DRAUGHTING_PRE_DEFINED_CURVE_FONT('continuous')")
         );
-        let mut driver = Driver::new();
-        let mut mapper = GeometryMapper::new();
-        driver.feed(written.text.as_bytes(), &mut mapper).unwrap();
-        driver.finish(&mut mapper).unwrap();
-        let file = mapper.finalize().unwrap();
+        let file = parse_text(&written.text);
         let edges: Vec<u64> = written.bodies[0]
             .edges
             .iter()
@@ -6369,7 +6329,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let text = write_assembly(&root, &StepWriteOptions::default()).unwrap();
         assert!(text.contains("CURVE_STYLE("));
         assert!(text.contains("INVISIBILITY(("));
-        let file = parse_step_text(&text);
+        let file = parse_text(&text);
         let occurrence = file
             .assembly()
             .occurrences
@@ -6416,7 +6376,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let part = StepPart::from(&body).with_hidden(true);
         let text = write_parts(&[part], &StepWriteOptions::default()).unwrap();
         assert!(text.contains("INVISIBILITY(("));
-        let file = parse_step_text(&text);
+        let file = parse_text(&text);
         assert_eq!(file.metadata().styled_items.len(), 1);
         assert!(!file.metadata().styled_items[0].visible);
         let step = crate::build_step_assembly(
@@ -6439,7 +6399,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             .with_colour([0.2, 0.4, 0.6])
             .with_hidden(true);
         let colour_text = write_parts(&[coloured], &StepWriteOptions::default()).unwrap();
-        let colour_file = parse_step_text(&colour_text);
+        let colour_file = parse_text(&colour_text);
         assert_eq!(colour_file.metadata().styled_items.len(), 1);
         assert!(!colour_file.metadata().styled_items[0].visible);
 
@@ -6468,7 +6428,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             }],
         };
         let text = write_assembly(&root, &StepWriteOptions::default()).unwrap();
-        let file = parse_step_text(&text);
+        let file = parse_text(&text);
         let occurrence = file
             .assembly()
             .occurrences
@@ -6537,7 +6497,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         };
         let text = write_assembly(&root, &StepWriteOptions::default()).unwrap();
         assert!(text.contains("PRESENTATION_STYLE_BY_CONTEXT("));
-        let file = parse_step_text(&text);
+        let file = parse_text(&text);
         let coloured = file
             .assembly()
             .occurrences
@@ -6593,7 +6553,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         };
         let text = write_assembly(&root, &StepWriteOptions::default()).unwrap();
         assert!(text.contains("INVISIBILITY(("));
-        let file = parse_step_text(&text);
+        let file = parse_text(&text);
         let occurrence = file
             .assembly()
             .occurrences
@@ -6680,7 +6640,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             ],
         };
         let text = write_assembly(&root, &StepWriteOptions::default()).unwrap();
-        let file = parse_step_text(&text);
+        let file = parse_text(&text);
         let root_def = file.assembly_root().expect("pure assembly root");
         let product = file.product_of_definition(root_def).unwrap();
         assert_eq!(product.name, "stack");
@@ -6770,8 +6730,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
     #[test]
     fn knot_form_follows_reference_classification() {
         let curve = |degree: usize, knots: &[f64]| knot_form(degree, knots);
-        // Single clamped span is piecewise Bezier (the reference's
-        // `CKnots.Length() == 2` constant-multiplicity branch).
+        // A single clamped span is piecewise Bezier (two knots, constant
+        // multiplicity).
         assert_eq!(
             curve(2, &[0., 0., 0., 1., 1., 1.]),
             KnotForm::PiecewiseBezier
@@ -6885,7 +6845,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let body = builder.build();
         let text = write_step(&[&body], &StepWriteOptions::default()).unwrap();
         assert!(text.contains("POLYLINE('',("), "{text}");
-        let file = parse_step_text(&text);
+        let file = parse_text(&text);
         let bodies = file.instantiated_bodies(&Tolerances::spike()).unwrap();
         assert_eq!(bodies.len(), 1);
         let edge = bodies[0].edge(EdgeId(0)).unwrap();
@@ -7024,7 +6984,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     "{unit:?}: orphan millimetre unit:\n{text}"
                 );
             }
-            let file = parse_step_text(&text);
+            let file = parse_text(&text);
             let factor = file.units.length_to_mm;
             assert!(
                 (factor - unit.mm_per_unit()).abs() < 1e-9,
@@ -7055,7 +7015,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 "#37=EDGE_CURVE('',#29,#29,#26,.T.);\n",
                 "#37=EDGE_CURVE('',#29,#29,#86,.T.);\n",
             );
-        let file = parse_step_text(&fixture);
+        let file = parse_text(&fixture);
         let body = crate::brep::solid_body(&file, 58, &Tolerances::spike()).unwrap();
         let expected_points = sorted_points(&body);
         let options = StepWriteOptions {
@@ -7064,7 +7024,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         };
         let text = write_step(&[&body], &options).unwrap();
         assert!(text.contains("CONVERSION_BASED_UNIT('INCH',#"));
-        let back = parse_step_text(&text);
+        let back = parse_text(&text);
         assert!((back.units.length_to_mm - 25.4).abs() < 1e-9);
         assert!(back.unsupported.is_empty(), "{:?}", back.unsupported);
         let bodies = back.instantiated_bodies(&Tolerances::spike()).unwrap();
@@ -7114,7 +7074,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert!(text.contains("TESSELLATED_SHAPE_REPRESENTATION("));
         assert!(text.contains("TRIANGULATED_FACE("));
         assert!(text.contains("COORDINATES_LIST("));
-        let file = parse_step_text(&text);
+        let file = parse_text(&text);
         assert!(
             file.unsupported.is_empty(),
             "unsupported: {:?}; reasons: {:?}",
@@ -7208,7 +7168,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let sheet = builder.build();
         let text = write_step(&[&sheet], &options).unwrap();
         assert!(text.contains("TESSELLATED_SHELL("));
-        let file = parse_step_text(&text);
+        let file = parse_text(&text);
         assert_eq!(file.tessellated_shapes.len(), 1);
         assert!(!file.tessellated_shapes[0].solid);
         let triangles: usize = file
@@ -7245,7 +7205,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         };
         let text = write_assembly(&root, &options).unwrap();
         assert!(text.contains("TESSELLATED_SOLID("));
-        let file = parse_step_text(&text);
+        let file = parse_text(&text);
         assert_eq!(file.assembly.occurrences.len(), 1);
         assert_eq!(file.tessellated_shapes.len(), 1);
         let bodies = file.instantiated_bodies(&Tolerances::spike()).unwrap();
@@ -7266,7 +7226,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         };
         let text = write_step(&[&body], &options).unwrap();
         assert!(text.contains("CONVERSION_BASED_UNIT('USER_UNIT',#"));
-        let file = parse_step_text(&text);
+        let file = parse_text(&text);
         assert!((file.units.length_to_mm - 2.5).abs() < 1e-9);
         let bodies = file
             .instantiated_bodies(&Tolerances::spike())
@@ -7291,7 +7251,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         };
         let text = write_step(&[&body], &inch).unwrap();
         assert!(text.contains("CONVERSION_BASED_UNIT('INCH',#"));
-        let file = parse_step_text(&text);
+        let file = parse_text(&text);
         assert!((file.units.length_to_mm - 25.4).abs() < 1e-9);
         let coordinates = &file.coordinates_lists[0];
         for point in &coordinates.points {

@@ -9,8 +9,8 @@
 //! parameter slices through [`EntitySink::complex_entity`].
 //!
 //! Malformed DATA-section statements are skipped through their terminating
-//! `;`, mirroring the reference reader's statement-level error recovery:
-//! damaged files still deliver every intact record after the corruption.
+//! `;` (statement-level error recovery): damaged files still deliver every
+//! intact record after the corruption.
 
 use crate::error::StepError;
 use crate::lexer::{Lexer, Token};

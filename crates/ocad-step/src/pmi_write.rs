@@ -1937,7 +1937,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         );
         assert_models_close(&original, &converted);
         // The non-AP242 path writes the plain dimension classes and drops
-        // the path attribute, matching the reference writer.
+        // the path attribute.
         let (_, ap214_back, ap214_written) = roundtrip(fixture, &StepWriteOptions::default());
         assert!(!ap214_written.contains("_WITH_PATH("), "{ap214_written}");
         assert!(

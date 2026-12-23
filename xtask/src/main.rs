@@ -64,6 +64,7 @@ mod step_freeform;
 mod step_heal;
 mod step_inspect;
 mod step_mesh;
+mod step_parse;
 mod step_ref_mesh;
 mod step_write_ledger;
 

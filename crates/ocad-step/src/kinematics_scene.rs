@@ -10,7 +10,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use nalgebra::Matrix3;
 use ocad_brep::Body;
 use ocad_build::transformed_body;
 use ocad_math::{Rigid3, Tolerances};
@@ -161,7 +160,9 @@ impl MappedFile {
                 },
                 None => Rigid3::identity(),
             };
-            let relative = compose(compose(first_frame, motion), inverse(second_frame));
+            let relative = first_frame
+                .compose(&motion)
+                .compose(&second_frame.inverse());
             edges.push((start, end, relative));
         }
         for pair in &kinematics.pairs {
@@ -188,7 +189,7 @@ impl MappedFile {
             adjacency
                 .entry(end)
                 .or_default()
-                .push((start, inverse(relative)));
+                .push((start, relative.inverse()));
         }
 
         let link_representations: BTreeMap<u64, &KinematicLinkRepresentationRecord> = kinematics
@@ -251,7 +252,7 @@ impl MappedFile {
                 if let Some(neighbors) = adjacency.get(&node) {
                     for (next, relative) in neighbors {
                         if !placements.contains_key(next) {
-                            placements.insert(*next, compose(current, *relative));
+                            placements.insert(*next, current.compose(relative));
                             queue.push_back(*next);
                         }
                     }
@@ -352,24 +353,12 @@ fn associated_geometry_representation(
     None
 }
 
-fn compose(first: Rigid3, second: Rigid3) -> Rigid3 {
-    Rigid3::new(
-        first.rotation * second.rotation,
-        first.translation + first.rotation * second.translation,
-    )
-}
-
-fn inverse(transform: Rigid3) -> Rigid3 {
-    let rotation: Matrix3<f64> = transform.rotation.transpose();
-    Rigid3::new(rotation, -(rotation * transform.translation))
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use crate::test_support::parse_text;
-    use nalgebra::{Point3, Vector3};
+    use nalgebra::{Matrix3, Point3, Vector3};
 
     fn body_bounds(body: &Body) -> (Point3<f64>, Point3<f64>) {
         let topo = body.topo();

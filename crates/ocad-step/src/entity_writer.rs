@@ -34,6 +34,14 @@ pub(crate) fn validate_external(external: &BTreeMap<u64, String>) -> Result<(), 
     Ok(())
 }
 
+/// Quoted STEP string literal, rejecting an embedded NUL.
+pub(crate) fn text_literal(value: &str) -> Result<String, WriteError> {
+    if value.contains('\0') {
+        return Err(WriteError::Invalid("string contains NUL"));
+    }
+    Ok(format!("'{}'", escape_text(value)))
+}
+
 /// Assembles a deterministic standalone exchange file from sorted rows.
 pub(crate) fn standalone_text(
     rows: &BTreeMap<u64, String>,

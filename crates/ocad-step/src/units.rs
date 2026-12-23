@@ -1,21 +1,19 @@
 //! STEP unit and uncertainty extraction (ISO 10303-41/43).
 //!
 //! Geometry values are converted into millimetres and radians at mapping
-//! time. The factors follow the reference reader: SI prefixes give the
-//! length factor in millimetres (`SI_UNIT(.MILLI.,.METRE.)` → 1), a
-//! conversion-based unit multiplies its measure value by the target unit's
-//! factor (`CONVERSION_BASED_UNIT('INCH', 25.4 mm)` → 25.4), and plane
-//! angles default to degrees when a representation context carries no
-//! plane-angle unit (the reference's `π/180` default; files that declare
-//! radians resolve to 1). Without any unit context the identity factors are
-//! kept, matching the reference factor object's constructor defaults.
+//! time. SI prefixes give the length factor in millimetres
+//! (`SI_UNIT(.MILLI.,.METRE.)` → 1), a conversion-based unit multiplies its
+//! measure value by the target unit's factor
+//! (`CONVERSION_BASED_UNIT('INCH', 25.4 mm)` → 25.4), and plane angles
+//! default to degrees when a representation context carries no plane-angle
+//! unit (`π/180` default; files that declare radians resolve to 1). Without
+//! any unit context the identity factors are kept.
 //!
 //! A file with several `GLOBAL_UNIT_ASSIGNED_CONTEXT` records resolves with
 //! the context of the shape representation that carries the B-rep records
-//! (solids or shell models), matching the reference reader's
-//! per-representation units; the last context's units are the fallback for
-//! files whose representations name no B-rep items (the flat pre-pass shape
-//! of the comparison implementation, which the single-context corpus needs).
+//! (solids or shell models); the last context's units are the fallback for
+//! files whose representations name no B-rep items (single-context files
+//! keep that fallback).
 
 use std::collections::BTreeMap;
 
@@ -268,8 +266,7 @@ pub(crate) fn extract(instances: &BTreeMap<u64, Entity>) -> ExtractedUnits {
         }
     }
     // The context of the shape representation carrying the B-rep records
-    // decides (the reference reads units per representation); without one,
-    // the last context in file order.
+    // decides; without one, the last context in file order.
     let mut preferred: Option<u64> = None;
     'reps: for entity in instances.values() {
         if !is_shape_rep(&entity.keyword) {

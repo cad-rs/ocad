@@ -6,6 +6,8 @@
 //!   cargo xtask conformance fetch [--dir DIR] [--rev REV]
 //!   cargo xtask conformance report [--dir DIR] [--out DIR]
 //!   cargo xtask conformance diff --old DIR --new DIR [--out FILE]
+//!   cargo xtask conformance step [--dir DIR] [--out FILE] [--filter TEXT]
+//!   cargo xtask conformance serve (JSON-line STEP adapter on stdin/stdout)
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;

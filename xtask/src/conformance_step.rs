@@ -16,7 +16,6 @@ use std::process::{Child, Command, Stdio};
 
 use ocad_brep::Body;
 use ocad_math::Tolerances;
-use ocad_step::{Driver, GeometryMapper, MappedFile};
 use ocad_topo::SolidId;
 use ocad_topoalgo::{face_area, solid_area, solid_volume};
 use serde_json::{Value, json};
@@ -26,6 +25,7 @@ use crate::corpus_common::{read_repo_snapshot, repo_root, take_value, verify_hea
 const DEFAULT_DIR: &str = "temp/corpus/conformance";
 const PROTOCOL_VERSION: &str = "1.1.0";
 const TIERS: [f64; 4] = [1e-7, 1e-6, 1e-5, 1e-3];
+const TIER_LABELS: [&str; 4] = ["1e-7", "1e-6", "1e-5", "1e-3"];
 
 #[derive(Clone, Copy)]
 enum Mode {
@@ -382,29 +382,11 @@ fn run_fixture(
         row.detail = format!("read and found invalid: {}", row.issues.join("; "));
         return Ok(row);
     }
-    let volume = match query_number(adapter, s, "volume") {
-        Ok(value) => value,
-        Err((kind, reason)) => {
-            if kind == "unsupported" {
-                row.outcome = "unsupported".to_string();
-                row.detail = format!("volume: {reason}");
-            } else {
-                row.detail = format!("volume failed: {reason}");
-            }
-            return Ok(row);
-        }
+    let Some(volume) = query_measure(adapter, s, "volume", &mut row)? else {
+        return Ok(row);
     };
-    let area = match query_number(adapter, s, "area") {
-        Ok(value) => value,
-        Err((kind, reason)) => {
-            if kind == "unsupported" {
-                row.outcome = "unsupported".to_string();
-                row.detail = format!("area: {reason}");
-            } else {
-                row.detail = format!("area failed: {reason}");
-            }
-            return Ok(row);
-        }
+    let Some(area) = query_measure(adapter, s, "area", &mut row)? else {
+        return Ok(row);
     };
     row.volume = Some(volume);
     row.area = Some(area);
@@ -414,10 +396,10 @@ fn run_fixture(
     let da = (area - fixture.area).abs();
     let area_bound = 1e-6 * fixture.area.abs() + 1e-9;
     let mut tier = None;
-    for (index, eps) in TIERS.iter().enumerate() {
+    for (&eps, label) in TIERS.iter().zip(TIER_LABELS) {
         let volume_bound = 10.0 * fixture.area * eps + 1e-9 * fixture.volume.abs();
         if row.issues.is_empty() && dv <= volume_bound && da <= area_bound {
-            tier = Some(["1e-7", "1e-6", "1e-5", "1e-3"][index]);
+            tier = Some(label);
             break;
         }
     }
@@ -430,6 +412,26 @@ fn run_fixture(
         row.detail = format!("volume off by {dv:.3e}, area off by {da:.3e}");
     }
     Ok(row)
+}
+
+fn query_measure(
+    adapter: &mut Adapter,
+    s: u64,
+    command: &str,
+    row: &mut Row,
+) -> Result<Option<f64>, String> {
+    match query_number(adapter, s, command) {
+        Ok(value) => Ok(Some(value)),
+        Err((kind, reason)) => {
+            if kind == "unsupported" {
+                row.outcome = "unsupported".to_string();
+                row.detail = format!("{command}: {reason}");
+            } else {
+                row.detail = format!("{command} failed: {reason}");
+            }
+            Ok(None)
+        }
+    }
 }
 
 fn query_number(adapter: &mut Adapter, s: u64, command: &str) -> Result<f64, (String, String)> {
@@ -573,7 +575,8 @@ impl Session {
                 let text = request["text"]
                     .as_str()
                     .ok_or(("invalid", "`text` is not a string".to_string()))?;
-                let file = parse_text(text.as_bytes()).map_err(|e| ("invalid", e))?;
+                let file =
+                    crate::step_parse::parse_mapped(text.as_bytes()).map_err(|e| ("invalid", e))?;
                 let bodies = file
                     .instantiated_bodies(&Tolerances::spike())
                     .map_err(|e| ("invalid", format!("instantiate: {e}")))?;
@@ -649,18 +652,4 @@ impl Session {
             .map(Vec::as_slice)
             .ok_or(("invalid", format!("no solid {handle}")))
     }
-}
-
-fn parse_text(bytes: &[u8]) -> Result<MappedFile, String> {
-    let mut driver = Driver::new();
-    let mut mapper = GeometryMapper::new();
-    for chunk in bytes.chunks(64 * 1024) {
-        driver
-            .feed(chunk, &mut mapper)
-            .map_err(|e| format!("parse: {e}"))?;
-    }
-    driver
-        .finish(&mut mapper)
-        .map_err(|e| format!("parse: {e}"))?;
-    mapper.finalize().map_err(|e| format!("map: {e}"))
 }

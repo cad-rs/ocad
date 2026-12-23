@@ -18,12 +18,11 @@
 //! item hides that item's target.
 //! Products, occurrences, and placements are extracted separately in
 //! [`crate::assembly`]; this module stores per-item names for shape and
-//! topology entities (the reference reader names product and occurrence
-//! labels from the product chain and leaves item names to the caller).
+//! topology entities (product and occurrence labels come from the product
+//! chain; item names are left to the caller).
 //!
 //! Content problems never fail the read: an unresolved style link simply
-//! leaves the styled item without that style, matching the reference reader's
-//! tolerant metadata pass.
+//! leaves the styled item without that style.
 
 use std::collections::{BTreeMap, BTreeSet};
 

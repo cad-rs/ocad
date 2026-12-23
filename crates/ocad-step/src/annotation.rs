@@ -2,8 +2,8 @@
 //! callouts, annotation occurrences, text, symbols, leader lines and
 //! associative links.
 //!
-//! The extraction follows the presentation chains the reference readers use:
-//! views resolve from `CAMERA_MODEL_D3` through `VIEW_VOLUME` and
+//! The extraction follows the presentation chains: views resolve from
+//! `CAMERA_MODEL_D3` through `VIEW_VOLUME` and
 //! `PLANAR_BOX`; callouts decompose into annotation occurrences and their
 //! styled items; text literals and composite text keep placement, alignment,
 //! path and optional planar extent; symbols resolve their definition and

@@ -13,8 +13,8 @@
 //! carried curve (not the curve's natural domain), and `EDGE_CURVE`
 //! orientation is resolved into the stored edge direction plus the loop
 //! use sense. A vertex off its curve lands its distance on the edge's
-//! tolerance (mirroring the reference reader's tolerance raising), and a
-//! straight edge displaced off its true position — equal vertex
+//! tolerance (raising the tolerances as needed), and a straight edge
+//! displaced off its true position — equal vertex
 //! distances, correct direction — is shifted onto its vertices instead.
 //!
 //! The caller applies placement transforms with
@@ -609,7 +609,7 @@ fn pcurves_for_edge(file: &MappedFile, face_surface: u64, edge_curve_id: u64) ->
 
 /// Converts one mapped surface into its kernel value, recursing through
 /// offset carriers (an offset over any supported basis keeps the offset
-/// record, like the reference reader; `visited` cuts malformed cycles).
+/// record; `visited` cuts malformed cycles).
 pub(crate) fn kernel_surface(
     file: &MappedFile,
     surface_id: u64,
@@ -1108,8 +1108,8 @@ fn chord_line(start: Point2<f64>, end: Point2<f64>) -> Option<(Point2<f64>, Vect
     Some((start, delta / norm))
 }
 
-/// Picks which of two seam pcurves runs on the forward edge side, using the
-/// same direction/location rule as the reference seam selection.
+/// Picks which of two seam pcurves runs on the forward edge side by their
+/// direction and location.
 fn select_forward_seam(c1: &Curve2, c2: &Curve2, range: (f64, f64)) -> Option<usize> {
     let (p1, dir) = seam_line(c1, range)?;
     let (p2, _) = seam_line(c2, range)?;
@@ -1346,8 +1346,8 @@ impl<'a> RecordIndex<'a> {
 }
 
 /// Adds a face, falling back to the unchecked append when the loop's edges
-/// do not chain: a STEP wire may list disconnected edges, and the reference
-/// adds each edge to the wire without a connectivity check.
+/// do not chain: a STEP wire may list disconnected edges, and each edge is
+/// added to the wire without a connectivity check.
 fn add_face_best_effort(
     builder: &mut BodyBuilder,
     surface: Surface,
@@ -1604,9 +1604,8 @@ fn build_face_groups_body_with_source(
     let mut poly_loop_ids: Vec<u64> = Vec::new();
     for entry in &faces {
         for bound_id in &entry.face.bounds {
-            // A bound record missing from the file drops just that wire
-            // (the reference adds each wire it can translate and keeps the
-            // face); the face is then built from its remaining bounds.
+            // A bound record missing from the file drops just that wire while
+            // the face is kept and built from its remaining bounds.
             let Some(bound) = records.bounds.get(bound_id) else {
                 continue;
             };
@@ -1662,8 +1661,8 @@ fn build_face_groups_body_with_source(
         point_sources.push(Some(vp.point));
         vertex_map.insert(vp.id, vertex);
     }
-    // Polygon-loop vertices and line edges (shared by point id and
-    // unordered point pair, like the reference faceted-brep mapping).
+    // Polygon-loop vertices and line edges (shared by point id and unordered
+    // point pair).
     let mut poly_vertex_map: BTreeMap<u64, VertexId> = BTreeMap::new();
     for loop_id in &poly_loop_ids {
         let poly_loop = records
@@ -2019,8 +2018,7 @@ struct PendingLoosePcurve {
 }
 
 /// Vertices of one loose geometric set, welded by position within the
-/// tolerance (the reference builder welds curve ends and point items into
-/// shared vertices when they coincide).
+/// tolerance: curve ends and point items that coincide share one vertex.
 struct LooseVertices {
     points: Vec<Point3<f64>>,
     tolerance: f64,
@@ -2050,8 +2048,7 @@ impl LooseVertices {
 
 /// The curve, ascending parameter range and traversal-sense fact of one
 /// geometric-set curve item. Unbounded carriers (raw lines, parabolas and
-/// hyperbolas) have no edge and are skipped, matching the reference
-/// bounded-curve transfer.
+/// hyperbolas) have no edge and are skipped.
 pub(crate) fn loose_curve_geometry(mapped: &MappedCurve) -> Option<(Curve3, (f64, f64), bool)> {
     match mapped {
         MappedCurve::Line(_, _) | MappedCurve::Parabola(_) | MappedCurve::Hyperbola(_) => None,
@@ -2079,8 +2076,8 @@ pub(crate) fn loose_curve_geometry(mapped: &MappedCurve) -> Option<(Curve3, (f64
                 (*u2, *u1, !*sense)
             };
             // A trim value may sit a rounding step outside a clamped basis
-            // domain; the reference clamps non-periodic trims to the basis
-            // domain rather than rejecting the curve.
+            // domain; non-periodic trims clamp to the basis domain rather
+            // than rejecting the curve.
             if let MappedCurve::Spline(spline) = basis.as_ref() {
                 let (d0, d1) = spline.domain();
                 lo = lo.max(d0);
@@ -3652,8 +3649,7 @@ fn tessellated_body(
         return Ok(None);
     }
     if solid {
-        // A closed mesh wound inside out is turned outward as a whole, like
-        // the reference mesh-solid path.
+        // A closed mesh wound inside out is turned outward as a whole.
         let volume: f64 = triangles
             .iter()
             .map(|triangle| {
@@ -9855,8 +9851,7 @@ ENDSEC;\nEND-ISO-10303-21;\n",
     }
 
     /// An endpoint gap beyond the old import cap is accepted, with the
-    /// edge's tolerance carrying the gap (the reference raises the
-    /// vertices' tolerances the same way).
+    /// edge's tolerance carrying the gap.
     #[test]
     fn an_endpoint_gap_lands_on_the_edge_tolerance() {
         use nalgebra::Vector3;
@@ -11144,8 +11139,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         );
     }
 
-    /// A face whose loop edges do not chain is kept (the reference adds each
-    /// translated edge to the wire without a connectivity check).
+    /// A face whose loop edges do not chain is kept: each translated edge is
+    /// added to the wire without a connectivity check.
     #[test]
     fn disconnected_face_loop_is_accepted() {
         let text = QUAD_SHELLS.replace(
@@ -11185,8 +11180,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
     }
 
     /// A solid whose records reference a missing vertex is dropped while
-    /// the remaining bodies still build (the reference drops the failed
-    /// shape and keeps the rest).
+    /// the remaining bodies still build.
     #[test]
     fn solid_referencing_a_missing_vertex_is_skipped() {
         let text = QUAD_SHELLS

@@ -38,7 +38,7 @@ pub struct ProductRecord {
     /// Product identifier (first attribute).
     pub identifier: String,
     /// Product name (second attribute, falling back to the identifier when
-    /// empty, matching the reference reader's label naming).
+    /// empty).
     pub name: String,
     /// Product description (third attribute).
     pub description: String,
@@ -54,7 +54,7 @@ pub struct OccurrenceRecord {
     /// `NAUO` entity id.
     pub id: u64,
     /// Occurrence name: the description when present, else the name, else
-    /// the identifier (the reference reader's label precedence).
+    /// the identifier.
     pub name: String,
     /// Parent `PRODUCT_DEFINITION`.
     pub parent_definition: u64,
@@ -149,9 +149,8 @@ impl Rigid3 {
         }
     }
 
-    /// The transform from the `item1` frame to the `item2` frame, matching
-    /// the reference's set-transformation-from-frames behavior (target
-    /// frame, origin frame).
+    /// The transform from the `item1` frame to the `item2` frame: `item2`
+    /// is the target frame and `item1` the origin frame.
     pub fn from_placements(item1: &AxisFrame, item2: &AxisFrame) -> Self {
         let r1 = Matrix3::from_columns(&[item1.x, item1.y, item1.z]);
         let r2 = Matrix3::from_columns(&[item2.x, item2.y, item2.z]);
@@ -3899,8 +3898,8 @@ transformation&shape_representation_relationship"
 
     /// Some writers point an occurrence's relating side at the
     /// PRODUCT_DEFINITION_SHAPE wrapper instead of the definition itself;
-    /// the reference resolves through the shape record, and so does the
-    /// occurrence tree (the corpus's bug25167).
+    /// resolution goes through the shape record, and so does the occurrence
+    /// tree (the corpus's bug25167).
     #[test]
     fn occurrence_pointing_at_a_shape_record_resolves_its_definition() {
         let product = |id, name: &str| Entity {
@@ -3973,7 +3972,7 @@ transformation&shape_representation_relationship"
     /// Two product definitions can share one formation and product; the
     /// second definition keeps its own shape representation instead of
     /// overwriting the first, and a product without any definition is
-    /// ignored like the reference readers ignore it.
+    /// ignored.
     #[test]
     fn shared_formation_definitions_and_dangling_products() {
         let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\

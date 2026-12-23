@@ -122,9 +122,8 @@ impl AxisFrame {
             Some(r) => {
                 let cross = z.cross(&r);
                 // ISO wr4 requires a non-degenerate cross product; below this
-                // threshold the reference is effectively parallel to the axis
-                // and the deterministic fallback applies (the comparison
-                // implementation behaves the same way).
+                // threshold the ref direction is effectively parallel to the
+                // axis and the deterministic fallback applies.
                 if cross.norm() < 1e-12 {
                     fallback_x(z)
                 } else {
@@ -194,11 +193,9 @@ pub struct Axis1Frame {
     pub dir: Vector3<f64>,
 }
 
-/// In-plane `x` for placements without a usable ref direction, following the
-/// comparison implementation's public convention (a placement built from only
-/// a main direction zeroes the largest-magnitude component of `z`); written
-/// from the documented behavior, not copied (5.7). z = (0,0,1) gives
-/// x = (1,0,0); z = (1,0,0) gives x = (0,0,1).
+/// In-plane `x` for placements without a usable ref direction: a placement
+/// built from only a main direction zeroes the largest-magnitude component of
+/// `z`. z = (0,0,1) gives x = (1,0,0); z = (1,0,0) gives x = (0,0,1).
 fn fallback_x(z: Vector3<f64>) -> Vector3<f64> {
     let (a, b, c) = (z.x.abs(), z.y.abs(), z.z.abs());
     let d = if b <= a && b <= c {
@@ -308,8 +305,8 @@ pub enum MappedSurface {
     },
     /// `OFFSET_SURFACE`: the basis surface pushed by `distance` along its
     /// own parametrization normal (in millimetres). The `self_intersect`
-    /// flag stays unread — it describes nothing the offset geometry does
-    /// not already carry (the reference reader drops it the same way).
+    /// flag stays unread: it describes nothing the offset geometry does not
+    /// already carry.
     Offset {
         /// Referenced basis surface entity.
         basis: u64,
@@ -337,8 +334,7 @@ impl MappedSurface {
 
 /// Whether a mapped curve's own parameterization is periodic (circle or
 /// ellipse, or an offset/trimmed carrier over one). Clamped splines stay
-/// open even when geometrically closed, matching the reference surface
-/// periodicity predicates.
+/// open even when geometrically closed.
 fn mapped_curve_periodic(curve: &MappedCurve, depth: usize) -> bool {
     if depth > 8 {
         return false;
@@ -390,9 +386,8 @@ fn mapped_surface_periodicities_with(
 
 /// Whether a rectangular trim reverses the surface's normal along one
 /// parameter axis. A periodic axis follows the explicit sense flag; an
-/// open axis encodes the direction in the bound order as well, exactly as
-/// the reference trimmed-surface constructor does (`U2 < U1` swaps the
-/// bounds and inverts the sense).
+/// open axis encodes the direction in the bound order as well (`U2 < U1`
+/// swaps the bounds and inverts the sense).
 pub(crate) fn trimmed_axis_flip(periodic: bool, sense: bool, p1: f64, p2: f64) -> bool {
     if periodic { !sense } else { sense ^ (p2 > p1) }
 }
@@ -521,11 +516,10 @@ fn mapped_curve_reversal_center_with(curve: &MappedCurve, depth: usize) -> Optio
 }
 
 /// Reflects the affine surface-parameter transform `(uf, us, vf, vs)` on the
-/// axes a rectangular trim reversed in the reference reader. The reference
-/// reverses periodic angular parameters around one turn (`2pi - u`), open or
-/// negative axes around their step-basis origin (`-v`), splines around their
-/// knot-domain midpoint, and swept axes through their basis curve's
-/// reversed-parameter relation.
+/// axes a rectangular trim reversed. Periodic angular parameters mirror
+/// around one turn (`2pi - u`), open or negative axes around their
+/// step-basis origin (`-v`), splines around their knot-domain midpoint, and
+/// swept axes through their basis curve's reversed-parameter relation.
 #[allow(clippy::too_many_arguments)]
 fn surface_parameter_transform_reflected_with(
     surface: &MappedSurface,
@@ -2256,10 +2250,9 @@ impl GeometryMapper {
         }
     }
 
-    /// Pull-based resolution with memoization (the reference implementations'
-    /// model): built values are cached, failures are remembered, and an
-    /// in-progress set turns reference cycles into skip reasons instead of
-    /// non-termination.
+    /// Pull-based resolution with memoization: built values are cached,
+    /// failures are remembered, and an in-progress set turns reference cycles
+    /// into skip reasons instead of non-termination.
     fn resolve(&mut self, id: u64) -> Res {
         if self.built.contains_key(&id) {
             return Res::Ready;
@@ -3969,8 +3962,8 @@ impl GeometryMapper {
             values.push(value);
         }
         let point = match values.as_slice() {
-            // 2D points are pcurve parameters, not lengths (the reference
-            // leaves them in the surface's own parameter space).
+            // 2D points are pcurve parameters, not lengths: they stay in the
+            // surface's own parameter space.
             [x, y] => MappedPoint::P2(Point2::new(*x, *y)),
             [x, y, z] => {
                 let f = self.units.length_to_mm;
@@ -4644,8 +4637,7 @@ impl GeometryMapper {
     /// the vertex, the frame `x` the focal axis (the curve opens toward
     /// +x), the frame `z` the plane normal. The focal length carries the
     /// length unit in 3D; a 2D placement keeps the raw value (pcurve
-    /// parameters stay in the surface's own space, like the reference's
-    /// 2D conic reads).
+    /// parameters stay in the surface's own space).
     fn map_parabola(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
         let position = ref_id(params.get(1))?;
         let raw_focal = arg_num(params, 2)?;
@@ -4871,9 +4863,9 @@ impl GeometryMapper {
         }
         let frame = self.frame_of(position)?;
         // Signed semi-angles are meaningful (a negative angle opens the cone
-        // against its axis, matching the reference readers); only near-zero
-        // magnitudes are lifted to the angular precision so the carrier
-        // stays a non-degenerate cone. The upper bound stays strict.
+        // against its axis); only near-zero magnitudes are lifted to the
+        // angular precision so the carrier stays a non-degenerate cone. The
+        // upper bound stays strict.
         let radians = raw_semi_angle * self.units.angle_to_rad;
         let magnitude = radians.abs();
         if !(magnitude > 0.0 && magnitude < std::f64::consts::FRAC_PI_2) {
@@ -4910,10 +4902,10 @@ impl GeometryMapper {
     fn map_torus(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
         let position = ref_id(params.get(1))?;
         // Some writers push a spindle torus through a negative major radius
-        // (outside the schema's positive-measure rule); the reference maps
-        // both radii through their absolute value and reads the negative
-        // major radius as a reversed face orientation, so keep the sign as
-        // a surface-normal flip while the kernel carries the absolute radii.
+        // (outside the schema's positive-measure rule); both radii map through
+        // their absolute value and the negative major radius reads as a
+        // reversed face orientation, so keep the sign as a surface-normal
+        // flip while the kernel carries the absolute radii.
         let raw_major = arg_num(params, 2)?;
         let major = raw_major.abs() * self.units.length_to_mm;
         let minor = arg_num(params, 3)?.abs() * self.units.length_to_mm;
@@ -6462,8 +6454,8 @@ fn scaled_trim_parameter(shift: f64, factor: f64, value: f64) -> Result<f64, Ski
 }
 
 /// Clamped degree-one knots for a polyline of `count` points at parameters
-/// `0..=count-1` (matching the reference's polyline spline). End knots carry
-/// multiplicity two, interior knots multiplicity one.
+/// `0..=count-1`. End knots carry multiplicity two, interior knots
+/// multiplicity one.
 fn polyline_knots(count: usize) -> Vec<f64> {
     let mut knots = Vec::with_capacity(count + 2);
     knots.push(0.0);
@@ -7217,10 +7209,9 @@ fn knot_list(p: &Param) -> Result<Vec<f64>, ParamAccess> {
 }
 
 /// Expands multiplicities into the full knot vector; clamped-end excess
-/// multiplicities fail later in `BSplineCurve::try_new` (the tolerant
-/// epsilon-merging the comparison implementation performs is a recorded
-/// pending question). The multiplicity bound guards against pathological
-/// files allocating huge vectors.
+/// multiplicities fail later in `BSplineCurve::try_new` (tolerant
+/// epsilon-merging remains an open question). The multiplicity bound guards
+/// against pathological files allocating huge vectors.
 fn expand_knots(mults: Vec<i64>, knots: Vec<f64>) -> Result<Vec<f64>, ParamAccess> {
     if mults.len() != knots.len() {
         return Err(ParamAccess);
@@ -7810,7 +7801,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(*basis, 5);
         assert!((*direction - Vector3::new(0.0, 0.0, 1.0)).norm() < 1e-12);
         assert!((*magnitude - 2.0).abs() < 1e-12);
-        // A direction parallel to a line basis is rejected like the reference.
+        // A direction parallel to a line basis is rejected.
         assert_eq!(
             file.skip_reasons
                 .get("linear extrusion direction is parallel to its line basis"),
