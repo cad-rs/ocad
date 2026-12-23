@@ -166,12 +166,13 @@ pub use mapping::{
 pub use mapping_write::{write_mapping_step, write_mapping_step_with_external};
 pub use metadata::{
     AppliedGroupAssignmentRecord, AppliedPresentedItemRecord, ColourRgb,
-    CurveStyleFontPatternRecord, CurveStyleFontRecord, CurveStyleRecord,
-    ExternallyDefinedTextFontRecord, GroupRecord, LayerRecord, MetadataModel, PointStyleRecord,
-    PreDefinedItemRecord, PresentationRelationshipRecord, PresentationRepresentationRecord,
-    PresentationStyleAssignmentRecord, PresentationViewRecord, PresentedItemRepresentationRecord,
-    StyleColour, StyledItemRecord, SurfaceSide, SurfaceStyleRecord,
-    SurfaceTextureRepresentationRecord, TextStyleRecord, pre_defined_colour_rgb,
+    ContextDependentInvisibilityRecord, CurveStyleFontPatternRecord, CurveStyleFontRecord,
+    CurveStyleRecord, ExternallyDefinedTextFontRecord, GroupRecord, LayerRecord, MetadataModel,
+    PointStyleRecord, PreDefinedItemRecord, PresentationRelationshipRecord,
+    PresentationRepresentationRecord, PresentationStyleAssignmentRecord, PresentationViewRecord,
+    PresentedItemRepresentationRecord, StyleColour, StyledItemRecord, SurfaceSide,
+    SurfaceStyleRecord, SurfaceTextureRepresentationRecord, TextStyleRecord,
+    pre_defined_colour_rgb,
 };
 pub use parser::{Driver, Entity, EntitySink, Param};
 pub use pmi::{

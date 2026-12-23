@@ -149,6 +149,7 @@ fn model_is_empty(model: &MetadataModel) -> bool {
         && model.presentation_representations.is_empty()
         && model.presentation_relationships.is_empty()
         && model.pre_defined_items.is_empty()
+        && model.context_dependent_invisibilities.is_empty()
 }
 
 fn bump(max: &mut u64, id: u64) {
@@ -295,6 +296,13 @@ fn model_max_id(model: &MetadataModel, prepared: &PreparedStyleModel) -> u64 {
     }
     for record in &model.pre_defined_items {
         bump(&mut max, record.entity_id);
+    }
+    for record in &model.context_dependent_invisibilities {
+        bump(&mut max, record.entity_id);
+        bump_opt(&mut max, record.presentation_context);
+        for &item in &record.items {
+            bump(&mut max, item);
+        }
     }
     for layer in &model.layers {
         bump(&mut max, layer.id);
@@ -533,6 +541,7 @@ impl StyleWriter<'_> {
         self.emit_presentation_records(model)?;
         self.emit_styled_items(&model.styled_items)?;
         self.emit_layers(model)?;
+        self.emit_context_dependent_invisibilities(model)?;
         self.emit_fill_style_fallbacks(prepared)?;
         Ok(())
     }
@@ -915,6 +924,24 @@ impl StyleWriter<'_> {
         Ok(())
     }
 
+    fn emit_context_dependent_invisibilities(
+        &mut self,
+        model: &MetadataModel,
+    ) -> Result<(), WriteError> {
+        for record in &model.context_dependent_invisibilities {
+            let items = self.reference_list(&record.items, RefRole::Item)?;
+            let context = match record.presentation_context {
+                Some(context) => self.reference(context, RefRole::Context)?,
+                None => "$".into(),
+            };
+            self.put(
+                record.entity_id,
+                format!("CONTEXT_DEPENDENT_INVISIBILITY({items},{context})"),
+            )?;
+        }
+        Ok(())
+    }
+
     fn emit_fill_style_fallbacks(
         &mut self,
         prepared: &PreparedStyleModel,
@@ -1189,5 +1216,36 @@ ENDSEC;\nEND-ISO-10303-21;\n",
         let round = reread.metadata();
         assert_eq!(round.pre_defined_items, model.pre_defined_items);
         assert_eq!(round.style_colours, model.style_colours);
+    }
+    #[test]
+    fn context_dependent_invisibility_round_trips_without_global_hiding() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CONTEXT_DEPENDENT_INVISIBILITY((#8),#5);\n\
+#5=PRESENTATION_REPRESENTATION('ctx',(#8),$);\n\
+#8=REPRESENTATION_ITEM('item');\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        let model = file.metadata();
+        assert_eq!(model.context_dependent_invisibilities.len(), 1);
+        assert_eq!(model.context_dependent_invisibilities[0].items, vec![8]);
+        assert_eq!(
+            model.context_dependent_invisibilities[0].presentation_context,
+            Some(5)
+        );
+        assert!(!model.hidden_items.contains(&8));
+        let text = write_style_step(model, &StepWriteOptions::default()).unwrap();
+        assert!(text.contains("CONTEXT_DEPENDENT_INVISIBILITY((#8),#5);"));
+        let reread = parse_text(&text);
+        let round = reread.metadata();
+        assert_eq!(
+            round.context_dependent_invisibilities,
+            model.context_dependent_invisibilities
+        );
+        assert_eq!(
+            round.presentation_representations,
+            model.presentation_representations
+        );
+        assert!(!round.hidden_items.contains(&8));
     }
 }

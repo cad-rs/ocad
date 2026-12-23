@@ -46,7 +46,7 @@ use ocad_geom::{
     Sphere, Torus, TrimmedCurve2,
 };
 
-use crate::access::{collect_references, number_of};
+use crate::access::{collect_references, number_of, references_at, string_at};
 use crate::annotation::AnnotationModel;
 use crate::assembly::AssemblyModel;
 use crate::error::StepError;
@@ -1377,7 +1377,7 @@ pub struct TessellatedEdgeRecord {
 }
 
 /// A `TESSELLATED_WIRE` container of tessellated edges and vertices.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TessellatedWireRecord {
     /// Entity id.
     pub id: u64,
@@ -1405,12 +1405,18 @@ pub struct TessellatedVertexRecord {
 pub struct TessellatedAccuracyRepresentationRecord {
     /// Entity id.
     pub id: u64,
+    /// Representation name.
+    pub name: Option<String>,
+    /// Representation item references.
+    pub items: Vec<u64>,
+    /// Representation context reference.
+    pub context: Option<u64>,
     /// Written tessellation accuracy parameters in order.
     pub parameters: Vec<f64>,
 }
 
 /// A `TESSELLATED_POINT_SET` over a coordinates list.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TessellatedPointSetRecord {
     /// Entity id.
     pub id: u64,
@@ -1420,21 +1426,28 @@ pub struct TessellatedPointSetRecord {
     pub point_list: Vec<u32>,
 }
 
-/// A `TRIANGULATED_SURFACE_SET` over a coordinates list.
-#[derive(Debug, Clone)]
+/// A `TRIANGULATED_SURFACE_SET` / `COMPLEX_TRIANGULATED_SURFACE_SET` over a
+/// coordinates list.
+#[derive(Debug, Clone, PartialEq)]
 pub struct TriangulatedSurfaceSetRecord {
     /// Entity id.
     pub id: u64,
+    /// Whether the source is a `COMPLEX_TRIANGULATED_SURFACE_SET`.
+    pub complex: bool,
     /// Referenced `COORDINATES_LIST`.
     pub coordinates: u64,
     /// Node count declared by the record.
     pub pnmax: u64,
-    /// Optional per-node index remap.
+    /// Optional per-node index remap (zero-based into the coordinates list).
     pub pnindex: Vec<u32>,
     /// Per-node normals, when present (one 3-vector per node or a single one).
     pub normals: Vec<[f64; 3]>,
-    /// Triangles as three zero-based node indices each.
+    /// Simple-form triangles as three zero-based point indices each.
     pub triangles: Vec<[u32; 3]>,
+    /// Complex-form triangle strips as zero-based point indices.
+    pub strips: Vec<Vec<u32>>,
+    /// Complex-form triangle fans as zero-based point indices.
+    pub fans: Vec<Vec<u32>>,
 }
 
 /// A `SUBEDGE` referencing the edge it lies within.
@@ -2393,7 +2406,11 @@ impl GeometryMapper {
         } else if (has("triangulated_surface_set") || has("complex_triangulated_surface_set"))
             && simple
         {
-            self.record_triangulated_surface_set(id, &params)
+            self.record_triangulated_surface_set(
+                id,
+                &params,
+                has("complex_triangulated_surface_set"),
+            )
         } else if has("tessellated_shape_representation_with_accuracy_parameters") && simple {
             self.record_tessellated_accuracy_representation(id, &params)
         } else if has("subedge") && simple {
@@ -3327,20 +3344,34 @@ impl GeometryMapper {
         for value in values {
             parameters.push(number_of(value).ok_or(Skip::Bad("tessellated accuracy parameter"))?);
         }
-        self.file
-            .tessellated_accuracy_representations
-            .push(TessellatedAccuracyRepresentationRecord { id, parameters });
+        if parameters.iter().any(|value| !value.is_finite()) {
+            return Err(Skip::Bad("tessellated accuracy parameter"));
+        }
+        self.file.tessellated_accuracy_representations.push(
+            TessellatedAccuracyRepresentationRecord {
+                id,
+                name: string_at(params, 0),
+                items: references_at(params, 1),
+                context: opt_ref(params.get(2))?,
+                parameters,
+            },
+        );
         self.built.insert(id, Built::Other);
         Ok(())
     }
 
-    fn record_triangulated_surface_set(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
-        // (name, coordinates, pnmax, normals, pnindex, triangles) — the
-        // complex form appends the triangulated_surface_set group's own
-        // attributes (pnindex, triangles) after the abstract base's.
+    fn record_triangulated_surface_set(
+        &mut self,
+        id: u64,
+        params: &[Param],
+        complex: bool,
+    ) -> Result<(), Skip> {
+        // Simple: (name, coordinates, pnmax, normals, pnindex, triangles).
+        // Complex: (name, coordinates, pnmax, normals, pnindex,
+        //           triangle_strips, triangle_fans).
         let coordinates = ref_id(params.get(1))?;
         let pnmax = match params.get(2) {
-            Some(Param::Int(v)) => *v,
+            Some(Param::Int(value)) if *value >= 0 => *value as u64,
             _ => return Err(Skip::Bad("pnmax is not an integer")),
         };
         let normals = match params.get(3) {
@@ -3359,46 +3390,56 @@ impl GeometryMapper {
             }
             _ => Vec::new(),
         };
-        let pnindex = match params.get(4) {
-            Some(Param::List(indices)) => {
-                let mut out = Vec::with_capacity(indices.len());
-                for index in indices {
-                    let value = number_of(index).ok_or(Skip::Bad("pnindex entry"))?;
-                    out.push(u32::try_from(value as i64).map_err(|_| Skip::Bad("pnindex entry"))?);
+        let pnindex = tessellated_index_list(params.get(4))?;
+        let mut triangles = Vec::new();
+        let mut strips = Vec::new();
+        let mut fans = Vec::new();
+        if complex {
+            let to_indices = |rows: Vec<Vec<usize>>| -> Result<Vec<Vec<u32>>, Skip> {
+                rows.into_iter()
+                    .map(|row| {
+                        row.into_iter()
+                            .map(|index| {
+                                u32::try_from(
+                                    index
+                                        .checked_sub(1)
+                                        .ok_or(Skip::Bad("triangle strip index"))?,
+                                )
+                                .map_err(|_| Skip::Bad("triangle strip index"))
+                            })
+                            .collect()
+                    })
+                    .collect()
+            };
+            strips = to_indices(tessellated_rows(params.get(5))?)?;
+            fans = to_indices(tessellated_rows(params.get(6))?)?;
+        } else {
+            for row in tessellated_rows(params.get(5))? {
+                if let [a, b, c] = row[..] {
+                    let corner = |value: usize, reason: &'static str| -> Result<u32, Skip> {
+                        u32::try_from(value.checked_sub(1).ok_or(Skip::Bad(reason))?)
+                            .map_err(|_| Skip::Bad(reason))
+                    };
+                    triangles.push([
+                        corner(a, "triangle index")?,
+                        corner(b, "triangle index")?,
+                        corner(c, "triangle index")?,
+                    ]);
                 }
-                out
             }
-            _ => Vec::new(),
-        };
-        let triangles = match params.get(5) {
-            Some(Param::List(triangles)) => {
-                let mut out = Vec::with_capacity(triangles.len());
-                for triangle in triangles {
-                    if let Param::List(corners) = triangle {
-                        let mut tri = [0u32; 3];
-                        for (slot, corner) in tri.iter_mut().zip(corners) {
-                            // File indices are 1-based; store zero-based.
-                            let value =
-                                number_of(corner).ok_or(Skip::Bad("triangle index"))? as i64;
-                            *slot = u32::try_from(value - 1)
-                                .map_err(|_| Skip::Bad("triangle index"))?;
-                        }
-                        out.push(tri);
-                    }
-                }
-                out
-            }
-            _ => Vec::new(),
-        };
+        }
         self.file
             .triangulated_surface_sets
             .push(TriangulatedSurfaceSetRecord {
                 id,
+                complex,
                 coordinates,
-                pnmax: pnmax as u64,
+                pnmax,
                 pnindex,
                 normals,
                 triangles,
+                strips,
+                fans,
             });
         self.built.insert(id, Built::Other);
         Ok(())
@@ -10336,6 +10377,9 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             file.tessellated_accuracy_representations,
             vec![TessellatedAccuracyRepresentationRecord {
                 id: 2,
+                name: None,
+                items: vec![1],
+                context: None,
                 parameters: vec![0.1, 0.5],
             }]
         );
@@ -10383,8 +10427,9 @@ ENDSEC;\nEND-ISO-10303-21;\n";
              #3=TESSELLATED_WIRE('wire',(#4,#5),$);\n\
              #4=TESSELLATED_EDGE('e1',#1,$,(0,1));\n\
              #5=TESSELLATED_EDGE('e2',#1,$,(1,2));\n\
-             #6=TRIANGULATED_SURFACE_SET('tri',#1,4,((0.,0.,1.)),(0,1,2,3),((1,2,3)));\n\
+             #6=TRIANGULATED_SURFACE_SET('tri',#1,4,((0.,0.,1.)),(1,2,3,4),((1,2,3)));\n\
              #7=TESSELLATED_VERTEX('v',#1,$,4);\n\
+             #8=COMPLEX_TRIANGULATED_SURFACE_SET('ctri',#1,5,((0.,0.,1.),(0.,1.,0.)),(1,2,3,4,5),((1,2,3,4)),((5,4,3)));\n\
              ENDSEC;\nEND-ISO-10303-21;\n",
         )
         .unwrap();
@@ -10404,13 +10449,25 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 point_index: 3,
             }]
         );
-        assert_eq!(file.triangulated_surface_sets.len(), 1);
+        assert_eq!(file.triangulated_surface_sets.len(), 2);
         let tri = &file.triangulated_surface_sets[0];
         assert_eq!(tri.coordinates, 1);
         assert_eq!(tri.pnmax, 4);
         assert_eq!(tri.normals, vec![[0.0, 0.0, 1.0]]);
         assert_eq!(tri.pnindex, vec![0, 1, 2, 3]);
         assert_eq!(tri.triangles, vec![[0, 1, 2]]);
+        assert!(!tri.complex);
+        assert!(file.triangulated_surface_sets[1].complex);
+        assert_eq!(
+            file.triangulated_surface_sets[1].pnindex,
+            vec![0, 1, 2, 3, 4]
+        );
+        assert!(file.triangulated_surface_sets[1].triangles.is_empty());
+        assert_eq!(
+            file.triangulated_surface_sets[1].strips,
+            vec![vec![0, 1, 2, 3]]
+        );
+        assert_eq!(file.triangulated_surface_sets[1].fans, vec![vec![4, 3, 2]]);
     }
 
     #[test]

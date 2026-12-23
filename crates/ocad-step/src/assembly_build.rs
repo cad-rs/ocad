@@ -1206,4 +1206,18 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert!((bounds.min - Point3::new(10.0, 0.0, 0.0)).norm() < 1e-9);
         assert!((bounds.max - Point3::new(14.0, 0.0, 0.0)).norm() < 1e-9);
     }
+    #[test]
+    fn context_dependent_invisibility_is_scoped_to_the_resolved_occurrence() {
+        let text = TWO_OCCURRENCES.replace(
+            "#200=PRESENTATION_STYLE_ASSIGNMENT(());\n",
+            "#210=CONTEXT_DEPENDENT_INVISIBILITY((#40),#91);\n\
+#200=PRESENTATION_STYLE_ASSIGNMENT(());\n",
+        );
+        let file = parse_text(&text);
+        assert_eq!(file.metadata().context_dependent_invisibilities.len(), 1);
+        assert!(!file.metadata().hidden_items.contains(&40));
+        assert!(file.item_visible(40));
+        assert!(!file.item_visible_in_occurrence(40, Some(90)));
+        assert!(file.item_visible_in_occurrence(40, Some(95)));
+    }
 }

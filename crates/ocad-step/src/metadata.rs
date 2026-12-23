@@ -225,6 +225,17 @@ pub struct PreDefinedItemRecord {
     pub name: String,
 }
 
+/// One `CONTEXT_DEPENDENT_INVISIBILITY` record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextDependentInvisibilityRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Invisible item references in written order.
+    pub items: Vec<u64>,
+    /// Presentation context reference.
+    pub presentation_context: Option<u64>,
+}
+
 /// One `MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PresentationRepresentationRecord {
@@ -436,6 +447,11 @@ pub struct MetadataModel {
     pub presentation_representations: Vec<PresentationRepresentationRecord>,
     /// Pre-defined presentation items in entity-id order.
     pub pre_defined_items: Vec<PreDefinedItemRecord>,
+    /// Context-dependent invisibility records in entity-id order.
+    pub context_dependent_invisibilities: Vec<ContextDependentInvisibilityRecord>,
+    /// Items hidden in one assembly occurrence context by context-dependent
+    /// invisibility records.
+    pub contextual_hidden_items: BTreeMap<u64, BTreeSet<u64>>,
     /// Mechanical design and draughting relationships in entity-id order.
     pub presentation_relationships: Vec<PresentationRelationshipRecord>,
     /// Named `GROUP` records in entity-id order.
@@ -595,6 +611,13 @@ impl MappedFile {
         !self.metadata.hidden_items.contains(&item)
     }
 
+    /// Whether presentation records leave `item` visible inside `occurrence`.
+    pub fn item_visible_in_occurrence(&self, item: u64, occurrence: Option<u64>) -> bool {
+        let contextual = occurrence
+            .and_then(|occurrence| self.metadata.contextual_hidden_items.get(&occurrence));
+        self.item_visible(item) && !contextual.is_some_and(|hidden| hidden.contains(&item))
+    }
+
     /// Effective colour of a face item, optionally inside an assembly
     /// occurrence context.
     pub fn face_colour_of(&self, face: u64, occurrence: Option<u64>) -> Option<&ColourRgb> {
@@ -618,13 +641,16 @@ impl MappedFile {
     ) -> Vec<bool> {
         let contextual = occurrence
             .and_then(|occurrence| self.metadata.contextual_hidden_faces.get(&occurrence));
+        let contextual_items = occurrence
+            .and_then(|occurrence| self.metadata.contextual_hidden_items.get(&occurrence));
         (0..source.faces.len())
             .map(|index| match source.faces.get(index).copied().flatten() {
                 Some(face) => {
                     self.item_visible(face)
                         && !contextual.is_some_and(|hidden| hidden.contains(&face))
+                        && !contextual_items.is_some_and(|hidden| hidden.contains(&face))
                 }
-                None => self.item_visible(source.item),
+                None => self.item_visible_in_occurrence(source.item, occurrence),
             })
             .collect()
     }
@@ -1684,9 +1710,13 @@ pub(crate) fn extract_metadata_with_context(
                 }
             }
             "context_dependent_invisibility" => {
-                if let Some(items) = params.first() {
-                    invisible.extend(list_references(Some(items)));
-                }
+                metadata.context_dependent_invisibilities.push(
+                    ContextDependentInvisibilityRecord {
+                        entity_id: id,
+                        items: list_references(params.first()),
+                        presentation_context: reference_at(params, 1),
+                    },
+                );
             }
             _ if keyword == "text_style" || keyword.starts_with("text_style_with_") => {
                 let box_characteristics = if keyword == "text_style_with_box_characteristics" {
@@ -1777,6 +1807,19 @@ pub(crate) fn extract_metadata_with_context(
         assembly,
         data: context,
     };
+    for record in &metadata.context_dependent_invisibilities {
+        let Some(context) = record.presentation_context else {
+            continue;
+        };
+        let Some(occurrence) = context_resolver.occurrence_of(context, 0) else {
+            continue;
+        };
+        metadata
+            .contextual_hidden_items
+            .entry(occurrence)
+            .or_default()
+            .extend(record.items.iter().copied());
+    }
     let assignment_contexts: BTreeMap<u64, u64> = style_assignments
         .iter()
         .filter_map(|assignment| assignment.context.map(|context| (assignment.id, context)))
