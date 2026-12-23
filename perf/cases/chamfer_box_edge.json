@@ -1,0 +1,49 @@
+{
+  "id": "blend/chamfer-box-edge",
+  "group": "blend",
+  "requires": [
+    "box",
+    "chamfer"
+  ],
+  "prepare": [
+    {
+      "let": "body",
+      "op": "box",
+      "args": {
+        "origin": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "size": [
+          40.0,
+          30.0,
+          20.0
+        ]
+      }
+    }
+  ],
+  "timed": {
+    "op": "chamfer",
+    "args": {
+      "body": "$body",
+      "through": [
+        20.0,
+        0.0,
+        20.0
+      ],
+      "distance": 2.0
+    }
+  },
+  "verify": {
+    "expect": {
+      "valid": true,
+      "closed": true,
+      "volume": 23920.0,
+      "volume_rel": 1e-06,
+      "area": 5149.137084989848,
+      "area_rel": 1e-06
+    }
+  },
+  "timeout_s": 60
+}

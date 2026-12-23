@@ -1,0 +1,9 @@
+{
+  "id": "primitive/sphere",
+  "group": "primitive",
+  "requires": ["sphere"],
+  "prepare": [],
+  "timed": {"op": "sphere", "args": {"center": [0.0, 0.0, 0.0], "radius": 10.0}},
+  "verify": {"expect": {"valid": true, "closed": true, "volume": 4188.790204786391, "volume_rel": 1e-5, "area": 1256.6370614359173, "area_rel": 1e-4}},
+  "timeout_s": 60
+}

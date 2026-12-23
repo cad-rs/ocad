@@ -63,6 +63,7 @@ dependencies = [
  "cadperf-protocol",
  "serde_json",
  "solidcore-ops",
+ "solidcore-step",
 ]
 
 [[package]]
@@ -407,6 +408,16 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "solidcore-step"
+version = "0.1.0"
+dependencies = [
+ "solidcore",
+ "solidcore-convert",
+ "solidcore-ops",
+ "solidcore-record",
 ]
 
 [[package]]

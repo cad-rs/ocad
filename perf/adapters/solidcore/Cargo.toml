@@ -15,3 +15,4 @@ cadperf-adapter-sdk = { path = "../../crates/cadperf-adapter-sdk" }
 cadperf-protocol = { path = "../../crates/cadperf-protocol" }
 serde_json = "1"
 solidcore-ops = { path = "../../../temp/perf/vendor/solidcore/crates/solidcore-ops" }
+solidcore-step = { path = "../../../temp/perf/vendor/solidcore/crates/solidcore-step" }

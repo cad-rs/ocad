@@ -1,0 +1,9 @@
+{
+  "id": "primitive/cone-frustum",
+  "group": "primitive",
+  "requires": ["cone"],
+  "prepare": [],
+  "timed": {"op": "cone", "args": {"origin": [0.0, 0.0, 0.0], "base_radius": 10.0, "top_radius": 5.0, "height": 20.0}},
+  "verify": {"expect": {"valid": true, "closed": true, "volume": 3665.191429188092, "volume_rel": 1e-5, "area": 1364.1829574548633, "area_rel": 1e-4}},
+  "timeout_s": 60
+}
