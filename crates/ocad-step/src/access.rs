@@ -25,6 +25,53 @@ pub(crate) fn entities_matching(
         .collect()
 }
 
+/// Whether `keyword` is a plain geometry leaf record that carries no item
+/// name, style link or group semantics consumed by metadata extraction.
+pub(crate) fn is_plain_geometry_keyword(keyword: &str) -> bool {
+    matches!(
+        keyword,
+        "cartesian_point"
+            | "direction"
+            | "vector"
+            | "line"
+            | "circle"
+            | "ellipse"
+            | "parabola"
+            | "hyperbola"
+            | "b_spline_curve"
+            | "b_spline_curve_with_knots"
+            | "rational_b_spline_curve"
+            | "uniform_curve"
+            | "quasi_uniform_curve"
+            | "bezier_curve"
+            | "b_spline_surface"
+            | "b_spline_surface_with_knots"
+            | "rational_b_spline_surface"
+            | "uniform_surface"
+            | "quasi_uniform_surface"
+            | "bezier_surface"
+            | "plane"
+            | "cylindrical_surface"
+            | "conical_surface"
+            | "spherical_surface"
+            | "toroidal_surface"
+            | "degenerate_toroidal_surface"
+            | "surface_of_linear_extrusion"
+            | "surface_of_revolution"
+            | "offset_surface"
+            | "swept_surface"
+            | "rectangular_trimmed_surface"
+            | "oriented_surface"
+            | "trimmed_curve"
+            | "axis1_placement"
+            | "axis2_placement_3d"
+            | "axis2_placement_2d"
+            | "cartesian_transformation_operator"
+            | "cartesian_transformation_operator_2d"
+            | "cartesian_transformation_operator_3d"
+    )
+}
+
 /// Whether `keyword` (simple or `&`-joined complex groups) contains `group`.
 pub(crate) fn keyword_has_group(keyword: &str, group: &str) -> bool {
     if keyword == group {
@@ -50,6 +97,9 @@ pub(crate) fn is_shape_representation_name(name: &str) -> bool {
 /// Whether an entity keyword (simple or complex) carries a shape
 /// representation and is not a representation context.
 pub(crate) fn is_shape_representation_keyword(keyword: &str) -> bool {
+    if keyword.len() < "shape_representation".len() {
+        return false;
+    }
     if !keyword.contains('&') {
         return is_shape_representation_name(keyword)
             && !keyword.ends_with("representation_context");
@@ -255,7 +305,7 @@ pub(crate) fn group_params_with<'a>(
     if keyword == wanted {
         return Some(params);
     }
-    if !keyword.contains('&') {
+    if keyword.len() < wanted.len() || !keyword.contains('&') {
         return None;
     }
     let mut offset = 0usize;

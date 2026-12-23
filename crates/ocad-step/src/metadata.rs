@@ -1575,6 +1575,9 @@ pub(crate) fn extract_metadata_with_context(
             }
             continue;
         }
+        if crate::access::is_plain_geometry_keyword(keyword) {
+            continue;
+        }
         if carries_item_name(keyword) {
             let name = text_or_empty(params.first());
             if !name.is_empty() {

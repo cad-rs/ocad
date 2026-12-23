@@ -55,19 +55,20 @@ pub struct Lexer {
 }
 
 /// Interns a lowercased keyword or enumeration spelling to a leaked static
-/// string. The vocabulary of STEP keywords is bounded, so the table stops
-/// growing after the first occurrences; tokens therefore never allocate.
-fn intern_lowercase(text: &str) -> &'static str {
+/// string. Lookups hash the lowered bytes directly, avoiding UTF-8 validation
+/// on every repeated spelling; the vocabulary is bounded, so tokens stop
+/// allocating after the first occurrence.
+fn intern_lowercase_bytes(bytes: &[u8]) -> &'static str {
     use std::collections::HashMap;
     use std::sync::{OnceLock, RwLock};
-    static TABLE: OnceLock<RwLock<HashMap<&'static str, &'static str>>> = OnceLock::new();
+    static TABLE: OnceLock<RwLock<HashMap<Vec<u8>, &'static str>>> = OnceLock::new();
     let table = TABLE.get_or_init(|| RwLock::new(HashMap::new()));
     {
         let guard = match table.read() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        if let Some(interned) = guard.get(text).copied() {
+        if let Some(interned) = guard.get(bytes).copied() {
             return interned;
         }
     }
@@ -75,11 +76,14 @@ fn intern_lowercase(text: &str) -> &'static str {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    if let Some(interned) = guard.get(text).copied() {
+    if let Some(interned) = guard.get(bytes).copied() {
         return interned;
     }
-    let leaked: &'static str = Box::leak(text.to_string().into_boxed_str());
-    guard.insert(leaked, leaked);
+    let leaked: &'static str = match std::str::from_utf8(bytes) {
+        Ok(text) => Box::leak(text.to_owned().into_boxed_str()),
+        Err(_) => Box::leak(String::from_utf8_lossy(bytes).into_owned().into_boxed_str()),
+    };
+    guard.insert(leaked.as_bytes().to_vec(), leaked);
     leaked
 }
 
@@ -91,13 +95,10 @@ fn intern_ascii_keyword(bytes: &[u8]) -> &'static str {
         for (slot, byte) in stack.iter_mut().zip(bytes) {
             *slot = byte.to_ascii_lowercase();
         }
-        if let Ok(text) = std::str::from_utf8(&stack[..bytes.len()]) {
-            return intern_lowercase(text);
-        }
+        return intern_lowercase_bytes(&stack[..bytes.len()]);
     }
     let lowered: Vec<u8> = bytes.iter().map(u8::to_ascii_lowercase).collect();
-    let text = String::from_utf8_lossy(&lowered);
-    intern_lowercase(&text)
+    intern_lowercase_bytes(&lowered)
 }
 
 impl Lexer {

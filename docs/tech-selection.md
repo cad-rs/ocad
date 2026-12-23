@@ -11266,3 +11266,39 @@ unknown panic 类失败清零）。
 
 - 500 MB 合成点文件峰值仍约 3.08 GB，高于需求 §5.2 的 2 GB 全量加载目标；剩余内存由 `BTreeMap<u64, Entity>` 节点、`Vec<Param>` 顶层向量和同时保留的 mapped geometry 表构成，后续需要 raw 表旁路/流式化或更紧凑的实体索引布局。
 - 真实重型 B-rep/装配/PMI 500 MB 基准尚未建立；当前基准仍为点主导的合成 AP214，不能替代真实 CAD 文件的内存与耗时分布。
+
+
+## 156. STEP 词法/元数据/单位提取快路径与 OCCT 语义提取全量门 (0.406, 2026-12-24)
+
+### 156.1 参考 (规则 6, 只读)
+
+无外部参考：以 `step-bench` 50 MB 合成文件、`sample` 采样和 OCCT 336 件语料为性能/行为样本；行为以 `ocad-step` 460 单测与语义门禁为契约。
+
+### 156.2 决策
+
+- **关键字驻留按字节查找**：`lexer::intern_lowercase` 改为 `intern_lowercase_bytes`，驻留表以 `Vec<u8>` 为键，重复关键字/枚举查找不再逐 token 做 `str::from_utf8` 校验；仅首次新拼写时构造/泄漏 `&'static str`，ASCII 小写栈缓冲直接查表。
+- **提取器长度快路径**：`access::group_params_with` 在简单关键字不等后先判 `keyword.len() < wanted.len()` 再扫 `&`，避免对 `CARTESIAN_POINT` 等短关键字执行无意义的分组查找；`access::is_shape_representation_keyword` 对短于 `"shape_representation"` 的关键字直接拒绝，单位提取的单位/表示扫描不再为每个几何实体付完整后缀/分组判断。
+- **元数据纯几何跳过**：`access::is_plain_geometry_keyword` 列出不携带 item 名称/样式/分组语义的几何叶子记录（点、方向、向量、解析/样条曲线与面、轴系/变换算子、裁剪曲线等）；`metadata::extract_metadata_with_context` 对简单关键字命中该集合时直接跳过，保持 `item_names`、样式、分组和复杂实体路径不变。
+- **OCCT 语义提取全量门补录**：完成此前因串行逐件扫描过慢未跑完的 `pmi/annotation/mapping/feature/fea/kinematics/geometry` 全语料门（每项 336 件，release, arm64 macOS）。
+
+### 156.3 实现与验证
+
+- 代码: `crates/ocad-step/src/{lexer.rs, access.rs, metadata.rs}`。
+- 性能（50 MB `step-bench`, release, arm64 macOS, 3 次运行）：
+  - parse 0.958 / 0.956 / 0.952 s，中位 **0.956 s / 52.3 MB/s**（对比 0.405 中位 0.996 s / 50.2 MB/s，约 +4.2%）；
+  - write 0.169 / 0.166 / 0.166 s，中位 0.166 s / 301.5 MB/s（含系统缓存/负载波动，仍优于此前 0.199 s）；
+  - peak RSS 426.8 / 418.7 / 442.9 MB，中位 426.8 MB（此前 434.8 MB，波动内）。
+- OCCT 语义提取全量门（336 件，release）：
+  - `pmi` errors=0（3.29s；dimensions=40 tolerances=19 datums=6 annotation_planes=10 shape_aspects=867 limit/qualities 等）；
+  - `annotation` errors=0（2.76s；models=154 callouts=186 occurrences=930 symbols=294 tessellated_curve_sets=6084 等）；
+  - `mapping` errors=0（2.70s；representation_maps=399 mapped_items=375 camera_images=69 resolved_transforms=304）；
+  - `feature` errors=0（2.68s；constructive_geometry_representations=10 feature_relations=17 feature_shape_aspects=8 等）；
+  - `fea` errors=0（2.75s；records=41,458）；
+  - `kinematics` errors=0（2.70s；records=0，真实语料仍无运动学记录）；
+  - `geometry` errors=0（2.70s；csg_primitives=4 boolean_results=4 connected_edge_sets=34 edge_based_wireframe_models=4 wireframe_representations=24 等）。
+- 门禁：新样本 52/52、NIST 33/33、主库 27/27、OCCT 336/336 语义门禁 clean；`fixture-corpus step` 21/21 clean、`conformance step` 14 pass / 0 fail / 4 unsupported；`ocad-step` 460 passed、`xtask` 50 passed、`cargo xtask ci` 通过。
+
+### 156.4 限制与后续
+
+- 采样显示 500 MB 合成文件 parse 仍由词法/语法 feed（约 75%）和 `GeometryMapper` 实体表插入主导；后续若需继续提速，需要针对 token 队列/数字解析和 BTreeMap 实体表做结构级优化。
+- 语义提取门禁只验证提取器不报错与字段计数，真实运动学语料仍为空，FEA/feature 在 OCCT 语料中命中有限。
