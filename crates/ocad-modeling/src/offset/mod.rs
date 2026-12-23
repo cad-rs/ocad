@@ -6278,6 +6278,7 @@ mod tests {
             true,
             Surface::Plane(zmax),
             true,
+            false,
         )
     }
 
@@ -6293,6 +6294,7 @@ mod tests {
         bottom_sense: bool,
         top_cap: Surface,
         top_sense: bool,
+        walls_as_ruled_splines: bool,
     ) -> Body {
         let tolerances = tols();
         let count = corners.len();
@@ -6392,10 +6394,61 @@ mod tests {
         let mut faces = Vec::new();
         for index in 0..count {
             let next = (index + 1) % count;
-            let surface = Surface::Extrusion(ocad_brep::ExtrusionSurface {
-                basis: profile_curves[index].clone(),
-                dir: Vector3::new(0.0, 0.0, 1.0),
-            });
+            let surface = if walls_as_ruled_splines {
+                // The loft's side: a ruled spline between the profile and
+                // its lifted copy (the reference's section surface; the
+                // v-major grid stacks the lifted row over the profile row).
+                let (degree_u, knots_u, row) = match &profile_curves[index] {
+                    Curve3::Spline(spline) => (
+                        spline.degree(),
+                        spline.knots().to_vec(),
+                        spline.controls().to_vec(),
+                    ),
+                    Curve3::Line(line) => {
+                        let length = profile_ranges[index].1;
+                        (
+                            1,
+                            vec![0.0, 0.0, length, length],
+                            vec![
+                                Vector4::new(
+                                    line.origin().x,
+                                    line.origin().y,
+                                    line.origin().z,
+                                    1.0,
+                                ),
+                                Vector4::new(
+                                    line.origin().x + length * line.derivative().x,
+                                    line.origin().y + length * line.derivative().y,
+                                    line.origin().z + length * line.derivative().z,
+                                    1.0,
+                                ),
+                            ],
+                        )
+                    }
+                    _ => unreachable!("prism profiles are lines or splines"),
+                };
+                let n_u = row.len();
+                let mut controls = Vec::with_capacity(2 * n_u);
+                controls.extend(row.iter().copied());
+                controls.extend(row.iter().map(|control| {
+                    Vector4::new(control.x, control.y, control.z + height, control.w)
+                }));
+                Surface::Spline(
+                    ocad_geom::BSplineSurface::try_new(
+                        degree_u,
+                        1,
+                        knots_u,
+                        vec![0.0, 0.0, 1.0, 1.0],
+                        controls,
+                    )
+                    .unwrap(),
+                )
+            } else {
+                Surface::Extrusion(ocad_brep::ExtrusionSurface {
+                    basis: profile_curves[index].clone(),
+                    dir: Vector3::new(0.0, 0.0, 1.0),
+                })
+            };
             let wall = builder
                 .add_face(
                     surface,
@@ -6709,7 +6762,83 @@ mod tests {
             false,
             Surface::Spline(top_patch),
             true,
+            false,
         )
+    }
+
+    #[test]
+    fn sharp_offset_of_loft_prism_resolves_general_corners() {
+        // The bug-class fixture: the sides are ruled splines (the loft's
+        // own carriers, not extrusions), the caps are planes — every
+        // corner meets two spline sides and one plane cap, the class the
+        // reference resolves through its section network (the sections'
+        // 2D crossing on one face, with the vertex tolerance covering the
+        // carriers' mutual distances).
+        let tolerances = tols();
+        let corners = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(2.0, 0.0, 0.0),
+            Point3::new(2.0, 2.0, 0.0),
+            Point3::new(0.0, 2.0, 0.0),
+        ];
+        let bezier = ocad_geom::BSplineCurve::try_new(
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            vec![
+                Vector4::new(2.0, 0.0, 0.0, 1.0),
+                Vector4::new(2.5, 0.7, 0.0, 1.0),
+                Vector4::new(1.5, 1.3, 0.0, 1.0),
+                Vector4::new(2.0, 2.0, 0.0, 1.0),
+            ],
+        )
+        .unwrap();
+        let line = |start: Point3<f64>, end: Point3<f64>| {
+            let delta = end - start;
+            let length = delta.norm();
+            Curve3::Line(Line3::try_new(start, delta / length).unwrap())
+        };
+        let profile_curves = [
+            line(corners[0], corners[1]),
+            Curve3::Spline(bezier),
+            line(corners[2], corners[3]),
+            line(corners[3], corners[0]),
+        ];
+        let profile_ranges = [(0.0, 2.0), (0.0, 1.0), (0.0, 2.0), (0.0, 2.0)];
+        let zmin = Plane::try_new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            Vector3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let zmax = Plane::try_new(
+            Point3::new(0.0, 0.0, 1.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+        )
+        .unwrap();
+        let prism = profile_prism_solid_with_caps(
+            &corners,
+            &profile_curves,
+            &profile_ranges,
+            1.0,
+            Surface::Plane(zmin),
+            true,
+            Surface::Plane(zmax),
+            true,
+            true,
+        );
+        let spec = OffsetSpec::Solid { distance: 0.1 };
+        // The reference resolves these corners through its section network:
+        // every adjacent pair's section carries pcurves on both faces, and
+        // the vertices are the sections' two-dimensional crossings on each
+        // face with a tolerance covering the carriers' mutual distances.
+        // Until that network lands, the mixed-carrier corners stay an
+        // honest typed rejection — this fixture is its entry point.
+        let error = offset_by_spec(&prism, &spec, &sharp(), &tolerances).unwrap_err();
+        assert!(
+            matches!(error, OffsetError::UnresolvedVertex { .. }),
+            "unexpected error {error:?}"
+        );
     }
 
     #[test]

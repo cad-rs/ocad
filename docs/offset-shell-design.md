@@ -584,6 +584,63 @@ pub enum SliceError {
 
 ---
 
+## 6.9 偏移功能流水线（参考内核对齐，2026-12-23）
+
+**调查方式与可信度**：本节逐个查看了 §5.7 清单里带内核偏移实现的项目源码（本地检出位置随记）。源码级深读：OCCT（`~/works/OCCT`）、SMLib/usd-brep（`temp/wp0.5-pcurves-refs/usd-brep`）、SolidCore（cargo git checkout，Apache-2.0）、brepkit、cadrs、popkern、truck、fornjot、opennurbs、fidget、rocct（`temp/face-window-survey/repos/` 与 `temp/wp0.5-pcurves-refs/`）。cadrs/springrep 的圆角片记录沿用 tech-selection 既有引用（源码在 `temp/face-window-survey/repos/`）。CadQuery/build123d/FreeCAD 是 OCCT 包装（语义层），Manifold/CGAL/OpenSCAD/SolveSpace 是 2D 偏移（轮廓降维对照），均未在本机检出——标注为语义对照，不进阶段表。
+
+### 6.9.1 每个内核的调查结果
+
+**OCCT 8.x（C++，LGPL，只读）** — `BRepOffset_MakeOffset::Build` 的流程：`BRepOffset_Analyse` 预分析（每边两侧的相切/凸凹/曲率分块，顶点类型）→ 每面 `BRepOffset_Offset`（解析闭式或样条近似）→ `Tool::EnLargeFace`（把每面沿边界的邻边方向真实延拓成放大面，延拓量 = 邻面偏移的斜接距离）→ `Inter3d::CompletInt/ConnexIntByInt`：相邻面对求交（平面∩平面走 `PerformPlanes` 快路径；一般对走 BOP PaveFiller SSI），截面曲线 + 双侧 pcurve 存入 `BRepAlgo_AsDes` 影像表；`CheckIntersFF` 按 RefEdge 连通性过滤 → `Inter2d::Compute`：每面把 AsDes 里新交线的 pcurve 两两 2D 求交（`Geom2dInt_GInter`），交点即顶点，**顶点容差 = 交点两侧 3D 互距的最大值**（`EdgeInter`），已由 3D 求交处理过的对排除 → 交线按 paves 分割、无效侧丢弃 → 壳/实体装配。另有 `BRepOffset_MakeSimple`：不斜接、圆角/延伸合并的简化路径。
+
+**SMLib / NVIDIA usd-brep（C++，Apache-2.0）** — `SmOffsetExecutive::DoSolidOffset` → `DoExtendedOffset`（`ExtendConvexEdges` 语义）的十二步：面偏移（`BuildOffsetOfFaceuse`，平面特例 uv 平移映射）→ 每面自交数据（`SmSSIData`）→ 边偏移（`BuildOffsetOfEdgeuses`：邻偏移面 SSI 求交，交线即偏移边，带双侧 uv 曲线）→ `RemoveExcessFaces` → 缺口侧壁（`BuildSideWallOfEdgeuse`）→ 延拓面（`GetCreateExtendedSurface`：uv 域延伸）→ `SyncronizeOffsetEdgeuses` → 顶点偏移（`BuildOffsetOfVertex`）→ 补缺口（`FillGapEdgeuses`）→ `PiecewiseMerge` → `StitchIntoSolid` → 复检 `RemoveExcessFaces`。`ShellBrep` = 偏移 + 布尔差。**这是 SolidCore 的直接上游，阶段数最全。**
+
+**SolidCore（Rust，Apache-2.0）** — SMLib 直移植 + 设计文档（`docs/offset-and-shell.md`）。一条规则：**偏移是定义曲面 S 的偏移，net 只作精度记录**（§1）。§3 逐类载体：平面平移、柱/锥改半径（过顶点裁剪）、球/环改半径、回转面母线降维、B 样条 = S+dn 的认证网（Greville 插值 + Elber–Cohen 逐参数界 + ≤14 轮细分）。§4 折叠/塌缩先拒绝后建造。设计五阶段（`offset/construction.rs`）：**S1** 每面偏移片（精确/认证 + 规则性证明）；**S2** 斜接（延拓 reach + 邻面互剪）；**S3** 全体片的空间分割；**S4** 绕数规则取胞腔；**S5** 提取。现行 executive 跑的是：偏移 → 延拓 reach（一阶采样 + 1d 裕度，最短跨缩放）+ 延伸面 `Continuity::Ruled` → 邻面 SSI 斜接（取距源边最近的交线段；相切边不斜接、trim 承载、端点按接触规则读 `V+d·n(V)`）→ 合并 → 隐式偏移换网 → shell 布尔差 / thicken 缝合。另有空腔事件：lens 面消亡、chamfer strip 的直线骨架边事件、柱状凸台分支的 Farkas 精确空胞证书。
+
+**brepkit（Rust）** — `crates/offset`（lib.rs 自述 9 阶段）：**analyse**（边分类凸/凹/相切 + 顶点分类）→ **offset**（逐面偏移曲面）→ **inter3d**（邻面 3D 交线）→ **inter2d**（偏移 pcurve 参数空间求交出分裂点）→ **split edges** → **arc joints**（凸边可选滚球圆角）→ **build loops** → **assemble** → **self-int 去除**。模块一一对应：`analyse.rs/inter3d.rs/inter2d.rs/arc_joint.rs/loops.rs/assemble.rs/self_int.rs/image.rs`（image = OCCT AsDes 的对应物）。**与 OCCT 阶段一一同构，是最干净的 Rust 参照。**
+
+**cadrs（Rust，cad-rs）** — `cadrs_kernel/src/native/offset/`：**按规格分派**而非固定流水线——`sharp`（移面保持原拓扑：棱柱走轮廓 2D 偏移、相交面塌缩）、`round`（每面 slab 沿法向扫掠，tube 圆边/ball 顶点并/差——Minkowski 语义）、`slab`（面法向扫掠体）、`wire`（平面线的精确 2D 偏移 + 自交裁剪）、`prism`（曲侧棱柱的内缩）、`moved_by_slabs`（局部移面：面扫掠进出体求交）。fillet.rs 的滚动球条带/斜接行走（mitre_marching、rail_cross、patch_corner）已在本仓 blend 片引用。
+
+**popkern（Rust）** — `popkern-shell/src/offset.rs`：**8 阶段进度化**：classify_faces → offset_surfaces → skin → 面塌缩解析（薄特征先溶解）→ vertex_recompute（塌缩门：收缩越过局部特征尺寸即翻转拒绝；切向零长塌缩当场拒绝，横向碰撞推迟到装配后 trim）→ join 计划 → 装配后 trim。诚实阶段计数（PK-276）。
+
+**truck（Rust）** — `truck-geometry/src/decorators/offset/`：`Offset<C,N>`（实体 + 法向场装饰器，实现 `ParametricSurface`/`SearchNearestParameter`）与 `NormalField`——只有偏移曲线/曲面的**求值装饰器**，无实体流水线。借鉴点：偏移面作为"基面 + 法向场"的懒求值定义。
+
+**opennurbs（C++，Rhino 内核）** — `ON_OffsetSurface`：程序化偏移曲面（`ON_OffsetSurfaceFunction` 由调用方给每参数的距离函数，bump 函数混合），**无 B-rep 级流水线**（Rhino 的壳命令在应用层）。借鉴点：距离函数化。
+
+**fornjot / fidget / Workpiece / rocct(cad-rs STEP 层) / stepcode / pmp / libigl / geometry-central** — 无内核实体偏移流水线（网格/隐式/STEP/2D）。fidget 的隐式偏移 = 距离场平移（S±d），是隐式视角的对照。
+
+**语义层对照（非源码调查）**：CadQuery/build123d/FreeCAD = OCCT 的 join 语义包装（ARC/TANGENT/INTERSECTION）；Manifold/CGAL/OpenSCAD = 2D 偏移（clipper 的 Round/Miter/Square、straight-skeleton 波前——SolidCore 的 chamfer-strip 事件引用的正是 CGAL 风格的波前边事件）。
+
+### 6.9.2 收敛出的流水线（本仓采用，九阶段）
+
+三个完整内核（OCCT/SMLib/SolidCore）+ 两个 Rust 同构（brepkit/cadrs）阶段高度一致；popkern 把塌缩解析提前。**收敛定案（交集合并体系，与现有 builder 对齐）**：
+
+| # | 阶段 | 输入 | 输出 | 工具与算法 | 参考出处 | 本仓现状 |
+|---|---|---|---|---|---|---|
+| 1 | 预分析 | 原 B-rep、距离、join 种类、容差 | 边两侧相切块分类（切/凸/凹）、顶点类型、最大安全距离 | 相切角 + 曲率比较；折叠/塌缩先拒绝 | OCCT `Analyse`；brepkit `analyse`；SolidCore §4 | 部分（零散判定；缺口：系统性 analyse 阶段） |
+| 2 | 逐面偏移载体 | 每面定义曲面、带符号距离 | 偏移载体（解析闭式/认证网/组合定义）+ 规则性 | 解析闭式；样条 = S+dn 认证网（Greville + Elber–Cohen 界） | SolidCore §3；OCCT `BRepOffset_Offset` | ✓ |
+| 3 | 面延拓 | 偏移载体、邻边几何 | 延拓后可求值的面（reach 裕度） | reach = 一阶采样最大 + 1d；`Continuity::Ruled` 延拓；行宽收窄缩放 | SolidCore `reach.rs`；OCCT `EnLargeFace`（真实放大面） | 部分（±25% 窗口 + 端多项式；reach 公式未移植） |
+| 4 | 配对截面 Inter3d | 相邻面对延拓载体 | 截面曲线 + **双侧 pcurve**，入面级影像表 | 平面∩平面闭式；挤出对母线 2D 降维；一般对 SSI；连通性过滤 | OCCT `Tool::Inter3D`+`CheckIntersFF`；SMLib `BuildOffsetOfEdgeuses`；brepkit `inter3d` | 部分（快路径+挤出对+壁帽 ✓；一般对类型化拒斥） |
+| 5 | 顶点提取 Inter2d | 每面截面 pcurve 集 | 顶点（同面两截面 pcurve 的 2D 交；容差=3D 互距最大）+ 顶点影像表 | 2D-2D 求交（`Geom2dInt_GInter` 同类）；3D 已交对排除；相切交点接触规则 | OCCT `Inter2d::Compute`+`EdgeInter`；brepkit `inter2d`；SMLib `BuildOffsetOfVertex` | ✗（现为逐顶点角点解析；网络化提取待建——loft fixture 为入口） |
+| 6 | 边分割与环重建 | 限制边 + 截面边 + 顶点 | 每面保留区域闭环（pcurve 一致） | paves 分割；无效侧丢弃；塌缩面跨接配对 | OCCT 交线分割；SMLib `SyncronizeOffsetEdgeuses`；brepkit `loops` | 部分 |
+| 7 | 拓扑事件 | 中间态 | 塌缩面/面消亡/空腔处理 | lens/chamfer-strip 边事件；分支空胞证书 | SolidCore `extinct_branches` 等 | 部分（塌缩 round ✓） |
+| 8 | 装配 | 保留区域 | 壳/实体（含 void） | 缝合 + 定向；shell = 偏移体 ∪/− 原体布尔 | SMLib `StitchIntoSolid`；SolidCore §7 | ✓ 主干 |
+| 9 | 全局自交清理 | 结果体 | 合法体 | 自交检测与切除 | brepkit `self_int`；OCCT 的 `bDoSelfInt` 语义 | ✗（拒斥策略替代） |
+
+**两套体系的取舍**：绕数单元体系（SolidCore S3–S5：片切分空间 → 绕数取胞 → 提取）把局部塌缩与全局自交统一成一个规则，是长期方向；本仓以交集合并体系落地（builder 已是此形状），绕数体系在阶段 9 需要时再上。
+
+### 6.9.3 写入实现纪律的判例
+
+1. **定义优先**：偏移是定义曲面 S 的偏移，net 只作精度记录（SolidCore §1）。
+2. **先拒绝后建造**：折叠/塌缩在建造前类型化拒绝并命名最大壁半径。
+3. **延拓到交点再多 1d**：reach 是一阶采样裕度，不是距离的固定倍数；延拓用规则延续精确延拓。
+4. **相切边不斜接**：trim 承载，端点按接触规则读（含 `dips_past` 的深点检验）。
+5. **顶点容差吸收截面互距**：`EdgeInter` 纪律——顶点 = 同面两截面 pcurve 的 2D 交，容差 = 两侧 3D 互距最大，不做全局一致性否决。
+6. **塌缩的跨接配对**：面消亡后邻面直接配对（lens/strip 事件）。
+7. **shell/布尔恒等式**：内缩 = 原体 − 偏移体，外扩 = 偏移体 − 原体；片体加厚走缝合。
+8. **诚实阶段计数**：popkern 的逐阶段进度与取消门——大偏移可中断、可观测。
+
+---
+
 ## 7. 验证与验收口径
 
 ### 7.1 黄金用例（闭式/独立校验）
