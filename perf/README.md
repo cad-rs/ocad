@@ -12,6 +12,7 @@ cargo xtask perf doctor
 cargo xtask perf build --id springrep
 cargo xtask perf cases validate
 cargo xtask perf run --kernel springrep --baseline springrep
+cargo xtask perf run --kernel solidcore,springrep --baseline solidcore --memory  # fresh-process peak RSS
 cargo xtask perf report --run temp/perf/results/run-<stamp> --format md
 ```
 

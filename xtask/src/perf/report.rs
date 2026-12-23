@@ -26,6 +26,8 @@ pub struct SampleRecord {
     pub precopy_ns: Vec<u64>,
     #[serde(default)]
     pub metrics: Option<VerifyMetrics>,
+    #[serde(default)]
+    pub peak_rss_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -42,6 +44,8 @@ pub struct SummaryRow {
     pub min_ns: Option<u64>,
     pub max_ns: Option<u64>,
     pub median_precopy_ns: Option<f64>,
+    #[serde(default)]
+    pub peak_rss_bytes: Option<u64>,
     pub ratio: Option<f64>,
     pub volume: Option<f64>,
     pub area: Option<f64>,
@@ -153,6 +157,7 @@ fn summarize(
                 None
             };
             let metrics = group_samples.iter().rev().find_map(|s| s.metrics.clone());
+            let peak_rss_bytes = group_samples.iter().filter_map(|s| s.peak_rss_bytes).max();
             rows.push(SummaryRow {
                 kernel: kernel.clone(),
                 case: case.clone(),
@@ -165,6 +170,7 @@ fn summarize(
                 min_ns: durations.first().copied(),
                 max_ns: durations.last().copied(),
                 median_precopy_ns: median(&precopy),
+                peak_rss_bytes,
                 ratio: None,
                 volume: metrics.as_ref().and_then(|m| m.volume),
                 area: metrics.as_ref().and_then(|m| m.area),
@@ -226,8 +232,8 @@ pub fn render_markdown(doc: &SummaryDoc) -> String {
             out.push_str("\n\n");
         }
     }
-    out.push_str("| group | case | kernel | status | median ms | p99 ms | n | ratio | volume | area | faces | detail |\n");
-    out.push_str("|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|\n");
+    out.push_str("| group | case | kernel | status | median ms | p99 ms | n | ratio | volume | area | faces | rss mb | detail |\n");
+    out.push_str("|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|\n");
     for row in &doc.rows {
         let median = row
             .median_ns
@@ -241,9 +247,13 @@ pub fn render_markdown(doc: &SummaryDoc) -> String {
         let volume = row.volume.map(|v| format!("{v:.6}")).unwrap_or_default();
         let area = row.area.map(|v| format!("{v:.6}")).unwrap_or_default();
         let faces = row.faces.map(|v| v.to_string()).unwrap_or_default();
+        let rss = row
+            .peak_rss_bytes
+            .map(|v| format!("{:.2}", v as f64 / (1024.0 * 1024.0)))
+            .unwrap_or_default();
         let detail = row.reason.as_deref().unwrap_or("").replace('|', "/");
         out.push_str(&format!(
-            "| {} | {} | {} | {} | {median} | {p99} | {} | {ratio} | {volume} | {area} | {faces} | {detail} |\n",
+            "| {} | {} | {} | {} | {median} | {p99} | {} | {ratio} | {volume} | {area} | {faces} | {rss} | {detail} |\n",
             row.group, row.case, row.kernel, row.status, row.n
         ));
     }
@@ -252,14 +262,14 @@ pub fn render_markdown(doc: &SummaryDoc) -> String {
 
 pub fn render_tsv(doc: &SummaryDoc) -> String {
     let mut out = String::from(
-        "group\tcase\tkernel\tstatus\tn\tmedian_ns\tp99_ns\tmin_ns\tmax_ns\tmedian_precopy_ns\tratio\tvolume\tarea\tfaces\tedges\tvertices\treason\n",
+        "group\tcase\tkernel\tstatus\tn\tmedian_ns\tp99_ns\tmin_ns\tmax_ns\tmedian_precopy_ns\tpeak_rss_bytes\tratio\tvolume\tarea\tfaces\tedges\tvertices\treason\n",
     );
     for row in &doc.rows {
         let opt_f = |v: Option<f64>| v.map(|x| x.to_string()).unwrap_or_default();
         let opt_u = |v: Option<u64>| v.map(|x| x.to_string()).unwrap_or_default();
         let opt_n = |v: Option<usize>| v.map(|x| x.to_string()).unwrap_or_default();
         out.push_str(&format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             row.group,
             row.case,
             row.kernel,
@@ -270,6 +280,7 @@ pub fn render_tsv(doc: &SummaryDoc) -> String {
             opt_u(row.min_ns),
             opt_u(row.max_ns),
             opt_f(row.median_precopy_ns),
+            opt_u(row.peak_rss_bytes),
             opt_f(row.ratio),
             opt_f(row.volume),
             opt_f(row.area),

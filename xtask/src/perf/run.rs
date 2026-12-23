@@ -35,6 +35,7 @@ struct Options {
     baseline: Option<String>,
     out: Option<PathBuf>,
     timeout_override: Option<f64>,
+    memory: bool,
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
@@ -100,17 +101,40 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
 
     let mut samples = Vec::new();
-    for round in 1..=options.rounds {
-        for case in &selected_cases {
-            for slot in &mut slots {
-                let sample = run_case(slot, case, round, options.timeout_override);
-                samples.push(sample);
+    if options.memory {
+        for slot in &mut slots {
+            if let Some(mut process) = slot.process.take() {
+                process.stop();
             }
         }
-    }
-    for slot in &mut slots {
-        if let Some(mut process) = slot.process.take() {
-            process.stop();
+        for round in 1..=options.rounds {
+            for case in &selected_cases {
+                for slot in &slots {
+                    let sample = run_memory_case(
+                        &slot.kernel,
+                        &slot.binary,
+                        slot.startup_error.as_deref(),
+                        case,
+                        round,
+                        options.timeout_override,
+                    );
+                    samples.push(sample);
+                }
+            }
+        }
+    } else {
+        for round in 1..=options.rounds {
+            for case in &selected_cases {
+                for slot in &mut slots {
+                    let sample = run_case(slot, case, round, options.timeout_override);
+                    samples.push(sample);
+                }
+            }
+        }
+        for slot in &mut slots {
+            if let Some(mut process) = slot.process.take() {
+                process.stop();
+            }
         }
     }
 
@@ -125,6 +149,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         &selected_cases,
         options.rounds,
         options.baseline.as_deref(),
+        options.memory,
     )?;
     let doc = super::report::write_run(
         &out_dir,
@@ -148,6 +173,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         baseline: None,
         out: None,
         timeout_override: None,
+        memory: false,
     };
     let mut i = 0;
     while i < args.len() {
@@ -182,6 +208,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
                 }
                 options.timeout_override = Some(seconds);
             }
+            "--memory" => options.memory = true,
             "--threads" => {
                 let value = take_value(args, &mut i, "--threads")?;
                 if value != "1" {
@@ -207,6 +234,79 @@ fn spawn_worker(binary: &Path, cwd: &Path) -> Result<(AdapterProcess, Hello, f64
     Ok((process, hello, startup_ms))
 }
 
+fn run_memory_case(
+    kernel: &Kernel,
+    binary: &Path,
+    startup_error: Option<&str>,
+    case: &Case,
+    round: u64,
+    timeout_override: Option<f64>,
+) -> SampleRecord {
+    let kernel_id = kernel.manifest.id.clone();
+    let base = |status: &str, reason: Option<String>, peak_rss_bytes: Option<u64>| SampleRecord {
+        round,
+        kernel: kernel_id.clone(),
+        case: case.id.clone(),
+        group: case.group.clone(),
+        status: status.to_string(),
+        reason,
+        durations_ns: Vec::new(),
+        precopy_ns: Vec::new(),
+        metrics: None,
+        peak_rss_bytes,
+    };
+    if let Some(reason) = startup_error {
+        return base("failed", Some(reason.to_string()), None);
+    }
+    let (mut process, hello) = match spawn_worker(binary, &repo_root()) {
+        Ok((process, hello, _)) => (process, hello),
+        Err(err) => return base("failed", Some(err), None),
+    };
+    let missing: Vec<&str> = case
+        .requires
+        .iter()
+        .filter(|op| !hello.ops.contains(op))
+        .map(String::as_str)
+        .collect();
+    if !missing.is_empty() {
+        let rss = process.stop_and_peak_rss();
+        return base(
+            "unsupported",
+            Some(format!("missing operations: {}", missing.join(", "))),
+            rss,
+        );
+    }
+    let timeout = Duration::from_secs_f64(timeout_override.unwrap_or(case.timeout_s as f64));
+    let outcome = execute_case(&mut process, &hello, case, timeout);
+    let peak_rss_bytes = process.stop_and_peak_rss();
+    match outcome {
+        Ok((durations_ns, precopy_ns, metrics)) => SampleRecord {
+            round,
+            kernel: kernel_id,
+            case: case.id.clone(),
+            group: case.group.clone(),
+            status: "ok".to_string(),
+            reason: None,
+            durations_ns,
+            precopy_ns,
+            metrics: Some(metrics),
+            peak_rss_bytes,
+        },
+        Err(failure) => SampleRecord {
+            round,
+            kernel: kernel_id,
+            case: case.id.clone(),
+            group: case.group.clone(),
+            status: failure.status,
+            reason: Some(failure.reason),
+            durations_ns: Vec::new(),
+            precopy_ns: Vec::new(),
+            metrics: failure.metrics.map(|m| *m),
+            peak_rss_bytes,
+        },
+    }
+}
+
 fn run_case(
     slot: &mut WorkerSlot,
     case: &Case,
@@ -224,6 +324,7 @@ fn run_case(
         durations_ns: Vec::new(),
         precopy_ns: Vec::new(),
         metrics: None,
+        peak_rss_bytes: None,
     };
     if let Some(reason) = &slot.startup_error {
         return base("failed", Some(reason.clone()));
@@ -269,6 +370,7 @@ fn run_case(
             durations_ns,
             precopy_ns,
             metrics: Some(metrics),
+            peak_rss_bytes: None,
         },
         Err(failure) => {
             if failure.dead {
@@ -284,6 +386,7 @@ fn run_case(
                 durations_ns: Vec::new(),
                 precopy_ns: Vec::new(),
                 metrics: failure.metrics.map(|m| *m),
+                peak_rss_bytes: None,
             }
         }
     }
@@ -390,6 +493,7 @@ fn build_manifest(
     cases: &[Case],
     rounds: u64,
     baseline: Option<&str>,
+    memory: bool,
 ) -> Result<Value, String> {
     let mut kernels = Vec::new();
     for slot in slots {
@@ -445,6 +549,7 @@ fn build_manifest(
         "cases_hash": cases_hash,
         "rounds": rounds,
         "baseline": baseline,
+        "memory_mode": memory,
         "threads": 1,
         "single_thread_env": ["RAYON_NUM_THREADS=1", "OMP_NUM_THREADS=1", "OPENBLAS_NUM_THREADS=1"],
         "kernels": kernels,

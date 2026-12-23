@@ -37,7 +37,7 @@ fn usage() -> String {
      \n  doctor [--id ID]...\
      \n  build  [--id ID]...\
      \n  cases  [list|validate]\
-     \n  run    [--kernel ID,ID] [--case ID] [--group GROUP] [--rounds N] [--baseline ID] [--out DIR]\
+     \n  run    [--kernel ID,ID] [--case ID] [--group GROUP] [--rounds N] [--baseline ID] [--out DIR] [--memory]\
      \n  report --run DIR [--format md|tsv|json]"
         .into()
 }

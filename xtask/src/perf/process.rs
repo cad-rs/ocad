@@ -140,6 +140,39 @@ impl AdapterProcess {
         }
     }
 
+    /// Stop the worker and return its peak RSS in bytes, using the child's rusage.
+    pub fn stop_and_peak_rss(&mut self) -> Option<u64> {
+        if self.dead {
+            return None;
+        }
+        let pid = self.child.id() as libc::pid_t;
+        let stopped = self
+            .call("shutdown", Value::Null, Duration::from_secs(1))
+            .is_ok();
+        if !stopped && !self.dead {
+            let _ = self.child.kill();
+        }
+        if self.dead {
+            return None;
+        }
+        self.dead = true;
+        let mut status: libc::c_int = 0;
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        let waited = unsafe { libc::wait4(pid, &mut status, 0, &mut usage) };
+        if waited != pid {
+            return None;
+        }
+        let raw = usage.ru_maxrss as u64;
+        #[cfg(target_os = "macos")]
+        {
+            Some(raw)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Some(raw.saturating_mul(1024))
+        }
+    }
+
     pub fn stop(&mut self) {
         if !self.dead {
             let _ = self.call("shutdown", Value::Null, Duration::from_secs(1));

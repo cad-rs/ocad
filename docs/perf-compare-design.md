@@ -1,7 +1,7 @@
 # 跨内核 CAD 操作与 STEP I/O 性能比较工具设计（暂名 cadperf）
 
 - 日期: 2026-12-23
-- 状态: P0 已完成；P1 进行中（2026-12-23：springrep 与 solidcore 适配器已支持基元、布尔、圆角/倒角、STEP 读写，10 个闭式用例在双内核全部通过；其余内核、内存轮、Linux 与报告台账待续）。首批只比较已调研的 Rust 内核（不含 ocad；OCCT 参照列后续可能加入，目前不确定）
+- 状态: P0 已完成；P1 进行中（2026-12-23：springrep 与 solidcore 适配器已支持基元、布尔、圆角/倒角、STEP 读写，10 个闭式用例在双内核全部通过，并支持 `--memory` 独立进程峰值 RSS 轮；其余内核、Linux 实测与报告台账待续）。首批只比较已调研的 Rust 内核（不含 ocad；OCCT 参照列后续可能加入，目前不确定）
 - 对应需求: `docs/requirements.md` §5.2（性能对标方法、计分规则、单线程基线）、§5.6（语料与基准）、§5.7（许可）；竞品调研见 `docs/competitor-survey.md`
 - 相关工具: `cargo xtask step-bench` / `assembly-bench` / `step-assembly-bench`（ocad 自身回归门，保留）；`xtask/src/conformance_adapter.rs` 与 `brep-conformance`（正确性口径）
 
