@@ -2270,4 +2270,56 @@ ENDSEC;\nEND-ISO-10303-21;\n",
         let back = parse_text(&text);
         assert_models_close(pmi, back.pmi());
     }
+    #[test]
+    fn pmi_common_datum_compartment_elements_round_trip() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#20=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#21=SHAPE_ASPECT('','',#20,.T.);\n\
+#30=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.2),#1);\n\
+#31=DATUM('',$,#20,.F.,'A');\n\
+#32=DATUM('',$,#20,.F.,'B');\n\
+#33=DATUM_REFERENCE_ELEMENT('','',#20,.T.,#31,(.FREE_STATE.));\n\
+#34=DATUM_REFERENCE_ELEMENT('','',#20,.T.,#32,(#35));\n\
+#35=DATUM_REFERENCE_MODIFIER_WITH_VALUE(.DISTANCE.,#36);\n\
+#36=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.1),#1);\n\
+#37=DATUM_SYSTEM('',$,#20,.F.,(#38));\n\
+#38=DATUM_REFERENCE_COMPARTMENT('','',#20,.F.,(#33,#34),$);\n\
+#40=( GEOMETRIC_TOLERANCE('t','',#30,#21) GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE((#37)) FLATNESS_TOLERANCE() );\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        let pmi = file.pmi();
+        let tolerance = &pmi.geometric_tolerances[0];
+        assert_eq!(tolerance.datum_references.len(), 2);
+        assert_eq!(tolerance.datum_references[0].datum, 31);
+        assert_eq!(
+            tolerance.datum_references[0].identification.as_deref(),
+            Some("A")
+        );
+        assert_eq!(
+            tolerance.datum_references[0].modifiers,
+            vec![crate::pmi::PmiDatumModifier::Simple("FREE_STATE".into())]
+        );
+        assert_eq!(tolerance.datum_references[1].datum, 32);
+        assert_eq!(
+            tolerance.datum_references[1].identification.as_deref(),
+            Some("B")
+        );
+        assert_eq!(
+            tolerance.datum_references[1].modifiers,
+            vec![crate::pmi::PmiDatumModifier::WithValue {
+                kind: "DISTANCE".into(),
+                value_mm: 0.1,
+            }]
+        );
+        let options = StepWriteOptions {
+            schema: crate::write::StepSchema::Ap242,
+            ..StepWriteOptions::default()
+        };
+        let text = write_pmi_step(pmi, &options).unwrap();
+        assert!(text.contains("DATUM_REFERENCE_COMPARTMENT("), "{text}");
+        let back = parse_text(&text);
+        assert_models_close(pmi, back.pmi());
+    }
 }

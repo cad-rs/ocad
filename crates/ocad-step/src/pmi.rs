@@ -1278,9 +1278,11 @@ fn parse_tolerance(entity: &Entity) -> Option<ParsedTolerance<'_>> {
 
 fn datum_identification(entities: &BTreeMap<u64, Entity>, datum: u64) -> Option<String> {
     let entity = entities.get(&datum)?;
-    (entity.keyword == "datum")
-        .then(|| string_at(&entity.params, 4))
-        .flatten()
+    match entity.keyword.as_ref() {
+        "datum" => string_at(&entity.params, 4),
+        "common_datum" => string_at(&entity.params, 8),
+        _ => None,
+    }
 }
 
 fn parse_datum_modifiers(
@@ -1322,6 +1324,45 @@ fn parse_datum_modifiers(
     out
 }
 
+fn resolve_datum_item(
+    entities: &BTreeMap<u64, Entity>,
+    param: &Param,
+    inherited_modifiers: Option<&Param>,
+    out: &mut Vec<PmiDatumReference>,
+) {
+    match param {
+        Param::Reference(id) => {
+            if let Some(entity) = entities.get(id)
+                && entity.keyword == "datum_reference_element"
+            {
+                let own = entity
+                    .params
+                    .get(5)
+                    .filter(|param| !matches!(param, Param::Unset | Param::Derived));
+                let modifiers = own.or(inherited_modifiers);
+                if let Some(base) = entity.params.get(4) {
+                    resolve_datum_item(entities, base, modifiers, out);
+                }
+                return;
+            }
+            out.push(PmiDatumReference {
+                datum: *id,
+                identification: datum_identification(entities, *id),
+                modifiers: parse_datum_modifiers(entities, inherited_modifiers),
+            });
+        }
+        Param::List(items) => {
+            for item in items {
+                resolve_datum_item(entities, item, inherited_modifiers, out);
+            }
+        }
+        Param::Typed(_, inner) => {
+            resolve_datum_item(entities, inner, inherited_modifiers, out);
+        }
+        _ => {}
+    }
+}
+
 fn resolve_datum_references(
     entities: &BTreeMap<u64, Entity>,
     dsor_refs: &[u64],
@@ -1344,14 +1385,10 @@ fn resolve_datum_references(
                 {
                     continue;
                 }
-                let Some(base) = comp.params.get(4).and_then(reference) else {
+                let Some(base) = comp.params.get(4) else {
                     continue;
                 };
-                out.push(PmiDatumReference {
-                    datum: base,
-                    identification: datum_identification(entities, base),
-                    modifiers: parse_datum_modifiers(entities, comp.params.get(5)),
-                });
+                resolve_datum_item(entities, base, comp.params.get(5), &mut out);
             }
         } else if entity.keyword == "datum_reference" {
             let Some(datum) = entity.params.get(1).and_then(reference) else {
