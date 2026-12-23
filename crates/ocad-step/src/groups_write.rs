@@ -6,13 +6,10 @@
 //! placeholders for missing references.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 
+use crate::entity_writer::{domain_entities, standalone_text, validate_external};
 use crate::metadata::MetadataModel;
-use crate::write::{
-    StepWriteOptions, WriteError, escape_text, validate_write_options, write_file_footer,
-    write_file_header,
-};
+use crate::write::{StepWriteOptions, WriteError, escape_text, validate_write_options};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RefRole {
@@ -50,13 +47,7 @@ pub fn write_groups_step_with_external(
     external: &BTreeMap<u64, String>,
 ) -> Result<String, WriteError> {
     let (_, rows) = group_rows_with_external(model, options, external)?;
-    let mut out = String::new();
-    write_file_header(&mut out, options, "ocad group export");
-    for (id, body) in &rows {
-        let _ = writeln!(out, "#{id}={body};");
-    }
-    write_file_footer(&mut out);
-    Ok(out)
+    Ok(standalone_text(&rows, options, "ocad group export"))
 }
 
 /// Returns group-domain rows for preserved-document merging.
@@ -66,13 +57,7 @@ pub(crate) fn group_entities_with_external(
     external: &BTreeMap<u64, String>,
 ) -> Result<BTreeMap<u64, String>, WriteError> {
     let (defined, rows) = group_rows_with_external(model, options, external)?;
-    let mut out = BTreeMap::new();
-    for (id, body) in rows {
-        if defined.contains(&id) || !external.contains_key(&id) {
-            out.insert(id, body);
-        }
-    }
-    Ok(out)
+    Ok(domain_entities(&defined, rows, external))
 }
 
 fn group_rows_with_external(
@@ -84,16 +69,7 @@ fn group_rows_with_external(
         return Err(WriteError::Invalid("empty group model"));
     }
     validate_write_options(options)?;
-    for (id, text) in external {
-        if *id == 0 {
-            return Err(WriteError::Invalid("external entity id must be nonzero"));
-        }
-        if text.contains(['\0', '\n', '\r']) {
-            return Err(WriteError::Invalid(
-                "external entity text contains NUL or line break",
-            ));
-        }
-    }
+    validate_external(external)?;
     let mut writer = GroupWriter {
         external,
         rows: BTreeMap::new(),

@@ -9,17 +9,16 @@
 //! [`write_kinematics_step_with_external`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 
+use crate::entity_writer::{
+    EntityTable, ReferenceRole, ReferenceRoles, domain_entities, standalone_text, validate_external,
+};
 use crate::kinematics::{
     KinematicActuation, KinematicLinkRepresentationRecord, KinematicOrientation,
     KinematicPairRecord, KinematicPairValueRecord, KinematicsModel, RotationAboutDirectionRecord,
     pair_uses_low_order_flags,
 };
-use crate::write::{
-    StepWriteOptions, WriteError, WriterUnits, add_writer_units, escape_text, real,
-    validate_write_options, write_file_footer, write_file_header,
-};
+use crate::write::{StepWriteOptions, WriteError, escape_text, real, validate_write_options};
 
 /// Role of an entity referenced by a kinematics record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,7 +34,7 @@ enum RefRole {
     Other,
 }
 
-impl RefRole {
+impl ReferenceRole for RefRole {
     fn priority(self) -> u8 {
         match self {
             Self::Context => 8,
@@ -51,25 +50,8 @@ impl RefRole {
 }
 
 struct KinematicsWriter<'a> {
-    options: &'a StepWriteOptions,
-    external: &'a BTreeMap<u64, String>,
-    rows: BTreeMap<u64, String>,
-    defined: BTreeSet<u64>,
-    roles: BTreeMap<u64, RefRole>,
-    next_extra: u64,
-    units: Option<WriterUnits>,
-    geometry: GeometryPlaceholders,
-}
-
-#[derive(Default)]
-struct GeometryPlaceholders {
-    point: Option<u64>,
-    direction_z: Option<u64>,
-    direction_x: Option<u64>,
-    vector_z: Option<u64>,
-    axis: Option<u64>,
-    plane: Option<u64>,
-    context: Option<u64>,
+    table: EntityTable<'a>,
+    refs: ReferenceRoles<RefRole>,
 }
 
 /// Writes a kinematics model as a deterministic standalone STEP file using
@@ -91,13 +73,7 @@ pub fn write_kinematics_step_with_external(
     external: &BTreeMap<u64, String>,
 ) -> Result<String, WriteError> {
     let (_, rows) = kinematics_rows_with_external(model, options, external)?;
-    let mut out = String::new();
-    write_file_header(&mut out, options, "ocad kinematics export");
-    for (id, body) in &rows {
-        let _ = writeln!(out, "#{id}={body};");
-    }
-    write_file_footer(&mut out);
-    Ok(out)
+    Ok(standalone_text(&rows, options, "ocad kinematics export"))
 }
 
 /// Returns the domain-owned rows (model records and synthesized domain helpers)
@@ -112,28 +88,13 @@ fn kinematics_rows_with_external(
         return Err(WriteError::Invalid("empty kinematics model"));
     }
     validate_write_options(options)?;
-    for (id, text) in external {
-        if *id == 0 {
-            return Err(WriteError::Invalid("external entity id must be nonzero"));
-        }
-        if text.contains(['\0', '\n', '\r']) {
-            return Err(WriteError::Invalid(
-                "external entity text contains NUL or line break",
-            ));
-        }
-    }
+    validate_external(external)?;
     let mut writer = KinematicsWriter {
-        options,
-        external,
-        rows: BTreeMap::new(),
-        defined: BTreeSet::new(),
-        roles: BTreeMap::new(),
-        next_extra: 1,
-        units: None,
-        geometry: GeometryPlaceholders::default(),
+        table: EntityTable::new(options, external, 1),
+        refs: ReferenceRoles::default(),
     };
     writer.emit_records(model)?;
-    let defined = writer.rows.keys().copied().collect::<BTreeSet<u64>>();
+    let defined = writer.table.rows.keys().copied().collect::<BTreeSet<u64>>();
     let rows = writer.finish_rows()?;
     Ok((defined, rows))
 }
@@ -147,13 +108,7 @@ pub(crate) fn kinematics_entities_with_external(
     external: &BTreeMap<u64, String>,
 ) -> Result<BTreeMap<u64, String>, WriteError> {
     let (defined, rows) = kinematics_rows_with_external(model, options, external)?;
-    let mut out = BTreeMap::new();
-    for (id, body) in rows {
-        if defined.contains(&id) || !external.contains_key(&id) {
-            out.insert(id, body);
-        }
-    }
-    Ok(out)
+    Ok(domain_entities(&defined, rows, external))
 }
 
 fn model_is_empty(model: &KinematicsModel) -> bool {
@@ -257,26 +212,29 @@ fn kinematic_keyword(kind: &str) -> String {
 impl KinematicsWriter<'_> {
     fn emit_records(&mut self, model: &KinematicsModel) -> Result<(), WriteError> {
         for link in &model.links {
-            let body = format!("KINEMATIC_LINK({})", self.string_opt(link.name.as_deref()));
+            let body = format!(
+                "KINEMATIC_LINK({})",
+                self.table.string_opt(link.name.as_deref())
+            );
             self.add_record(link.entity_id, body)?;
         }
         for joint in &model.joints {
             let body = format!(
                 "KINEMATIC_JOINT({},{},{})",
-                self.string_opt(joint.name.as_deref()),
-                self.reference(joint.edge_start, RefRole::Other),
-                self.reference(joint.edge_end, RefRole::Other)
+                self.table.string_opt(joint.name.as_deref()),
+                self.refs.reference(joint.edge_start, RefRole::Other),
+                self.refs.reference(joint.edge_end, RefRole::Other)
             );
             self.add_record(joint.entity_id, body)?;
         }
         for joint in &model.oriented_joints {
             let body = format!(
                 "ORIENTED_JOINT({},{},{},{},{})",
-                self.string_opt(joint.name.as_deref()),
-                self.reference(joint.edge_start, RefRole::Other),
-                self.reference(joint.edge_end, RefRole::Other),
-                self.reference(joint.edge_element, RefRole::Other),
-                self.bool_opt(joint.orientation)
+                self.table.string_opt(joint.name.as_deref()),
+                self.refs.reference(joint.edge_start, RefRole::Other),
+                self.refs.reference(joint.edge_end, RefRole::Other),
+                self.refs.reference(joint.edge_element, RefRole::Other),
+                self.table.bool_opt(joint.orientation)
             );
             self.add_record(joint.entity_id, body)?;
         }
@@ -287,38 +245,44 @@ impl KinematicsWriter<'_> {
         for association in &model.link_associations {
             let body = format!(
                 "KINEMATIC_LINK_REPRESENTATION_ASSOCIATION({},{},{},{})",
-                self.string_opt(association.name.as_deref()),
-                self.string_opt(association.description.as_deref()),
-                self.reference(association.relating, RefRole::Representation),
-                self.reference(association.related, RefRole::Representation)
+                self.table.string_opt(association.name.as_deref()),
+                self.table.string_opt(association.description.as_deref()),
+                self.refs
+                    .reference(association.relating, RefRole::Representation),
+                self.refs
+                    .reference(association.related, RefRole::Representation)
             );
             self.add_record(association.entity_id, body)?;
         }
         for link in &model.context_dependent_links {
             let body = format!(
                 "CONTEXT_DEPENDENT_KINEMATIC_LINK_REPRESENTATION({},{})",
-                self.reference(link.representation_relation, RefRole::Other),
-                self.reference(link.represented_product_relation, RefRole::Other)
+                self.refs
+                    .reference(link.representation_relation, RefRole::Other),
+                self.refs
+                    .reference(link.represented_product_relation, RefRole::Other)
             );
             self.add_record(link.entity_id, body)?;
         }
         for rep in &model.mechanism_representations {
             let body = format!(
                 "MECHANISM_REPRESENTATION({},{},{},{})",
-                self.string_opt(rep.name.as_deref()),
-                self.reference_list(&rep.items, RefRole::Other),
-                self.reference(rep.context, RefRole::Context),
-                self.reference(rep.represented_topology, RefRole::Other)
+                self.table.string_opt(rep.name.as_deref()),
+                self.refs.reference_list(&rep.items, RefRole::Other),
+                self.refs.reference(rep.context, RefRole::Context),
+                self.refs
+                    .reference(rep.represented_topology, RefRole::Other)
             );
             self.add_record(rep.entity_id, body)?;
         }
         for state in &model.mechanism_states {
             let body = format!(
                 "MECHANISM_STATE_REPRESENTATION({},{},{},{})",
-                self.string_opt(state.name.as_deref()),
-                self.reference_list(&state.items, RefRole::Other),
-                self.reference(state.context, RefRole::Context),
-                self.reference(state.represented_mechanism, RefRole::Other)
+                self.table.string_opt(state.name.as_deref()),
+                self.refs.reference_list(&state.items, RefRole::Other),
+                self.refs.reference(state.context, RefRole::Context),
+                self.refs
+                    .reference(state.represented_mechanism, RefRole::Other)
             );
             self.add_record(state.entity_id, body)?;
         }
@@ -335,15 +299,15 @@ impl KinematicsWriter<'_> {
                 }
             };
             let mut params = vec![
-                self.string_opt(structure.name.as_deref()),
-                self.reference_list(&structure.items, RefRole::Other),
-                self.reference(structure.context, RefRole::Context),
+                self.table.string_opt(structure.name.as_deref()),
+                self.refs.reference_list(&structure.items, RefRole::Other),
+                self.refs.reference(structure.context, RefRole::Context),
             ];
             if !matches!(
                 structure.kind,
                 crate::kinematics::KinematicTopologyKind::Structure
             ) {
-                params.push(self.reference(structure.parent, RefRole::Other));
+                params.push(self.refs.reference(structure.parent, RefRole::Other));
             }
             let body = format!("{keyword}({})", params.join(","));
             self.add_record(structure.entity_id, body)?;
@@ -352,26 +316,29 @@ impl KinematicsWriter<'_> {
             let body = format!(
                 "{}({},{},{})",
                 kinematic_keyword(&property.kind),
-                self.string_opt(property.name.as_deref()),
-                self.string_opt(property.description.as_deref()),
-                self.reference(property.definition, RefRole::Other)
+                self.table.string_opt(property.name.as_deref()),
+                self.table.string_opt(property.description.as_deref()),
+                self.refs.reference(property.definition, RefRole::Other)
             );
             self.add_record(property.entity_id, body)?;
         }
         for representation in &model.property_representations {
             let body = format!(
                 "KINEMATIC_PROPERTY_DEFINITION_REPRESENTATION({},{})",
-                self.reference(representation.definition, RefRole::Other),
-                self.reference(representation.used_representation, RefRole::Representation)
+                self.refs
+                    .reference(representation.definition, RefRole::Other),
+                self.refs
+                    .reference(representation.used_representation, RefRole::Representation)
             );
             self.add_record(representation.entity_id, body)?;
         }
         for mechanism in &model.property_mechanisms {
             let body = format!(
                 "KINEMATIC_PROPERTY_MECHANISM_REPRESENTATION({},{},{})",
-                self.reference(mechanism.definition, RefRole::Other),
-                self.reference(mechanism.used_representation, RefRole::Representation),
-                self.reference(mechanism.base, RefRole::Representation)
+                self.refs.reference(mechanism.definition, RefRole::Other),
+                self.refs
+                    .reference(mechanism.used_representation, RefRole::Representation),
+                self.refs.reference(mechanism.base, RefRole::Representation)
             );
             self.add_record(mechanism.entity_id, body)?;
         }
@@ -386,12 +353,16 @@ impl KinematicsWriter<'_> {
         for relationship in &model.pair_relationships {
             let body = format!(
                 "PAIR_REPRESENTATION_RELATIONSHIP({},{},{},{},{},{})",
-                self.string_opt(relationship.name.as_deref()),
-                self.string_opt(relationship.relationship_name.as_deref()),
-                self.string_opt(relationship.description.as_deref()),
-                self.reference(relationship.relating, RefRole::Representation),
-                self.reference(relationship.related, RefRole::Representation),
-                self.reference(relationship.transformation, RefRole::Placement)
+                self.table.string_opt(relationship.name.as_deref()),
+                self.table
+                    .string_opt(relationship.relationship_name.as_deref()),
+                self.table.string_opt(relationship.description.as_deref()),
+                self.refs
+                    .reference(relationship.relating, RefRole::Representation),
+                self.refs
+                    .reference(relationship.related, RefRole::Representation),
+                self.refs
+                    .reference(relationship.transformation, RefRole::Placement)
             );
             self.add_record(relationship.entity_id, body)?;
         }
@@ -406,10 +377,10 @@ impl KinematicsWriter<'_> {
         format!(
             "{}({},{},{},{})",
             kinematic_keyword(&rep.kind),
-            self.string_opt(rep.name.as_deref()),
-            self.reference_list(&rep.items, RefRole::Other),
-            self.reference(rep.context, RefRole::Context),
-            self.reference(rep.represented_link, RefRole::Other)
+            self.table.string_opt(rep.name.as_deref()),
+            self.refs.reference_list(&rep.items, RefRole::Other),
+            self.refs.reference(rep.context, RefRole::Context),
+            self.refs.reference(rep.represented_link, RefRole::Other)
         )
     }
 
@@ -419,8 +390,9 @@ impl KinematicsWriter<'_> {
     ) -> Result<String, WriteError> {
         Ok(format!(
             "ROTATION_ABOUT_DIRECTION({},{},{})",
-            self.string_opt(rotation.name.as_deref()),
-            self.reference(rotation.direction_of_axis, RefRole::Direction),
+            self.table.string_opt(rotation.name.as_deref()),
+            self.refs
+                .reference(rotation.direction_of_axis, RefRole::Direction),
             match rotation.rotation_angle {
                 Some(angle) => real(angle)?,
                 None => "$".into(),
@@ -432,12 +404,15 @@ impl KinematicsWriter<'_> {
         let kind = pair.kind.to_ascii_lowercase();
         let keyword = kinematic_keyword(&pair.kind);
         let mut params = vec![
-            self.string_opt(pair.name.as_deref()),
-            self.string_opt(pair.transformation_name.as_deref()),
-            self.string_opt(pair.transformation_description.as_deref()),
-            self.reference(pair.transform_item1, RefRole::Placement),
-            self.reference(pair.transform_item2, RefRole::Placement),
-            self.reference(pair.joint, RefRole::Other),
+            self.table.string_opt(pair.name.as_deref()),
+            self.table.string_opt(pair.transformation_name.as_deref()),
+            self.table
+                .string_opt(pair.transformation_description.as_deref()),
+            self.refs
+                .reference(pair.transform_item1, RefRole::Placement),
+            self.refs
+                .reference(pair.transform_item2, RefRole::Placement),
+            self.refs.reference(pair.joint, RefRole::Other),
         ];
         if keyword == "ACTUATED_KINEMATIC_PAIR" {
             for mode in pair.actuation {
@@ -451,7 +426,7 @@ impl KinematicsWriter<'_> {
             }
         } else if pair_uses_low_order_flags(&kind) {
             for flag in [pair.tx, pair.ty, pair.tz, pair.rx, pair.ry, pair.rz] {
-                params.push(self.bool_opt(flag));
+                params.push(self.table.bool_opt(flag));
             }
         }
         let mut value_index = 0usize;
@@ -462,7 +437,7 @@ impl KinematicsWriter<'_> {
                     crate::kinematics::FieldKind::Length => {
                         if let Some(value) = pair.values.get(value_index) {
                             value_index += 1;
-                            self.length_real(*value)?
+                            self.table.length_real(*value)?
                         } else {
                             "$".into()
                         }
@@ -479,13 +454,13 @@ impl KinematicsWriter<'_> {
                         if let Some(id) = pair.items.get(item_index) {
                             item_index += 1;
                             let role = pair_item_role(&kind, offset);
-                            self.reference(Some(*id), role)
+                            self.refs.reference(Some(*id), role)
                         } else {
                             "$".into()
                         }
                     }
                     crate::kinematics::FieldKind::OrientationFlag => {
-                        self.bool_opt(pair.orientation)
+                        self.table.bool_opt(pair.orientation)
                     }
                     crate::kinematics::FieldKind::Orientation => "$".into(),
                 };
@@ -496,7 +471,7 @@ impl KinematicsWriter<'_> {
                 params.push(real(*value)?);
             }
             for id in &pair.items {
-                params.push(self.reference(Some(*id), RefRole::Other));
+                params.push(self.refs.reference(Some(*id), RefRole::Other));
             }
             for token in &pair.tokens {
                 params.push(format!("'{}'", escape_text(token)));
@@ -512,8 +487,8 @@ impl KinematicsWriter<'_> {
         let kind = value.kind.to_ascii_lowercase();
         let keyword = kinematic_keyword(&value.kind);
         let mut params = vec![
-            self.string_opt(value.name.as_deref()),
-            self.reference(value.applies_to_pair, RefRole::Other),
+            self.table.string_opt(value.name.as_deref()),
+            self.refs.reference(value.applies_to_pair, RefRole::Other),
         ];
         let mut value_index = 0usize;
         let mut item_index = 0usize;
@@ -523,7 +498,7 @@ impl KinematicsWriter<'_> {
                     crate::kinematics::FieldKind::Length => {
                         if let Some(number) = value.values.get(value_index) {
                             value_index += 1;
-                            self.length_real(*number)?
+                            self.table.length_real(*number)?
                         } else {
                             "$".into()
                         }
@@ -540,15 +515,15 @@ impl KinematicsWriter<'_> {
                         if let Some(id) = value.items.get(item_index) {
                             item_index += 1;
                             let role = pair_value_item_role(&kind, offset);
-                            self.reference(Some(*id), role)
+                            self.refs.reference(Some(*id), role)
                         } else {
                             "$".into()
                         }
                     }
-                    crate::kinematics::FieldKind::OrientationFlag => self.bool_opt(None),
+                    crate::kinematics::FieldKind::OrientationFlag => self.table.bool_opt(None),
                     crate::kinematics::FieldKind::Orientation => match &value.orientation {
                         Some(KinematicOrientation::RotationAboutDirection(id)) => {
-                            self.reference(Some(*id), RefRole::Other)
+                            self.refs.reference(Some(*id), RefRole::Other)
                         }
                         Some(KinematicOrientation::YawPitchRoll(angles)) => {
                             let mut parts = Vec::with_capacity(angles.len());
@@ -567,7 +542,7 @@ impl KinematicsWriter<'_> {
                 params.push(real(*number)?);
             }
             for id in &value.items {
-                params.push(self.reference(Some(*id), RefRole::Other));
+                params.push(self.refs.reference(Some(*id), RefRole::Other));
             }
             for token in &value.tokens {
                 params.push(format!("'{}'", escape_text(token)));
@@ -577,213 +552,53 @@ impl KinematicsWriter<'_> {
     }
 
     fn add_record(&mut self, id: u64, body: String) -> Result<(), WriteError> {
-        if id == 0 {
-            return Err(WriteError::Invalid("kinematics entity id must be nonzero"));
-        }
-        if self.rows.contains_key(&id) || !self.defined.insert(id) {
-            return Err(WriteError::Invalid("duplicate kinematics entity id"));
-        }
-        self.rows.insert(id, body);
-        Ok(())
-    }
-
-    fn string_opt(&self, value: Option<&str>) -> String {
-        match value {
-            Some(value) => format!("'{}'", escape_text(value)),
-            None => "$".into(),
-        }
-    }
-
-    fn bool_opt(&self, value: Option<bool>) -> String {
-        match value {
-            Some(true) => ".T.".into(),
-            Some(false) => ".F.".into(),
-            None => "$".into(),
-        }
-    }
-
-    fn length_real(&self, value: f64) -> Result<String, WriteError> {
-        real(value / self.options.mm_per_unit())
-    }
-
-    fn remember(&mut self, id: u64, role: RefRole) -> String {
-        self.roles
-            .entry(id)
-            .and_modify(|old| {
-                if role.priority() > old.priority() {
-                    *old = role;
-                }
-            })
-            .or_insert(role);
-        format!("#{id}")
-    }
-
-    fn reference(&mut self, id: Option<u64>, role: RefRole) -> String {
-        match id {
-            Some(id) => self.remember(id, role),
-            None => "$".into(),
-        }
-    }
-
-    fn reference_list(&mut self, ids: &[u64], role: RefRole) -> String {
-        let mut refs = Vec::with_capacity(ids.len());
-        for &id in ids {
-            refs.push(self.remember(id, role));
-        }
-        format!("({})", refs.join(","))
+        self.table.insert_record(
+            id,
+            body,
+            "kinematics entity id must be nonzero",
+            "duplicate kinematics entity id",
+        )
     }
 
     fn finish_rows(mut self) -> Result<BTreeMap<u64, String>, WriteError> {
-        let mut max_id = self.rows.keys().next_back().copied().unwrap_or(0);
-        for &id in self.roles.keys().chain(self.external.keys()) {
-            max_id = max_id.max(id);
-        }
-        self.next_extra = max_id + 1;
-        let external_ids: Vec<(u64, RefRole)> = self
-            .roles
-            .iter()
-            .filter(|(id, _)| !self.defined.contains(id))
-            .map(|(id, role)| (*id, *role))
-            .collect();
-        for (id, role) in external_ids {
-            if self.rows.contains_key(&id) {
-                continue;
-            }
-            if let Some(text) = self.external.get(&id) {
-                self.rows
-                    .insert(id, text.trim().trim_end_matches(';').to_string());
-                continue;
-            }
-            let body = self.placeholder(role)?;
-            self.rows.insert(id, body);
-        }
-        Ok(self.rows)
+        self.table
+            .resolve_references(&self.refs.roles, false, |table, _, role| {
+                placeholder(table, role)
+            })?;
+        Ok(self.table.rows)
     }
+}
 
-    fn placeholder(&mut self, role: RefRole) -> Result<String, WriteError> {
-        match role {
-            RefRole::Context => self.context_body(),
-            RefRole::Direction => Ok("DIRECTION('',(0.,0.,1.))".into()),
-            RefRole::Point => Ok("CARTESIAN_POINT('',(0.,0.,0.))".into()),
-            RefRole::Curve => {
-                let point = self.ensure_point()?;
-                let vector = self.ensure_vector_z()?;
-                Ok(format!("LINE('',#{point},#{vector})"))
-            }
-            RefRole::Surface => {
-                let axis = self.ensure_axis_placement()?;
-                Ok(format!("PLANE('',#{axis})"))
-            }
-            RefRole::RangeSurface => {
-                let plane = self.ensure_plane()?;
-                Ok(format!(
-                    "RECTANGULAR_TRIMMED_SURFACE('',#{plane},0.,1.,0.,1.,.T.,.T.)"
-                ))
-            }
-            RefRole::Placement | RefRole::Other => {
-                let point = self.ensure_point()?;
-                let z = self.ensure_direction_z()?;
-                let x = self.ensure_direction_x()?;
-                Ok(format!("AXIS2_PLACEMENT_3D('',#{point},#{z},#{x})"))
-            }
-            RefRole::Representation => {
-                let context = self.ensure_context()?;
-                Ok(format!("SHAPE_REPRESENTATION('',(),#{context})"))
-            }
+fn placeholder(table: &mut EntityTable<'_>, role: RefRole) -> Result<String, WriteError> {
+    match role {
+        RefRole::Context => table.context_body(),
+        RefRole::Direction => Ok("DIRECTION('',(0.,0.,1.))".into()),
+        RefRole::Point => Ok("CARTESIAN_POINT('',(0.,0.,0.))".into()),
+        RefRole::Curve => {
+            let point = table.ensure_point();
+            let vector = table.ensure_vector_z();
+            Ok(format!("LINE('',#{point},#{vector})"))
         }
-    }
-
-    fn ensure_point(&mut self) -> Result<u64, WriteError> {
-        if let Some(id) = self.geometry.point {
-            return Ok(id);
+        RefRole::Surface => {
+            let axis = table.ensure_axis_placement();
+            Ok(format!("PLANE('',#{axis})"))
         }
-        let id = self.alloc_extra("CARTESIAN_POINT('',(0.,0.,0.))".into());
-        self.geometry.point = Some(id);
-        Ok(id)
-    }
-
-    fn ensure_direction_z(&mut self) -> Result<u64, WriteError> {
-        if let Some(id) = self.geometry.direction_z {
-            return Ok(id);
+        RefRole::RangeSurface => {
+            let plane = table.ensure_plane();
+            Ok(format!(
+                "RECTANGULAR_TRIMMED_SURFACE('',#{plane},0.,1.,0.,1.,.T.,.T.)"
+            ))
         }
-        let id = self.alloc_extra("DIRECTION('',(0.,0.,1.))".into());
-        self.geometry.direction_z = Some(id);
-        Ok(id)
-    }
-
-    fn ensure_direction_x(&mut self) -> Result<u64, WriteError> {
-        if let Some(id) = self.geometry.direction_x {
-            return Ok(id);
+        RefRole::Placement | RefRole::Other => {
+            let point = table.ensure_point();
+            let z = table.ensure_direction_z();
+            let x = table.ensure_direction_x();
+            Ok(format!("AXIS2_PLACEMENT_3D('',#{point},#{z},#{x})"))
         }
-        let id = self.alloc_extra("DIRECTION('',(1.,0.,0.))".into());
-        self.geometry.direction_x = Some(id);
-        Ok(id)
-    }
-
-    fn ensure_vector_z(&mut self) -> Result<u64, WriteError> {
-        if let Some(id) = self.geometry.vector_z {
-            return Ok(id);
+        RefRole::Representation => {
+            let context = table.ensure_context()?;
+            Ok(format!("SHAPE_REPRESENTATION('',(),#{context})"))
         }
-        let direction = self.ensure_direction_z()?;
-        let id = self.alloc_extra(format!("VECTOR('',#{direction},1.)"));
-        self.geometry.vector_z = Some(id);
-        Ok(id)
-    }
-
-    fn ensure_axis_placement(&mut self) -> Result<u64, WriteError> {
-        if let Some(id) = self.geometry.axis {
-            return Ok(id);
-        }
-        let point = self.ensure_point()?;
-        let z = self.ensure_direction_z()?;
-        let x = self.ensure_direction_x()?;
-        let id = self.alloc_extra(format!("AXIS2_PLACEMENT_3D('',#{point},#{z},#{x})"));
-        self.geometry.axis = Some(id);
-        Ok(id)
-    }
-
-    fn ensure_plane(&mut self) -> Result<u64, WriteError> {
-        if let Some(id) = self.geometry.plane {
-            return Ok(id);
-        }
-        let axis = self.ensure_axis_placement()?;
-        let id = self.alloc_extra(format!("PLANE('',#{axis})"));
-        self.geometry.plane = Some(id);
-        Ok(id)
-    }
-
-    fn ensure_units(&mut self) -> Result<WriterUnits, WriteError> {
-        if let Some(units) = self.units {
-            return Ok(units);
-        }
-        let units = add_writer_units(self.options, 1e-6, |text| self.alloc_extra(text))?;
-        self.units = Some(units);
-        Ok(units)
-    }
-
-    fn context_body(&mut self) -> Result<String, WriteError> {
-        let units = self.ensure_units()?;
-        Ok(format!(
-            "(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{})) GLOBAL_UNIT_ASSIGNED_CONTEXT((#{},#{},#{})) REPRESENTATION_CONTEXT('',''))",
-            units.uncertainty, units.length, units.angle, units.solid_angle
-        ))
-    }
-
-    fn ensure_context(&mut self) -> Result<u64, WriteError> {
-        if let Some(id) = self.geometry.context {
-            return Ok(id);
-        }
-        let body = self.context_body()?;
-        let id = self.alloc_extra(body);
-        self.geometry.context = Some(id);
-        Ok(id)
-    }
-
-    fn alloc_extra(&mut self, body: String) -> u64 {
-        let id = self.next_extra;
-        self.next_extra += 1;
-        self.rows.insert(id, body);
-        id
     }
 }
 

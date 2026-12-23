@@ -12,16 +12,15 @@
 //! [`write_annotation_step_with_external`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 
 use crate::annotation::{
     AnnotationAssociationRecord, AnnotationModel, AnnotationOccurrenceRecord, AssociationKind,
     CalloutKind, LeaderKind, OccurrenceKind, SymbolKind,
 };
-use crate::write::{
-    StepWriteOptions, WriteError, WriterUnits, add_writer_units, escape_text, real,
-    validate_write_options, write_file_footer, write_file_header,
+use crate::entity_writer::{
+    EntityTable, ReferenceRole, ReferenceRoles, domain_entities, standalone_text, validate_external,
 };
+use crate::write::{StepWriteOptions, WriteError, escape_text, real, validate_write_options};
 
 /// Role of an entity referenced by an annotation record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,7 +34,7 @@ enum RefRole {
     Other,
 }
 
-impl RefRole {
+impl ReferenceRole for RefRole {
     fn priority(self) -> u8 {
         match self {
             Self::Context => 7,
@@ -50,23 +49,9 @@ impl RefRole {
 }
 
 struct AnnotationWriter<'a> {
-    options: &'a StepWriteOptions,
-    external: &'a BTreeMap<u64, String>,
-    rows: BTreeMap<u64, String>,
-    defined: BTreeSet<u64>,
-    roles: BTreeMap<u64, RefRole>,
-    next_extra: u64,
-    units: Option<WriterUnits>,
+    table: EntityTable<'a>,
+    refs: ReferenceRoles<RefRole>,
     extents: BTreeMap<(u64, u64), u64>,
-    geometry: GeometryPlaceholders,
-}
-
-#[derive(Default)]
-struct GeometryPlaceholders {
-    point: Option<u64>,
-    direction_z: Option<u64>,
-    direction_x: Option<u64>,
-    context: Option<u64>,
 }
 
 /// Writes an annotation model as a deterministic standalone STEP file using
@@ -88,13 +73,7 @@ pub fn write_annotation_step_with_external(
     external: &BTreeMap<u64, String>,
 ) -> Result<String, WriteError> {
     let (_, rows) = annotation_rows_with_external(model, options, external)?;
-    let mut out = String::new();
-    write_file_header(&mut out, options, "ocad annotation export");
-    for (id, body) in &rows {
-        let _ = writeln!(out, "#{id}={body};");
-    }
-    write_file_footer(&mut out);
-    Ok(out)
+    Ok(standalone_text(&rows, options, "ocad annotation export"))
 }
 
 /// Returns the domain-owned rows (model records and synthesized domain helpers)
@@ -109,32 +88,24 @@ fn annotation_rows_with_external(
         return Err(WriteError::Invalid("empty annotation model"));
     }
     validate_write_options(options)?;
-    for (id, text) in external {
-        if *id == 0 {
-            return Err(WriteError::Invalid("external entity id must be nonzero"));
-        }
-        if text.contains(['\0', '\n', '\r']) {
-            return Err(WriteError::Invalid(
-                "external entity text contains NUL or line break",
-            ));
-        }
-    }
+    validate_external(external)?;
     // The first pass records every referenced id so synthesized extent and
     // placeholder ids can start above all model and external ids.
     let base = model_max_id(model).max(external.keys().copied().max().unwrap_or(0));
     let mut scan = AnnotationWriter::new(options, external, base + 1);
     scan.emit_records(model)?;
     let max_id = scan
+        .table
         .rows
         .keys()
-        .chain(scan.roles.keys())
+        .chain(scan.refs.roles.keys())
         .chain(external.keys())
         .copied()
         .max()
         .unwrap_or(0);
     let mut writer = AnnotationWriter::new(options, external, max_id + 1);
     writer.emit_records(model)?;
-    let defined = writer.rows.keys().copied().collect::<BTreeSet<u64>>();
+    let defined = writer.table.rows.keys().copied().collect::<BTreeSet<u64>>();
     let rows = writer.finish_rows()?;
     Ok((defined, rows))
 }
@@ -148,13 +119,7 @@ pub(crate) fn annotation_entities_with_external(
     external: &BTreeMap<u64, String>,
 ) -> Result<BTreeMap<u64, String>, WriteError> {
     let (defined, rows) = annotation_rows_with_external(model, options, external)?;
-    let mut out = BTreeMap::new();
-    for (id, body) in rows {
-        if defined.contains(&id) || !external.contains_key(&id) {
-            out.insert(id, body);
-        }
-    }
-    Ok(out)
+    Ok(domain_entities(&defined, rows, external))
 }
 
 fn model_is_empty(model: &AnnotationModel) -> bool {
@@ -235,15 +200,9 @@ impl AnnotationWriter<'_> {
         next_extra: u64,
     ) -> AnnotationWriter<'a> {
         AnnotationWriter {
-            options,
-            external,
-            rows: BTreeMap::new(),
-            defined: BTreeSet::new(),
-            roles: BTreeMap::new(),
-            next_extra,
-            units: None,
+            table: EntityTable::new(options, external, next_extra),
+            refs: ReferenceRoles::default(),
             extents: BTreeMap::new(),
-            geometry: GeometryPlaceholders::default(),
         }
     }
 
@@ -251,9 +210,9 @@ impl AnnotationWriter<'_> {
         for record in &model.models {
             let body = format!(
                 "DRAUGHTING_MODEL({},{},{})",
-                self.string_opt(record.name.as_deref()),
-                self.reference_list(&record.items, RefRole::Other),
-                self.reference(record.context, RefRole::Context)
+                self.table.string_opt(record.name.as_deref()),
+                self.refs.reference_list(&record.items, RefRole::Other),
+                self.refs.reference(record.context, RefRole::Context)
             );
             self.add_record(record.entity_id, body)?;
         }
@@ -265,19 +224,20 @@ impl AnnotationWriter<'_> {
             };
             let body = format!(
                 "{keyword}({},{},{},{})",
-                self.string_opt(record.name.as_deref()),
-                self.string_opt(record.description.as_deref()),
-                self.reference(record.camera, RefRole::Other),
-                self.reference(record.model, RefRole::Other)
+                self.table.string_opt(record.name.as_deref()),
+                self.table.string_opt(record.description.as_deref()),
+                self.refs.reference(record.camera, RefRole::Other),
+                self.refs.reference(record.model, RefRole::Other)
             );
             self.add_record(record.entity_id, body)?;
         }
         for record in &model.cameras {
             let body = format!(
                 "CAMERA_MODEL_D3({},{},{})",
-                self.string_opt(record.name.as_deref()),
-                self.reference(record.reference_system, RefRole::Placement),
-                self.reference(record.view_volume, RefRole::Other)
+                self.table.string_opt(record.name.as_deref()),
+                self.refs
+                    .reference(record.reference_system, RefRole::Placement),
+                self.refs.reference(record.view_volume, RefRole::Other)
             );
             self.add_record(record.entity_id, body)?;
         }
@@ -285,42 +245,43 @@ impl AnnotationWriter<'_> {
             let body = format!(
                 "VIEW_VOLUME({},{},{},{},{},{},{},{},{})",
                 self.enum_opt(record.projection.as_deref())?,
-                self.reference(record.projection_point, RefRole::Point),
+                self.refs.reference(record.projection_point, RefRole::Point),
                 self.number_opt(record.view_plane_distance)?,
                 self.number_opt(record.front_distance)?,
                 bool_literal(record.front_clipping),
                 self.number_opt(record.back_distance)?,
                 bool_literal(record.back_clipping),
                 bool_literal(record.sides_clipping),
-                self.reference(record.view_window, RefRole::Other)
+                self.refs.reference(record.view_window, RefRole::Other)
             );
             self.add_record(record.entity_id, body)?;
         }
         for record in &model.planar_boxes {
             let body = format!(
                 "PLANAR_BOX({},{},{},{})",
-                self.string_opt(record.name.as_deref()),
+                self.table.string_opt(record.name.as_deref()),
                 self.number_opt(record.width)?,
                 self.number_opt(record.height)?,
-                self.reference(record.placement, RefRole::Placement)
+                self.refs.reference(record.placement, RefRole::Placement)
             );
             self.add_record(record.entity_id, body)?;
         }
         for record in &model.fill_areas {
             let body = format!(
                 "ANNOTATION_FILL_AREA({},{})",
-                self.string_opt(record.name.as_deref()),
-                self.reference_list(&record.boundaries, RefRole::Other)
+                self.table.string_opt(record.name.as_deref()),
+                self.refs.reference_list(&record.boundaries, RefRole::Other)
             );
             self.add_record(record.entity_id, body)?;
         }
         for record in &model.fill_area_occurrences {
             let body = format!(
                 "ANNOTATION_FILL_AREA_OCCURRENCE({},{},{},{})",
-                self.string_opt(record.name.as_deref()),
-                self.reference_list(&record.styles, RefRole::Style),
-                self.reference(record.item, RefRole::Other),
-                self.reference(record.fill_style_target, RefRole::Other)
+                self.table.string_opt(record.name.as_deref()),
+                self.refs.reference_list(&record.styles, RefRole::Style),
+                self.refs.reference(record.item, RefRole::Other),
+                self.refs
+                    .reference(record.fill_style_target, RefRole::Other)
             );
             self.add_record(record.entity_id, body)?;
         }
@@ -342,8 +303,8 @@ impl AnnotationWriter<'_> {
             };
             let body = format!(
                 "{keyword}({},{})",
-                self.string_opt(record.name.as_deref()),
-                self.reference_list(&record.contents, RefRole::Other)
+                self.table.string_opt(record.name.as_deref()),
+                self.refs.reference_list(&record.contents, RefRole::Other)
             );
             self.add_record(record.entity_id, body)?;
         }
@@ -355,10 +316,10 @@ impl AnnotationWriter<'_> {
             };
             let body = format!(
                 "{keyword}({},{},{},{})",
-                self.string_opt(record.name.as_deref()),
-                self.string_opt(record.description.as_deref()),
-                self.reference(record.relating, RefRole::Other),
-                self.reference(record.related, RefRole::Other)
+                self.table.string_opt(record.name.as_deref()),
+                self.table.string_opt(record.description.as_deref()),
+                self.refs.reference(record.relating, RefRole::Other),
+                self.refs.reference(record.related, RefRole::Other)
             );
             self.add_record(record.entity_id, body)?;
         }
@@ -367,12 +328,12 @@ impl AnnotationWriter<'_> {
             self.add_record(record.entity_id, body)?;
         }
         for record in &model.texts {
-            let name = self.string_opt(record.name.as_deref());
+            let name = self.table.string_opt(record.name.as_deref());
             let literal = format!("'{}'", escape_text(&record.literal));
-            let placement = self.reference(record.placement, RefRole::Placement);
-            let alignment = self.string_opt(record.alignment.as_deref());
+            let placement = self.refs.reference(record.placement, RefRole::Placement);
+            let alignment = self.table.string_opt(record.alignment.as_deref());
             let path = self.enum_opt(record.path.as_deref())?;
-            let font = self.reference(record.font, RefRole::Other);
+            let font = self.refs.reference(record.font, RefRole::Other);
             let mut params = vec![name, literal, placement, alignment, path, font];
             let keyword = match record.extent {
                 Some((width, height)) => {
@@ -386,8 +347,8 @@ impl AnnotationWriter<'_> {
             self.add_record(record.entity_id, body)?;
         }
         for record in &model.composite_texts {
-            let name = self.string_opt(record.name.as_deref());
-            let texts = self.reference_list(&record.texts, RefRole::Other);
+            let name = self.table.string_opt(record.name.as_deref());
+            let texts = self.refs.reference_list(&record.texts, RefRole::Other);
             let mut params = vec![name, texts];
             let keyword = match record.extent {
                 Some((width, height)) => {
@@ -403,17 +364,18 @@ impl AnnotationWriter<'_> {
         for record in &model.tessellated_curve_sets {
             let body = format!(
                 "TESSELLATED_CURVE_SET({},{},{})",
-                self.string_opt(record.name.as_deref()),
-                self.reference(record.coordinates, RefRole::Coordinates),
+                self.table.string_opt(record.name.as_deref()),
+                self.refs
+                    .reference(record.coordinates, RefRole::Coordinates),
                 index_rows_text(&record.curves)
             );
             self.add_record(record.entity_id, body)?;
         }
         for record in &model.tessellated_geometric_sets {
             let body = if record.repositioned {
-                let location = self.reference(record.location, RefRole::Placement);
-                let items = self.reference_list(&record.items, RefRole::Other);
-                let name = self.string_opt(record.name.as_deref());
+                let location = self.refs.reference(record.location, RefRole::Placement);
+                let items = self.refs.reference_list(&record.items, RefRole::Other);
+                let name = self.table.string_opt(record.name.as_deref());
                 format!(
                     "( GEOMETRIC_REPRESENTATION_ITEM() REPOSITIONED_TESSELLATED_ITEM({location}) REPRESENTATION_ITEM({name}) TESSELLATED_GEOMETRIC_SET({items}) TESSELLATED_ITEM() )"
                 )
@@ -425,8 +387,8 @@ impl AnnotationWriter<'_> {
                 }
                 format!(
                     "TESSELLATED_GEOMETRIC_SET({},{})",
-                    self.string_opt(record.name.as_deref()),
-                    self.reference_list(&record.items, RefRole::Other)
+                    self.table.string_opt(record.name.as_deref()),
+                    self.refs.reference_list(&record.items, RefRole::Other)
                 )
             };
             self.add_record(record.entity_id, body)?;
@@ -438,8 +400,9 @@ impl AnnotationWriter<'_> {
             };
             let body = format!(
                 "COMPLEX_TRIANGULATED_SURFACE_SET({},{},{},{},{},{},{})",
-                self.string_opt(record.name.as_deref()),
-                self.reference(record.coordinates, RefRole::Coordinates),
+                self.table.string_opt(record.name.as_deref()),
+                self.refs
+                    .reference(record.coordinates, RefRole::Coordinates),
                 pnmax,
                 normal_rows_text(&record.normals)?,
                 index_list_text(&record.point_index),
@@ -449,11 +412,11 @@ impl AnnotationWriter<'_> {
             self.add_record(record.entity_id, body)?;
         }
         for record in &model.symbols {
-            let name = self.string_opt(record.name.as_deref());
+            let name = self.table.string_opt(record.name.as_deref());
             let body = match record.kind {
                 SymbolKind::Defined => {
-                    let definition = self.reference(record.definition, RefRole::Other);
-                    let target = self.reference(record.target, RefRole::Other);
+                    let definition = self.refs.reference(record.definition, RefRole::Other);
+                    let target = self.refs.reference(record.target, RefRole::Other);
                     format!("DEFINED_SYMBOL({name},{definition},{target})")
                 }
                 SymbolKind::PreDefined => format!("PRE_DEFINED_SYMBOL({name})"),
@@ -473,34 +436,34 @@ impl AnnotationWriter<'_> {
         for record in &model.symbol_targets {
             let body = format!(
                 "SYMBOL_TARGET({},{},{},{})",
-                self.string_opt(record.name.as_deref()),
-                self.reference(record.placement, RefRole::Placement),
+                self.table.string_opt(record.name.as_deref()),
+                self.refs.reference(record.placement, RefRole::Placement),
                 self.number_opt(record.size_x)?,
                 self.number_opt(record.size_y)?
             );
             self.add_record(record.entity_id, body)?;
         }
         for record in &model.symbol_colours {
-            let colour = self.remember(record.colour, RefRole::Colour);
+            let colour = self.refs.remember(record.colour, RefRole::Colour);
             self.add_record(record.entity_id, format!("SYMBOL_COLOUR({colour})"))?;
         }
         for record in &model.symbol_styles {
             let body = format!(
                 "SYMBOL_STYLE({},{})",
-                self.string_opt(record.name.as_deref()),
-                self.reference(record.colour, RefRole::Other)
+                self.table.string_opt(record.name.as_deref()),
+                self.refs.reference(record.colour, RefRole::Other)
             );
             self.add_record(record.entity_id, body)?;
         }
         for record in &model.leaders {
-            let name = self.string_opt(record.name.as_deref());
-            let points = self.reference_list(&record.points, RefRole::Point);
+            let name = self.table.string_opt(record.name.as_deref());
+            let points = self.refs.reference_list(&record.points, RefRole::Point);
             let body = match record.kind {
                 LeaderKind::AnnotationToModel => {
                     format!("ANNOTATION_TO_MODEL_LEADER_LINE({name},{points})")
                 }
                 LeaderKind::Auxiliary => {
-                    let target = self.reference(record.target, RefRole::Other);
+                    let target = self.refs.reference(record.target, RefRole::Other);
                     format!("AUXILIARY_LEADER_LINE({name},{points},{target})")
                 }
             };
@@ -518,51 +481,54 @@ impl AnnotationWriter<'_> {
                 _ if record.text => "DRAUGHTING_PRE_DEFINED_TEXT_FONT",
                 _ => "DRAUGHTING_PRE_DEFINED_CURVE_FONT",
             };
-            let body = format!("{keyword}({})", self.string_opt(record.name.as_deref()));
+            let body = format!(
+                "{keyword}({})",
+                self.table.string_opt(record.name.as_deref())
+            );
             self.add_record(record.entity_id, body)?;
         }
         for record in &model.drawing_definitions {
             let body = format!(
                 "DRAWING_DEFINITION({},{})",
-                self.string_opt(record.name.as_deref()),
-                self.string_opt(record.description.as_deref())
+                self.table.string_opt(record.name.as_deref()),
+                self.table.string_opt(record.description.as_deref())
             );
             self.add_record(record.entity_id, body)?;
         }
         for record in &model.drawing_revisions {
             let body = format!(
                 "DRAWING_REVISION({},{},{})",
-                self.string_opt(record.name.as_deref()),
-                self.reference(record.definition, RefRole::Other),
-                self.string_opt(record.description.as_deref())
+                self.table.string_opt(record.name.as_deref()),
+                self.refs.reference(record.definition, RefRole::Other),
+                self.table.string_opt(record.description.as_deref())
             );
             self.add_record(record.entity_id, body)?;
         }
         for record in &model.drawing_sheet_revisions {
             let body = format!(
                 "DRAWING_SHEET_REVISION({},{},{},{})",
-                self.string_opt(record.name.as_deref()),
-                self.reference_list(&record.items, RefRole::Other),
-                self.reference(record.reference, RefRole::Other),
-                self.string_opt(record.description.as_deref())
+                self.table.string_opt(record.name.as_deref()),
+                self.refs.reference_list(&record.items, RefRole::Other),
+                self.refs.reference(record.reference, RefRole::Other),
+                self.table.string_opt(record.description.as_deref())
             );
             self.add_record(record.entity_id, body)?;
         }
         for record in &model.drawing_sheet_revision_usages {
             let body = format!(
                 "DRAWING_SHEET_REVISION_USAGE({},{},{})",
-                self.reference(record.sheet, RefRole::Other),
-                self.reference(record.revision, RefRole::Other),
-                self.string_opt(record.identifier.as_deref())
+                self.refs.reference(record.sheet, RefRole::Other),
+                self.refs.reference(record.revision, RefRole::Other),
+                self.table.string_opt(record.identifier.as_deref())
             );
             self.add_record(record.entity_id, body)?;
         }
         for record in &model.draughting_titles {
             let body = format!(
                 "DRAUGHTING_TITLE({},{},{})",
-                self.reference_list(&record.items, RefRole::Other),
-                self.string_opt(record.language.as_deref()),
-                self.string_opt(record.contents.as_deref())
+                self.refs.reference_list(&record.items, RefRole::Other),
+                self.table.string_opt(record.language.as_deref()),
+                self.table.string_opt(record.contents.as_deref())
             );
             self.add_record(record.entity_id, body)?;
         }
@@ -573,9 +539,9 @@ impl AnnotationWriter<'_> {
         &mut self,
         record: &AnnotationOccurrenceRecord,
     ) -> Result<String, WriteError> {
-        let name = self.string_opt(record.name.as_deref());
-        let styles = self.reference_list(&record.styles, RefRole::Style);
-        let item = self.reference(record.item, RefRole::Other);
+        let name = self.table.string_opt(record.name.as_deref());
+        let styles = self.refs.reference_list(&record.styles, RefRole::Style);
+        let item = self.refs.reference(record.item, RefRole::Other);
         let role = self.enum_opt(record.role.as_deref())?;
         let scale = self.number_opt(record.scale)?;
         let mut params = vec![name, styles, item];
@@ -589,7 +555,7 @@ impl AnnotationWriter<'_> {
             "terminator_symbol" | "leader_terminator" | "dimension_curve_terminator"
         ) {
             let annotated_id = record.related.first().copied();
-            let annotated = self.reference(annotated_id, RefRole::Other);
+            let annotated = self.refs.reference(annotated_id, RefRole::Other);
             params.push(annotated);
             if source_keyword == "dimension_curve_terminator" {
                 params.push(role);
@@ -629,7 +595,7 @@ impl AnnotationWriter<'_> {
             OccurrenceKind::PlaceholderWithLeaderLine => {
                 params.push(role.clone());
                 params.push(scale);
-                let leaders = self.reference_list(&record.leaders, RefRole::Other);
+                let leaders = self.refs.reference_list(&record.leaders, RefRole::Other);
                 params.push(leaders);
                 "ANNOTATION_PLACEHOLDER_OCCURRENCE_WITH_LEADER_LINE"
             }
@@ -639,7 +605,7 @@ impl AnnotationWriter<'_> {
             params.push(role);
         }
         for &id in &record.related {
-            params.push(self.remember(id, RefRole::Other));
+            params.push(self.refs.remember(id, RefRole::Other));
         }
         Ok(format!("{keyword}({})", params.join(",")))
     }
@@ -650,25 +616,25 @@ impl AnnotationWriter<'_> {
     ) -> Result<String, WriteError> {
         match record.kind {
             AssociationKind::OccurrenceAssociativity => {
-                let name = self.string_opt(record.name.as_deref());
-                let description = self.string_opt(record.description.as_deref());
-                let relating = self.reference(record.relating, RefRole::Other);
-                let related = self.reference(record.related, RefRole::Other);
+                let name = self.table.string_opt(record.name.as_deref());
+                let description = self.table.string_opt(record.description.as_deref());
+                let relating = self.refs.reference(record.relating, RefRole::Other);
+                let related = self.refs.reference(record.related, RefRole::Other);
                 Ok(format!(
                     "ANNOTATION_OCCURRENCE_ASSOCIATIVITY({name},{description},{relating},{related})"
                 ))
             }
             AssociationKind::DimensionText => {
                 let extras = dimension_text_extras(record)?;
-                let name = self.string_opt(record.name.as_deref());
-                let literal = self.string_opt(record.literal.as_deref());
-                let placement = self.reference(record.placement, RefRole::Placement);
-                let alignment = self.string_opt(record.alignment.as_deref());
+                let name = self.table.string_opt(record.name.as_deref());
+                let literal = self.table.string_opt(record.literal.as_deref());
+                let placement = self.refs.reference(record.placement, RefRole::Placement);
+                let alignment = self.table.string_opt(record.alignment.as_deref());
                 let path = self.enum_opt(record.path.as_deref())?;
-                let font = self.reference(record.font, RefRole::Other);
+                let font = self.refs.reference(record.font, RefRole::Other);
                 let mut params = vec![name, literal, placement, alignment, path, font];
                 for &id in extras {
-                    params.push(self.remember(id, RefRole::Other));
+                    params.push(self.refs.remember(id, RefRole::Other));
                 }
                 Ok(format!(
                     "DIMENSION_TEXT_ASSOCIATIVITY({})",
@@ -685,27 +651,20 @@ impl AnnotationWriter<'_> {
         if let Some(&id) = self.extents.get(&key) {
             return Ok(id);
         }
-        let id = self.alloc_extra(format!("PLANAR_EXTENT(' ',{width_text},{height_text})"));
+        let id = self
+            .table
+            .alloc_extra(format!("PLANAR_EXTENT(' ',{width_text},{height_text})"));
         self.extents.insert(key, id);
         Ok(id)
     }
 
     fn add_record(&mut self, id: u64, body: String) -> Result<(), WriteError> {
-        if id == 0 {
-            return Err(WriteError::Invalid("annotation entity id must be nonzero"));
-        }
-        if self.rows.contains_key(&id) || !self.defined.insert(id) {
-            return Err(WriteError::Invalid("duplicate annotation entity id"));
-        }
-        self.rows.insert(id, body);
-        Ok(())
-    }
-
-    fn string_opt(&self, value: Option<&str>) -> String {
-        match value {
-            Some(value) => format!("'{}'", escape_text(value)),
-            None => "$".into(),
-        }
+        self.table.insert_record(
+            id,
+            body,
+            "annotation entity id must be nonzero",
+            "duplicate annotation entity id",
+        )
     }
 
     fn number_opt(&self, value: Option<f64>) -> Result<String, WriteError> {
@@ -734,136 +693,29 @@ impl AnnotationWriter<'_> {
         }
     }
 
-    fn remember(&mut self, id: u64, role: RefRole) -> String {
-        self.roles
-            .entry(id)
-            .and_modify(|old| {
-                if role.priority() > old.priority() {
-                    *old = role;
-                }
-            })
-            .or_insert(role);
-        format!("#{id}")
-    }
-
-    fn reference(&mut self, id: Option<u64>, role: RefRole) -> String {
-        match id {
-            Some(id) => self.remember(id, role),
-            None => "$".into(),
-        }
-    }
-
-    fn reference_list(&mut self, ids: &[u64], role: RefRole) -> String {
-        let mut refs = Vec::with_capacity(ids.len());
-        for &id in ids {
-            refs.push(self.remember(id, role));
-        }
-        format!("({})", refs.join(","))
-    }
-
     fn finish_rows(mut self) -> Result<BTreeMap<u64, String>, WriteError> {
-        let mut max_id = self.rows.keys().next_back().copied().unwrap_or(0);
-        for &id in self.roles.keys().chain(self.external.keys()) {
-            max_id = max_id.max(id);
-        }
-        self.next_extra = max_id + 1;
-        let external_ids: Vec<(u64, RefRole)> = self
-            .roles
-            .iter()
-            .filter(|(id, _)| !self.defined.contains(id))
-            .map(|(id, role)| (*id, *role))
-            .collect();
-        for (id, role) in external_ids {
-            if self.rows.contains_key(&id) {
-                continue;
-            }
-            if let Some(text) = self.external.get(&id) {
-                self.rows
-                    .insert(id, text.trim().trim_end_matches(';').to_string());
-                continue;
-            }
-            let body = self.placeholder(role)?;
-            self.rows.insert(id, body);
-        }
-        self.ensure_context()?;
-        Ok(self.rows)
+        self.table
+            .resolve_references(&self.refs.roles, false, |table, _, role| {
+                placeholder(table, role)
+            })?;
+        self.table.ensure_context()?;
+        Ok(self.table.rows)
     }
+}
 
-    fn placeholder(&mut self, role: RefRole) -> Result<String, WriteError> {
-        match role {
-            RefRole::Context => self.context_body(),
-            RefRole::Placement | RefRole::Other => {
-                let point = self.ensure_point()?;
-                let z = self.ensure_direction_z()?;
-                let x = self.ensure_direction_x()?;
-                Ok(format!("AXIS2_PLACEMENT_3D('',#{point},#{z},#{x})"))
-            }
-            RefRole::Point => Ok("CARTESIAN_POINT('',(0.,0.,0.))".into()),
-            RefRole::Style => Ok("PRESENTATION_STYLE_ASSIGNMENT(())".into()),
-            RefRole::Colour => Ok("COLOUR_RGB('',0.,0.,0.)".into()),
-            RefRole::Coordinates => Ok("COORDINATES_LIST('',0,())".into()),
+fn placeholder(table: &mut EntityTable<'_>, role: RefRole) -> Result<String, WriteError> {
+    match role {
+        RefRole::Context => table.context_body(),
+        RefRole::Placement | RefRole::Other => {
+            let point = table.ensure_point();
+            let z = table.ensure_direction_z();
+            let x = table.ensure_direction_x();
+            Ok(format!("AXIS2_PLACEMENT_3D('',#{point},#{z},#{x})"))
         }
-    }
-
-    fn ensure_point(&mut self) -> Result<u64, WriteError> {
-        if let Some(id) = self.geometry.point {
-            return Ok(id);
-        }
-        let id = self.alloc_extra("CARTESIAN_POINT('',(0.,0.,0.))".into());
-        self.geometry.point = Some(id);
-        Ok(id)
-    }
-
-    fn ensure_direction_z(&mut self) -> Result<u64, WriteError> {
-        if let Some(id) = self.geometry.direction_z {
-            return Ok(id);
-        }
-        let id = self.alloc_extra("DIRECTION('',(0.,0.,1.))".into());
-        self.geometry.direction_z = Some(id);
-        Ok(id)
-    }
-
-    fn ensure_direction_x(&mut self) -> Result<u64, WriteError> {
-        if let Some(id) = self.geometry.direction_x {
-            return Ok(id);
-        }
-        let id = self.alloc_extra("DIRECTION('',(1.,0.,0.))".into());
-        self.geometry.direction_x = Some(id);
-        Ok(id)
-    }
-
-    fn ensure_units(&mut self) -> Result<WriterUnits, WriteError> {
-        if let Some(units) = self.units {
-            return Ok(units);
-        }
-        let units = add_writer_units(self.options, 1e-6, |text| self.alloc_extra(text))?;
-        self.units = Some(units);
-        Ok(units)
-    }
-
-    fn context_body(&mut self) -> Result<String, WriteError> {
-        let units = self.ensure_units()?;
-        Ok(format!(
-            "(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{})) GLOBAL_UNIT_ASSIGNED_CONTEXT((#{},#{},#{})) REPRESENTATION_CONTEXT('',''))",
-            units.uncertainty, units.length, units.angle, units.solid_angle
-        ))
-    }
-
-    fn ensure_context(&mut self) -> Result<u64, WriteError> {
-        if let Some(id) = self.geometry.context {
-            return Ok(id);
-        }
-        let body = self.context_body()?;
-        let id = self.alloc_extra(body);
-        self.geometry.context = Some(id);
-        Ok(id)
-    }
-
-    fn alloc_extra(&mut self, body: String) -> u64 {
-        let id = self.next_extra;
-        self.next_extra += 1;
-        self.rows.insert(id, body);
-        id
+        RefRole::Point => Ok("CARTESIAN_POINT('',(0.,0.,0.))".into()),
+        RefRole::Style => Ok("PRESENTATION_STYLE_ASSIGNMENT(())".into()),
+        RefRole::Colour => Ok("COLOUR_RGB('',0.,0.,0.)".into()),
+        RefRole::Coordinates => Ok("COORDINATES_LIST('',0,())".into()),
     }
 }
 

@@ -9,24 +9,32 @@
 //! text through [`write_tessellated_step_with_external`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 
-use crate::geom::MappedFile;
-use crate::write::{
-    StepWriteOptions, WriteError, WriterUnits, add_writer_units, real, validate_write_options,
-    write_file_footer, write_file_header,
+use crate::entity_writer::{
+    EntityTable, ReferenceRole, ReferenceRoles, standalone_text, validate_external,
 };
+use crate::geom::MappedFile;
+use crate::write::{StepWriteOptions, WriteError, real, validate_write_options};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefRole {
+    Context,
+    Item,
+}
+
+impl ReferenceRole for RefRole {
+    fn priority(self) -> u8 {
+        match self {
+            Self::Context => 2,
+            Self::Item => 1,
+        }
+    }
+}
 
 struct TessellatedWriter<'a> {
-    options: &'a StepWriteOptions,
-    external: &'a BTreeMap<u64, String>,
+    table: EntityTable<'a>,
+    refs: ReferenceRoles<RefRole>,
     file: &'a MappedFile,
-    rows: BTreeMap<u64, String>,
-    referenced: BTreeSet<u64>,
-    context_refs: BTreeSet<u64>,
-    next_extra: u64,
-    units: Option<WriterUnits>,
-    context: Option<u64>,
 }
 
 /// Writes the tessellated shape records of a mapped file as a deterministic
@@ -60,28 +68,13 @@ pub fn write_tessellated_step_with_external(
         return Err(WriteError::Invalid("empty tessellated model"));
     }
     validate_write_options(options)?;
-    for (id, text) in external {
-        if *id == 0 {
-            return Err(WriteError::Invalid("external entity id must be nonzero"));
-        }
-        if text.contains(['\0', '\n', '\r']) {
-            return Err(WriteError::Invalid(
-                "external entity text contains NUL or line break",
-            ));
-        }
-    }
+    validate_external(external)?;
     validate_model(file)?;
     let base = model_max_id(file).max(external.keys().copied().max().unwrap_or(0));
     let mut writer = TessellatedWriter {
-        options,
-        external,
+        table: EntityTable::new(options, external, base + 1),
+        refs: ReferenceRoles::default(),
         file,
-        rows: BTreeMap::new(),
-        referenced: BTreeSet::new(),
-        context_refs: BTreeSet::new(),
-        next_extra: base + 1,
-        units: None,
-        context: None,
     };
     writer.emit_records()?;
     writer.finish()
@@ -363,7 +356,7 @@ fn model_max_id(file: &MappedFile) -> u64 {
 
 impl TessellatedWriter<'_> {
     fn emit_records(&mut self) -> Result<(), WriteError> {
-        let scale = self.options.mm_per_unit();
+        let scale = self.table.options.mm_per_unit();
         for list in &self.file.coordinates_lists {
             let mut rows = Vec::with_capacity(list.points.len());
             for point in &list.points {
@@ -590,10 +583,7 @@ impl TessellatedWriter<'_> {
                 .map(|&item| self.reference(item))
                 .collect();
             let context = match representation.context {
-                Some(context) => {
-                    self.context_refs.insert(context);
-                    self.reference(context)
-                }
+                Some(context) => self.refs.remember(context, RefRole::Context),
                 None => "$".to_string(),
             };
             let mut parameters = Vec::with_capacity(representation.parameters.len());
@@ -626,8 +616,7 @@ impl TessellatedWriter<'_> {
     }
 
     fn reference(&mut self, id: u64) -> String {
-        self.referenced.insert(id);
-        format!("#{id}")
+        self.refs.remember(id, RefRole::Item)
     }
 
     fn optional_ref(&mut self, id: Option<u64>) -> String {
@@ -637,82 +626,29 @@ impl TessellatedWriter<'_> {
         }
     }
 
-    fn ensure_units(&mut self) -> Result<WriterUnits, WriteError> {
-        if let Some(units) = self.units {
-            return Ok(units);
-        }
-        let units = add_writer_units(self.options, 1e-6, |text| self.alloc_extra(text))?;
-        self.units = Some(units);
-        Ok(units)
-    }
-
-    fn context_body(&mut self) -> Result<String, WriteError> {
-        let units = self.ensure_units()?;
-        Ok(format!(
-            "(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{})) GLOBAL_UNIT_ASSIGNED_CONTEXT((#{},#{},#{})) REPRESENTATION_CONTEXT('',''))",
-            units.uncertainty, units.length, units.angle, units.solid_angle
-        ))
-    }
-
-    fn ensure_context(&mut self) -> Result<u64, WriteError> {
-        if let Some(id) = self.context {
-            return Ok(id);
-        }
-        let body = self.context_body()?;
-        let id = self.alloc_extra(body);
-        self.context = Some(id);
-        Ok(id)
-    }
-
     fn add_record(&mut self, id: u64, body: String) -> Result<(), WriteError> {
-        if id == 0 {
-            return Err(WriteError::Invalid("tessellated entity id must be nonzero"));
-        }
-        if self.rows.contains_key(&id) {
-            return Err(WriteError::Invalid("duplicate tessellated entity id"));
-        }
-        self.rows.insert(id, body);
-        Ok(())
+        self.table.insert_record(
+            id,
+            body,
+            "tessellated entity id must be nonzero",
+            "duplicate tessellated entity id",
+        )
     }
 
-    fn alloc_extra(&mut self, body: String) -> u64 {
-        let id = self.next_extra;
-        self.next_extra += 1;
-        self.rows.insert(id, body);
-        id
-    }
-
-    fn finish(mut self) -> Result<String, WriteError> {
-        let mut max_id = self.rows.keys().next_back().copied().unwrap_or(0);
-        for &id in self.referenced.iter().chain(self.external.keys()) {
-            max_id = max_id.max(id);
-        }
-        self.next_extra = max_id + 1;
-        let referenced: Vec<u64> = self.referenced.iter().copied().collect();
-        for id in referenced {
-            if self.rows.contains_key(&id) {
-                continue;
-            }
-            if let Some(text) = self.external.get(&id) {
-                self.rows
-                    .insert(id, text.trim().trim_end_matches(';').to_string());
-                continue;
-            }
-            if self.context_refs.contains(&id) {
-                let body = self.context_body()?;
-                self.rows.insert(id, body);
-                continue;
-            }
-            self.rows.insert(id, "REPRESENTATION_ITEM('')".into());
-        }
-        self.ensure_context()?;
-        let mut out = String::new();
-        write_file_header(&mut out, self.options, "ocad tessellated export");
-        for (id, body) in &self.rows {
-            let _ = writeln!(out, "#{id}={body};");
-        }
-        write_file_footer(&mut out);
-        Ok(out)
+    fn finish(self) -> Result<String, WriteError> {
+        let TessellatedWriter {
+            mut table, refs, ..
+        } = self;
+        table.resolve_references(&refs.roles, false, |table, _, role| match role {
+            RefRole::Context => table.context_body(),
+            RefRole::Item => Ok("REPRESENTATION_ITEM('')".into()),
+        })?;
+        table.ensure_context()?;
+        Ok(standalone_text(
+            &table.rows,
+            table.options,
+            "ocad tessellated export",
+        ))
     }
 }
 

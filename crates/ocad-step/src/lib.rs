@@ -21,6 +21,7 @@ pub mod assembly_tree;
 pub mod brep;
 pub mod csg_write;
 pub mod document;
+mod entity_writer;
 pub mod error;
 pub mod fea;
 pub mod fea_mesh;

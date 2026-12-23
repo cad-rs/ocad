@@ -29,6 +29,8 @@ use ocad_math::Rigid3;
 use ocad_tess::{TessellationParams, tessellate_body};
 use ocad_topo::{EdgeId, FaceId, ShellId, SolidId, VertexId};
 
+use crate::geom::trimmed_axis_flip;
+
 /// The STEP application protocol the writer targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StepSchema {
@@ -2863,7 +2865,7 @@ impl<'a> BodyWriter<'a> {
             basis = &trimmed.basis;
         }
         let base = self.write_curve(basis)?;
-        let factor = trimmed_parameter_factor(basis, self.builder.unit_scale);
+        let factor = curve_written_parameter_factor(basis, self.builder.unit_scale);
         let u1 = self.builder.real(range.0 / factor)?;
         let u2 = self.builder.real(range.1 / factor)?;
         Ok(self.builder.add_dedup(format!(
@@ -3389,7 +3391,8 @@ impl<'a> BodyWriter<'a> {
             Curve3::Spline(spline) => self.write_bspline_curve(spline),
             Curve3::Trimmed(trimmed) => {
                 let basis = self.write_curve(&trimmed.basis)?;
-                let parameter = trimmed_parameter_factor(&trimmed.basis, self.builder.unit_scale);
+                let parameter =
+                    curve_written_parameter_factor(&trimmed.basis, self.builder.unit_scale);
                 let u1 = self.builder.real(trimmed.u1 / parameter)?;
                 let u2 = self.builder.real(trimmed.u2 / parameter)?;
                 Ok(self.builder.add_dedup(format!(
@@ -3730,13 +3733,6 @@ fn surface_is_negative_cone(surface: &Surface) -> bool {
     }
 }
 
-/// Whether a trimmed-surface axis reverses its basis parameterization,
-/// mirroring the reader's rule for periodic and open axes./// Whether a trimmed-surface axis reverses its basis parameterization,
-/// mirroring the reader's rule for periodic and open axes.
-fn trimmed_axis_flip(periodic: bool, sense: bool, p1: f64, p2: f64) -> bool {
-    if periodic { !sense } else { sense ^ (p2 > p1) }
-}
-
 /// The constant of a kernel curve's reversed-parameter relation
 /// `t' = center - t` (lines and parabolas negate around zero, circles and
 /// ellipses mirror around one turn, splines mirror their knot domain, and
@@ -3808,13 +3804,10 @@ fn surface_reflection_affine(
     (uf, us, vf, vs)
 }
 
-/// The parameter divisor from the kernel surface parameter to the file
-/// parameter for the surface representation `write_surface` emits: planar
-/// axes and cylindrical/axial-conical `v` are lengths, a revolution's `v`
-/// follows the written basis curve's parameterization, an extrusion's `u`
-/// follows its written basis curve and its dimensionless `v` scales with
-/// the unit-carrying extrusion vector, and angular/knot axes stay as they
-/// are. Offset surfaces share their basis parameterization.
+/// The divisor from a curve's kernel parameter values to the parameters a
+/// written surface or trim uses: a line's or parabola's parameter is a
+/// length scaled by the unit, trimmed and offset carriers inherit their
+/// basis, and every other carrier's parameter is dimensionless.
 fn curve_written_parameter_factor(basis: &Curve3, unit_scale: f64) -> f64 {
     match basis {
         Curve3::Line(_) | Curve3::Parabola(_) => unit_scale,
@@ -3874,19 +3867,6 @@ fn polyline_controls(spline: &ocad_geom::BSplineCurve) -> Option<&[Vector4<f64>]
         return None;
     }
     Some(controls)
-}
-
-/// The factor a trimmed curve's parameter values divide by for the file: a
-/// line's or parabola's parameter is a length (the reference scales those
-/// with the unit), a trimmed wrapper keeps its basis's scale, and every
-/// other carrier's parameter is dimensionless.
-fn trimmed_parameter_factor(basis: &Curve3, unit_scale: f64) -> f64 {
-    match basis {
-        Curve3::Line(_) | Curve3::Parabola(_) => unit_scale,
-        Curve3::Trimmed(trimmed) => trimmed_parameter_factor(&trimmed.basis, unit_scale),
-        Curve3::Offset(offset) => trimmed_parameter_factor(&offset.basis, unit_scale),
-        _ => 1.0,
-    }
 }
 
 /// Whether loop `index` is an outer bound; the first loop is the outer one

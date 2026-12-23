@@ -393,7 +393,7 @@ fn mapped_surface_periodicities_with(
 /// open axis encodes the direction in the bound order as well, exactly as
 /// the reference trimmed-surface constructor does (`U2 < U1` swaps the
 /// bounds and inverts the sense).
-fn trimmed_axis_flip(periodic: bool, sense: bool, p1: f64, p2: f64) -> bool {
+pub(crate) fn trimmed_axis_flip(periodic: bool, sense: bool, p1: f64, p2: f64) -> bool {
     if periodic { !sense } else { sense ^ (p2 > p1) }
 }
 
@@ -1980,9 +1980,11 @@ impl MappedFile {
         self.model.surface_flipped(surface)
     }
 
-    /// Whether an `EDGE_CURVE` collapses to a single point: both ends use
-    /// one vertex and its carrier curve lies within precision of that point.
+    /// Whether an `EDGE_CURVE` collapses to a single point: both vertex ends
+    /// lie within precision of each other and its carrier curve lies within
+    /// precision of that point.
     pub fn edge_curve_degenerated(&self, edge_curve_id: u64) -> bool {
+        const TOL: f64 = 1.0e-6;
         let Some(edge) = self
             .edge_curves
             .iter()
@@ -1999,46 +2001,45 @@ impl MappedFile {
                     _ => None,
                 })
         };
-        let (Some(start), Some(end)) = (vertex_point(edge.start), vertex_point(edge.end)) else {
+        let (Some(target), Some(end)) = (vertex_point(edge.start), vertex_point(edge.end)) else {
             return false;
         };
-        let tol = 1.0e-6;
-        if (start - end).norm() > tol {
+        if (target - end).norm() > TOL {
             return false;
         }
-        let target = start;
         let Some(curve) = self.model.curve(edge.curve) else {
             return false;
         };
         fn collapses(curve: &MappedCurve, target: &Point3<f64>, depth: usize) -> bool {
-            let tol = 1.0e-6;
+            const TOL: f64 = 1.0e-6;
             if depth > 8 {
                 return false;
             }
             match curve {
-                MappedCurve::Line(_, magnitude) => *magnitude <= tol,
-                MappedCurve::Spline(spline) => spline.controls().iter().all(|control| {
-                    spline
-                        .point(0.5 * (spline.domain().0 + spline.domain().1))
-                        .is_ok()
-                        && (Point3::new(control.x, control.y, control.z) - *target).norm() <= tol
-                }),
+                MappedCurve::Line(_, magnitude) => *magnitude <= TOL,
+                MappedCurve::Spline(spline) => {
+                    let (start, end) = spline.domain();
+                    spline.point(0.5 * (start + end)).is_ok()
+                        && spline.controls().iter().all(|control| {
+                            (Point3::new(control.x, control.y, control.z) - *target).norm() <= TOL
+                        })
+                }
                 MappedCurve::Trimmed { basis, .. } => collapses(basis, target, depth + 1),
                 MappedCurve::Offset {
                     basis, distance, ..
-                } => distance.abs() <= tol && collapses(basis, target, depth + 1),
+                } => distance.abs() <= TOL && collapses(basis, target, depth + 1),
                 MappedCurve::Circle(_) | MappedCurve::Ellipse(_) => {
                     [0.0, std::f64::consts::FRAC_PI_2, std::f64::consts::PI]
                         .iter()
                         .all(|t| {
                             mapped_curve_point(curve, *t)
-                                .is_some_and(|point| (point - *target).norm() <= tol)
+                                .is_some_and(|point| (point - *target).norm() <= TOL)
                         })
                 }
                 MappedCurve::Parabola(_) | MappedCurve::Hyperbola(_) => {
                     [0.0, 1.0, -1.0].iter().all(|t| {
                         mapped_curve_point(curve, *t)
-                            .is_some_and(|point| (point - *target).norm() <= tol)
+                            .is_some_and(|point| (point - *target).norm() <= TOL)
                     })
                 }
             }

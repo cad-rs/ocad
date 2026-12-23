@@ -11,16 +11,15 @@
 //! supplies their entity text through [`write_style_step_with_external`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 
+use crate::entity_writer::{
+    EntityTable, ReferenceRole, ReferenceRoles, domain_entities, standalone_text, validate_external,
+};
 use crate::metadata::{
     CurveStyleRecord, MetadataModel, PointStyleRecord, PresentationStyleAssignmentRecord,
     StyleColour, StyledItemRecord, SurfaceSide, SurfaceStyleRecord, TextStyleRecord,
 };
-use crate::write::{
-    StepWriteOptions, WriteError, WriterUnits, add_writer_units, escape_text, real,
-    validate_write_options, write_file_footer, write_file_header,
-};
+use crate::write::{StepWriteOptions, WriteError, escape_text, real, validate_write_options};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RefRole {
@@ -33,6 +32,12 @@ enum RefRole {
     Other,
 }
 
+impl ReferenceRole for RefRole {
+    fn priority(self) -> u8 {
+        0
+    }
+}
+
 struct PreparedStyleModel {
     colours: BTreeMap<u64, StyleColour>,
     surface_styles: BTreeMap<u64, SurfaceStyleRecord>,
@@ -43,12 +48,8 @@ struct PreparedStyleModel {
 }
 
 struct StyleWriter<'a> {
-    options: &'a StepWriteOptions,
-    external: &'a BTreeMap<u64, String>,
-    rows: BTreeMap<u64, String>,
-    roles: BTreeMap<u64, RefRole>,
-    next_extra: u64,
-    units: Option<WriterUnits>,
+    table: EntityTable<'a>,
+    refs: ReferenceRoles<RefRole>,
 }
 
 /// Writes a presentation metadata model as a deterministic standalone STEP
@@ -71,13 +72,11 @@ pub fn write_style_step_with_external(
     external: &BTreeMap<u64, String>,
 ) -> Result<String, WriteError> {
     let (_, rows) = style_rows_with_external(model, options, external)?;
-    let mut out = String::new();
-    write_file_header(&mut out, options, "ocad presentation style export");
-    for (id, body) in &rows {
-        let _ = writeln!(out, "#{id}={body};");
-    }
-    write_file_footer(&mut out);
-    Ok(out)
+    Ok(standalone_text(
+        &rows,
+        options,
+        "ocad presentation style export",
+    ))
 }
 
 fn style_rows_with_external(
@@ -89,28 +88,15 @@ fn style_rows_with_external(
         return Err(WriteError::Invalid("empty presentation style model"));
     }
     validate_write_options(options)?;
-    for (id, text) in external {
-        if *id == 0 {
-            return Err(WriteError::Invalid("external entity id must be nonzero"));
-        }
-        if text.contains(['\0', '\n', '\r']) {
-            return Err(WriteError::Invalid(
-                "external entity text contains NUL or line break",
-            ));
-        }
-    }
+    validate_external(external)?;
     let prepared = prepare_model(model, external)?;
     let base = model_max_id(model, &prepared).max(external.keys().copied().max().unwrap_or(0));
     let mut writer = StyleWriter {
-        options,
-        external,
-        rows: BTreeMap::new(),
-        roles: BTreeMap::new(),
-        next_extra: base + 1,
-        units: None,
+        table: EntityTable::new(options, external, base + 1),
+        refs: ReferenceRoles::default(),
     };
     writer.emit_records(model, &prepared)?;
-    let defined = writer.rows.keys().copied().collect();
+    let defined = writer.table.rows.keys().copied().collect();
     let rows = writer.finish_rows()?;
     Ok((defined, rows))
 }
@@ -121,13 +107,7 @@ pub(crate) fn style_entities_with_external(
     external: &BTreeMap<u64, String>,
 ) -> Result<BTreeMap<u64, String>, WriteError> {
     let (defined, rows) = style_rows_with_external(model, options, external)?;
-    let mut out = BTreeMap::new();
-    for (id, body) in rows {
-        if defined.contains(&id) || !external.contains_key(&id) {
-            out.insert(id, body);
-        }
-    }
-    Ok(out)
+    Ok(domain_entities(&defined, rows, external))
 }
 
 fn model_is_empty(model: &MetadataModel) -> bool {
@@ -494,27 +474,20 @@ impl StyleWriter<'_> {
         if id == 0 {
             return Err(WriteError::Invalid("presentation entity id is zero"));
         }
-        if self.rows.contains_key(&id) {
+        if self.table.rows.contains_key(&id) {
             return Err(WriteError::Invalid(
                 "duplicate presentation entity id in model",
             ));
         }
-        self.rows.insert(id, body);
+        self.table.rows.insert(id, body);
         Ok(())
-    }
-
-    fn alloc_extra(&mut self, body: String) -> u64 {
-        let id = self.next_extra;
-        self.next_extra += 1;
-        self.rows.insert(id, body);
-        id
     }
 
     fn reference(&mut self, id: u64, role: RefRole) -> Result<String, WriteError> {
         if id == 0 {
             return Err(WriteError::Invalid("reference id is zero"));
         }
-        self.roles.entry(id).or_insert(role);
+        let _ = self.refs.remember(id, role);
         Ok(format!("#{id}"))
     }
 
@@ -651,7 +624,7 @@ impl StyleWriter<'_> {
                 Some(marker) => {
                     let body =
                         format!("PRE_DEFINED_POINT_MARKER_SYMBOL('{}')", escape_text(marker));
-                    format!("#{}", self.alloc_extra(body))
+                    format!("#{}", self.table.alloc_extra(body))
                 }
                 None => "$".into(),
             };
@@ -677,7 +650,7 @@ impl StyleWriter<'_> {
                 Some(colour) => {
                     let colour_ref = self.reference(colour.entity, RefRole::Colour)?;
                     let body = format!("TEXT_STYLE_FOR_DEFINED_FONT({colour_ref})");
-                    format!("#{}", self.alloc_extra(body))
+                    format!("#{}", self.table.alloc_extra(body))
                 }
                 None => "$".into(),
             };
@@ -718,9 +691,15 @@ impl StyleWriter<'_> {
         let mut items = Vec::new();
         if let Some(fill) = &surface.fill {
             let colour = self.reference(fill.entity, RefRole::Colour)?;
-            let style_colour = self.alloc_extra(format!("FILL_AREA_STYLE_COLOUR('',{colour})"));
-            let fill_style = self.alloc_extra(format!("FILL_AREA_STYLE('',(#{style_colour}))"));
-            let fill_area = self.alloc_extra(format!("SURFACE_STYLE_FILL_AREA(#{fill_style})"));
+            let style_colour = self
+                .table
+                .alloc_extra(format!("FILL_AREA_STYLE_COLOUR('',{colour})"));
+            let fill_style = self
+                .table
+                .alloc_extra(format!("FILL_AREA_STYLE('',(#{style_colour}))"));
+            let fill_area = self
+                .table
+                .alloc_extra(format!("SURFACE_STYLE_FILL_AREA(#{fill_style})"));
             items.push(fill_area);
         }
         if let Some(rendering) = &surface.rendering {
@@ -732,21 +711,29 @@ impl StyleWriter<'_> {
             validate_token(mode, "surface rendering mode")?;
             let rendering_id = if let Some(transparency) = surface.transparency {
                 let value = real(transparency)?;
-                let transparent = self.alloc_extra(format!("SURFACE_STYLE_TRANSPARENT({value})"));
-                self.alloc_extra(format!(
+                let transparent = self
+                    .table
+                    .alloc_extra(format!("SURFACE_STYLE_TRANSPARENT({value})"));
+                self.table.alloc_extra(format!(
                     "SURFACE_STYLE_RENDERING_WITH_PROPERTIES(.{mode}.,{colour},(#{transparent}))"
                 ))
             } else {
-                self.alloc_extra(format!("SURFACE_STYLE_RENDERING(.{mode}.,{colour})"))
+                self.table
+                    .alloc_extra(format!("SURFACE_STYLE_RENDERING(.{mode}.,{colour})"))
             };
             items.push(rendering_id);
         } else if let Some(transparency) = surface.transparency {
             let value = real(transparency)?;
-            items.push(self.alloc_extra(format!("SURFACE_STYLE_TRANSPARENT({value})")));
+            items.push(
+                self.table
+                    .alloc_extra(format!("SURFACE_STYLE_TRANSPARENT({value})")),
+            );
         }
         if let Some(boundary) = &surface.boundary {
             let curve = self.reference(boundary.id, RefRole::Style)?;
-            let boundary_id = self.alloc_extra(format!("SURFACE_STYLE_BOUNDARY({curve})"));
+            let boundary_id = self
+                .table
+                .alloc_extra(format!("SURFACE_STYLE_BOUNDARY({curve})"));
             items.push(boundary_id);
         }
         if let Some(parameter_line) = &surface.parameter_line {
@@ -754,7 +741,7 @@ impl StyleWriter<'_> {
                 validate_token(token, "parameter line direction count")?;
             }
             let curve = self.reference(parameter_line.id, RefRole::Style)?;
-            let parameter_id = self.alloc_extra(format!(
+            let parameter_id = self.table.alloc_extra(format!(
                 "SURFACE_STYLE_PARAMETER_LINE({curve},({}))",
                 surface.parameter_line_counts.join(",")
             ));
@@ -765,7 +752,9 @@ impl StyleWriter<'_> {
             .map(|id| format!("#{id}"))
             .collect::<Vec<_>>()
             .join(",");
-        Ok(self.alloc_extra(format!("SURFACE_SIDE_STYLE('',({list}))")))
+        Ok(self
+            .table
+            .alloc_extra(format!("SURFACE_SIDE_STYLE('',({list}))")))
     }
 
     fn emit_presentation_records(&mut self, model: &MetadataModel) -> Result<(), WriteError> {
@@ -945,7 +934,7 @@ impl StyleWriter<'_> {
                 .map(|id| format!("#{id}"))
                 .collect::<Vec<_>>()
                 .join(",");
-            self.alloc_extra(format!("INVISIBILITY(({items}))"));
+            self.table.alloc_extra(format!("INVISIBILITY(({items}))"));
         }
         Ok(())
     }
@@ -988,60 +977,38 @@ impl StyleWriter<'_> {
         prepared: &PreparedStyleModel,
     ) -> Result<(), WriteError> {
         for (&style_id, &colour_id) in &prepared.fill_style_colours {
-            if self.rows.contains_key(&style_id) || self.external.contains_key(&style_id) {
+            if self.table.rows.contains_key(&style_id)
+                || self.table.external.contains_key(&style_id)
+            {
                 continue;
             }
             let colour = self.reference(colour_id, RefRole::Colour)?;
-            let style_colour = self.alloc_extra(format!("FILL_AREA_STYLE_COLOUR('',{colour})"));
+            let style_colour = self
+                .table
+                .alloc_extra(format!("FILL_AREA_STYLE_COLOUR('',{colour})"));
             self.put(style_id, format!("FILL_AREA_STYLE('',(#{style_colour}))"))?;
         }
         Ok(())
     }
 
     fn finish_rows(mut self) -> Result<BTreeMap<u64, String>, WriteError> {
-        let external_ids: Vec<(u64, RefRole)> = self
-            .roles
-            .iter()
-            .filter(|(id, _)| !self.rows.contains_key(id))
-            .map(|(id, role)| (*id, *role))
-            .collect();
-        for (id, role) in external_ids {
-            if self.rows.contains_key(&id) {
-                continue;
-            }
-            if let Some(text) = self.external.get(&id) {
-                self.rows
-                    .insert(id, text.trim().trim_end_matches(';').to_string());
-                continue;
-            }
-            let body = self.placeholder(role)?;
-            self.rows.insert(id, body);
-        }
-        Ok(self.rows)
+        self.table
+            .resolve_references(&self.refs.roles, false, |table, _, role| {
+                placeholder(table, role)
+            })?;
+        Ok(self.table.rows)
     }
+}
 
-    fn placeholder(&mut self, role: RefRole) -> Result<String, WriteError> {
-        Ok(match role {
-            RefRole::Item => "CARTESIAN_POINT('',(0.,0.,0.))".into(),
-            RefRole::Context => self.context_body()?,
-            RefRole::Style => "FILL_AREA_STYLE('',())".into(),
-            RefRole::Font => "DRAUGHTING_PRE_DEFINED_CURVE_FONT('continuous')".into(),
-            RefRole::Pattern => "CURVE_STYLE_FONT_PATTERN(1.,1.)".into(),
-            RefRole::Colour => "COLOUR_RGB('',0.,0.,0.)".into(),
-            RefRole::Other => "REPRESENTATION_ITEM('')".into(),
-        })
-    }
-
-    fn context_body(&mut self) -> Result<String, WriteError> {
-        if self.units.is_none() {
-            let units = add_writer_units(self.options, 1e-6, |text| self.alloc_extra(text))?;
-            self.units = Some(units);
-        }
-        let units = self.units.ok_or(WriteError::Invalid("missing units"))?;
-        Ok(format!(
-            "(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{})) GLOBAL_UNIT_ASSIGNED_CONTEXT((#{},#{},#{})) REPRESENTATION_CONTEXT('',''))",
-            units.uncertainty, units.length, units.angle, units.solid_angle
-        ))
+fn placeholder(table: &mut EntityTable<'_>, role: RefRole) -> Result<String, WriteError> {
+    match role {
+        RefRole::Context => table.context_body(),
+        RefRole::Item => Ok("CARTESIAN_POINT('',(0.,0.,0.))".into()),
+        RefRole::Style => Ok("FILL_AREA_STYLE('',())".into()),
+        RefRole::Font => Ok("DRAUGHTING_PRE_DEFINED_CURVE_FONT('continuous')".into()),
+        RefRole::Pattern => Ok("CURVE_STYLE_FONT_PATTERN(1.,1.)".into()),
+        RefRole::Colour => Ok("COLOUR_RGB('',0.,0.,0.)".into()),
+        RefRole::Other => Ok("REPRESENTATION_ITEM('')".into()),
     }
 }
 

@@ -12,29 +12,23 @@
 //! [`write_pmi_step_with_external`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 
 use nalgebra::{Point3, Vector3};
 
+use crate::entity_writer::{
+    EntityTable, ReferenceRoles, domain_entities, standalone_text, validate_external,
+};
 use crate::geom::MappedFile;
 use crate::pmi::{
     AngularSelection, MaterialRequirement, PmiAttachment, PmiDatumModifier, PmiDatumReference,
     PmiFrame, PmiModel, PmiQualifier, ShapeAspectKind, ToleranceKind, ZoneDefinition, ZoneShape,
 };
 use crate::source::MappedBody;
-use crate::write::{
-    StepWriteOptions, WriteError, WriterUnits, add_writer_units, escape_text, real,
-    validate_write_options, write_file_footer, write_file_header,
-};
+use crate::write::{StepWriteOptions, WriteError, escape_text, real, validate_write_options};
 
 struct PmiWriter<'a> {
-    options: &'a StepWriteOptions,
-    external: &'a BTreeMap<u64, String>,
-    rows: BTreeMap<u64, String>,
-    roles: BTreeSet<u64>,
-    next_extra: u64,
-    units: Option<WriterUnits>,
-    context: Option<u64>,
+    table: EntityTable<'a>,
+    refs: ReferenceRoles<()>,
     inert_aspect: Option<u64>,
     angle_units: BTreeMap<u64, u64>,
     qualifiers: BTreeMap<u64, (String, Option<String>)>,
@@ -64,13 +58,7 @@ pub fn write_pmi_step_with_external(
     external: &BTreeMap<u64, String>,
 ) -> Result<String, WriteError> {
     let (_, rows) = pmi_rows_with_external(model, options, external)?;
-    let mut out = String::new();
-    write_file_header(&mut out, options, "ocad PMI export");
-    for (id, body) in &rows {
-        let _ = writeln!(out, "#{id}={body};");
-    }
-    write_file_footer(&mut out);
-    Ok(out)
+    Ok(standalone_text(&rows, options, "ocad PMI export"))
 }
 
 /// Writes a PMI model as a standalone STEP file while preserving the
@@ -105,31 +93,17 @@ pub(crate) fn pmi_rows_with_external(
         return Err(WriteError::Invalid("empty PMI model"));
     }
     validate_write_options(options)?;
-    for (id, text) in external {
-        if *id == 0 {
-            return Err(WriteError::Invalid("external entity id must be nonzero"));
-        }
-        if text.contains(['\0', '\n', '\r']) {
-            return Err(WriteError::Invalid(
-                "external entity text contains NUL or line break",
-            ));
-        }
-    }
+    validate_external(external)?;
     let base = model_max_id(model).max(external.keys().copied().max().unwrap_or(0));
     let mut writer = PmiWriter {
-        options,
-        external,
-        rows: BTreeMap::new(),
-        roles: BTreeSet::new(),
-        next_extra: base + 1,
-        units: None,
-        context: None,
+        table: EntityTable::new(options, external, base + 1),
+        refs: ReferenceRoles::default(),
         inert_aspect: None,
         angle_units: BTreeMap::new(),
         qualifiers: BTreeMap::new(),
     };
     writer.emit_records(model)?;
-    let defined = writer.rows.keys().copied().collect::<BTreeSet<u64>>();
+    let defined = writer.table.rows.keys().copied().collect::<BTreeSet<u64>>();
     let rows = writer.finish_rows()?;
     Ok((defined, rows))
 }
@@ -143,13 +117,7 @@ pub(crate) fn pmi_entities_with_external(
     external: &BTreeMap<u64, String>,
 ) -> Result<BTreeMap<u64, String>, WriteError> {
     let (defined, rows) = pmi_rows_with_external(model, options, external)?;
-    let mut out = BTreeMap::new();
-    for (id, body) in rows {
-        if defined.contains(&id) || !external.contains_key(&id) {
-            out.insert(id, body);
-        }
-    }
-    Ok(out)
+    Ok(domain_entities(&defined, rows, external))
 }
 
 pub(crate) fn model_is_empty(model: &PmiModel) -> bool {
@@ -344,24 +312,25 @@ impl PmiWriter<'_> {
             let body = if keyword == "PARALLEL_OFFSET" {
                 format!(
                     "{keyword}({},{},{},{},{})",
-                    self.string_opt(record.name.as_deref()),
-                    self.string_opt(record.description.as_deref()),
+                    self.table.string_opt(record.name.as_deref()),
+                    self.table.string_opt(record.description.as_deref()),
                     self.reference(record.of_shape),
-                    self.bool_opt(record.product_definitional),
+                    self.table.bool_opt(record.product_definitional),
                     self.reference(record.offset)
                 )
             } else if keyword == "COMMON_DATUM" {
                 format!(
                     "{keyword}({},{},{},{},{},{},{},{},{})",
-                    self.string_opt(record.name.as_deref()),
-                    self.string_opt(record.description.as_deref()),
+                    self.table.string_opt(record.name.as_deref()),
+                    self.table.string_opt(record.description.as_deref()),
                     self.reference(record.of_shape),
-                    self.bool_opt(record.product_definitional),
-                    self.string_opt(record.datum_name.as_deref()),
-                    self.string_opt(record.datum_description.as_deref()),
+                    self.table.bool_opt(record.product_definitional),
+                    self.table.string_opt(record.datum_name.as_deref()),
+                    self.table.string_opt(record.datum_description.as_deref()),
                     self.reference(record.datum_of_shape),
-                    self.bool_opt(record.datum_product_definitional),
-                    self.string_opt(record.datum_identification.as_deref())
+                    self.table.bool_opt(record.datum_product_definitional),
+                    self.table
+                        .string_opt(record.datum_identification.as_deref())
                 )
             } else if keyword == "GENERAL_DATUM_REFERENCE" || keyword == "DATUM_REFERENCE_ELEMENT" {
                 let base = if let Some(base) = record.datum_base {
@@ -379,18 +348,18 @@ impl PmiWriter<'_> {
                 let modifiers = self.datum_modifier_list(&record.datum_modifiers)?;
                 format!(
                     "{keyword}({},{},{},{},{base},{modifiers})",
-                    self.string_opt(record.name.as_deref()),
-                    self.string_opt(record.description.as_deref()),
+                    self.table.string_opt(record.name.as_deref()),
+                    self.table.string_opt(record.description.as_deref()),
                     self.reference(record.of_shape),
-                    self.bool_opt(record.product_definitional),
+                    self.table.bool_opt(record.product_definitional),
                 )
             } else {
                 format!(
                     "{keyword}({},{},{},{})",
-                    self.string_opt(record.name.as_deref()),
-                    self.string_opt(record.description.as_deref()),
+                    self.table.string_opt(record.name.as_deref()),
+                    self.table.string_opt(record.description.as_deref()),
                     self.reference(record.of_shape),
-                    self.bool_opt(record.product_definitional)
+                    self.table.bool_opt(record.product_definitional)
                 )
             };
             self.add_record(record.entity_id, body)?;
@@ -407,8 +376,8 @@ impl PmiWriter<'_> {
             };
             let body = format!(
                 "{keyword}({},{},{},{})",
-                self.string_opt(record.name.as_deref()),
-                self.string_opt(record.description.as_deref()),
+                self.table.string_opt(record.name.as_deref()),
+                self.table.string_opt(record.description.as_deref()),
                 self.reference(record.relating),
                 self.reference(record.related)
             );
@@ -421,10 +390,10 @@ impl PmiWriter<'_> {
         for record in &model.limits_and_fits {
             let body = format!(
                 "LIMITS_AND_FITS({},{},{},{})",
-                self.string_opt(record.form_variance.as_deref()),
-                self.string_opt(record.zone_variance.as_deref()),
-                self.string_opt(record.grade.as_deref()),
-                self.string_opt(record.source.as_deref())
+                self.table.string_opt(record.form_variance.as_deref()),
+                self.table.string_opt(record.zone_variance.as_deref()),
+                self.table.string_opt(record.grade.as_deref()),
+                self.table.string_opt(record.source.as_deref())
             );
             self.add_record(record.entity_id, body)?;
         }
@@ -436,7 +405,7 @@ impl PmiWriter<'_> {
             let refs = self.reference_list(&record.items);
             let body = format!(
                 "VALUE_RANGE({},SET_REPRESENTATION_ITEM(({})))",
-                self.string_opt(record.name.as_deref()),
+                self.table.string_opt(record.name.as_deref()),
                 refs
             );
             self.add_record(record.entity_id, body)?;
@@ -458,8 +427,8 @@ impl PmiWriter<'_> {
             let qualifier_refs = self.qualifier_refs(&record.qualifiers)?;
             let body = format!(
                 "MEASURE_QUALIFICATION({},{},{},({}))",
-                self.string_opt(record.name.as_deref()),
-                self.string_opt(record.description.as_deref()),
+                self.table.string_opt(record.name.as_deref()),
+                self.table.string_opt(record.description.as_deref()),
                 self.reference(record.qualified_measure),
                 qualifier_refs.join(",")
             );
@@ -475,8 +444,8 @@ impl PmiWriter<'_> {
         for record in &model.geometric_tolerance_relationships {
             let body = format!(
                 "GEOMETRIC_TOLERANCE_RELATIONSHIP({},{},{},{})",
-                self.string_opt(record.name.as_deref()),
-                self.string_opt(record.description.as_deref()),
+                self.table.string_opt(record.name.as_deref()),
+                self.table.string_opt(record.description.as_deref()),
                 self.reference(record.relating),
                 self.reference(record.related)
             );
@@ -494,8 +463,8 @@ impl PmiWriter<'_> {
             let identified = self.reference_set(&record.identified_items);
             let body = format!(
                 "ITEM_IDENTIFIED_REPRESENTATION_USAGE({},{},{},{},{})",
-                self.string_opt(record.name.as_deref()),
-                self.string_opt(record.description.as_deref()),
+                self.table.string_opt(record.name.as_deref()),
+                self.table.string_opt(record.description.as_deref()),
                 definition,
                 self.reference(record.used_representation),
                 identified
@@ -509,8 +478,8 @@ impl PmiWriter<'_> {
         for record in &model.characterized_items {
             let body = format!(
                 "CHARACTERIZED_ITEM_WITHIN_REPRESENTATION({},{},{},{})",
-                self.string_opt(record.name.as_deref()),
-                self.string_opt(record.description.as_deref()),
+                self.table.string_opt(record.name.as_deref()),
+                self.table.string_opt(record.description.as_deref()),
                 self.reference(record.item),
                 self.reference(record.representation)
             );
@@ -526,8 +495,8 @@ impl PmiWriter<'_> {
                 .first()
                 .map(|attachment| attachment.shape_aspect);
             let aspect_ref = self.reference(aspect);
-            let name = self.string_opt(dimension.name.as_deref());
-            let path = if self.options.schema == crate::write::StepSchema::Ap242 {
+            let name = self.table.string_opt(dimension.name.as_deref());
+            let path = if self.table.options.schema == crate::write::StepSchema::Ap242 {
                 dimension.path
             } else {
                 None
@@ -540,10 +509,13 @@ impl PmiWriter<'_> {
                 };
                 format!(
                     "DIMENSIONAL_SIZE_WITH_DATUM_FEATURE({},{},{},{},{applies_to},{name})",
-                    self.string_opt(dimension.shape_aspect_name.as_deref()),
-                    self.string_opt(dimension.shape_aspect_description.as_deref()),
+                    self.table
+                        .string_opt(dimension.shape_aspect_name.as_deref()),
+                    self.table
+                        .string_opt(dimension.shape_aspect_description.as_deref()),
                     self.reference(dimension.shape_aspect_of_shape),
-                    self.bool_opt(dimension.shape_aspect_product_definitional),
+                    self.table
+                        .bool_opt(dimension.shape_aspect_product_definitional),
                 )
             } else if dimension.keyword == "directed_dimensional_location" {
                 let relating = dimension
@@ -660,11 +632,11 @@ impl PmiWriter<'_> {
                 }
             }
             let item_refs: Vec<String> = items.iter().map(|id| format!("#{id}")).collect();
-            let representation = self.alloc_extra(format!(
+            let representation = self.table.alloc_extra(format!(
                 "SHAPE_DIMENSION_REPRESENTATION('',({}),$)",
                 item_refs.join(",")
             ));
-            self.alloc_extra(format!(
+            self.table.alloc_extra(format!(
                 "DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#{},#{representation})",
                 dimension.entity_id
             ));
@@ -684,15 +656,17 @@ impl PmiWriter<'_> {
                     dimension.upper_deviation_deg,
                     &dimension.upper_deviation_qualifiers,
                 )?;
-                let value = self.alloc_extra(format!("TOLERANCE_VALUE({lower},{upper})"));
-                self.alloc_extra(format!(
+                let value = self
+                    .table
+                    .alloc_extra(format!("TOLERANCE_VALUE({lower},{upper})"));
+                self.table.alloc_extra(format!(
                     "PLUS_MINUS_TOLERANCE(#{value},#{})",
                     dimension.entity_id
                 ));
             }
             if let Some(limits) = dimension.limits_and_fits {
                 let limits_ref = self.remember(limits);
-                self.alloc_extra(format!(
+                self.table.alloc_extra(format!(
                     "PLUS_MINUS_TOLERANCE({limits_ref},#{})",
                     dimension.entity_id
                 ));
@@ -718,7 +692,7 @@ impl PmiWriter<'_> {
                 tolerance_keyword(tolerance.kind)
             )];
             if !tolerance.datum_references.is_empty() {
-                if self.options.schema == crate::write::StepSchema::Ap242 {
+                if self.table.options.schema == crate::write::StepSchema::Ap242 {
                     let system = self.datum_system(&tolerance.datum_references)?;
                     groups.push(format!(
                         "GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE((#{system}))"
@@ -727,8 +701,9 @@ impl PmiWriter<'_> {
                     let mut references = Vec::with_capacity(tolerance.datum_references.len());
                     for (index, reference) in tolerance.datum_references.iter().enumerate() {
                         let datum = self.reference(Some(reference.datum));
-                        let entry =
-                            self.alloc_extra(format!("DATUM_REFERENCE({},{datum})", index + 1));
+                        let entry = self
+                            .table
+                            .alloc_extra(format!("DATUM_REFERENCE({},{datum})", index + 1));
                         references.push(format!("#{entry}"));
                     }
                     groups.push(format!(
@@ -787,16 +762,19 @@ impl PmiWriter<'_> {
                 let form = match tolerance.zone_shape {
                     Some(ZoneShape::Diameter) => {
                         let id = self
+                            .table
                             .alloc_extra("TOLERANCE_ZONE_FORM('cylindrical or circular')".into());
                         format!("#{id}")
                     }
                     Some(ZoneShape::SphericalDiameter) => {
-                        let id = self.alloc_extra("TOLERANCE_ZONE_FORM('spherical')".into());
+                        let id = self
+                            .table
+                            .alloc_extra("TOLERANCE_ZONE_FORM('spherical')".into());
                         format!("#{id}")
                     }
                     None => "$".into(),
                 };
-                let zone = self.alloc_extra(format!(
+                let zone = self.table.alloc_extra(format!(
                     "TOLERANCE_ZONE('',$, $, .F., (#{}),{form})",
                     tolerance.entity_id
                 ));
@@ -806,21 +784,23 @@ impl PmiWriter<'_> {
                             Some(mm) => self.length_measure_simple(*mm)?,
                             None => "$".into(),
                         };
-                        self.alloc_extra(format!(
+                        self.table.alloc_extra(format!(
                             "PROJECTED_ZONE_DEFINITION(#{zone},(),$,{length})"
                         ));
                     }
                     Some(ZoneDefinition::Runout { angle_deg }) => match angle_deg {
                         Some(deg) => {
                             let measure = self.angle_measure_simple(*deg)?;
-                            let orientation =
-                                self.alloc_extra(format!("RUNOUT_ZONE_ORIENTATION('',{measure})"));
-                            self.alloc_extra(format!(
+                            let orientation = self
+                                .table
+                                .alloc_extra(format!("RUNOUT_ZONE_ORIENTATION('',{measure})"));
+                            self.table.alloc_extra(format!(
                                 "RUNOUT_ZONE_DEFINITION(#{zone},(),#{orientation})"
                             ));
                         }
                         None => {
-                            self.alloc_extra(format!("RUNOUT_ZONE_DEFINITION(#{zone},(),$)"));
+                            self.table
+                                .alloc_extra(format!("RUNOUT_ZONE_DEFINITION(#{zone},(),$)"));
                         }
                     },
                     Some(ZoneDefinition::NonUniform { boundaries }) => {
@@ -828,7 +808,7 @@ impl PmiWriter<'_> {
                             .iter()
                             .map(|id| self.reference(Some(*id)))
                             .collect();
-                        self.alloc_extra(format!(
+                        self.table.alloc_extra(format!(
                             "NON_UNIFORM_ZONE_DEFINITION(#{zone},({}))",
                             refs.join(",")
                         ));
@@ -838,7 +818,7 @@ impl PmiWriter<'_> {
                             .iter()
                             .map(|id| self.reference(Some(*id)))
                             .collect();
-                        self.alloc_extra(format!(
+                        self.table.alloc_extra(format!(
                             "TOLERANCE_ZONE_DEFINITION(#{zone},({}))",
                             refs.join(",")
                         ));
@@ -853,7 +833,7 @@ impl PmiWriter<'_> {
     fn emit_datums(&mut self, model: &PmiModel) -> Result<(), WriteError> {
         let mut target_cursor: BTreeMap<u64, usize> = BTreeMap::new();
         for datum in &model.datums {
-            let identification = self.string_opt(datum.identification.as_deref());
+            let identification = self.table.string_opt(datum.identification.as_deref());
             self.add_record(
                 datum.entity_id,
                 format!("DATUM('',$, $, .F.,{identification})"),
@@ -871,7 +851,7 @@ impl PmiWriter<'_> {
                     target.feature_entity_id,
                     format!(
                         "{target_keyword}('',{}, $, .T., {number})",
-                        self.string_opt(target.kind_token.as_deref())
+                        self.table.string_opt(target.kind_token.as_deref())
                     ),
                 )?;
                 if target.length_mm.is_some() || target.width_mm.is_some() || target.axis.is_some()
@@ -889,15 +869,15 @@ impl PmiWriter<'_> {
                         let id = self.axis_placement_frame(&frame)?;
                         items.push(format!("#{id}"));
                     }
-                    let property = self.alloc_extra(format!(
+                    let property = self.table.alloc_extra(format!(
                         "PROPERTY_DEFINITION('',$,#{})",
                         target.feature_entity_id
                     ));
-                    let representation = self.alloc_extra(format!(
+                    let representation = self.table.alloc_extra(format!(
                         "SHAPE_REPRESENTATION_WITH_PARAMETERS('',({}),$)",
                         items.join(",")
                     ));
-                    self.alloc_extra(format!(
+                    self.table.alloc_extra(format!(
                         "SHAPE_DEFINITION_REPRESENTATION(#{property},#{representation})"
                     ));
                 }
@@ -919,7 +899,7 @@ impl PmiWriter<'_> {
                 *cursor += 1;
                 let aspect_ref = self.reference(Some(aspect));
                 let target_ref = self.reference(Some(target.feature_entity_id));
-                self.alloc_extra(format!(
+                self.table.alloc_extra(format!(
                     "FEATURE_FOR_DATUM_TARGET_RELATIONSHIP('',$, {aspect_ref},{target_ref})"
                 ));
             }
@@ -932,13 +912,14 @@ impl PmiWriter<'_> {
             let point = self.point_row(plane.origin)?;
             let normal = self.direction_row(plane.normal)?;
             let x_direction = self.direction_row(plane.x_direction)?;
-            let placement = self.alloc_extra(format!(
+            let placement = self.table.alloc_extra(format!(
                 "AXIS2_PLACEMENT_3D('',#{point},#{normal},#{x_direction})"
             ));
-            let item = self.alloc_extra(format!("PLANE('',#{placement})"));
-            let callout = self.alloc_extra("REPRESENTATION_ITEM('')".into());
-            let annotation_plane =
-                self.alloc_extra(format!("ANNOTATION_PLANE('',(),#{item},(#{callout}))"));
+            let item = self.table.alloc_extra(format!("PLANE('',#{placement})"));
+            let callout = self.table.alloc_extra("REPRESENTATION_ITEM('')".into());
+            let annotation_plane = self
+                .table
+                .alloc_extra(format!("ANNOTATION_PLANE('',(),#{item},(#{callout}))"));
             let definition = self.reference(Some(plane.owner_entity_id));
             let _ = annotation_plane;
             let body = if let Some(placeholder) = plane.placeholder {
@@ -989,7 +970,7 @@ impl PmiWriter<'_> {
                 }
             } else {
                 shapes.insert(identified, shape);
-                if !self.external.contains_key(&identified) {
+                if !self.table.external.contains_key(&identified) {
                     match shape {
                         AnchorShape::Edge(a, b) => self.emit_edge_anchor(identified, a, b)?,
                         AnchorShape::Face(center) => self.emit_face_anchor(identified, center)?,
@@ -1000,7 +981,7 @@ impl PmiWriter<'_> {
             if gisu_pairs.insert((attachment.shape_aspect, identified)) {
                 let aspect = self.reference(Some(attachment.shape_aspect));
                 let identified_ref = self.reference(Some(identified));
-                self.alloc_extra(format!(
+                self.table.alloc_extra(format!(
                     "GEOMETRIC_ITEM_SPECIFIC_USAGE('','',{aspect},$,{identified_ref})"
                 ));
             }
@@ -1016,8 +997,8 @@ impl PmiWriter<'_> {
     ) -> Result<(), WriteError> {
         let p0 = self.point_row(start)?;
         let p1 = self.point_row(end)?;
-        let vertex0 = self.alloc_extra(format!("VERTEX_POINT('',#{p0})"));
-        let vertex1 = self.alloc_extra(format!("VERTEX_POINT('',#{p1})"));
+        let vertex0 = self.table.alloc_extra(format!("VERTEX_POINT('',#{p0})"));
+        let vertex1 = self.table.alloc_extra(format!("VERTEX_POINT('',#{p1})"));
         let delta = end - start;
         let direction = if delta.norm() > 1e-12 {
             delta.normalize()
@@ -1025,8 +1006,8 @@ impl PmiWriter<'_> {
             Vector3::new(1.0, 0.0, 0.0)
         };
         let d = self.direction_row(direction)?;
-        let vector = self.alloc_extra(format!("VECTOR('',#{d},1.)"));
-        let line = self.alloc_extra(format!("LINE('',#{p0},#{vector})"));
+        let vector = self.table.alloc_extra(format!("VECTOR('',#{d},1.)"));
+        let line = self.table.alloc_extra(format!("LINE('',#{p0},#{vector})"));
         self.add_record(
             id,
             format!("EDGE_CURVE('',#{vertex0},#{vertex1},#{line},.T.)"),
@@ -1036,19 +1017,31 @@ impl PmiWriter<'_> {
 
     fn emit_face_anchor(&mut self, id: u64, centroid: Point3<f64>) -> Result<(), WriteError> {
         let point = self.point_row(centroid)?;
-        let vertex = self.alloc_extra(format!("VERTEX_POINT('',#{point})"));
+        let vertex = self.table.alloc_extra(format!("VERTEX_POINT('',#{point})"));
         let x_direction = self.direction_row(Vector3::new(1.0, 0.0, 0.0))?;
         let z_direction = self.direction_row(Vector3::new(0.0, 0.0, 1.0))?;
-        let vector = self.alloc_extra(format!("VECTOR('',#{x_direction},1.)"));
-        let line = self.alloc_extra(format!("LINE('',#{point},#{vector})"));
-        let edge = self.alloc_extra(format!("EDGE_CURVE('',#{vertex},#{vertex},#{line},.T.)"));
-        let oriented = self.alloc_extra(format!("ORIENTED_EDGE('',*,*,#{edge},.T.)"));
-        let lp = self.alloc_extra(format!("EDGE_LOOP('',(#{oriented}))"));
-        let bound = self.alloc_extra(format!("FACE_OUTER_BOUND('',#{lp},.T.)"));
-        let axis = self.alloc_extra(format!(
+        let vector = self
+            .table
+            .alloc_extra(format!("VECTOR('',#{x_direction},1.)"));
+        let line = self
+            .table
+            .alloc_extra(format!("LINE('',#{point},#{vector})"));
+        let edge = self
+            .table
+            .alloc_extra(format!("EDGE_CURVE('',#{vertex},#{vertex},#{line},.T.)"));
+        let oriented = self
+            .table
+            .alloc_extra(format!("ORIENTED_EDGE('',*,*,#{edge},.T.)"));
+        let lp = self
+            .table
+            .alloc_extra(format!("EDGE_LOOP('',(#{oriented}))"));
+        let bound = self
+            .table
+            .alloc_extra(format!("FACE_OUTER_BOUND('',#{lp},.T.)"));
+        let axis = self.table.alloc_extra(format!(
             "AXIS2_PLACEMENT_3D('',#{point},#{z_direction},#{x_direction})"
         ));
-        let plane = self.alloc_extra(format!("PLANE('',#{axis})"));
+        let plane = self.table.alloc_extra(format!("PLANE('',#{axis})"));
         self.add_record(id, format!("ADVANCED_FACE('',(#{bound}),#{plane},.T.)"))?;
         Ok(())
     }
@@ -1058,12 +1051,12 @@ impl PmiWriter<'_> {
         for reference in references {
             let datum = self.reference(Some(reference.datum));
             let modifiers = self.datum_modifier_list(&reference.modifiers)?;
-            let compartment = self.alloc_extra(format!(
+            let compartment = self.table.alloc_extra(format!(
                 "DATUM_REFERENCE_COMPARTMENT('',$,$,.F.,{datum},{modifiers})"
             ));
             compartments.push(format!("#{compartment}"));
         }
-        let system = self.alloc_extra(format!(
+        let system = self.table.alloc_extra(format!(
             "DATUM_SYSTEM('',$,$,.F.,({}))",
             compartments.join(",")
         ));
@@ -1085,7 +1078,7 @@ impl PmiWriter<'_> {
                 }
                 PmiDatumModifier::WithValue { kind, value_mm } => {
                     let measure = self.length_measure_simple(*value_mm)?;
-                    let id = self.alloc_extra(format!(
+                    let id = self.table.alloc_extra(format!(
                         "DATUM_REFERENCE_MODIFIER_WITH_VALUE(.{kind}.,{measure})"
                     ));
                     entries.push(format!("#{id}"));
@@ -1108,9 +1101,9 @@ impl PmiWriter<'_> {
     }
 
     fn length_measure_simple(&mut self, mm: f64) -> Result<String, WriteError> {
-        let units = self.ensure_units()?;
-        let raw = real(mm / self.options.mm_per_unit())?;
-        let id = self.alloc_extra(format!(
+        let units = self.table.ensure_units()?;
+        let raw = real(mm / self.table.options.mm_per_unit())?;
+        let id = self.table.alloc_extra(format!(
             "LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE({raw}),#{})",
             units.length
         ));
@@ -1152,9 +1145,9 @@ impl PmiWriter<'_> {
     }
 
     fn angle_measure_simple(&mut self, deg: f64) -> Result<String, WriteError> {
-        let units = self.ensure_units()?;
+        let units = self.table.ensure_units()?;
         let raw = real(deg.to_radians())?;
-        let id = self.alloc_extra(format!(
+        let id = self.table.alloc_extra(format!(
             "PLANE_ANGLE_MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE({raw}),#{})",
             units.angle
         ));
@@ -1218,8 +1211,8 @@ impl PmiWriter<'_> {
                 )?))
             }
             (Some(mm_value), None) => {
-                let units = self.ensure_units()?;
-                let raw = real(mm_value / self.options.mm_per_unit())?;
+                let units = self.table.ensure_units()?;
+                let raw = real(mm_value / self.table.options.mm_per_unit())?;
                 Ok(Some(self.measure_text(
                     "LENGTH_MEASURE_WITH_UNIT",
                     &format!("LENGTH_MEASURE({raw})"),
@@ -1229,7 +1222,7 @@ impl PmiWriter<'_> {
                 )?))
             }
             (None, Some(deg_value)) => {
-                let units = self.ensure_units()?;
+                let units = self.table.ensure_units()?;
                 let raw = real(deg_value.to_radians())?;
                 Ok(Some(self.measure_text(
                     "PLANE_ANGLE_MEASURE_WITH_UNIT",
@@ -1274,7 +1267,7 @@ impl PmiWriter<'_> {
         qualifiers: &[PmiQualifier],
     ) -> Result<Option<u64>, WriteError> {
         if let Some(id) = fixed_id {
-            if self.rows.contains_key(&id) || self.external.contains_key(&id) {
+            if self.table.rows.contains_key(&id) || self.table.external.contains_key(&id) {
                 self.remember(id);
                 return Ok(Some(id));
             }
@@ -1287,7 +1280,7 @@ impl PmiWriter<'_> {
                 self.add_record(id, body)?;
                 id
             }
-            None => self.alloc_extra(body),
+            None => self.table.alloc_extra(body),
         };
         Ok(Some(id))
     }
@@ -1341,19 +1334,19 @@ impl PmiWriter<'_> {
 
     fn angle_unit_for_factor(&mut self, factor: f64) -> Result<u64, WriteError> {
         if (factor - 1.0).abs() <= 1e-15 {
-            return Ok(self.ensure_units()?.angle);
+            return Ok(self.table.ensure_units()?.angle);
         }
         let key = factor.to_bits();
         if let Some(&unit) = self.angle_units.get(&key) {
             return Ok(unit);
         }
-        let units = self.ensure_units()?;
+        let units = self.table.ensure_units()?;
         let factor_text = real(factor)?;
-        let measure = self.alloc_extra(format!(
+        let measure = self.table.alloc_extra(format!(
             "PLANE_ANGLE_MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE({factor_text}),#{})",
             units.angle
         ));
-        let unit = self.alloc_extra(format!(
+        let unit = self.table.alloc_extra(format!(
             "( CONVERSION_BASED_UNIT('CUSTOM',#{measure}) NAMED_UNIT(*) PLANE_ANGLE_UNIT() )"
         ));
         self.angle_units.insert(key, unit);
@@ -1364,51 +1357,41 @@ impl PmiWriter<'_> {
         if let Some(id) = self.inert_aspect {
             return Ok(format!("#{id}"));
         }
-        let id = self.alloc_extra("REPRESENTATION_ITEM('')".into());
+        let id = self.table.alloc_extra("REPRESENTATION_ITEM('')".into());
         self.inert_aspect = Some(id);
         Ok(format!("#{id}"))
     }
 
     fn point_row(&mut self, point: Point3<f64>) -> Result<u64, WriteError> {
-        let scale = self.options.mm_per_unit();
+        let scale = self.table.options.mm_per_unit();
         let x = real(point.x / scale)?;
         let y = real(point.y / scale)?;
         let z = real(point.z / scale)?;
-        Ok(self.alloc_extra(format!("CARTESIAN_POINT('',({x},{y},{z}))")))
+        Ok(self
+            .table
+            .alloc_extra(format!("CARTESIAN_POINT('',({x},{y},{z}))")))
     }
 
     fn direction_row(&mut self, vector: Vector3<f64>) -> Result<u64, WriteError> {
         let x = real(vector.x)?;
         let y = real(vector.y)?;
         let z = real(vector.z)?;
-        Ok(self.alloc_extra(format!("DIRECTION('',({x},{y},{z}))")))
+        Ok(self
+            .table
+            .alloc_extra(format!("DIRECTION('',({x},{y},{z}))")))
     }
 
     fn axis_placement_frame(&mut self, frame: &PmiFrame) -> Result<u64, WriteError> {
         let point = self.point_row(frame.origin)?;
         let z = self.direction_row(frame.normal)?;
         let x = self.direction_row(frame.x_direction)?;
-        Ok(self.alloc_extra(format!("AXIS2_PLACEMENT_3D('',#{point},#{z},#{x})")))
-    }
-
-    fn string_opt(&self, value: Option<&str>) -> String {
-        match value {
-            Some(value) => format!("'{}'", escape_text(value)),
-            None => "$".into(),
-        }
-    }
-
-    fn bool_opt(&self, value: Option<bool>) -> String {
-        match value {
-            Some(true) => ".T.".into(),
-            Some(false) => ".F.".into(),
-            None => "$".into(),
-        }
+        Ok(self
+            .table
+            .alloc_extra(format!("AXIS2_PLACEMENT_3D('',#{point},#{z},#{x})")))
     }
 
     fn remember(&mut self, id: u64) -> String {
-        self.roles.insert(id);
-        format!("#{id}")
+        self.refs.remember(id, ())
     }
 
     fn reference(&mut self, id: Option<u64>) -> String {
@@ -1419,7 +1402,10 @@ impl PmiWriter<'_> {
     }
 
     fn reference_list(&mut self, ids: &[u64]) -> String {
-        let refs: Vec<String> = ids.iter().map(|&id| self.remember(id)).collect();
+        let mut refs = Vec::with_capacity(ids.len());
+        for &id in ids {
+            refs.push(self.remember(id));
+        }
         refs.join(",")
     }
 
@@ -1429,78 +1415,21 @@ impl PmiWriter<'_> {
     }
 
     fn add_record(&mut self, id: u64, body: String) -> Result<(), WriteError> {
-        if id == 0 {
-            return Err(WriteError::Invalid("PMI entity id must be nonzero"));
-        }
-        if self.rows.contains_key(&id) {
-            return Err(WriteError::Invalid("duplicate PMI entity id"));
-        }
-        self.rows.insert(id, body);
-        Ok(())
-    }
-
-    fn alloc_extra(&mut self, body: String) -> u64 {
-        let id = self.next_extra;
-        self.next_extra += 1;
-        self.rows.insert(id, body);
-        id
-    }
-
-    fn ensure_units(&mut self) -> Result<WriterUnits, WriteError> {
-        if let Some(units) = self.units {
-            return Ok(units);
-        }
-        let units = add_writer_units(self.options, 1e-6, |text| self.alloc_extra(text))?;
-        self.units = Some(units);
-        Ok(units)
-    }
-
-    fn context_body(&mut self) -> Result<String, WriteError> {
-        let units = self.ensure_units()?;
-        Ok(format!(
-            "(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{})) GLOBAL_UNIT_ASSIGNED_CONTEXT((#{},#{},#{})) REPRESENTATION_CONTEXT('',''))",
-            units.uncertainty, units.length, units.angle, units.solid_angle
-        ))
-    }
-
-    fn ensure_context(&mut self) -> Result<u64, WriteError> {
-        if let Some(id) = self.context {
-            return Ok(id);
-        }
-        let body = self.context_body()?;
-        let id = self.alloc_extra(body);
-        self.context = Some(id);
-        Ok(id)
+        self.table.insert_record(
+            id,
+            body,
+            "PMI entity id must be nonzero",
+            "duplicate PMI entity id",
+        )
     }
 
     fn finish_rows(mut self) -> Result<BTreeMap<u64, String>, WriteError> {
-        let mut max_id = self.rows.keys().next_back().copied().unwrap_or(0);
-        for &id in self.roles.iter().chain(self.external.keys()) {
-            max_id = max_id.max(id);
-        }
-        self.next_extra = max_id + 1;
-        let external_rows: Vec<(u64, String)> = self
-            .external
-            .iter()
-            .map(|(id, text)| (*id, text.trim().trim_end_matches(';').to_string()))
-            .collect();
-        for (id, text) in external_rows {
-            self.rows.entry(id).or_insert(text);
-        }
-        let roles: Vec<u64> = self.roles.iter().copied().collect();
-        for id in roles {
-            if self.rows.contains_key(&id) {
-                continue;
-            }
-            if let Some(text) = self.external.get(&id) {
-                self.rows
-                    .insert(id, text.trim().trim_end_matches(';').to_string());
-                continue;
-            }
-            self.rows.insert(id, "REPRESENTATION_ITEM('')".into());
-        }
-        self.ensure_context()?;
-        Ok(self.rows)
+        self.table
+            .resolve_references(&self.refs.roles, true, |_, _, _| {
+                Ok("REPRESENTATION_ITEM('')".into())
+            })?;
+        self.table.ensure_context()?;
+        Ok(self.table.rows)
     }
 }
 
