@@ -22,6 +22,7 @@ pub mod brep;
 pub mod csg_write;
 pub mod document;
 pub mod error;
+pub mod face_loops;
 pub mod fea;
 pub mod fea_mesh;
 pub mod fea_result;

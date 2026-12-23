@@ -292,6 +292,12 @@ pub struct Session {
     /// Per-shape census overrides: a document compound counts its shared
     /// definition shapes once, as the reference `nbshapes` does.
     pub(crate) census_overrides: HashMap<String, [usize; 8]>,
+    /// Per-shape `statshape` overrides for document shapes (solid, shell,
+    /// face, free wire counts).
+    pub(crate) statshape_overrides: HashMap<String, [usize; 4]>,
+    /// Second-pass document payloads stored by `WriteStep` so re-reading the
+    /// written file returns the post-write document state.
+    pub(crate) written_steps: HashMap<String, crate::step_doc::StepDocument>,
 }
 
 impl Session {
@@ -332,6 +338,8 @@ impl Session {
             documents: HashMap::new(),
             params: HashMap::new(),
             census_overrides: HashMap::new(),
+            statshape_overrides: HashMap::new(),
+            written_steps: HashMap::new(),
         }
     }
 
@@ -582,6 +590,18 @@ impl Session {
     pub fn census_override(&self, name: &str) -> Option<[usize; 8]> {
         let key = self.resolve_name(name);
         self.census_overrides.get(&key).copied()
+    }
+
+    /// Records the document shape contents attached to a stored shape.
+    pub fn set_statshape_override(&mut self, name: &str, counts: [usize; 4]) {
+        let key = self.resolve_name(name);
+        self.statshape_overrides.insert(key, counts);
+    }
+
+    /// The recorded document shape contents of a stored shape, if any.
+    pub fn statshape_override(&self, name: &str) -> Option<[usize; 4]> {
+        let key = self.resolve_name(name);
+        self.statshape_overrides.get(&key).copied()
     }
 
     /// The removal path of the reference's variable store: drop the table

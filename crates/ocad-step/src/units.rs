@@ -154,7 +154,7 @@ fn measure_pair(params: &[Param]) -> Option<(f64, u64)> {
     Some((value, unit))
 }
 
-fn measure_record(entities: &BTreeMap<u64, Entity>, id: u64) -> Option<(f64, u64)> {
+pub(crate) fn measure_record(entities: &BTreeMap<u64, Entity>, id: u64) -> Option<(f64, u64)> {
     let entity = entities.get(&id)?;
     if let Some(slice) = group_params(&entity.keyword, &entity.params, "measure_with_unit") {
         return measure_pair(slice);

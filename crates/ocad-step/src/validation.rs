@@ -650,18 +650,38 @@ fn compare_quantity(
 
 const PROPERTY_NAME: &str = "geometric validation property";
 
+/// Definition and representation references of a property-definition
+/// representation record, accepting the shape-definition subtype used by
+/// several AP203/AP214 writers for validation properties.
+fn property_representation_pair(entity: &Entity) -> Option<(u64, u64)> {
+    let params = if simple_keyword(entity, "property_definition_representation")
+        || simple_keyword(entity, "shape_definition_representation")
+    {
+        entity.params.as_slice()
+    } else if keyword_has_group(&entity.keyword, "property_definition_representation") {
+        group_params(
+            &entity.keyword,
+            &entity.params,
+            "property_definition_representation",
+        )?
+    } else if keyword_has_group(&entity.keyword, "shape_definition_representation") {
+        group_params(
+            &entity.keyword,
+            &entity.params,
+            "shape_definition_representation",
+        )?
+    } else {
+        return None;
+    };
+    Some((reference_at(params, 0)?, reference_at(params, 1)?))
+}
+
 /// Extracts geometric validation property records from buffered instances.
 pub(crate) fn extract_validation(instances: &BTreeMap<u64, Entity>, file: &mut MappedFile) {
     let fallback_length = file.units.length_to_mm;
     let mut out = ValidationModel::default();
     for entity in instances.values() {
-        if !simple_keyword(entity, "property_definition_representation") {
-            continue;
-        }
-        let (Some(property_id), Some(rep_id)) = (
-            reference_at(&entity.params, 0),
-            reference_at(&entity.params, 1),
-        ) else {
+        let Some((property_id, rep_id)) = property_representation_pair(entity) else {
             continue;
         };
         let Some(property) = instances.get(&property_id) else {
@@ -858,30 +878,38 @@ fn parse_quantity(
         if !coords.iter().all(|value| value.is_finite()) {
             return None;
         }
-        let name = name?;
-        let name = name.trim();
-        if name.eq_ignore_ascii_case("centre point") {
-            return Some(ValidationQuantity::CentroidMm(Point3::from(coords)));
-        }
-        if name.eq_ignore_ascii_case("surface centre point") {
-            return Some(ValidationQuantity::SheetCentroidMm(Point3::from(coords)));
-        }
-        return None;
+        let _ = name;
+        let lower = name
+            .map(|value| value.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let sheet = lower.contains("surface centre")
+            || lower.contains("surface center")
+            || lower.contains("sheet");
+        return Some(if sheet {
+            ValidationQuantity::SheetCentroidMm(Point3::from(coords))
+        } else {
+            ValidationQuantity::CentroidMm(Point3::from(coords))
+        });
     }
     if !keyword_has_group(&entity.keyword, "measure_representation_item") {
         return None;
     }
     let simple = !entity.keyword.contains('&');
+    let raw_name = |param: Option<&Param>| match param {
+        Some(Param::Str(value)) => value.clone(),
+        _ => String::new(),
+    };
     let (name, value, unit_id) = if simple {
         (
-            string_at(&entity.params, 0)?,
+            raw_name(entity.params.first()),
             entity.params.get(1)?,
             reference_at(&entity.params, 2)?,
         )
     } else {
         let name = group_params(&entity.keyword, &entity.params, "representation_item")
-            .and_then(|slice| string_at(slice, 0))
-            .or_else(|| first_string(&entity.params))?;
+            .and_then(|slice| slice.first())
+            .map(|param| raw_name(Some(param)))
+            .unwrap_or_default();
         let measure = group_params(&entity.keyword, &entity.params, "measure_with_unit")?;
         (name, measure.first()?, reference_of(measure.get(1)?)?)
     };
@@ -889,27 +917,21 @@ fn parse_quantity(
         return None;
     };
     let raw = number_of(inner)?;
-    let name = name.trim();
-    let (dimension, make): (i32, fn(f64) -> ValidationQuantity) = if kind
-        .eq_ignore_ascii_case("volume_measure")
-        && name.eq_ignore_ascii_case("volume measure")
-    {
-        (3, ValidationQuantity::VolumeMm3)
-    } else if kind.eq_ignore_ascii_case("area_measure")
-        && name.eq_ignore_ascii_case("surface area measure")
-    {
-        (2, ValidationQuantity::SurfaceAreaMm2)
-    } else if kind.eq_ignore_ascii_case("area_measure")
-        && name.eq_ignore_ascii_case("wetted area measure")
-    {
-        (2, ValidationQuantity::WettedAreaMm2)
-    } else if kind.eq_ignore_ascii_case("area_measure")
-        && name.eq_ignore_ascii_case("independent surface area measure")
-    {
-        (2, ValidationQuantity::SheetAreaMm2)
-    } else {
-        return None;
-    };
+    let lower = name.trim().to_ascii_lowercase();
+    let (dimension, make): (i32, fn(f64) -> ValidationQuantity) =
+        if kind.eq_ignore_ascii_case("volume_measure") {
+            (3, ValidationQuantity::VolumeMm3)
+        } else if kind.eq_ignore_ascii_case("area_measure") {
+            if lower.contains("wetted") {
+                (2, ValidationQuantity::WettedAreaMm2)
+            } else if lower.contains("independent") || lower.contains("sheet") {
+                (2, ValidationQuantity::SheetAreaMm2)
+            } else {
+                (2, ValidationQuantity::SurfaceAreaMm2)
+            }
+        } else {
+            return None;
+        };
     let scale = derived_unit_scale(instances, unit_id, dimension)?;
     let scaled = raw * scale;
     scaled.is_finite().then(|| make(scaled))
@@ -932,37 +954,106 @@ fn derived_unit_scale(
                 None
             }
         })?;
-    let Param::List(items) = elements.first()? else {
-        return None;
-    };
-    let mut scale = 1.0f64;
-    let mut total = 0i32;
-    for item in items {
-        let element_id = reference_of(item)?;
-        let element = instances.get(&element_id)?;
-        let params = if element.keyword.contains('&') {
-            group_params(&element.keyword, &element.params, "derived_unit_element")?
-        } else if simple_keyword(element, "derived_unit_element") {
-            element.params.as_slice()
-        } else {
-            return None;
-        };
-        let unit_id = reference_at(params, 0)?;
-        let exponent_raw = number_of(params.get(1)?)?;
-        if !exponent_raw.is_finite() || (exponent_raw - exponent_raw.round()).abs() > 1e-9 {
-            return None;
+    if let Some(Param::List(items)) = elements.first() {
+        let mut scale = 1.0f64;
+        let mut total = 0i32;
+        let mut complete = true;
+        for item in items {
+            let Some(element_id) = reference_of(item) else {
+                complete = false;
+                break;
+            };
+            let Some(element) = instances.get(&element_id) else {
+                complete = false;
+                break;
+            };
+            let params = if element.keyword.contains('&') {
+                group_params(&element.keyword, &element.params, "derived_unit_element")
+            } else if simple_keyword(element, "derived_unit_element") {
+                Some(element.params.as_slice())
+            } else {
+                None
+            };
+            let (Some(exponent_raw), Some(unit_id)) = (
+                params.and_then(|slice| number_of(slice.get(1)?)),
+                params.and_then(|slice| reference_at(slice, 0)),
+            ) else {
+                complete = false;
+                break;
+            };
+            if !exponent_raw.is_finite() || (exponent_raw - exponent_raw.round()).abs() > 1e-9 {
+                complete = false;
+                break;
+            }
+            let exponent = exponent_raw.round() as i32;
+            if !(-3..=3).contains(&exponent) {
+                complete = false;
+                break;
+            }
+            let Some((Facet::Length, factor_mm)) = unit_factor(instances, unit_id, 0) else {
+                complete = false;
+                break;
+            };
+            scale *= factor_mm.powi(exponent);
+            total += exponent;
         }
-        let exponent = exponent_raw.round() as i32;
-        if !(-3..=3).contains(&exponent) {
-            return None;
+        if complete {
+            return (total == dimension && scale.is_finite() && scale > 0.0).then_some(scale);
         }
-        let (Facet::Length, factor_mm) = unit_factor(instances, unit_id, 0)? else {
-            return None;
-        };
-        scale *= factor_mm.powi(exponent);
-        total += exponent;
     }
-    (total == dimension && scale.is_finite() && scale > 0.0).then_some(scale)
+    // Complex area/volume units built from a base length unit
+    // (`(AREA_UNIT() CONVERSION_BASED_UNIT('INCH', ...) NAMED_UNIT(#))` or
+    // `(... SI_UNIT(.MILLI., .METRE.) VOLUME_UNIT())`).
+    let base_factor = base_length_factor(instances, entity, 0)?;
+    let implied = if keyword_has_group(&entity.keyword, "area_unit") {
+        2
+    } else if keyword_has_group(&entity.keyword, "volume_unit") {
+        3
+    } else if keyword_has_group(&entity.keyword, "length_unit") {
+        1
+    } else {
+        dimension
+    };
+    let scale = base_factor.powi(dimension);
+    (implied == dimension && scale.is_finite() && scale > 0.0).then_some(scale)
+}
+
+fn base_length_factor(
+    instances: &BTreeMap<u64, Entity>,
+    entity: &Entity,
+    depth: usize,
+) -> Option<f64> {
+    if depth > 8 {
+        return None;
+    }
+    if keyword_has_group(&entity.keyword, "si_unit") {
+        let slice = group_params(&entity.keyword, &entity.params, "si_unit")?;
+        let prefix = match slice.first() {
+            Some(Param::Enumeration(name)) => crate::units::si_prefix(name)?,
+            _ => 1.0,
+        };
+        let name = match slice.get(1) {
+            Some(Param::Enumeration(name)) => name.as_str(),
+            _ => return None,
+        };
+        if name == "metre" {
+            return Some(prefix * 1000.0);
+        }
+        return None;
+    }
+    if keyword_has_group(&entity.keyword, "conversion_based_unit") {
+        let slice = group_params(&entity.keyword, &entity.params, "conversion_based_unit")?;
+        let measure_ref = match slice.get(1) {
+            Some(Param::Reference(reference)) => *reference,
+            _ => return None,
+        };
+        let (value, target_unit) = crate::units::measure_record(instances, measure_ref)?;
+        let target = instances.get(&target_unit)?;
+        let target_factor = base_length_factor(instances, target, depth + 1)?;
+        let factor = value * target_factor;
+        return (factor.is_finite() && factor > 0.0).then_some(factor);
+    }
+    None
 }
 
 #[cfg(test)]

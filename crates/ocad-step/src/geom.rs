@@ -1979,6 +1979,68 @@ impl MappedFile {
     pub fn surface_flipped(&self, surface: u64) -> bool {
         self.model.surface_flipped(surface)
     }
+
+    /// Whether an `EDGE_CURVE` collapses to a single point: both ends use
+    /// one vertex and its carrier curve lies within precision of that point.
+    pub fn edge_curve_degenerated(&self, edge_curve_id: u64) -> bool {
+        let Some(edge) = self
+            .edge_curves
+            .iter()
+            .find(|edge| edge.id == edge_curve_id)
+        else {
+            return false;
+        };
+        if edge.start != edge.end {
+            return false;
+        }
+        let Some(vertex) = self
+            .vertex_points
+            .iter()
+            .find(|vertex| vertex.id == edge.start)
+        else {
+            return false;
+        };
+        let Some(MappedPoint::P3(target)) = self.model.point(vertex.point) else {
+            return false;
+        };
+        let Some(curve) = self.model.curve(edge.curve) else {
+            return false;
+        };
+        fn collapses(curve: &MappedCurve, target: &Point3<f64>, depth: usize) -> bool {
+            let tol = 1.0e-6;
+            if depth > 8 {
+                return false;
+            }
+            match curve {
+                MappedCurve::Line(_, magnitude) => *magnitude <= tol,
+                MappedCurve::Spline(spline) => spline.controls().iter().all(|control| {
+                    spline
+                        .point(0.5 * (spline.domain().0 + spline.domain().1))
+                        .is_ok()
+                        && (Point3::new(control.x, control.y, control.z) - *target).norm() <= tol
+                }),
+                MappedCurve::Trimmed { basis, .. } => collapses(basis, target, depth + 1),
+                MappedCurve::Offset {
+                    basis, distance, ..
+                } => distance.abs() <= tol && collapses(basis, target, depth + 1),
+                MappedCurve::Circle(_) | MappedCurve::Ellipse(_) => {
+                    [0.0, std::f64::consts::FRAC_PI_2, std::f64::consts::PI]
+                        .iter()
+                        .all(|t| {
+                            mapped_curve_point(curve, *t)
+                                .is_some_and(|point| (point - *target).norm() <= tol)
+                        })
+                }
+                MappedCurve::Parabola(_) | MappedCurve::Hyperbola(_) => {
+                    [0.0, 1.0, -1.0].iter().all(|t| {
+                        mapped_curve_point(curve, *t)
+                            .is_some_and(|point| (point - *target).norm() <= tol)
+                    })
+                }
+            }
+        }
+        collapses(curve, target, 0)
+    }
 }
 
 /// A built value, kept in the resolution cache. `Other` marks entities that
