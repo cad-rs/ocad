@@ -1372,6 +1372,48 @@ fn edge_uv_endpoints(
     Ok((surface_to_uv(surface, p0)?, surface_to_uv(surface, p1)?))
 }
 
+/// Longitude and v-span of a cone ruling or sphere meridian line. The
+/// apex/pole endpoint has an undefined longitude, so the ruling's
+/// longitude reads from the arc midpoint while the non-pole endpoint must
+/// agree with it.
+fn line_uv_span(
+    surface: &Surface,
+    curve: &Curve3,
+    range: (f64, f64),
+    t: &Tolerances,
+) -> Result<(f64, (f64, f64)), DomainError> {
+    let p0 = curve.point(range.0).map_err(|_| DomainError::Missing)?;
+    let p1 = curve.point(range.1).map_err(|_| DomainError::Missing)?;
+    let pm = curve
+        .point(0.5 * (range.0 + range.1))
+        .map_err(|_| DomainError::Missing)?;
+    let (u0, v0) = surface_to_uv(surface, p0)?;
+    let (u1, v1) = surface_to_uv(surface, p1)?;
+    let (um, _) = surface_to_uv(surface, pm)?;
+    let near_pole = |p: Point3<f64>| -> bool {
+        match surface {
+            Surface::Cone(c) => {
+                let d = p - c.apex();
+                let axial = d.dot(&c.axis());
+                (d - c.axis() * axial).norm() <= 1.0e-9 * axial.abs().max(1.0)
+            }
+            Surface::Sphere(sp) => {
+                let d = p - sp.center();
+                let axial = d.dot(&sp.z_dir());
+                (d - sp.z_dir() * axial).norm() <= 1.0e-9 * sp.radius()
+            }
+            _ => false,
+        }
+    };
+    if !near_pole(p0) && angle_diff(u0, um).abs() > t.angular {
+        return Err(DomainError::Unsupported);
+    }
+    if !near_pole(p1) && angle_diff(u1, um).abs() > t.angular {
+        return Err(DomainError::Unsupported);
+    }
+    Ok((um, (v0, v1)))
+}
+
 /// Wall-metric distance from `(u, v)` to one edge's uv image. On planes
 /// the uv frame is orthonormal so this is the plain 2D distance; on
 /// cylinder walls the angular coordinate is scaled by the radius, giving
@@ -1461,10 +1503,7 @@ pub fn edge_uv_distance(
             // generator, so the gate is the endpoints' shared longitude
             // (the uv image is the vertical segment), not an
             // axis-parallel direction.
-            let ((ue, v0), (ue1, v1)) = edge_uv_endpoints(surface, curve, range)?;
-            if angle_diff(ue, ue1).abs() > t.angular {
-                return Err(DomainError::Unsupported);
-            }
+            let (ue, (v0, v1)) = line_uv_span(surface, curve, range, t)?;
             let (lo, hi) = if v0 <= v1 { (v0, v1) } else { (v1, v0) };
             let dv = (v.clamp(lo, hi) - v).abs();
             let radius = v.abs() * s.semi_angle().tan().abs();
@@ -1493,10 +1532,10 @@ pub fn edge_uv_distance(
             if (c.normal().dot(&s.axis()).abs() - 1.0).abs() > t.angular {
                 return Err(DomainError::Unsupported);
             }
-            let (_, vc) = surface_to_uv(surface, c.center())?;
+            let (_, vc) = surface_to_uv(surface, c.point(0.5 * (range.0 + range.1)))?;
             let dv = v - vc;
             let scale = vc.abs() * s.semi_angle().tan().abs();
-            let (start_u, sweep) = arc_extent(s.axis(), c, range);
+            let (start_u, sweep) = arc_extent(surface, s.axis(), c, range);
             let rel = (u - start_u).rem_euclid(tau);
             let dang = if sweep >= 0.0 {
                 if rel <= sweep {
@@ -1517,10 +1556,7 @@ pub fn edge_uv_distance(
         (Surface::Sphere(s), Curve3::Line(_)) => {
             // Iso-u meridian (including the pole placeholders): the gate
             // is the endpoints' shared longitude.
-            let ((ue, v0), (ue1, v1)) = edge_uv_endpoints(surface, curve, range)?;
-            if angle_diff(ue, ue1).abs() > t.angular {
-                return Err(DomainError::Unsupported);
-            }
+            let (ue, (v0, v1)) = line_uv_span(surface, curve, range, t)?;
             let (lo, hi) = if v0 <= v1 { (v0, v1) } else { (v1, v0) };
             let dv = (v.clamp(lo, hi) - v).abs();
             let parallel = s.radius() * v.cos();
@@ -1547,10 +1583,10 @@ pub fn edge_uv_distance(
             if (c.normal().dot(&s.z_dir()).abs() - 1.0).abs() > t.angular {
                 return Err(DomainError::Unsupported);
             }
-            let (_, vc) = surface_to_uv(surface, c.center())?;
+            let (_, vc) = surface_to_uv(surface, c.point(0.5 * (range.0 + range.1)))?;
             let dv = v - vc;
             let scale = (s.radius() * vc.cos()).abs();
-            let (start_u, sweep) = arc_extent(s.z_dir(), c, range);
+            let (start_u, sweep) = arc_extent(surface, s.z_dir(), c, range);
             let rel = (u - start_u).rem_euclid(tau);
             let dang = if sweep >= 0.0 {
                 if rel <= sweep {
@@ -2612,30 +2648,27 @@ pub fn count_ray_crossing(
                     }
                     return Ok(0);
                 }
-                let (_, vc) = surface_to_uv(surface, c.center())?;
-                let du_a = angle_diff(u, a.0).abs();
-                let du_b = angle_diff(u, b.0).abs();
-                if du_a <= t.angular || du_b <= t.angular {
-                    return Ok(0); // grazing an endpoint
-                }
-                let (start_u, sweep) = arc_extent(axis, c, range);
-                let rel = (u - start_u).rem_euclid(std::f64::consts::TAU);
-                let inside_span = if sweep >= 0.0 {
-                    rel <= sweep + t.angular
+                let (_, vc) = surface_to_uv(surface, c.point(0.5 * (range.0 + range.1)))?;
+                let (start_u, sweep) = arc_extent(surface, axis, c, range);
+                let tau = std::f64::consts::TAU;
+                let span = sweep.abs();
+                let mut along = if sweep >= 0.0 {
+                    (u - start_u).rem_euclid(tau)
                 } else {
-                    rel >= std::f64::consts::TAU + sweep - t.angular
+                    (start_u - u).rem_euclid(tau)
                 };
+                if along <= t.angular || tau - along <= t.angular {
+                    along = 0.0;
+                }
+                let inside_span =
+                    span >= tau - t.angular || (along < span && span - along > t.angular);
                 if vc > v + t.linear && inside_span {
                     Ok(1)
                 } else {
                     Ok(0)
                 }
             } else {
-                let ue = a.0;
-                let du = angle_diff(u, ue).abs();
-                if du <= t.angular {
-                    return Err(DomainError::Unsupported); // ray along the ruling
-                }
+                let _ = line_uv_span(surface, curve, range, t)?;
                 Ok(0)
             }
         }
@@ -2729,18 +2762,22 @@ fn surface_param_normal(surface: &Surface) -> Vector3<f64> {
 /// The angular extent of a latitude arc on a revolution wall as
 /// `(start_u, signed_sweep)` (the wall-generic form of the cylinder
 /// helper).
-fn arc_extent(axis: Vector3<f64>, c: &ocad_geom::Circle3, range: (f64, f64)) -> (f64, f64) {
+fn arc_extent(
+    surface: &Surface,
+    axis: Vector3<f64>,
+    c: &ocad_geom::Circle3,
+    range: (f64, f64),
+) -> (f64, f64) {
     let winding = if c.normal().dot(&axis) >= 0.0 {
         1.0
     } else {
         -1.0
     };
-    // The sweep follows the arc's own parametrized direction, signed by
-    // the winding around the wall axis; the wrapped comparisons in the
-    // callers only need a consistent origin on the same circle, which the
-    // arc's parameter start provides.
+    let start_u = surface_to_uv(surface, c.point(range.0))
+        .map(|(u, _)| u)
+        .unwrap_or(range.0);
     let span = (range.1 - range.0) * winding;
-    (range.0, span)
+    (start_u, span)
 }
 
 /// Signed uv area of one loop, in the face's own (u, v) coordinates.
@@ -3736,7 +3773,9 @@ pub fn orient_face_loops(
 mod tests {
     use super::*;
     use ocad_build::BodyBuilder;
-    use ocad_geom::{Circle3, Cylinder, Ellipse3, Hyperbola3, Line3, Parabola3, Plane, Sphere};
+    use ocad_geom::{
+        Circle3, Cone, Cylinder, Ellipse3, Hyperbola3, Line3, Parabola3, Plane, Sphere,
+    };
     use ocad_topo::FaceUse;
     use ocad_topo::Loop;
     use ocad_topo::Sense;
@@ -4537,6 +4576,113 @@ mod tests {
             "({u}, {v})"
         );
     }
+    fn test_cone() -> Cone {
+        Cone::try_new(
+            Point3::origin(),
+            Vector3::z(),
+            Vector3::x(),
+            Vector3::y(),
+            std::f64::consts::FRAC_PI_4,
+        )
+        .unwrap()
+    }
+
+    /// A cone ruling through the apex has an undefined longitude at the
+    /// apex; the ruling longitude comes from the midpoint and the v-span
+    /// from the endpoints.
+    #[test]
+    fn cone_ruling_line_reads_longitude_at_midpoint_not_apex() {
+        let cone = test_cone();
+        let surface = Surface::Cone(cone.clone());
+        let v = 10.0;
+        let base = cone.apex() + cone.axis() * v + cone.y_dir() * (v * cone.semi_angle().tan());
+        let delta = base - cone.apex();
+        let len = delta.norm();
+        let line = Line3::try_new(cone.apex(), delta / len).unwrap();
+        let curve = Curve3::Line(line);
+        let (u, (v0, v1)) = line_uv_span(&surface, &curve, (0.0, len), &tols()).unwrap();
+        assert!(
+            angle_diff(u, std::f64::consts::FRAC_PI_2).abs() < 1.0e-9,
+            "u={u}"
+        );
+        assert!(
+            v0.abs() < 1.0e-9 && (v1 - v).abs() < 1.0e-9,
+            "v=({v0},{v1})"
+        );
+    }
+
+    /// A cone latitude arc's parameter origin is the circle frame's own
+    /// zero, not the cone's u zero; the boundary distance reads the arc's
+    /// actual longitude.
+    #[test]
+    fn cone_latitude_arc_uses_circle_frame_longitude() {
+        let cone = test_cone();
+        let surface = Surface::Cone(cone.clone());
+        let v = 10.0;
+        let radius = v * cone.semi_angle().tan();
+        let center = cone.apex() + cone.axis() * v;
+        let circle = Circle3::try_new(center, Vector3::y(), -Vector3::x(), radius).unwrap();
+        let curve = Curve3::Circle(circle);
+        let dist = edge_uv_distance(
+            &surface,
+            &curve,
+            (0.0, std::f64::consts::FRAC_PI_2),
+            0.75 * std::f64::consts::PI,
+            v,
+            &tols(),
+        )
+        .unwrap();
+        assert!(dist < 1.0e-9, "dist={dist}");
+    }
+
+    /// A rim ray through the shared vertex of two arcs counts once, and a
+    /// start-endpoint rounding residual on a negative sweep stays inside.
+    #[test]
+    fn cone_latitude_arc_shared_vertex_counts_once() {
+        let cone = test_cone();
+        let surface = Surface::Cone(cone.clone());
+        let v_rim = 10.0;
+        let radius = v_rim * cone.semi_angle().tan();
+        let center = cone.apex() + cone.axis() * v_rim;
+        let circle = Circle3::try_new(center, Vector3::x(), Vector3::y(), radius).unwrap();
+        let first = Curve3::Circle(circle.clone());
+        let second = Curve3::Circle(circle);
+        let query_u = std::f64::consts::FRAC_PI_2 + 1.0e-14;
+        let t = tols();
+        let a = count_ray_crossing(
+            &surface,
+            &first,
+            (0.0, std::f64::consts::FRAC_PI_2),
+            query_u,
+            5.0,
+            &t,
+        )
+        .unwrap();
+        let b = count_ray_crossing(
+            &surface,
+            &second,
+            (std::f64::consts::FRAC_PI_2, std::f64::consts::PI),
+            query_u,
+            5.0,
+            &t,
+        )
+        .unwrap();
+        assert_eq!(a + b, 1, "a={a} b={b}");
+
+        let reversed = Circle3::try_new(center, Vector3::y(), Vector3::x(), radius).unwrap();
+        let reversed_curve = Curve3::Circle(reversed);
+        let neg = count_ray_crossing(
+            &surface,
+            &reversed_curve,
+            (0.0, std::f64::consts::FRAC_PI_2),
+            query_u,
+            5.0,
+            &t,
+        )
+        .unwrap();
+        assert_eq!(neg, 1);
+    }
+
     /// An offset-over-extrusion carrier (spline basis, unbounded ruling
     /// axis) projects through the deterministic mid-profile seed without a
     /// caller seed.

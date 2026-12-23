@@ -2208,8 +2208,8 @@ fn plane_cylinder(
         // the section circle always exists, centered where the axis
         // pierces the plane (the reference solver's line-plane crossing;
         // tangency and emptiness are impossible in this configuration).
-        let gap = (cy.origin() - pl.origin()).dot(&n);
-        let center = cy.origin() - gap * n;
+        let denom = cy.axis().dot(&n);
+        let center = cy.origin() + cy.axis() * ((pl.origin() - cy.origin()).dot(&n) / denom);
         let (x_dir, y_dir) = (cy.x_dir(), cy.y_dir());
         match Circle3::try_new(center, x_dir, y_dir, cy.radius()) {
             Ok(circle) => Ok(SurfacePairResult::Curves(vec![SectionCurve::Circle(
@@ -4129,6 +4129,32 @@ mod march_tests {
             panic!("expected curves");
         };
         assert!(matches!(curves[0], SectionCurve::Circle(_)));
+    }
+
+    /// A plane within the angular tolerance of perpendicular still gets a
+    /// circle centered on the axis-plane crossing, so every point stays on
+    /// the cylinder surface.
+    #[test]
+    fn near_perpendicular_plane_cylinder_circle_stays_on_the_cylinder() {
+        let n = Vector3::new(1.0e-7, 0.0, 1.0).normalize();
+        let pl = plane([0.0, 0.0, 4.0], n);
+        let cy = cylinder(Vector3::new(0.0, 0.0, 1.0), 3.0, [0.0, 0.0, 0.0]);
+        let r = intersect_analytic(&pl, &cy, &tols()).unwrap();
+        let SurfacePairResult::Curves(curves) = r else {
+            panic!("expected curves");
+        };
+        let SectionCurve::Circle(circle) = &curves[0] else {
+            panic!("exact circle expected, got {curves:?}");
+        };
+        let axis_x = circle.center().x;
+        let axis_y = circle.center().y;
+        assert!(axis_x.abs() < 1.0e-12 && axis_y.abs() < 1.0e-12);
+        let implicit = ImplicitOf::of(&cy).unwrap();
+        for k in 0..16 {
+            let t = std::f64::consts::TAU * k as f64 / 16.0;
+            let residual = implicit.value(circle.point(t));
+            assert!(residual.abs() < 1.0e-9, "cylinder residual {residual}");
+        }
     }
 
     /// The oblique plane-cylinder cut lands the exact ellipse arm: the
