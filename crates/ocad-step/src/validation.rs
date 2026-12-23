@@ -673,7 +673,8 @@ pub(crate) fn extract_validation(instances: &BTreeMap<u64, Entity>, file: &mut M
         let Some(name) = string_at(&property.params, 0) else {
             continue;
         };
-        if !name.trim().eq_ignore_ascii_case(PROPERTY_NAME) {
+        let normalized = name.trim().replace('_', " ").to_ascii_lowercase();
+        if normalized != PROPERTY_NAME {
             continue;
         }
         let Some(target_id) = reference_at(&property.params, 2) else {
@@ -997,6 +998,20 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let body = ocad_build::prim::box_solid([1.0, 2.0, 3.0], 2.0, 4.0, 6.0).unwrap();
         let centroid = planar_solid_centroid(&body).expect("planar centroid");
         assert!((centroid - Point3::new(2.0, 4.0, 6.0)).norm() < 1e-9);
+    }
+
+    #[test]
+    fn accepts_underscore_property_names() {
+        let fixture = FIXTURE.replace(
+            "'geometric validation property'",
+            "'geometric_validation_property'",
+        );
+        let mut driver = Driver::new();
+        let mut mapper = GeometryMapper::new();
+        driver.feed(fixture.as_bytes(), &mut mapper).unwrap();
+        driver.finish(&mut mapper).unwrap();
+        let file = mapper.finalize().unwrap();
+        assert_eq!(file.validation.properties.len(), 1);
     }
 
     #[test]

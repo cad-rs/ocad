@@ -143,6 +143,7 @@ const NOOP_COMMANDS: &[&str] = &[
     "2dclear",
     "donly",
     "dall",
+    "isos",
 ];
 
 impl Registry {
@@ -150,7 +151,7 @@ impl Registry {
     /// props, rigid transforms, direct booleans). Batch 0 delivered `box` +
     /// `nbshapes`; the boolean families landed with the two-box pins.
     pub fn batch0() -> Self {
-        Registry {
+        let mut registry = Registry {
             commands: vec![
                 Command {
                     name: "box",
@@ -1307,7 +1308,9 @@ impl Registry {
                 handler: commands::noop,
             }))
             .collect(),
-        }
+        };
+        crate::step_doc::register_commands(&mut registry.commands);
+        registry
     }
 
     pub fn get(&self, name: &str) -> Option<&Command> {

@@ -285,6 +285,13 @@ pub struct Session {
     pub(crate) history: Option<crate::history::OperationHistory>,
     /// Named histories stored by `savehistory`.
     pub(crate) histories: HashMap<String, crate::history::OperationHistory>,
+    /// The document namespace of the STEP/XDE command bridge.
+    pub(crate) documents: HashMap<String, crate::step_doc::Document>,
+    /// The interface static parameter table (`param`).
+    pub(crate) params: HashMap<String, String>,
+    /// Per-shape census overrides: a document compound counts its shared
+    /// definition shapes once, as the reference `nbshapes` does.
+    pub(crate) census_overrides: HashMap<String, [usize; 8]>,
 }
 
 impl Session {
@@ -322,6 +329,9 @@ impl Session {
             history_needed: true,
             history: None,
             histories: HashMap::new(),
+            documents: HashMap::new(),
+            params: HashMap::new(),
+            census_overrides: HashMap::new(),
         }
     }
 
@@ -560,6 +570,18 @@ impl Session {
 
     pub fn set_num(&mut self, name: &str, value: f64) {
         self.vars.insert(name.to_string(), Var::Num(value));
+    }
+
+    /// Records the unique-subshape census attached to a stored shape.
+    pub fn set_census_override(&mut self, name: &str, counts: [usize; 8]) {
+        let key = self.resolve_name(name);
+        self.census_overrides.insert(key, counts);
+    }
+
+    /// The recorded unique-subshape census of a stored shape, if any.
+    pub fn census_override(&self, name: &str) -> Option<[usize; 8]> {
+        let key = self.resolve_name(name);
+        self.census_overrides.get(&key).copied()
     }
 
     /// The removal path of the reference's variable store: drop the table

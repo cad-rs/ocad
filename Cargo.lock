@@ -350,6 +350,7 @@ dependencies = [
  "ocad-kernel",
  "ocad-math",
  "ocad-modeling",
+ "ocad-step",
  "ocad-topo",
  "ocad-topoalgo",
  "regex",

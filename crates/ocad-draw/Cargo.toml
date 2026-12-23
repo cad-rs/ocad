@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 ocad-modeling = { path = "../ocad-modeling" }
+ocad-step = { path = "../ocad-step" }
 ocad-topoalgo = { path = "../ocad-topoalgo" }
 ocad-build = { path = "../ocad-build" }
 ocad-brep = { path = "../ocad-brep" }
