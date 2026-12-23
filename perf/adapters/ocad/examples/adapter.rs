@@ -17,6 +17,8 @@ const OPS: &[&str] = &[
     "box",
     "cylinder",
     "sphere",
+    "cone",
+    "torus",
     "union",
     "difference",
     "intersection",
@@ -70,6 +72,8 @@ impl Backend for OcadBackend {
             "box" => build_box(args).map(|(body, _)| OcadEntity::Body(Box::new(body))),
             "cylinder" => build_cylinder(args).map(|(body, _)| OcadEntity::Body(Box::new(body))),
             "sphere" => build_sphere(args).map(|(body, _)| OcadEntity::Body(Box::new(body))),
+            "cone" => build_cone(args).map(|(body, _)| OcadEntity::Body(Box::new(body))),
+            "torus" => build_torus(args).map(|(body, _)| OcadEntity::Body(Box::new(body))),
             "union" | "difference" | "intersection" => {
                 run_boolean(op, args, handles, &self.tolerances)
                     .map(|(body, _)| OcadEntity::Body(Box::new(body)))
@@ -112,9 +116,24 @@ impl Backend for OcadBackend {
                     precopy_ns: None,
                 })
             }
+            "cone" => {
+                let (body, duration_ns) = build_cone(args)?;
+                Ok(TimedResult {
+                    value: OcadEntity::Body(Box::new(body)),
+                    duration_ns,
+                    precopy_ns: None,
+                })
+            }
+            "torus" => {
+                let (body, duration_ns) = build_torus(args)?;
+                Ok(TimedResult {
+                    value: OcadEntity::Body(Box::new(body)),
+                    duration_ns,
+                    precopy_ns: None,
+                })
+            }
             "union" | "difference" | "intersection" => {
-                let (body, duration_ns) =
-                    run_boolean(op, args, handles, &self.tolerances)?;
+                let (body, duration_ns) = run_boolean(op, args, handles, &self.tolerances)?;
                 Ok(TimedResult {
                     value: OcadEntity::Body(Box::new(body)),
                     duration_ns,
@@ -324,12 +343,41 @@ fn build_sphere(args: &Value) -> Result<(Body, u64), AdapterError> {
     Ok((result?, duration_ns))
 }
 
+fn build_cone(args: &Value) -> Result<(Body, u64), AdapterError> {
+    let origin = array3(args, "origin", Some([0.0, 0.0, 0.0]))?;
+    let base = number(args, "base_radius")?;
+    let top = number(args, "top_radius")?;
+    let height = number(args, "height")?;
+    if base < 0.0 || top < 0.0 || base + top <= 0.0 || height <= 0.0 || base == top {
+        return Err(AdapterError::invalid("cone radii/height out of range"));
+    }
+    let start = Instant::now();
+    let result = ocad_build::prim::cone_solid(base, top, height)
+        .map(|body| translate(body, origin))
+        .map_err(|err| AdapterError::failed(err.to_string()));
+    let duration_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    Ok((result?, duration_ns))
+}
+
+fn build_torus(args: &Value) -> Result<(Body, u64), AdapterError> {
+    let center = array3(args, "center", Some([0.0, 0.0, 0.0]))?;
+    let major = number(args, "major_radius")?;
+    let minor = number(args, "minor_radius")?;
+    if minor <= 0.0 || minor >= major {
+        return Err(AdapterError::invalid("torus needs 0 < minor < major"));
+    }
+    let start = Instant::now();
+    let result = ocad_build::prim::torus_solid(major, minor)
+        .map(|body| translate(body, center))
+        .map_err(|err| AdapterError::failed(err.to_string()));
+    let duration_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    Ok((result?, duration_ns))
+}
+
 fn body_handle(handles: &HandleTable<OcadEntity>, id: u64) -> Result<&Body, AdapterError> {
     match handles.get(id)? {
         OcadEntity::Body(body) => Ok(body.as_ref()),
-        OcadEntity::Bytes(_) => Err(AdapterError::invalid(format!(
-            "handle {id} is not a body"
-        ))),
+        OcadEntity::Bytes(_) => Err(AdapterError::invalid(format!("handle {id} is not a body"))),
     }
 }
 

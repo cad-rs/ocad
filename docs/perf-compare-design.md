@@ -1,7 +1,7 @@
 # 跨内核 CAD 操作与 STEP I/O 性能比较工具设计（暂名 cadperf）
 
 - 日期: 2026-12-24
-- 状态: P0 已完成；P1 进行中（2026-12-24：8 个 Rust 内核适配器均已接入：`solidcore`、`springrep`、`scx`（工具链 1.100.0）与 `workpiece` 支持基元/布尔/圆角/倒角/STEP 读写，新增 8 个曲面布尔用例后共 18 个闭式用例全部通过；`brepkit` 与 `cadrs` 缺圆角/倒角（16/18），`popkern` 缺 cone/圆角/倒角（15/18），`ocad` 不支持 cone/torus/圆角/倒角（13/18）；支持 `--memory` 独立进程峰值 RSS 轮；本机 macOS 全量 8 内核计时与 RSS 摘要已写入 `docs/perf-results/2026-12-24-macos-aarch64.md`；同日新增 OCCT 8.0.2 参考列 `occt`（cadrum 0.9.3 封装，18 个闭式用例全部通过），9 内核全量计时与 RSS 摘要已写入 `docs/perf-results/2026-12-24-macos-aarch64-nine-kernels.md`。Linux 实测与 STEP 写出的独立/交叉读取器验证待续）。当前比较已调研的 Rust 内核（含受限 ocad 适配器）与 OCCT 8.0.2 参考列
+- 状态: P0 已完成；P1 进行中（2026-12-24：8 个 Rust 内核适配器均已接入：`solidcore`、`springrep`、`scx`（工具链 1.100.0）与 `workpiece` 支持基元/布尔/圆角/倒角/STEP 读写，新增 8 个曲面布尔用例后共 18 个闭式用例全部通过；`brepkit` 与 `cadrs` 缺圆角/倒角（16/18），`popkern` 缺 cone/圆角/倒角（15/18），`ocad` 缺圆角/倒角（16/18）；支持 `--memory` 独立进程峰值 RSS 轮；本机 macOS 全量 8 内核计时与 RSS 摘要已写入 `docs/perf-results/2026-12-24-macos-aarch64.md`；同日新增 OCCT 8.0.2 参考列 `occt`（cadrum 0.9.3 封装，18 个闭式用例全部通过），9 内核全量计时与 RSS 摘要已写入 `docs/perf-results/2026-12-24-macos-aarch64-nine-kernels.md`。Linux 实测与 STEP 写出的独立/交叉读取器验证待续）。当前比较已调研的 Rust 内核（含受限 ocad 适配器）与 OCCT 8.0.2 参考列
 - 对应需求: `docs/requirements.md` §5.2（性能对标方法、计分规则、单线程基线）、§5.6（语料与基准）、§5.7（许可）；竞品调研见 `docs/competitor-survey.md`
 - 相关工具: `cargo xtask step-bench` / `assembly-bench` / `step-assembly-bench`（ocad 自身回归门，保留）；`xtask/src/conformance_adapter.rs` 与 `brep-conformance`（正确性口径）
 
@@ -10,7 +10,7 @@
 **目标**
 
 1. 独立于 `ocad` 内核依赖图的性能比较工具：在**同一台机器、同一组输入、同一操作层次**下，对多个 CAD 内核的建模操作与 STEP 读写计时、验证结果、比较并产出可复现报告。
-2. 首批覆盖已经调研过的 Rust 内核：`ocad`（受限：基元/布尔/STEP 读写）、`solidcore`、`scx`、`cadrs`、`brepkit`、`popkern`、`springrep`、`Workpiece`；`geop` 作为第二梯队按需接入（`truck` 不比较）。ocad 的其余操作待其公开 API 稳定后再补充。
+2. 首批覆盖已经调研过的 Rust 内核：`ocad`（受限：基元/布尔/STEP 读写，当前基元含 box/cylinder/sphere/cone/torus）、`solidcore`、`scx`、`cadrs`、`brepkit`、`popkern`、`springrep`、`Workpiece`；`geop` 作为第二梯队按需接入（`truck` 不比较）。ocad 的其余操作待其公开 API 稳定后再补充。
 3. **`solidcore` 与 `scx` 是两个完全独立的内核条目**：不同源码 pin、不同适配器、不同构建、不同结果列；报告里不合并、不互相继承成绩，只允许在元数据里标注血缘关系。
 4. 内核可以随时增加或删除：新增一个内核只增加一个适配器目录和一个注册清单，不改核心代码、不改用例定义；删除/禁用同理。
 5. 结果可用于工程决策：给出绝对值与相对比值，同时给出完成率、正确性判定、失败/拒绝/不支持分类、中位数与 99 分位、机器与负载、可复现命令。
@@ -30,7 +30,7 @@
 - **外部内核用 dev-dependencies 接入**：每个内核适配器是 `perf/adapters/<id>/` 下的独立 Cargo 包（各自带 `[workspace]` 与锁文件），内核 crate 写在适配器包的 `[dev-dependencies]` 中，适配器实现为 `[[example]] adapter` 目标——Cargo 的 dev-dependencies 对 examples/tests/benches 可用，对普通构建不可用，因此正常构建不会拉入内核，也不会误发布。
   - 适配器由驱动按 `--manifest-path perf/adapters/<id>/Cargo.toml --example adapter --release` 单独构建；不同内核工具链、依赖版本、git 源互不冲突，一个适配器失败不影响其他内核。
   - 拉取的固定内核源码放在仓库根 `temp/perf/vendor/<id>/`（由 `temp/` 规则 git 忽略），适配器清单用相对路径依赖它；所有下载的内核源码、构建产物、语料缓存与运行结果都在 `temp/perf/{vendor,target,corpus,results}/`，不进入仓库交付物。
-- **`ocad` 先以受限适配器接入**（2026-12-23 决定）：ocad 公开 API 还在演进，当前只映射已稳定的基元（box/cylinder/sphere）、布尔运算与 STEP 读写（`perf/adapters/ocad/`，dev-dependencies 指向本仓库 `crates/ocad-*`，`local = true`）；其余操作在内核接口稳定后再补，未支持操作按 `unsupported` 统计。
+- **`ocad` 先以受限适配器接入**（2026-12-23 决定）：ocad 公开 API 还在演进，当前映射已稳定的基元（box/cylinder/sphere/cone/torus）、布尔运算与 STEP 读写（`perf/adapters/ocad/`，dev-dependencies 指向本仓库 `crates/ocad-*`，`local = true`）；其余操作在内核接口稳定后再补，未支持操作按 `unsupported` 统计。
 - 每个内核一个独立适配器包（自己的依赖解析与锁文件），由驱动分别构建；一个适配器构建失败不影响其他内核。
 - **本轮比较范围不含 `truck`**：其上游已不再更新，不纳入性能比较（2026-12-23 决定）。
 - **构建配置口径**：默认按每个内核**官方推荐/文档中的最佳配置**构建并完整记录（profile、LTO、features、RUSTFLAGS、工具链、配置开关等）；可另跑一组统一 stock release 配置单独列出，不与最佳配置列混算。
@@ -207,7 +207,7 @@ cargo xtask perf ... (驱动，位于根 workspace)
 
 | id | 上游 / 本地来源 | 许可（按快照 Cargo.toml） | 适配器形态 | 备注 |
 |---|---|---|---|---|
-| `ocad` | 本仓库 working tree（记录运行时 git HEAD） | MIT | `perf/adapters/ocad/`，`local = true`，dev-dependencies 指向 `crates/ocad-*` | 当前仅基元（box/cylinder/sphere）/布尔/STEP 读写；其余操作 unsupported |
+| `ocad` | 本仓库 working tree（记录运行时 git HEAD） | MIT | `perf/adapters/ocad/`，`local = true`，dev-dependencies 指向 `crates/ocad-*` | 已接入：基元（box/cylinder/sphere/cone/torus）/布尔/STEP 读写；圆角/倒角 unsupported |
 | `solidcore` | `tangency-labs/solidcore`，独立 pin | Apache-2.0 | `perf/adapters/solidcore/`（独立包、`[workspace]`、锁文件） | **独立列**；不与其他内核共享适配器 |
 | `scx` | `tangency-labs/scx`，独立 pin（其内部 pin 的 solidcore 版本不用于替换本行 solidcore） | Apache-2.0 | `perf/adapters/scx/`（与 solidcore 完全分开的包与锁文件） | 已接入：基元/布尔/圆角/倒角/STEP 读写（Rust 1.100.0）；**独立列**，能力缺口/拒绝按实际统计，不与 solidcore 合并 |
 | `cadrs` | `netrondev/cadrs`，独立 pin | MIT OR Apache-2.0 | `perf/adapters/cadrs/` | 已接入：只需 `cadrs_kernel`，避开 Bevy 应用依赖；记录其 nightly 工具链（当前稳定工具链可构建内核） |
@@ -309,4 +309,4 @@ temp/perf/results/<run>/
 - 平台：macOS 与 Linux 都支持；同一次比较必须同 OS、同架构。
 - 外部语料：只作本机输入，放 `temp/perf/corpus/`，不进入仓库、不随报告发布。
 - 适配器目录：`perf/adapters/<id>` 各自独立 `[workspace]` 与锁文件（避免不同内核依赖/工具链冲突），目前已按此默认写入设计。
-- `ocad` 以受限适配器接入：先映射已稳定的基元/布尔/STEP 读写 API，其余操作暂不比较。
+- `ocad` 以受限适配器接入：先映射已稳定的基元（box/cylinder/sphere/cone/torus）/布尔/STEP 读写 API；圆角/倒角暂不比较。
