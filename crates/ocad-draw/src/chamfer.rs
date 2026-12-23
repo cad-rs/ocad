@@ -301,56 +301,166 @@ mod tests {
 mod probe_tests {
     use super::*;
     use crate::restore;
+    use ocad_topo::{EdgeId, FaceId};
 
     fn args(words: &[&str]) -> Vec<String> {
         words.iter().map(|word| (*word).to_string()).collect()
     }
 
-    // Diagnostic probe (not a regression test): inspects the reference
-    // ALL9 result body to learn what the reference produced at dhdd's
-    // coplanar face seams.
+    // Diagnostic probe (not a regression test): correlates faces between
+    // the raw dhdd body and the rim-rebuilt body BY GEOMETRY (plane frame +
+    // loop edge endpoints), then diffs the orientation fields on the
+    // verified pairs - answering whether the rebuild flips face sense.
     #[test]
     fn probe_reference_all9_result() {
-        let path = "/Users/alex/works/ocad/temp/void-rim-probes/ref_dhdd_all9.brep";
+        let Ok(data_dir) = std::env::var("OCCT_DATA_DIR") else {
+            panic!("set OCCT_DATA_DIR");
+        };
         let mut session = Session::new();
-        restore::restore(&mut session, &args(&[path, "ref"])).unwrap();
-        let body = session.shape("ref").unwrap();
+        restore::restore(
+            &mut session,
+            &args(&[&format!("{data_dir}/brep/CCH_001_dhdd.rle"), "b"]),
+        )
+        .unwrap();
+        let raw = session.shape("b").unwrap();
+
+        // Geometry signature: plane frame (rounded) or cylinder radius +
+        // loop edge endpoints sorted.
+        fn signature(body: &Body, face: FaceId) -> Option<String> {
+            let geometry = body.face(face).ok()?;
+            let mut parts = Vec::new();
+            match &geometry.surface {
+                ocad_brep::Surface::Plane(plane) => {
+                    parts.push(format!(
+                        "P({:.2},{:.2},{:.2})({:.2},{:.2},{:.2})",
+                        plane.origin().x,
+                        plane.origin().y,
+                        plane.origin().z,
+                        plane.normal().x,
+                        plane.normal().y,
+                        plane.normal().z
+                    ));
+                }
+                ocad_brep::Surface::Cylinder(cylinder) => {
+                    parts.push(format!(
+                        "C(r{:.2})({:.2},{:.2},{:.2})",
+                        cylinder.radius(),
+                        cylinder.origin().x,
+                        cylinder.origin().y,
+                        cylinder.origin().z
+                    ));
+                }
+                ocad_brep::Surface::Cone(_) => parts.push("CONE".to_string()),
+                _ => parts.push("?".to_string()),
+            }
+            let mut endpoints = Vec::new();
+            let loops = body.topo().face_loops(face)?;
+            for loop_ in loops {
+                for use_ in &loop_.uses {
+                    let Ok(geometry) = body.edge(use_.edge) else {
+                        continue;
+                    };
+                    let start = body
+                        .point(body.topo().edge_start(use_.edge)?)
+                        .ok()?;
+                    let end = body.point(body.topo().edge_end(use_.edge)?).ok()?;
+                    let (a, b) = if use_.sense.is_forward() {
+                        (start, end)
+                    } else {
+                        (end, start)
+                    };
+                    endpoints.push(format!(
+                        "({:.3},{:.3},{:.3})->({:.3},{:.3},{:.3})",
+                        a.x, a.y, a.z, b.x, b.y, b.z
+                    ));
+                }
+            }
+            endpoints.sort();
+            parts.push(endpoints.join("|"));
+            Some(parts.join(" "))
+        }
+
+        // Stage 1: blend the circle picks, reproducing the corpus flow.
+        let circles: Vec<EdgeId> = (0..raw.topo().len_edges() as u32)
+            .map(EdgeId)
+            .filter(|&edge| {
+                raw.edge(edge)
+                    .is_ok_and(|geometry| matches!(geometry.curve, ocad_brep::Curve3::Circle(_)))
+            })
+            .collect();
+        let requests: Vec<ChamferRequest> = circles
+            .iter()
+            .map(|&edge| ChamferRequest {
+                edge,
+                spec: ChamferSpec::Symmetric(0.2),
+                face: None,
+            })
+            .collect();
+        let after = ocad_modeling::chamfer_edges(&raw, &requests, &t()).unwrap();
         println!(
-            "reference result: faces {} edges {} solids {}",
-            body.topo().len_faces(),
-            body.topo().len_edges(),
-            body.topo().len_solids()
+            "stage1: raw faces {} -> rebuilt faces {}",
+            raw.topo().len_faces(),
+            after.topo().len_faces()
         );
-        for i in 0..body.topo().len_faces() as u32 {
+
+        let mut raw_sigs = Vec::new();
+        for i in 0..raw.topo().len_faces() as u32 {
             let face = FaceId(i);
-            let Ok(geometry) = body.face(face) else {
+            if let Some(signature) = signature(&raw, face) {
+                raw_sigs.push((signature, face));
+            }
+        }
+        for j in 0..after.topo().len_faces() as u32 {
+            let face = FaceId(j);
+            let Some(after_signature) = signature(&after, face) else {
                 continue;
             };
-            let kind = match &geometry.surface {
-                ocad_brep::Surface::Plane(plane) => format!(
-                    "plane o=({:.3},{:.3},{:.3}) n=({:.2},{:.2},{:.2})",
-                    plane.origin().x,
-                    plane.origin().y,
-                    plane.origin().z,
-                    plane.normal().x,
-                    plane.normal().y,
-                    plane.normal().z
-                ),
-                ocad_brep::Surface::Cylinder(cylinder) => format!(
-                    "cylinder r={:.3} axis=({:.2},{:.2},{:.2})",
-                    cylinder.radius(),
-                    cylinder.axis().x,
-                    cylinder.axis().y,
-                    cylinder.axis().z
-                ),
-                ocad_brep::Surface::Cone(_) => "cone".to_string(),
-                ocad_brep::Surface::Torus(_) => "torus".to_string(),
-                _ => "other".to_string(),
-            };
-            let loops = body.topo().face_loops(face).unwrap_or_default();
-            let sizes: Vec<usize> = loops.iter().map(|loop_| loop_.uses.len()).collect();
-            let sense = if geometry.sense { "F" } else { "R" };
-            println!("  f{face:?} s{sense} {kind} loops={sizes:?}");
+            // Correlate by the carrier part alone (touched faces keep
+            // their carrier but change loops; bands have new carriers).
+            let after_carrier = after_signature
+                .split_once(" ")
+                .map(|(head, _)| head.to_string())
+                .unwrap_or_default();
+            let matches: Vec<&(String, FaceId)> = raw_sigs
+                .iter()
+                .filter(|(signature, _)| {
+                    signature
+                        .split_once(" ")
+                        .map(|(head, _)| head == after_carrier)
+                        .unwrap_or(false)
+                })
+                .collect();
+            let kind = after_signature
+                .split_once(" ")
+                .map(|(head, _)| head.to_string())
+                .unwrap_or_default();
+            match matches.as_slice() {
+                [(raw_signature, raw_face)] => {
+                    let raw_face_geometry = raw.face(*raw_face).unwrap();
+                    let after_face_geometry = after.face(face).unwrap();
+                    let raw_sense = raw_face_geometry.sense;
+                    let after_sense = after_face_geometry.sense;
+                    let raw_loops = raw.topo().face_loops(*raw_face).unwrap_or_default();
+                    let after_loops = after.topo().face_loops(face).unwrap_or_default();
+                    let raw_uses: Vec<String> = raw_loops
+                        .iter()
+                        .flat_map(|loop_| loop_.uses.iter())
+                        .map(|use_| format!("{}{}", use_.edge.0, if use_.sense.is_forward() { "F" } else { "R" }))
+                        .collect();
+                    let after_uses: Vec<String> = after_loops
+                        .iter()
+                        .flat_map(|loop_| loop_.uses.iter())
+                        .map(|use_| format!("{}{}", use_.edge.0, if use_.sense.is_forward() { "F" } else { "R" }))
+                        .collect();
+                    let flag = if raw_sense != after_sense { " SENSE-FLIP" } else { "" };
+                    println!(
+                        "PAIR raw f{raw_face:?} -> after f{face:?} {kind} sense {raw_sense}->{after_sense}{flag} uses {:?}->{:?}",
+                        raw_uses, after_uses
+                    );
+                }
+                [] => println!("NO-PAIR after f{face:?} {kind} (new band face)"),
+                _ => println!("AMBIGUOUS after f{face:?} {kind} ({} raw candidates)", matches.len()),
+            }
         }
     }
 }
