@@ -11154,3 +11154,33 @@ unknown panic 类失败清零）。
 - 合成文件仍以点实体为主；真实 CAD 的几何/拓扑解析与装配提取各自耗时比例不同，后续用真实重型文件补测；
 - 原始实体表 `Vec<Param>` 仍是峰值内存主体（50 MB 文件约 9× 内存放大），进一步的紧凑参数表示或流式旁路留待后续切片；
 - 500 MB 完整规模基准与文档数字更新在最终批次统一复跑记录.
+
+
+## 152. STEP 语义域合并写回门禁与写侧保真修复 (0.402, 2026-12-24)
+
+### 152.1 参考 (规则 6, 只读)
+
+无外部参考：将上一轮真实语料临时探针固化为 xtask 永久门禁；行为以 `ocad-step` 既有单测、主库/NIST/新样本语料与 `write_document_with_domains`/`write_mapped_document_step` 既有写入契约为准。
+
+### 152.2 决策
+
+- **语义域门禁**：`DocumentDomain` 增 `ALL` 与 `is_present(&MappedFile)`（复用各 writer 的空模型判定并改为 `pub(crate)`）；xtask 新增 `step-corpus semantic-roundtrip [--mapped]`：解析源文件、按模型非空选择语义域、`write_document_with_domains` 合并写回、重解析、逐域比较全部模型集合计数（输出 `field before->after` 诊断）并检查 raw 引用闭包（源中已存在的引用不得在输出丢失，改写实体不得引用未知 id）；`--mapped` 额外执行 `write_mapped_document_step`，解析回读、检查输出引用自包含与各域仍存在。
+- **点标记符号复用**：`style_write::emit_point_styles` 原来总是新建 `PRE_DEFINED_POINT_MARKER_SYMBOL` 占位，Annotation+Style 合并写回时与源符号（如 NIST `PRE_DEFINED_POINT_MARKER_SYMBOL`/`PRE_DEFINED_MARKER`）形成重复实体并多出一枚 annotation symbol；改为先在 `external` 中按 marker 名称查找已有 symbol/marker 实体并复用其 id，找不到才分配新占位。
+- **空字符串符号名保真**：`annotation::parse_symbol` 的名称为空时原来落到 `None`，写侧输出 `$` 丢掉空串；改用 `raw_string_param` 区分 `$` 与 `''`，使预处理符号空名称经 writer 往返不变，marker 查找也能命中源实体。
+- **复杂 `DRAUGHTING_MODEL` 元数据读取**：metadata 原来只把简单 `DRAUGHTING_MODEL` 收进 `presentation_representations`，复杂实例（`CHARACTERIZED_OBJECT`/`CHARACTERIZED_REPRESENTATION`/`DRAUGHTING_MODEL`/`REPRESENTATION` 组合）经 annotation/style 规范化写出后会改变 metadata 计数；现对复杂组含 `draughting_model` 的实例按同样字段（first string / first list refs / last top-level ref）提取，保持读写两侧一致。
+- **重建文档的 loose 几何重映射与 raw 依赖闭合**：`write_mapped_document_step` 对源 `GEOMETRIC_SET`/`GEOMETRIC_CURVE_SET` 构件（`BodySource::item_only` 场景）按源元素与写出集合元素序号建立旧→新映射（仅在源元素全为 curve 或全为 point 且数量一致时），修复 HFSS 样例中 `STYLED_ITEM` 指向丢失的旧曲线 id；并在写出前从所有最终行按引用恢复缺失的 raw 依赖（引用经 `remap` 重写），修复 NIST 语义行引用的源记录在重建路径被裁剪后悬空的问题。
+- **回归测试**：`ocad-step` 新增 4 个测试（domain presence/ALL、Annotation+Style 复用源 point marker、空名称 pre-defined marker 往返、mapped document loose geometric set style 重映射与 raw 记录保留），xtask 新增 semantic-roundtrip 合并域与引用闭包测试。
+
+### 152.3 实现与验证
+
+- 代码: `crates/ocad-step/src/{document.rs, style_write.rs, annotation.rs, annotation_write.rs, metadata.rs, write.rs, *_write.rs}`, `xtask/src/step_corpus.rs`.
+- 门禁实测（release, arm64 macOS）：
+  - `step-corpus semantic-roundtrip` 保留路径：主库 **27/27 clean**、NIST **33/33 clean**、新样本 **52/52 clean**；活跃域覆盖：主库 `style=6`，NIST `pmi=25 annotation=30 feature=20 fea=2 mapping=22 validation=15 style=33`，新样本 `pmi=15 annotation=7 mapping=5 style=23`；
+  - 加 `--mapped` 重建路径：主库 **27/27 mapped_ok**、NIST **33/33 mapped_ok**、新样本 **51 mapped_ok + 1 no_brep**（`simple_tetra.step` 无 B-rep），输出引用自包含。
+- 测试: `ocad-step` **457 passed**; `xtask` **50 passed**; `cargo xtask ci` 通过（36/36 geometry grid）；`fixture-corpus step` **21/21 clean**；`conformance step` **14 pass / 0 fail / 4 unsupported**；主库 import 27/27、write-roundtrip 27/27、document-roundtrip 27/27（88,101 实体 / 3,791,896 bytes）；NIST import 33/33、write-roundtrip 33/33、document-roundtrip 33/33（428,094 实体 / 52,846,316 bytes）。
+
+### 152.4 限制与后续
+
+- 语义域比较按各模型集合计数（避免 resolved 方向/变换的浮点末位噪声误报），字段级保真仍依赖各域单测；后续可在统一文档模型层增加容差字段比较。
+- 复杂实例规范化为简单记录仍是 annotation/style 既有写侧契约（`complex_annotation_records_canonicalize_on_write`），复杂组结构保真待统一文档模型；mapped 重建路径的 raw 依赖恢复仅复制源 raw，不会为重建路径单独合成新语义实体。
+- 尚未复跑 OCCT 336 件 `semantic-roundtrip` 全量门（留待提取器优化批次与语义提取全量门一起记录）。

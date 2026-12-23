@@ -40,6 +40,42 @@ pub enum DocumentDomain {
     Groups,
 }
 
+impl DocumentDomain {
+    /// Every semantic domain in canonical rewrite order.
+    pub const ALL: [DocumentDomain; 9] = [
+        DocumentDomain::Pmi,
+        DocumentDomain::Annotation,
+        DocumentDomain::Feature,
+        DocumentDomain::Fea,
+        DocumentDomain::Kinematics,
+        DocumentDomain::Mapping,
+        DocumentDomain::Validation,
+        DocumentDomain::Style,
+        DocumentDomain::Groups,
+    ];
+
+    /// Whether `file` carries at least one record in this domain.
+    pub fn is_present(self, file: &MappedFile) -> bool {
+        match self {
+            DocumentDomain::Pmi => !crate::pmi_write::model_is_empty(&file.pmi),
+            DocumentDomain::Annotation => {
+                !crate::annotation_write::model_is_empty(&file.annotations)
+            }
+            DocumentDomain::Feature => !crate::feature_write::model_is_empty(&file.features),
+            DocumentDomain::Fea => !crate::fea_write::model_is_empty(&file.fea),
+            DocumentDomain::Kinematics => {
+                !crate::kinematics_write::model_is_empty(&file.kinematics)
+            }
+            DocumentDomain::Mapping => !crate::mapping_write::model_is_empty(&file.mappings),
+            DocumentDomain::Validation => {
+                !crate::validation_write::model_is_empty(&file.validation)
+            }
+            DocumentDomain::Style => !crate::style_write::model_is_empty(&file.metadata),
+            DocumentDomain::Groups => !crate::groups_write::model_is_empty(&file.metadata),
+        }
+    }
+}
+
 /// Writes a preserved STEP document: the header records from the file when
 /// present (otherwise a canonical header from `options`) and every raw DATA
 /// entity in id order, keeping ids, group boundaries and unknown keywords.
@@ -1208,5 +1244,61 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 .iter()
                 .any(|aspect| aspect.keyword == "centre_of_symmetry")
         );
+    }
+
+    #[test]
+    fn domain_presence_lists_only_models_carried_by_the_file() {
+        assert_eq!(
+            DocumentDomain::ALL,
+            [
+                DocumentDomain::Pmi,
+                DocumentDomain::Annotation,
+                DocumentDomain::Feature,
+                DocumentDomain::Fea,
+                DocumentDomain::Kinematics,
+                DocumentDomain::Mapping,
+                DocumentDomain::Validation,
+                DocumentDomain::Style,
+                DocumentDomain::Groups,
+            ]
+        );
+        let pmi = parse_text(PMI_FIXTURE);
+        assert!(DocumentDomain::Pmi.is_present(&pmi));
+        assert!(!DocumentDomain::Annotation.is_present(&pmi));
+        let mapping = parse_text(MAPPING_FIXTURE);
+        assert!(DocumentDomain::Mapping.is_present(&mapping));
+        assert!(!DocumentDomain::Pmi.is_present(&mapping));
+    }
+
+    #[test]
+    fn merged_annotation_and_style_domains_reuse_source_point_marker() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=COLOUR_RGB('red',1.,0.,0.);\n\
+#3=PRE_DEFINED_POINT_MARKER_SYMBOL('x');\n\
+#4=POINT_STYLE('marker',#3,POSITIVE_LENGTH_MEASURE(1.),#2);\n\
+#5=PRESENTATION_STYLE_ASSIGNMENT((#4));\n\
+#6=STYLED_ITEM('paint',(#5),#1);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        assert!(DocumentDomain::Annotation.is_present(&file));
+        assert!(DocumentDomain::Style.is_present(&file));
+        let written = write_document_with_domains(
+            &file,
+            &[DocumentDomain::Annotation, DocumentDomain::Style],
+            &StepWriteOptions::default(),
+        )
+        .unwrap();
+        let back = parse_text(&written);
+        assert_eq!(
+            back.entities
+                .values()
+                .filter(|entity| entity.keyword == "pre_defined_point_marker_symbol")
+                .count(),
+            1,
+            "{written}"
+        );
+        assert_eq!(back.metadata.point_styles, file.metadata.point_styles);
+        assert_eq!(back.metadata.styled_items, file.metadata.styled_items);
     }
 }

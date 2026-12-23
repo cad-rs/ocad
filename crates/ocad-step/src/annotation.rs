@@ -1561,37 +1561,37 @@ fn parse_symbol(entity: &Entity) -> Option<AnnotationSymbolRecord> {
     let (kind, name, definition, target) = match entity.keyword.as_ref() {
         "defined_symbol" => (
             SymbolKind::Defined,
-            string_param(entity.params.first()),
+            raw_string_param(entity.params.first()),
             reference_param(entity.params.get(1)),
             reference_param(entity.params.get(2)),
         ),
         "pre_defined_symbol" => (
             SymbolKind::PreDefined,
-            string_param(entity.params.first()),
+            raw_string_param(entity.params.first()),
             None,
             None,
         ),
         "pre_defined_marker" => (
             SymbolKind::PreDefinedMarker,
-            string_param(entity.params.first()),
+            raw_string_param(entity.params.first()),
             None,
             None,
         ),
         "pre_defined_point_marker_symbol" => (
             SymbolKind::PreDefinedPointMarker,
-            string_param(entity.params.first()),
+            raw_string_param(entity.params.first()),
             None,
             None,
         ),
         "pre_defined_dimension_symbol" => (
             SymbolKind::PreDefinedDimension,
-            string_param(entity.params.first()),
+            raw_string_param(entity.params.first()),
             None,
             None,
         ),
         "pre_defined_terminator_symbol" => (
             SymbolKind::PreDefinedTerminator,
-            string_param(entity.params.first()),
+            raw_string_param(entity.params.first()),
             None,
             None,
         ),

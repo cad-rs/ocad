@@ -25,7 +25,7 @@ struct GroupWriter<'a> {
     roles: BTreeMap<u64, RefRole>,
 }
 
-fn model_is_empty(model: &MetadataModel) -> bool {
+pub(crate) fn model_is_empty(model: &MetadataModel) -> bool {
     model.groups.is_empty()
         && model.group_assignments.is_empty()
         && model.group_relationships.is_empty()

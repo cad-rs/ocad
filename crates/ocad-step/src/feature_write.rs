@@ -100,7 +100,7 @@ pub(crate) fn feature_entities_with_external(
     Ok(domain_entities(&defined, rows, external))
 }
 
-fn model_is_empty(model: &FeatureModel) -> bool {
+pub(crate) fn model_is_empty(model: &FeatureModel) -> bool {
     model.constructive_geometry_representations.is_empty()
         && model.constructive_geometry_relationships.is_empty()
         && model.feature_component_definitions.is_empty()

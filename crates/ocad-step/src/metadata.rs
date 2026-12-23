@@ -27,7 +27,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::access::{
-    enum_at, list_references, number_param, reference_at, reference_param, string_at, text_or_empty,
+    deep_list_references, enum_at, first_string, list_references, number_param, reference_at,
+    reference_param, string_at, text_or_empty, top_level_references,
 };
 use crate::assembly::AssemblyModel;
 use crate::geom::MappedFile;
@@ -1532,10 +1533,32 @@ pub(crate) fn extract_metadata_with_context(
         let params = &entity.params;
         if keyword.contains('&') {
             if let Some(groups) = complex_groups.get(&id) {
+                let mut draughting_model = false;
                 for (group_keyword, group_params) in groups {
                     if let Some(kind) = group_kind(group_keyword) {
                         extract_group_record(&mut metadata, id, group_keyword, kind, group_params);
                     }
+                    if group_keyword == "draughting_model" {
+                        draughting_model = true;
+                    }
+                }
+                if draughting_model {
+                    let items = params
+                        .iter()
+                        .find_map(|param| match param {
+                            Param::List(_) => Some(deep_list_references(Some(param))),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    metadata
+                        .presentation_representations
+                        .push(PresentationRepresentationRecord {
+                            id,
+                            keyword: "draughting_model".to_string(),
+                            name: first_string(params).unwrap_or_default(),
+                            items,
+                            context: top_level_references(params).last().copied(),
+                        });
                 }
             }
             continue;

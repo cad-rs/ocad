@@ -122,7 +122,7 @@ pub(crate) fn annotation_entities_with_external(
     Ok(domain_entities(&defined, rows, external))
 }
 
-fn model_is_empty(model: &AnnotationModel) -> bool {
+pub(crate) fn model_is_empty(model: &AnnotationModel) -> bool {
     model.models.is_empty()
         && model.views.is_empty()
         && model.cameras.is_empty()
@@ -985,5 +985,20 @@ ENDSEC;\nEND-ISO-10303-21;\n",
         }
         let back = parse_text(&text);
         assert_eq!(back.annotations(), model);
+    }
+
+    #[test]
+    fn pre_defined_marker_keeps_an_empty_name_through_the_round_trip() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=PRE_DEFINED_MARKER('');\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        assert_eq!(file.annotations().symbols.len(), 1);
+        assert_eq!(file.annotations().symbols[0].name.as_deref(), Some(""));
+        let written =
+            write_annotation_step(file.annotations(), &StepWriteOptions::default()).unwrap();
+        assert!(written.contains("PRE_DEFINED_MARKER('');"), "{written}");
+        let back = parse_text(&written);
+        assert_eq!(back.annotations(), file.annotations());
     }
 }

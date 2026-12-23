@@ -117,7 +117,7 @@ pub(crate) fn mapping_entities_with_external(
     Ok(domain_entities(&defined, rows, external))
 }
 
-fn model_is_empty(model: &MappingModel) -> bool {
+pub(crate) fn model_is_empty(model: &MappingModel) -> bool {
     model.representation_maps.is_empty() && model.mapped_items.is_empty()
 }
 

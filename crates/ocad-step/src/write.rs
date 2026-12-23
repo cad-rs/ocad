@@ -654,6 +654,27 @@ pub fn write_mapped_document_step(
         if source.item != 0 && topology.items.len() == 1 {
             remap.entry(source.item).or_insert(topology.items[0]);
         }
+        if source.item != 0
+            && topology.items.len() == 1
+            && let Some(set) = file.geometric_sets.iter().find(|set| set.id == source.item)
+            && let Some(body) = build.geometry.entities.get(&topology.items[0])
+        {
+            let mut emitted = Vec::new();
+            crate::document::body_references(body, &mut emitted);
+            let all_curves = set
+                .elements
+                .iter()
+                .all(|&element| file.model.curve(element).is_some());
+            let all_points = set
+                .elements
+                .iter()
+                .all(|&element| file.model.point(element).is_some());
+            if emitted.len() == set.elements.len() && (all_curves || all_points) {
+                for (&source_id, &written_id) in set.elements.iter().zip(&emitted) {
+                    remap.entry(source_id).or_insert(written_id);
+                }
+            }
+        }
     }
     for (&pds, &definition) in &file.assembly().product_definition_shapes {
         if let Some(&written) = build.geometry.product_shapes.get(&definition) {
@@ -784,7 +805,48 @@ pub fn write_mapped_document_step(
         }
     }
     rows.extend(preserved);
+    restore_missing_raw_dependencies(&mut rows, &raw, &remap);
     crate::document::write_document_bodies(file, &rows, &effective)
+}
+
+/// Copies raw records still referenced by written or preserved rows back into
+/// the output, rewriting their references through `remap`. Rebuilt geometry
+/// and semantic domains can keep references to source records that the
+/// topology replacement classified as raw; without this closure those
+/// references would dangle in the emitted document.
+fn restore_missing_raw_dependencies(
+    rows: &mut std::collections::BTreeMap<u64, String>,
+    raw: &std::collections::BTreeMap<u64, String>,
+    remap: &std::collections::BTreeMap<u64, u64>,
+) {
+    let mut references = Vec::new();
+    let mut stack = Vec::new();
+    for body in rows.values() {
+        references.clear();
+        crate::document::body_references(body, &mut references);
+        for &referenced in &references {
+            if !rows.contains_key(&referenced) && raw.contains_key(&referenced) {
+                stack.push(referenced);
+            }
+        }
+    }
+    while let Some(id) = stack.pop() {
+        if rows.contains_key(&id) {
+            continue;
+        }
+        let Some(body) = raw.get(&id) else {
+            continue;
+        };
+        let body = crate::document::rewrite_references(body, remap);
+        references.clear();
+        crate::document::body_references(&body, &mut references);
+        for &referenced in &references {
+            if !rows.contains_key(&referenced) && raw.contains_key(&referenced) {
+                stack.push(referenced);
+            }
+        }
+        rows.insert(id, body);
+    }
 }
 
 fn raw_reference_closure(
@@ -7443,5 +7505,67 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             tessellated_normals(&entities),
             tessellated_normals(&inch_entities)
         );
+    }
+
+    #[test]
+    fn mapped_document_writer_remaps_loose_geometric_set_styles() {
+        let tols = Tolerances::spike();
+        let mut builder = ocad_build::BodyBuilder::new();
+        let v0 = builder.add_vertex(Point3::origin());
+        let v1 = builder.add_vertex(Point3::new(1.0, 0.0, 0.0));
+        builder
+            .add_edge(
+                Curve3::Line(
+                    ocad_geom::Line3::try_new(Point3::origin(), Vector3::new(1.0, 0.0, 0.0))
+                        .unwrap(),
+                ),
+                (0.0, 1.0),
+                v0,
+                v1,
+                &tols,
+            )
+            .unwrap();
+        let body = builder.build();
+        let base = write_step(&[&body], &StepWriteOptions::default()).unwrap();
+        let parsed = parse_text(&base);
+        let target = parsed.geometric_sets[0].elements[0];
+        let extra = format!(
+            "#900=COLOUR_RGB('red',1.,0.,0.);\n\
+#901=PRE_DEFINED_POINT_MARKER_SYMBOL('x');\n\
+#902=POINT_STYLE('marker',#901,POSITIVE_LENGTH_MEASURE(1.),#900);\n\
+#903=PRESENTATION_STYLE_ASSIGNMENT((#902));\n\
+#904=STYLED_ITEM('paint',(#903),#{target});\n\
+#905=FUTURE_RECORD('keep',#{target});\n"
+        );
+        let text = base.replacen(
+            "ENDSEC;\nEND-ISO-10303-21;\n",
+            &format!("{extra}ENDSEC;\nEND-ISO-10303-21;\n"),
+            1,
+        );
+        let file = parse_text(&text);
+        assert_eq!(file.metadata.styled_items.len(), 1);
+        let written =
+            write_mapped_document_step(&file, &tols, &StepWriteOptions::default()).unwrap();
+        let back = parse_text(&written);
+        assert_eq!(back.metadata.styled_items.len(), 1);
+        let styled = &back.metadata.styled_items[0];
+        assert!(
+            back.entities.contains_key(&styled.item),
+            "styled target {} missing",
+            styled.item
+        );
+        let kept = back
+            .entities
+            .values()
+            .find(|entity| entity.keyword == "future_record")
+            .expect("preserved raw record");
+        let mut references = Vec::new();
+        crate::document::body_references(
+            &crate::document::raw_entity_body(&back, kept.id)
+                .unwrap()
+                .unwrap(),
+            &mut references,
+        );
+        assert_eq!(references, vec![styled.item]);
     }
 }

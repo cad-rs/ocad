@@ -94,7 +94,7 @@ pub(crate) fn fea_entities_with_external(
     Ok(domain_entities(&defined, rows, external))
 }
 
-fn model_is_empty(model: &FeaModel) -> bool {
+pub(crate) fn model_is_empty(model: &FeaModel) -> bool {
     model.models.is_empty()
         && model.model_definitions.is_empty()
         && model.data_environments.is_empty()

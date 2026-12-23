@@ -111,7 +111,7 @@ pub(crate) fn kinematics_entities_with_external(
     Ok(domain_entities(&defined, rows, external))
 }
 
-fn model_is_empty(model: &KinematicsModel) -> bool {
+pub(crate) fn model_is_empty(model: &KinematicsModel) -> bool {
     model.links.is_empty()
         && model.joints.is_empty()
         && model.oriented_joints.is_empty()

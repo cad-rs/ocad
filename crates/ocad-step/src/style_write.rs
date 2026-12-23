@@ -38,6 +38,23 @@ impl ReferenceRole for RefRole {
     }
 }
 
+fn external_marker_symbol(external: &BTreeMap<u64, String>, marker: &str) -> Option<u64> {
+    let expected = format!("'{}'", escape_text(marker));
+    external.iter().find_map(|(&id, body)| {
+        let body = body.trim().trim_end_matches(';');
+        let open = body.find('(')?;
+        let keyword = body[..open].trim().to_ascii_lowercase();
+        if keyword != "pre_defined_marker" && keyword != "pre_defined_point_marker_symbol" {
+            return None;
+        }
+        let inner = body[open..]
+            .trim_start_matches('(')
+            .trim_end_matches(')')
+            .trim();
+        (inner == expected).then_some(id)
+    })
+}
+
 struct PreparedStyleModel {
     colours: BTreeMap<u64, StyleColour>,
     surface_styles: BTreeMap<u64, SurfaceStyleRecord>,
@@ -110,7 +127,7 @@ pub(crate) fn style_entities_with_external(
     Ok(domain_entities(&defined, rows, external))
 }
 
-fn model_is_empty(model: &MetadataModel) -> bool {
+pub(crate) fn model_is_empty(model: &MetadataModel) -> bool {
     model.style_colours.is_empty()
         && model.style_assignments.is_empty()
         && model.surface_styles.is_empty()
@@ -622,9 +639,13 @@ impl StyleWriter<'_> {
         for (id, point) in &prepared.point_styles {
             let marker = match &point.marker {
                 Some(marker) => {
-                    let body =
-                        format!("PRE_DEFINED_POINT_MARKER_SYMBOL('{}')", escape_text(marker));
-                    format!("#{}", self.table.alloc_extra(body))
+                    if let Some(existing) = external_marker_symbol(self.table.external, marker) {
+                        format!("#{existing}")
+                    } else {
+                        let body =
+                            format!("PRE_DEFINED_POINT_MARKER_SYMBOL('{}')", escape_text(marker));
+                        format!("#{}", self.table.alloc_extra(body))
+                    }
                 }
                 None => "$".into(),
             };

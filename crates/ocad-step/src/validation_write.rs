@@ -39,7 +39,7 @@ struct ValidationWriter<'a> {
     measure_units: Option<(u64, u64)>,
 }
 
-fn model_is_empty(model: &ValidationModel) -> bool {
+pub(crate) fn model_is_empty(model: &ValidationModel) -> bool {
     model.properties.is_empty()
 }
 
