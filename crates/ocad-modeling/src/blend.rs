@@ -1347,11 +1347,10 @@ pub fn chamfer_edges(
                        picks: &[EdgeId],
                        spec: BlendSpec,
                        pass_plan: &ChamferPlan,
-                       pass_start: Option<(usize, FaceId)>,
-                       pass_hint: Option<Point3<f64>>|
+                       _pass_start: Option<(usize, FaceId)>,
+                       _pass_hint: Option<Point3<f64>>|
      -> Result<Body, BlendError> {
         blend_dispatch_with_plan(body, picks, spec, Some(pass_plan), tolerances)
-            .map(|result| reorder_reference_body(&result, &[body], pass_start, pass_hint))
     };
     let is_curved = |body: &Body, edge: EdgeId| -> bool {
         body.edge(edge)
@@ -1376,7 +1375,7 @@ pub fn chamfer_edges(
             start.map(|face| (0, face)),
             selected_start,
         )?;
-        return Ok(stabilize_face_order(target, blended));
+        return Ok(blended);
     }
     // Mixed curved/straight selection: the rim and sector paths run on the
     // curved picks first — as one call when their specs agree, sequentially
@@ -1495,7 +1494,7 @@ pub fn chamfer_edges(
         straight_start.map(|face| (0, face)),
         straight_hint,
     )?;
-    Ok(stabilize_face_order(target, blended))
+    Ok(blended)
 }
 
 /// Strips trimmed/offset wrappers down to the bare carrier.
@@ -26115,7 +26114,115 @@ fn try_blend_open_circle_torus(
     builder.add_solid(new_shell).map_err(map_build_error)?;
     let result = builder.build();
     validate_result_like(&result, body, t)?;
+    if !rebuilt_faces_preserve_orientation(body, &result, tol) {
+        chamfer_debug(|| {
+            "SECTOR-RIM decline: a rebuilt face flipped its effective normal".to_string()
+        });
+        return Ok(None);
+    }
     Ok(Some(result))
+}
+
+/// Whether every rebuilt plane face that shares a carrier frame with a face
+/// of the input body also keeps that face's effective normal (the carrier
+/// normal times the oriented loop winding). A rebuild that flips a face's
+/// material side corrupts downstream boolean classification, so the rim
+/// handlers treat it as a decline - the reference's rebuild validates its
+/// output the same way before handing it to the boolean stages.
+fn rebuilt_faces_preserve_orientation(before: &Body, after: &Body, tol: f64) -> bool {
+    let _ = tol;
+    let effective = |body: &Body, face: FaceId| -> Option<[f64; 3]> {
+        let geometry = body.face(face).ok()?;
+        let ocad_brep::Surface::Plane(plane) = &geometry.surface else {
+            return None;
+        };
+        let (u, v) = (plane.u_dir(), plane.v_dir());
+        let mut area2 = 0.0;
+        for loop_ in body.topo().face_loops(face).unwrap_or_default() {
+            let mut ring: Vec<[f64; 2]> = Vec::new();
+            for use_ in &loop_.uses {
+                let (Some(s), Some(e)) = (
+                    body.topo().edge_start(use_.edge),
+                    body.topo().edge_end(use_.edge),
+                ) else {
+                    continue;
+                };
+                let (p0, p1) = (body.point(s).ok()?, body.point(e).ok()?);
+                let (a, b) = if use_.sense.is_forward() {
+                    (p0, p1)
+                } else {
+                    (p1, p0)
+                };
+                ring.push([
+                    (a - plane.origin()).dot(&u),
+                    (a - plane.origin()).dot(&v),
+                ]);
+                ring.push([
+                    (b - plane.origin()).dot(&u),
+                    (b - plane.origin()).dot(&v),
+                ]);
+            }
+            for w in ring.chunks_exact(2) {
+                area2 += w[0][0] * w[1][1] - w[1][0] * w[0][1];
+            }
+        }
+        let sign = if geometry.sense { 1.0 } else { -1.0 };
+        let scaled = plane.normal() * (sign * area2.signum());
+        Some([scaled.x, scaled.y, scaled.z])
+    };
+    // Pair faces by plane identity (normal plus plane offset - the carrier
+    // origin is arbitrary within the plane); a face with no before-side
+    // counterpart is a new band face and is skipped.
+    let planes: Vec<[f64; 4]> = (0..before.topo().len_faces() as u32)
+        .filter_map(|i| {
+            let geometry = before.face(FaceId(i)).ok()?;
+            let ocad_brep::Surface::Plane(plane) = &geometry.surface else {
+                return None;
+            };
+            let normal = plane.normal();
+            Some([
+                normal.x,
+                normal.y,
+                normal.z,
+                (plane.origin().coords).dot(&normal),
+            ])
+        })
+        .collect();
+    for j in 0..after.topo().len_faces() as u32 {
+        let face = FaceId(j);
+        let Ok(after_geometry) = after.face(face) else {
+            continue;
+        };
+        let ocad_brep::Surface::Plane(after_plane) = &after_geometry.surface else {
+            continue;
+        };
+        let after_key_normal = after_plane.normal();
+        let after_key_offset = (after_plane.origin().coords).dot(&after_key_normal);
+        let Some(before_normal) = planes
+            .iter()
+            .find(|candidate| {
+                let same_plane = candidate[0] * after_key_normal.x
+                    + candidate[1] * after_key_normal.y
+                    + candidate[2] * after_key_normal.z
+                    > 1.0 - 1.0e-6;
+                let same_offset = (candidate[3] - after_key_offset).abs() <= 1.0e-6;
+                same_plane && same_offset
+            })
+            .map(|candidate| [candidate[0], candidate[1], candidate[2]])
+        else {
+            continue;
+        };
+        let Some(after_normal) = effective(after, face) else {
+            continue;
+        };
+        let dot = after_normal[0] * before_normal[0]
+            + after_normal[1] * before_normal[1]
+            + after_normal[2] * before_normal[2];
+        if dot < 0.0 {
+            return false;
+        }
+    }
+    true
 }
 
 fn curve_eval_extended(

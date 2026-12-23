@@ -307,10 +307,9 @@ mod probe_tests {
         words.iter().map(|word| (*word).to_string()).collect()
     }
 
-    // Diagnostic probe (not a regression test): correlates faces between
-    // the raw dhdd body and the rim-rebuilt body BY GEOMETRY (plane frame +
-    // loop edge endpoints), then diffs the orientation fields on the
-    // verified pairs - answering whether the rebuild flips face sense.
+    // Diagnostic probe (not a regression test): tracks the x=1 end cap's
+    // effective normal through each rim blend to localize where the
+    // orientation flips.
     #[test]
     fn probe_reference_all9_result() {
         let Ok(data_dir) = std::env::var("OCCT_DATA_DIR") else {
@@ -324,63 +323,75 @@ mod probe_tests {
         .unwrap();
         let raw = session.shape("b").unwrap();
 
-        // Geometry signature: plane frame (rounded) or cylinder radius +
-        // loop edge endpoints sorted.
-        fn signature(body: &Body, face: FaceId) -> Option<String> {
-            let geometry = body.face(face).ok()?;
-            let mut parts = Vec::new();
-            match &geometry.surface {
-                ocad_brep::Surface::Plane(plane) => {
-                    parts.push(format!(
-                        "P({:.2},{:.2},{:.2})({:.2},{:.2},{:.2})",
-                        plane.origin().x,
-                        plane.origin().y,
-                        plane.origin().z,
-                        plane.normal().x,
-                        plane.normal().y,
-                        plane.normal().z
-                    ));
+        // The effective normal of the plane x=1 (normal -x): the signed
+        // shoelace area about that carrier, orientation included.
+        let cap_normal_of = |body: &Body| -> Option<[f64; 3]> {
+            for i in 0..body.topo().len_faces() as u32 {
+                let face = FaceId(i);
+                let Ok(geometry) = body.face(face) else {
+                    continue;
+                };
+                let ocad_brep::Surface::Plane(plane) = &geometry.surface else {
+                    continue;
+                };
+                let (u, v) = (plane.u_dir(), plane.v_dir());
+                let mut on_plane_x1 = true;
+                for loop_ in body.topo().face_loops(face).unwrap_or_default() {
+                    for use_ in &loop_.uses {
+                        let Some(s) = body.topo().edge_start(use_.edge) else {
+                            continue;
+                        };
+                        if let Ok(point) = body.point(s) {
+                            if (point.x - 1.0).abs() > 1.0e-6 {
+                                on_plane_x1 = false;
+                            }
+                        }
+                    }
                 }
-                ocad_brep::Surface::Cylinder(cylinder) => {
-                    parts.push(format!(
-                        "C(r{:.2})({:.2},{:.2},{:.2})",
-                        cylinder.radius(),
-                        cylinder.origin().x,
-                        cylinder.origin().y,
-                        cylinder.origin().z
-                    ));
+                if !on_plane_x1 {
+                    continue;
                 }
-                ocad_brep::Surface::Cone(_) => parts.push("CONE".to_string()),
-                _ => parts.push("?".to_string()),
+                let normal = plane.normal();
+                let mut area2 = 0.0;
+                for loop_ in body.topo().face_loops(face).unwrap_or_default() {
+                    let mut ring: Vec<[f64; 2]> = Vec::new();
+                    for use_ in &loop_.uses {
+                        let Ok(eg) = body.edge(use_.edge) else {
+                            continue;
+                        };
+                        let (Some(s), Some(e)) = (
+                            body.topo().edge_start(use_.edge),
+                            body.topo().edge_end(use_.edge),
+                        ) else {
+                            continue;
+                        };
+                        let (p0, p1) = (body.point(s).ok()?, body.point(e).ok()?);
+                        let (a, b) = if use_.sense.is_forward() {
+                            (p0, p1)
+                        } else {
+                            (p1, p0)
+                        };
+                        ring.push([
+                            (a - plane.origin()).dot(&u),
+                            (a - plane.origin()).dot(&v),
+                        ]);
+                        ring.push([
+                            (b - plane.origin()).dot(&u),
+                            (b - plane.origin()).dot(&v),
+                        ]);
+                    }
+                    for w in ring.chunks_exact(2) {
+                        area2 += w[0][0] * w[1][1] - w[1][0] * w[0][1];
+                    }
+                }
+                let sign = if geometry.sense { 1.0 } else { -1.0 };
+                let scaled = normal * (sign * area2.signum());
+                return Some([scaled.x, scaled.y, scaled.z]);
             }
-            let mut endpoints = Vec::new();
-            let loops = body.topo().face_loops(face)?;
-            for loop_ in loops {
-                for use_ in &loop_.uses {
-                    let Ok(_) = body.edge(use_.edge) else {
-                        continue;
-                    };
-                    let start = body
-                        .point(body.topo().edge_start(use_.edge)?)
-                        .ok()?;
-                    let end = body.point(body.topo().edge_end(use_.edge)?).ok()?;
-                    let (a, b) = if use_.sense.is_forward() {
-                        (start, end)
-                    } else {
-                        (end, start)
-                    };
-                    endpoints.push(format!(
-                        "({:.3},{:.3},{:.3})->({:.3},{:.3},{:.3})",
-                        a.x, a.y, a.z, b.x, b.y, b.z
-                    ));
-                }
-            }
-            endpoints.sort();
-            parts.push(endpoints.join("|"));
-            Some(parts.join(" "))
-        }
+            None
+        };
+        println!("raw cap normal: {:?}", cap_normal_of(&raw));
 
-        // Stage 1: blend the circle picks, reproducing the corpus flow.
         let circles: Vec<EdgeId> = (0..raw.topo().len_edges() as u32)
             .map(EdgeId)
             .filter(|&edge| {
@@ -388,123 +399,31 @@ mod probe_tests {
                     .is_ok_and(|geometry| matches!(geometry.curve, ocad_brep::Curve3::Circle(_)))
             })
             .collect();
-        let requests: Vec<ChamferRequest> = circles
-            .iter()
-            .map(|&edge| ChamferRequest {
-                edge,
-                spec: ChamferSpec::Symmetric(0.2),
-                face: None,
-            })
-            .collect();
-        let after = ocad_modeling::chamfer_edges(&raw, &requests, &t()).unwrap();
-        println!(
-            "stage1: raw faces {} -> rebuilt faces {}",
-            raw.topo().len_faces(),
-            after.topo().len_faces()
-        );
-
-        let mut raw_sigs = Vec::new();
-        for i in 0..raw.topo().len_faces() as u32 {
-            let face = FaceId(i);
-            if let Some(signature) = signature(&raw, face) {
-                raw_sigs.push((signature, face));
-            }
-        }
-        for j in 0..after.topo().len_faces() as u32 {
-            let face = FaceId(j);
-            let Some(after_signature) = signature(&after, face) else {
-                continue;
-            };
-            // Correlate by the carrier part alone (touched faces keep
-            // their carrier but change loops; bands have new carriers).
-            let after_carrier = after_signature
-                .split_once(" ")
-                .map(|(head, _)| head.to_string())
-                .unwrap_or_default();
-            let matches: Vec<&(String, FaceId)> = raw_sigs
-                .iter()
-                .filter(|(signature, _)| {
-                    signature
-                        .split_once(" ")
-                        .map(|(head, _)| head == after_carrier)
-                        .unwrap_or(false)
-                })
-                .collect();
-            let kind = after_signature
-                .split_once(" ")
-                .map(|(head, _)| head.to_string())
-                .unwrap_or_default();
-            match matches.as_slice() {
-                [(_raw_signature, raw_face)] => {
-                    let raw_face_geometry = raw.face(*raw_face).unwrap();
-                    let after_face_geometry = after.face(face).unwrap();
-                    let raw_sense = raw_face_geometry.sense;
-                    let after_sense = after_face_geometry.sense;
-                    let raw_loops = raw.topo().face_loops(*raw_face).unwrap_or_default();
-                    let after_loops = after.topo().face_loops(face).unwrap_or_default();
-                    let raw_uses: Vec<String> = raw_loops
-                        .iter()
-                        .flat_map(|loop_| loop_.uses.iter())
-                        .map(|use_| format!("{}{}", use_.edge.0, if use_.sense.is_forward() { "F" } else { "R" }))
-                        .collect();
-                    let after_uses: Vec<String> = after_loops
-                        .iter()
-                        .flat_map(|loop_| loop_.uses.iter())
-                        .map(|use_| format!("{}{}", use_.edge.0, if use_.sense.is_forward() { "F" } else { "R" }))
-                        .collect();
-                    let flag = if raw_sense != after_sense { " SENSE-FLIP" } else { "" };
-                    // Effective geometric normal: carrier normal times the
-                    // signed loop area in the carrier's uv - representation
-                    // independent.
-                    let effective = |body: &Body, face: FaceId| -> Option<[f64; 3]> {
-                        let geometry = body.face(face).ok()?;
-                        let ocad_brep::Surface::Plane(plane) = &geometry.surface else {
-                            return None;
-                        };
-                        let (u, v, n) = (plane.u_dir(), plane.v_dir(), plane.normal());
-                        let mut area2 = 0.0;
-                        for loop_ in body.topo().face_loops(face).unwrap_or_default() {
-                            let mut ring: Vec<[f64; 2]> = Vec::new();
-                            for use_ in &loop_.uses {
-                                let Ok(eg) = body.edge(use_.edge) else {
-                                    continue;
-                                };
-                                let (Some(s), Some(e)) =
-                                    (body.topo().edge_start(use_.edge), body.topo().edge_end(use_.edge))
-                                else {
-                                    continue;
-                                };
-                                let (p0, p1) = (body.point(s).ok()?, body.point(e).ok()?);
-                                let (a, b) = if use_.sense.is_forward() { (p0, p1) } else { (p1, p0) };
-                                ring.push([(a - plane.origin()).dot(&u), (a - plane.origin()).dot(&v)]);
-                                ring.push([(b - plane.origin()).dot(&u), (b - plane.origin()).dot(&v)]);
-                            }
-                            for w in ring.chunks(2) {
-                                if w.len() == 2 {
-                                    area2 += w[0][0] * w[1][1] - w[1][0] * w[0][1];
-                                }
-                            }
-                        }
-                        let sign = if geometry.sense { 1.0 } else { -1.0 };
-                        let scaled = n * (sign * area2.signum());
-                        Some([scaled.x, scaled.y, scaled.z])
-                    };
-                    let raw_effective = effective(&raw, *raw_face);
-                    let after_effective = effective(&after, face);
-                    let same_normal = match (raw_effective, after_effective) {
-                        (Some(a), Some(b)) => {
-                            let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-                            if dot < 0.0 { " NORMAL-FLIP" } else { " normal-ok" }
-                        }
-                        _ => " ?",
-                    };
+        for (index, &edge) in circles.iter().enumerate() {
+            let current = session.shape("b").unwrap();
+            let single = ocad_modeling::chamfer_edges(
+                &current,
+                &[ChamferRequest {
+                    edge,
+                    spec: ChamferSpec::Symmetric(0.2),
+                    face: None,
+                }],
+                &t(),
+            );
+            match single {
+                Ok(body) => {
+                    session.set_shape("b", body);
                     println!(
-                        "PAIR raw f{raw_face:?} -> after f{face:?} {kind} sense {raw_sense}->{after_sense}{flag}{same_normal} raw_n={raw_effective:?} after_n={after_effective:?} uses {:?}->{:?}",
-                        raw_uses, after_uses
+                        "after circle blend {} (edge {edge:?}): cap normal {:?} faces {}",
+                        index + 1,
+                        cap_normal_of(&session.shape("b").unwrap()),
+                        session.shape("b").unwrap().topo().len_faces()
                     );
                 }
-                [] => println!("NO-PAIR after f{face:?} {kind} (new band face)"),
-                _ => println!("AMBIGUOUS after f{face:?} {kind} ({} raw candidates)", matches.len()),
+                Err(error) => {
+                    println!("circle blend {edge:?} ERR: {error:?}");
+                    return;
+                }
             }
         }
     }
