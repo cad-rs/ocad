@@ -1,0 +1,20 @@
+[workspace]
+
+[package]
+name = "cadperf-adapter-brepkit"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[example]]
+name = "adapter"
+path = "examples/adapter.rs"
+
+[dev-dependencies]
+brepkit-io = { path = "../../../temp/perf/vendor/brepkit/crates/io" }
+brepkit-math = { path = "../../../temp/perf/vendor/brepkit/crates/math" }
+brepkit-operations = { path = "../../../temp/perf/vendor/brepkit/crates/operations" }
+brepkit-topology = { path = "../../../temp/perf/vendor/brepkit/crates/topology" }
+cadperf-adapter-sdk = { path = "../../crates/cadperf-adapter-sdk" }
+cadperf-protocol = { path = "../../crates/cadperf-protocol" }
+serde_json = "1"

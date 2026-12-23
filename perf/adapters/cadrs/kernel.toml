@@ -1,0 +1,12 @@
+id = "cadrs"
+name = "cadrs"
+upstream = "https://github.com/netrondev/cadrs"
+pin = "ab8ddd640ee37b10dc2685bfc239caee9fea5825"
+license = "MIT OR Apache-2.0"
+enabled = true
+workspace = "perf/adapters/cadrs"
+toolchain = ""
+profile = "release"
+features = []
+rustflags = []
+sparse = ["/Cargo.toml", "/crates/*/Cargo.toml", "/crates/cadrs_kernel/**", "/crates/cadrs_core/**", "/crates/cadrs_gpu/**"]
