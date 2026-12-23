@@ -16,6 +16,9 @@ cargo xtask perf run --kernel solidcore,springrep --baseline solidcore --memory 
 cargo xtask perf report --run temp/perf/results/run-<stamp> --format md
 ```
 
+Adapters with a non-empty `toolchain` in `kernel.toml` need that toolchain installed; for
+example `scx` builds with `cargo +1.100.0` (`rustup toolchain install 1.100.0`).
+
 Layout:
 
 - `perf/crates/cadperf-protocol`: JSON-line wire types shared by driver and adapters.
