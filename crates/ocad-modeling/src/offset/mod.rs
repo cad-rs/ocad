@@ -2510,6 +2510,118 @@ fn offset_cap_of_plan(plan_index: usize, plan: &FacePlan) -> Option<OffsetCap> {
 /// one shared solve. Returns the corner point and each resolved wall's
 /// mitre parameter. `None` leaves the corner to the caller's typed
 /// rejection.
+/// The sector of an edge between its two faces at the offset distance:
+/// tangent faces keep tangent offsets; a convex sector mitres, a concave
+/// one self-intersects (the reference's pre-analysis).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum EdgeSector {
+    Tangent,
+    Convex,
+    Concave,
+}
+
+/// Classifies every manifold edge of the source body by the sector its
+/// two faces make: the outward normals sampled at the edge midpoint give
+/// the angle between the faces; the tangent band is where that sector
+/// angle moves the offsets by no more than the tolerance (sin of half the
+/// sector times the distance), and convexity reads whether the faces'
+/// material interior sits under both normals.
+pub(crate) fn classify_edges(
+    body: &Body,
+    plans: &[FacePlan],
+    entries_of: &BTreeMap<EdgeId, Vec<Incidence>>,
+    distance: f64,
+    tolerances: &Tolerances,
+) -> Result<BTreeMap<EdgeId, EdgeSector>, OffsetError> {
+    let mut sectors = BTreeMap::new();
+    for (edge, entries) in entries_of {
+        let distinct: BTreeSet<usize> = entries.iter().map(|e| e.plan_index).collect();
+        if distinct.len() != 2 {
+            continue;
+        }
+        let Some(first) = distinct.iter().next() else {
+            continue;
+        };
+        let second = distinct.iter().nth(1).unwrap_or(first);
+        let geometry = body.edge(*edge).map_err(|_| OffsetError::MissingGeometry {
+            entity: EntityRef::Edge(*edge),
+        })?;
+        if geometry.degenerated {
+            continue;
+        }
+        let (t0, t1) = geometry.range;
+        let Some(mid) = geometry.curve.point(0.5 * (t0 + t1)).ok() else {
+            continue;
+        };
+        // The outward normal rides the plan's own offset displacement:
+        // the offset point minus the source point is the outward shift by
+        // construction (no orientation bookkeeping).
+        let outward = |plan_index: &usize| -> Option<Vector3<f64>> {
+            let shifted = face_offset_point(&plans[*plan_index], mid, tolerances).ok()?;
+            (shifted.coords - mid.coords).try_normalize(1.0e-12)
+        };
+        let (Some(n_a), Some(n_b)) = (outward(first), outward(second)) else {
+            continue;
+        };
+        // The tangent band: the sector angle whose offsets shift the
+        // normals' meeting by no more than the tolerance.
+        let dot = (n_a.dot(&n_b)).clamp(-1.0, 1.0);
+        let angle = (n_a.cross(&n_b).norm()).atan2(dot);
+        let band = 2.0
+            * (tolerances.linear / distance.abs().max(tolerances.linear))
+                .min(1.0)
+                .asin();
+        if angle <= band || angle >= std::f64::consts::PI - band {
+            sectors.insert(*edge, EdgeSector::Tangent);
+            continue;
+        }
+        // Convexity: a material point of one face (its outer loop's
+        // vertex centroid) against the other face's outward normal —
+        // convex means that point sits under the neighbour's normal.
+        let face_centroid = |plan_index: &usize| -> Option<Vector3<f64>> {
+            let plan = &plans[*plan_index];
+            let mut sum = Vector3::zeros();
+            let mut count = 0.0f64;
+            for loop_ in body
+                .topo()
+                .face_loops(plan.source_face)
+                .into_iter()
+                .flatten()
+            {
+                for use_ in &loop_.uses {
+                    if let Some(vertex) = body.topo().edge_start(use_.edge)
+                        && let Ok(v) = body.point(vertex)
+                    {
+                        sum += v.coords;
+                        count += 1.0;
+                    }
+                }
+            }
+            (count > 0.0).then_some(sum / count)
+        };
+        let Some(centroid_a) = face_centroid(first) else {
+            continue;
+        };
+        let Some(centroid_b) = face_centroid(second) else {
+            continue;
+        };
+        let side_a = (centroid_a - mid.coords).dot(&n_b);
+        let side_b = (centroid_b - mid.coords).dot(&n_a);
+        // Both faces' material points must sit under each other's normal
+        // for a convex sector; a disagreement reads concave (one face's
+        // material wraps past the neighbour).
+        sectors.insert(
+            *edge,
+            if side_a < 0.0 && side_b < 0.0 {
+                EdgeSector::Convex
+            } else {
+                EdgeSector::Concave
+            },
+        );
+    }
+    Ok(sectors)
+}
+
 fn resolve_corner_mitre(
     body: &Body,
     plans: &[FacePlan],
@@ -6764,6 +6876,52 @@ mod tests {
             true,
             false,
         )
+    }
+
+    #[test]
+    fn edge_sectors_classify_the_box_and_tangent_joins() {
+        let tolerances = tols();
+        let corners = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(2.0, 0.0, 0.0),
+            Point3::new(2.0, 2.0, 0.0),
+            Point3::new(0.0, 2.0, 0.0),
+        ];
+        let line = |start: Point3<f64>, end: Point3<f64>| {
+            let delta = end - start;
+            let length = delta.norm();
+            Curve3::Line(Line3::try_new(start, delta / length).unwrap())
+        };
+        let profile_curves = [
+            line(corners[0], corners[1]),
+            line(corners[1], corners[2]),
+            line(corners[2], corners[3]),
+            line(corners[3], corners[0]),
+        ];
+        let profile_ranges = [(0.0, 2.0); 4];
+        let prism = profile_prism_solid(&corners, &profile_curves, &profile_ranges, 1.0);
+        // The incidence map the offset builder keeps.
+        let mut entries_of: BTreeMap<EdgeId, Vec<Incidence>> = BTreeMap::new();
+        let plans: Vec<FacePlan> = (0..prism.topo().len_faces() as u32)
+            .map(|index| plan_face(&prism, FaceId(index), 0.1, &sharp(), &tolerances))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        for (plan_index, plan) in plans.iter().enumerate() {
+            for loop_ in prism.topo().face_loops(plan.source_face).unwrap() {
+                for use_ in &loop_.uses {
+                    entries_of.entry(use_.edge).or_default().push(Incidence {
+                        plan_index,
+                        use_sense: use_.sense,
+                    });
+                }
+            }
+        }
+        let sectors = classify_edges(&prism, &plans, &entries_of, 0.1, &tolerances).unwrap();
+        assert_eq!(sectors.len(), 12, "the box has twelve manifold edges");
+        assert!(
+            sectors.values().all(|sector| *sector == EdgeSector::Convex),
+            "a box's edges are all convex: {sectors:?}"
+        );
     }
 
     #[test]

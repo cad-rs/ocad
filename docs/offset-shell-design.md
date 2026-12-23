@@ -656,7 +656,7 @@ pub enum SliceError {
 
 | 工具 | 签名（草案） | 阶段 | 状态 | 算法规格（自述） | 参照 |
 |---|---|---|---|---|---|
-| `classify_edges` | (body, plans, distance, tol) → `BTreeMap<EdgeId, EdgeSector>` | 1 | **缺** | 边中点取两侧面外法向 n1/n2，夹角 < 4·asin(tol/(|d|/2)) 或反平行 → 相切；凸凹 = 源面外环质心方向与对面法向的点积符号 | SolidCore/OCCT Analyse 行为；brepkit 结构作规格 |
+| `classify_edges` | (body, plans, distance, tol) → `BTreeMap<EdgeId, EdgeSector>` | 1 | **规格已写** | **规格**：每条二流形边取边中点；两侧面的外法向（面自然法向 × 面方向）n_a、n_b；夹角 α = atan2(|n_a×n_b|, n_a·n_b)。相切带 = α 使偏移面在带内法向偏移位移 ≤ 线性容差的角度范围（sin(α/2)·|d| ≤ tol 的等价带）。凸凹判据的几何事实：一个扇区是凸的当且仅当**两面的材料都位于对方外法向之下**——检验点必须取每面自身区域内的材料点（外环顶点质心是该面的仿射组合，必落在面的凸包内）；凸 ⟺ 点·对面法向 < 0 对两侧都成立，任一侧不成立即非凸（材料越过对方法向）| 几何事实自述；行为域核对 OCCT Analyse（相切块）与 SolidCore 延拓语义 |
 | `vertex_sector` | (edges at vertex) → Tangent/Convex/Concave/Mixed | 1 | **缺** | 顶点类由入射边类聚合 | 同上 |
 | `edge_reach` | (carrier_a, carrier_b, shared_edge) → f64 | 3 | **缺** | 斜接点一阶距离沿边采样 8 站取最大 + 1d（延拓再问一次、行宽收窄缩放） | SolidCore `reach.rs` 行为 |
 | `SectionStore` | 面级影像表：`(面,面) → Vec<Section{curve3d, pcurve_a, pcurve_b}>` | 4 | **缺** | AsDes 同构（BTreeMap 键序确定） | OCCT AsDes；SMLib SSIData |
