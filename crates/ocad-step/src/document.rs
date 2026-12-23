@@ -1203,8 +1203,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 id: 7,
                 keyword: "cartesian_point".into(),
                 params: vec![
-                    Param::Str(String::new()),
-                    Param::List(vec![Param::Real(1.0), Param::Real(2.0), Param::Real(3.0)]),
+                    Param::Str("".into()),
+                    Param::List(vec![Param::Real(1.0), Param::Real(2.0), Param::Real(3.0)].into()),
                 ],
             },
         );

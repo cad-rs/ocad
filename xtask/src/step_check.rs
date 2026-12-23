@@ -646,12 +646,12 @@ fn resolve_unit(
     if rec.has("si_unit") {
         let params = rec.group_params("si_unit").unwrap_or(&[]);
         let prefix = match params.first() {
-            Some(Param::Enumeration(e)) => e.as_str(),
+            Some(Param::Enumeration(e)) => &**e,
             Some(Param::Unset) | None => "",
             _ => return Err(format!("unrecognised length unit in entity #{id}")),
         };
         let name = match params.get(1) {
-            Some(Param::Enumeration(e)) => e.as_str(),
+            Some(Param::Enumeration(e)) => &**e,
             _ => return Err(format!("unrecognised length unit in entity #{id}")),
         };
         if name != "metre" {

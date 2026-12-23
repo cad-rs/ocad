@@ -25,16 +25,16 @@ pub enum Param {
     /// Real literal.
     Real(f64),
     /// String literal, escapes decoded.
-    Str(String),
+    Str(Box<str>),
     /// Binary literal `"0123ABC"` (contents kept as written, no bit
     /// unpacking yet).
-    Binary(String),
+    Binary(Box<str>),
     /// Enumeration without dots, lowercased.
-    Enumeration(String),
+    Enumeration(Box<str>),
     /// Nested list.
-    List(Vec<Param>),
+    List(Box<[Param]>),
     /// `KEYWORD(param)`.
-    Typed(String, Box<Param>),
+    Typed(Box<String>, Box<Param>),
     /// `$`.
     Unset,
     /// `*`.
@@ -450,12 +450,12 @@ impl Driver {
             Some(Token::EntityId(id)) => Ok(Param::Reference(id)),
             Some(Token::Int(v)) => Ok(Param::Int(v)),
             Some(Token::Real(v)) => Ok(Param::Real(v)),
-            Some(Token::Str(s)) => Ok(Param::Str(s)),
-            Some(Token::Binary(s)) => Ok(Param::Binary(s)),
+            Some(Token::Str(s)) => Ok(Param::Str(s.into())),
+            Some(Token::Binary(s)) => Ok(Param::Binary(s.into())),
             Some(Token::Enumeration(e)) => Ok(Param::Enumeration(e.into())),
             Some(Token::Dollar) => Ok(Param::Unset),
             Some(Token::Asterisk) => Ok(Param::Derived),
-            Some(Token::ListOpen) => Ok(Param::List(self.take_list_body()?)),
+            Some(Token::ListOpen) => Ok(Param::List(self.take_list_body()?.into())),
             Some(Token::Keyword(k)) => {
                 match self.pending.pop_front() {
                     Some(Token::ListOpen) => {}
@@ -476,7 +476,7 @@ impl Driver {
                         ));
                     }
                 }
-                Ok(Param::Typed(k.to_string(), Box::new(inner)))
+                Ok(Param::Typed(Box::new(k.to_string()), Box::new(inner)))
             }
             Some(_) => Err(StepError::UnexpectedToken(
                 self.lexer.offset(),

@@ -267,8 +267,8 @@ mod tests {
         // (REPRESENTATION_RELATIONSHIP(name,desc,rep_1,rep_2)
         //  REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(transform_1))
         let params = vec![
-            Param::Str(String::new()),
-            Param::Str(String::new()),
+            Param::Str("".into()),
+            Param::Str("".into()),
             Param::Reference(10),
             Param::Reference(11),
             Param::Reference(12),
@@ -286,8 +286,8 @@ mod tests {
         // resolving while positional access would read the wrong slots.
         let reversed = vec![
             Param::Reference(12),
-            Param::Str(String::new()),
-            Param::Str(String::new()),
+            Param::Str("".into()),
+            Param::Str("".into()),
             Param::Reference(10),
             Param::Reference(11),
         ];

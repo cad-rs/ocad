@@ -187,7 +187,7 @@ pub(crate) fn unit_factor(
             _ => 1.0,
         };
         let name = match slice.get(1) {
-            Some(Param::Enumeration(name)) => name.as_str(),
+            Some(Param::Enumeration(name)) => &**name,
             _ => return None,
         };
         let factor = match (facet, name) {
@@ -475,7 +475,7 @@ mod tests {
                     Param::Reference(2),
                     Param::Reference(3),
                     Param::Reference(4),
-                ]),
+                ].into()),
                 Param::Str("".into()),
                 Param::Str("3D".into()),
             ],
@@ -503,7 +503,7 @@ mod tests {
             keyword: "geometric_representation_context&global_unit_assigned_context&representation_context".into(),
             params: vec![
                 Param::Int(3),
-                Param::List(vec![Param::Reference(1), Param::Reference(2), Param::Reference(3)]),
+                Param::List(vec![Param::Reference(1), Param::Reference(2), Param::Reference(3)].into()),
                 Param::Str("".into()),
                 Param::Str("3D".into()),
             ],
@@ -530,7 +530,10 @@ mod tests {
                 id: 3,
                 keyword: "length_measure_with_unit".into(),
                 params: vec![
-                    Param::Typed("length_measure".into(), Box::new(Param::Real(25.4))),
+                    Param::Typed(
+                        "length_measure".to_string().into(),
+                        Box::new(Param::Real(25.4)),
+                    ),
                     Param::Reference(1),
                 ],
             },
@@ -554,7 +557,7 @@ mod tests {
                 keyword: "plane_angle_measure_with_unit".into(),
                 params: vec![
                     Param::Typed(
-                        "plane_angle_measure".into(),
+                        "plane_angle_measure".to_string().into(),
                         Box::new(Param::Real(std::f64::consts::PI / 180.0)),
                     ),
                     Param::Reference(2),
@@ -579,7 +582,10 @@ mod tests {
                 id: 7,
                 keyword: "uncertainty_measure_with_unit".into(),
                 params: vec![
-                    Param::Typed("length_measure".into(), Box::new(Param::Real(1e-6))),
+                    Param::Typed(
+                        "length_measure".to_string().into(),
+                        Box::new(Param::Real(1e-6)),
+                    ),
                     Param::Reference(4),
                     Param::Str("".into()),
                     Param::Str("".into()),
@@ -593,8 +599,8 @@ mod tests {
                 keyword: "geometric_representation_context&global_uncertainty_assigned_context&global_unit_assigned_context&representation_context".into(),
                 params: vec![
                     Param::Int(3),
-                    Param::List(vec![Param::Reference(7)]),
-                    Param::List(vec![Param::Reference(4), Param::Reference(6)]),
+                    Param::List(vec![Param::Reference(7)].into()),
+                    Param::List(vec![Param::Reference(4), Param::Reference(6)].into()),
                     Param::Str("".into()),
                     Param::Str("3D".into()),
                 ],
@@ -647,7 +653,7 @@ mod tests {
                         // The centi-metre base makes the measure a tenth of
                         // the millimetre factor (2.54 cm = 25.4 mm).
                         Param::Typed(
-                            "length_measure".into(),
+                            "length_measure".to_string().into(),
                             Box::new(Param::Real(length_factor / 10.0)),
                         ),
                         Param::Reference(length_id),
@@ -708,7 +714,7 @@ mod tests {
             "advanced_brep_shape_representation",
             vec![
                 Param::Str("ABSR".into()),
-                Param::List(vec![Param::Reference(7820)]),
+                Param::List(vec![Param::Reference(7820)].into()),
                 Param::Reference(42),
             ],
         )
@@ -740,7 +746,7 @@ mod tests {
             "shape_representation",
             vec![
                 Param::Str("".into()),
-                Param::List(vec![Param::Reference(43)]),
+                Param::List(vec![Param::Reference(43)].into()),
                 Param::Reference(42),
             ],
         )

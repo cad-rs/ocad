@@ -906,7 +906,7 @@ fn parse_quantity(
     }
     let simple = !entity.keyword.contains('&');
     let raw_name = |param: Option<&Param>| match param {
-        Some(Param::Str(value)) => value.clone(),
+        Some(Param::Str(value)) => value.to_string(),
         _ => String::new(),
     };
     let (name, value, unit_id) = if simple {
@@ -926,7 +926,7 @@ fn parse_quantity(
     let Param::Typed(kind, inner) = value else {
         return None;
     };
-    let raw = number_of(inner)?;
+    let raw = number_of(inner.as_ref())?;
     let lower = name.trim().to_ascii_lowercase();
     let (dimension, make): (i32, fn(f64) -> ValidationQuantity) =
         if kind.eq_ignore_ascii_case("volume_measure") {
@@ -1043,7 +1043,7 @@ fn base_length_factor(
             _ => 1.0,
         };
         let name = match slice.get(1) {
-            Some(Param::Enumeration(name)) => name.as_str(),
+            Some(Param::Enumeration(name)) => &**name,
             _ => return None,
         };
         if name == "metre" {

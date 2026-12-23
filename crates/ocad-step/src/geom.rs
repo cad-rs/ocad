@@ -4719,7 +4719,7 @@ impl GeometryMapper {
             .get(&id)
             .ok_or(Skip::Bad("oriented surface groups missing"))?;
         let mut orientation = None;
-        let mut name = Param::Str(String::new());
+        let mut name = Param::Str("".into());
         let mut base = Vec::new();
         for (group, params) in groups {
             if group.eq_ignore_ascii_case("oriented_surface") {
@@ -5387,7 +5387,7 @@ impl GeometryMapper {
             .collect::<Result<Vec<u64>, _>>()?;
         let surface = ref_id(params.get(2))?;
         let same_sense = match params.get(3) {
-            Some(Param::Enumeration(v)) => v == "t",
+            Some(Param::Enumeration(v)) => &**v == "t",
             _ => return Err(Skip::Bad("advanced_face without same_sense")),
         };
         self.file.faces.push(FaceRecord {
@@ -6017,7 +6017,7 @@ impl GeometryMapper {
         let trim2 = params.get(3).ok_or(Skip::Bad("trimmed curve trim2"))?;
         let sense = boolean(params.get(4)).unwrap_or(true);
         let master = match params.get(5) {
-            Some(Param::Enumeration(v)) => v.as_str(),
+            Some(Param::Enumeration(v)) => &**v,
             _ => "unspecified",
         };
         self.resolve(basis_id);
@@ -6148,14 +6148,14 @@ impl GeometryMapper {
         project: impl Fn(MappedPoint) -> Option<f64>,
     ) -> Result<f64, Skip> {
         let items = match select {
-            Param::List(items) => items.as_slice(),
+            Param::List(items) => items.as_ref(),
             other => std::slice::from_ref(other),
         };
         let mut param_value = None;
         let mut point_ref = None;
         for item in items {
             match item {
-                Param::Typed(k, inner) if k == "parameter_value" => {
+                Param::Typed(k, inner) if k.as_str() == "parameter_value" => {
                     if param_value.is_none() {
                         param_value = Some(num(inner)?);
                     }
@@ -6838,7 +6838,7 @@ fn strip_name_slots(params: &[Param]) -> &[Param] {
 
 fn text_at(params: &[Param], index: usize) -> Option<String> {
     match params.get(index) {
-        Some(Param::Str(value)) if !value.trim().is_empty() => Some(value.clone()),
+        Some(Param::Str(value)) if !value.trim().is_empty() => Some(value.to_string()),
         _ => None,
     }
 }
@@ -7045,8 +7045,8 @@ fn tessellated_index_list(p: Option<&Param>) -> Result<Vec<u32>, Skip> {
 /// Parses an optional `LOGICAL` attribute, mapping unknown to absent.
 fn opt_logical(p: Option<&Param>) -> Option<bool> {
     match p {
-        Some(Param::Enumeration(v)) if v == "t" => Some(true),
-        Some(Param::Enumeration(v)) if v == "f" => Some(false),
+        Some(Param::Enumeration(v)) if &**v == "t" => Some(true),
+        Some(Param::Enumeration(v)) if &**v == "f" => Some(false),
         _ => None,
     }
 }
@@ -7184,8 +7184,8 @@ pub(crate) fn opt_ref(p: Option<&Param>) -> Result<Option<u64>, ParamAccess> {
 
 pub(crate) fn boolean(p: Option<&Param>) -> Result<bool, ParamAccess> {
     match p.ok_or(ParamAccess)? {
-        Param::Enumeration(v) if v == "t" => Ok(true),
-        Param::Enumeration(v) if v == "f" => Ok(false),
+        Param::Enumeration(v) if &**v == "t" => Ok(true),
+        Param::Enumeration(v) if &**v == "f" => Ok(false),
         _ => Err(ParamAccess),
     }
 }
@@ -7460,7 +7460,7 @@ mod tests {
         Entity {
             id,
             keyword: "cartesian_point".into(),
-            params: vec![Param::Str("".into()), Param::List(vec![r(x), r(y)])],
+            params: vec![Param::Str("".into()), Param::List(vec![r(x), r(y)].into())],
         }
     }
 
@@ -7468,7 +7468,7 @@ mod tests {
         Entity {
             id,
             keyword: "direction".into(),
-            params: vec![Param::Str("".into()), Param::List(vec![r(x), r(y)])],
+            params: vec![Param::Str("".into()), Param::List(vec![r(x), r(y)].into())],
         }
     }
 
@@ -7833,13 +7833,19 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             Entity {
                 id: 2,
                 keyword: "cartesian_point".into(),
-                params: vec![Param::Str("".into()), Param::List(vec![r(4.0), r(5.0)])],
+                params: vec![
+                    Param::Str("".into()),
+                    Param::List(vec![r(4.0), r(5.0)].into()),
+                ],
             },
             dir(3, 0.0, 0.0, 2.0),
             Entity {
                 id: 4,
                 keyword: "direction".into(),
-                params: vec![Param::Str("".into()), Param::List(vec![r(3.0), r(4.0)])],
+                params: vec![
+                    Param::Str("".into()),
+                    Param::List(vec![r(3.0), r(4.0)].into()),
+                ],
             },
             Entity {
                 id: 5,
@@ -7880,7 +7886,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             id,
             keyword: "cartesian_point".into(),
             params: vec![
-                Param::Str(String::new()),
+                Param::Str("".into()),
                 Param::List(values.into_iter().map(r).collect()),
             ],
         };
@@ -7888,7 +7894,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             id,
             keyword: "direction".into(),
             params: vec![
-                Param::Str(String::new()),
+                Param::Str("".into()),
                 Param::List(values.into_iter().map(r).collect()),
             ],
         };
@@ -8197,8 +8203,8 @@ ENDSEC;\nEND-ISO-10303-21;\n",
                 Param::Enumeration("unspecified".into()),
                 Param::Enumeration("f".into()),
                 Param::Enumeration("f".into()),
-                Param::List(vec![i(4), i(4)]),
-                Param::List(vec![r(0.0), r(1.0)]),
+                Param::List(vec![i(4), i(4)].into()),
+                Param::List(vec![r(0.0), r(1.0)].into()),
                 Param::Enumeration("piecewise_bezier_knots".into()),
             ],
         };
@@ -8230,10 +8236,10 @@ geometric_representation_item&rational_b_spline_curve&representation_item"
                 Param::Enumeration("unspecified".into()),
                 Param::Enumeration("f".into()),
                 Param::Enumeration("f".into()),
-                Param::List(vec![i(4), i(4)]),
-                Param::List(vec![r(0.0), r(1.0)]),
+                Param::List(vec![i(4), i(4)].into()),
+                Param::List(vec![r(0.0), r(1.0)].into()),
                 Param::Enumeration("piecewise_bezier_knots".into()),
-                Param::List(vec![r(1.0), r(0.5), r(0.5), r(1.0)]),
+                Param::List(vec![r(1.0), r(0.5), r(0.5), r(1.0)].into()),
                 Param::Str("".into()),
             ],
         };
@@ -8258,7 +8264,7 @@ geometric_representation_item&rational_b_spline_curve&representation_item"
                     id,
                     keyword: "b_spline_curve_with_knots".into(),
                     params: vec![
-                        Param::Str(String::new()),
+                        Param::Str("".into()),
                         degree,
                         Param::List(points.iter().map(|&p| rr(p)).collect()),
                         Param::Enumeration("unspecified".into()),
@@ -8292,7 +8298,7 @@ geometric_representation_item&rational_b_spline_curve&representation_item"
                     Param::List(knots.into_iter().map(r).collect()),
                     Param::Enumeration("piecewise_bezier_knots".into()),
                     Param::List(weights.into_iter().map(r).collect()),
-                    Param::Str(String::new()),
+                    Param::Str("".into()),
                 ],
             }
         };
@@ -8303,7 +8309,7 @@ geometric_representation_item&rational_b_spline_curve&representation_item"
         entities.push(Entity {
             id: 22,
             keyword: "b_spline_curve_with_knots".into(),
-            params: vec![Param::Str(String::new()), i(1)],
+            params: vec![Param::Str("".into()), i(1)],
         });
         entities.push(simple(23, i(1), &[10, 11], vec![2, 2], vec![0.0, f64::NAN]));
         entities.push(simple(
@@ -8387,9 +8393,9 @@ geometric_representation_item&rational_b_spline_curve&representation_item"
             id: 20,
             keyword: "uniform_curve".into(),
             params: vec![
-                Param::Str(String::new()),
+                Param::Str("".into()),
                 Param::Int(1_000_000_000),
-                Param::List(vec![rr(10), rr(11)]),
+                Param::List(vec![rr(10), rr(11)].into()),
                 Param::Enumeration("unspecified".into()),
                 Param::Enumeration("f".into()),
                 Param::Enumeration("f".into()),
@@ -8411,10 +8417,13 @@ geometric_representation_item&rational_b_spline_curve&representation_item"
         let controls: Vec<Entity> = (0..6)
             .map(|k| pt(10 + k, (k % 3) as f64, (k / 3) as f64, 0.0))
             .collect();
-        let rows = Param::List(vec![
-            Param::List(vec![rr(10), rr(11), rr(12)]),
-            Param::List(vec![rr(13), rr(14), rr(15)]),
-        ]);
+        let rows = Param::List(
+            vec![
+                Param::List(vec![rr(10), rr(11), rr(12)].into()),
+                Param::List(vec![rr(13), rr(14), rr(15)].into()),
+            ]
+            .into(),
+        );
         let surface = Entity {
             id: 20,
             keyword: "bounded_surface&b_spline_surface&b_spline_surface_with_knots&\
@@ -8428,15 +8437,18 @@ geometric_representation_item&rational_b_spline_surface&representation_item&surf
                 Param::Enumeration("f".into()),
                 Param::Enumeration("f".into()),
                 Param::Enumeration("f".into()),
-                Param::List(vec![i(2), i(2)]),
-                Param::List(vec![i(3), i(3)]),
-                Param::List(vec![r(0.0), r(1.0)]),
-                Param::List(vec![r(0.0), r(1.0)]),
+                Param::List(vec![i(2), i(2)].into()),
+                Param::List(vec![i(3), i(3)].into()),
+                Param::List(vec![r(0.0), r(1.0)].into()),
+                Param::List(vec![r(0.0), r(1.0)].into()),
                 Param::Enumeration("bezier_knots".into()),
-                Param::List(vec![
-                    Param::List(vec![r(1.0), r(1.0), r(1.0)]),
-                    Param::List(vec![r(1.0), r(1.0), r(1.0)]),
-                ]),
+                Param::List(
+                    vec![
+                        Param::List(vec![r(1.0), r(1.0), r(1.0)].into()),
+                        Param::List(vec![r(1.0), r(1.0), r(1.0)].into()),
+                    ]
+                    .into(),
+                ),
                 Param::Str("".into()),
             ],
         };
@@ -8508,10 +8520,13 @@ geometric_representation_item&rational_b_spline_surface&representation_item&surf
         let controls: Vec<Entity> = (0..4)
             .map(|k| pt(10 + k, (k % 2) as f64, (k / 2) as f64, 0.0))
             .collect();
-        let rows = Param::List(vec![
-            Param::List(vec![rr(10), rr(11)]),
-            Param::List(vec![rr(12), rr(13)]),
-        ]);
+        let rows = Param::List(
+            vec![
+                Param::List(vec![rr(10), rr(11)].into()),
+                Param::List(vec![rr(12), rr(13)].into()),
+            ]
+            .into(),
+        );
         for keyword in ["uniform_surface", "uniform_b_spline_surface"] {
             let surface = Entity {
                 id: 20,
@@ -8997,12 +9012,12 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 params: vec![
                     Param::Str("".into()),
                     i(2),
-                    Param::List(vec![rr(1), rr(2), rr(3)]),
+                    Param::List(vec![rr(1), rr(2), rr(3)].into()),
                     Param::Enumeration("unspecified".into()),
                     Param::Enumeration("f".into()),
                     Param::Enumeration("f".into()),
-                    Param::List(vec![i(1), i(1), i(1), i(1), i(1), i(1)]),
-                    Param::List(vec![r(0.0), r(1.0), r(2.0), r(3.0), r(4.0), r(5.0)]),
+                    Param::List(vec![i(1), i(1), i(1), i(1), i(1), i(1)].into()),
+                    Param::List(vec![r(0.0), r(1.0), r(2.0), r(3.0), r(4.0), r(5.0)].into()),
                     Param::Enumeration("unspecified".into()),
                 ],
             },
@@ -9114,7 +9129,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             Entity {
                 id: 11,
                 keyword: "edge_loop".into(),
-                params: vec![Param::Str("".into()), Param::List(vec![rr(8)])],
+                params: vec![Param::Str("".into()), Param::List(vec![rr(8)].into())],
             },
             Entity {
                 id: 12,
@@ -9131,7 +9146,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 params: vec![
                     Param::Str("".into()),
                     rr(9),
-                    Param::List(vec![rr(14)]),
+                    Param::List(vec![rr(14)].into()),
                     Param::Enumeration("pcurve_s1".into()),
                 ],
             },
@@ -9143,14 +9158,14 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             Entity {
                 id: 15,
                 keyword: "definitional_representation".into(),
-                params: vec![Param::Str("".into()), Param::List(vec![]), rr(4)],
+                params: vec![Param::Str("".into()), Param::List(vec![].into()), rr(4)],
             },
             Entity {
                 id: 16,
                 keyword: "advanced_face".into(),
                 params: vec![
                     Param::Str("".into()),
-                    Param::List(vec![rr(12)]),
+                    Param::List(vec![rr(12)].into()),
                     rr(5),
                     Param::Enumeration("t".into()),
                 ],
@@ -9158,7 +9173,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             Entity {
                 id: 17,
                 keyword: "closed_shell".into(),
-                params: vec![Param::Str("".into()), Param::List(vec![rr(16)])],
+                params: vec![Param::Str("".into()), Param::List(vec![rr(16)].into())],
             },
             Entity {
                 id: 18,
@@ -9426,7 +9441,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             Entity {
                 id: 3,
                 keyword: "length_measure_with_unit".into(),
-                params: vec![Param::Typed("length_measure".into(), Box::new(r(25.4))), rr(1)],
+                params: vec![Param::Typed("length_measure".to_string().into(), Box::new(r(25.4))), rr(1)],
             },
             Entity {
                 id: 4,
@@ -9437,7 +9452,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 id: 5,
                 keyword: "uncertainty_measure_with_unit".into(),
                 params: vec![
-                    Param::Typed("length_measure".into(), Box::new(r(1e-6))),
+                    Param::Typed("length_measure".to_string().into(), Box::new(r(1e-6))),
                     rr(4),
                     Param::Str("".into()),
                     Param::Str("".into()),
@@ -9448,8 +9463,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 keyword: "geometric_representation_context&global_uncertainty_assigned_context&global_unit_assigned_context&representation_context".into(),
                 params: vec![
                     Param::Int(3),
-                    Param::List(vec![rr(5)]),
-                    Param::List(vec![rr(4), rr(2)]),
+                    Param::List(vec![rr(5)].into()),
+                    Param::List(vec![rr(4), rr(2)].into()),
                     Param::Str("".into()),
                     Param::Str("3D".into()),
                 ],
@@ -9460,7 +9475,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 keyword: "cartesian_point".into(),
                 params: vec![
                     Param::Str("".into()),
-                    Param::List(vec![r(1.0), r(2.0)]),
+                    Param::List(vec![r(1.0), r(2.0)].into()),
                 ],
             },
             dir(12, 0.0, 0.0, 1.0),
@@ -9486,12 +9501,12 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 params: vec![
                     Param::Str("".into()),
                     i(3),
-                    Param::List(vec![rr(20), rr(21), rr(22), rr(23)]),
+                    Param::List(vec![rr(20), rr(21), rr(22), rr(23)].into()),
                     Param::Enumeration("unspecified".into()),
                     Param::Enumeration("f".into()),
                     Param::Enumeration("f".into()),
-                    Param::List(vec![i(4), i(4)]),
-                    Param::List(vec![r(0.0), r(1.0)]),
+                    Param::List(vec![i(4), i(4)].into()),
+                    Param::List(vec![r(0.0), r(1.0)].into()),
                     Param::Enumeration("unspecified".into()),
                 ],
             },
@@ -9562,7 +9577,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 keyword: "plane_angle_measure_with_unit".into(),
                 params: vec![
                     Param::Typed(
-                        "plane_angle_measure".into(),
+                        "plane_angle_measure".to_string().into(),
                         Box::new(r(std::f64::consts::PI / 180.0)),
                     ),
                     rr(1),
@@ -9578,7 +9593,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 keyword: "geometric_representation_context&global_unit_assigned_context&representation_context".into(),
                 params: vec![
                     Param::Int(3),
-                    Param::List(vec![rr(3)]),
+                    Param::List(vec![rr(3)].into()),
                     Param::Str("".into()),
                     Param::Str("".into()),
                 ],

@@ -11240,3 +11240,29 @@ unknown panic 类失败清零）。
 
 - 50 MB 合成文件仍以点实体为主；提取器过滤收益主要来自 `finalize` 不再为无关几何实体执行完整提取分支，真实重型 B-rep/装配文件的耗时分布需在下一批真实 500 MB 探针中复测。
 - 语义提取器候选谓词与提取分支关键字表需要保持同步；后续新关键字分支应同时更新 `is_*_keyword` 并补对应提取测试。
+
+
+## 155. STEP raw entity 参数紧凑化与 500 MB 基准复测 (0.405, 2026-12-24)
+
+### 155.1 参考 (规则 6, 只读)
+
+无外部参考：依据需求 §5.2 的大文件内存目标与本轮 `step-bench` 500 MB/50 MB 基准，沿用现有 `Param` 解析/写回语义与全部 `ocad-step` 单测、语义门禁作为行为契约。
+
+### 155.2 决策
+
+- **Param 紧凑表示**：`parser::Param` 的字符串/列表/类型化参数改为紧凑堆表示：`Str/Binary/Enumeration(Box<str>)`、`List(Box<[Param]>)`、`Typed(Box<String>, Box<Param>)`，把 `std::mem::size_of::<Param>()` 从 32 字节降到 24 字节；解析器直接把词法 token 转入 `Box<str>`/`Box<[Param]>`，访问器、文档 writer、语义提取器与 `ocad-draw`/`xtask` 调用点同步适配（`Box<str>` 比较/转 String 处显式借用或 `to_string()`）。
+- **行为不变**：写出仍按原参数树与顺序序列化；`document-roundtrip`/语义门禁/解析单测的实体表等价性保持；本轮没有改变 `MappedFile.entities` 的 `BTreeMap` 类型或引入外部依赖。
+- **验证范围**：记录 500 MB 与 50 MB `step-bench` 复测数字；真实重型 B-rep/装配/PMI 500 MB 文件仍待后续建立基准。
+
+### 155.3 实现与验证
+
+- 代码: `crates/ocad-step/src/{parser.rs, access.rs, assembly.rs, document.rs, fea.rs, geom.rs, kinematics.rs, metadata.rs, pmi.rs, schema.rs, stats.rs, test_support.rs, units.rs, validation.rs}`, `crates/ocad-draw/src/step_doc.rs`, `xtask/src/step_check.rs`.
+- 性能（release, arm64 macOS）：
+  - 500 MB 合成 AP214（8,905,312 实体）：parse **9.980 s / 50.1 MB/s**（对比 `903021d` 12.350 s / 40.5 MB/s，吞吐 +23.7%），write **2.583 s / 193.6 MB/s**（单次复测；对比 2.343 s 为噪声/复测差异），peak RSS **3,081.2 MB**（对比 3,357.1 MB，−8.2%）；
+  - 50 MB 三次运行：parse 1.006 / 0.996 / 0.996 s（中位 0.996 s / 50.2 MB/s），write 0.202 / 0.193 / 0.199 s，peak RSS 441.9 / 434.8 / 434.8 MB（中位 434.8 MB；对比此前中位 463.0 MB −6.1%，对比第 151 节 1.261 s / 462.8 MB，parse 约 1.27×、峰值约 −6.1%；对比 `21a3826` 50 MB 基线 3.099 s 约 3.11×）。
+- 门禁: 语义门禁主库 27/27、NIST 33/33、新样本 52/52（mapped 51 ok + 1 no_brep）、OCCT 336/336 clean（mapped 324 ok + 12 no_brep）；`ocad-step` 460 passed、`xtask` 50 passed、`cargo xtask ci` 通过、`fixture-corpus step` 21/21 clean、`conformance step` 14 pass / 0 fail / 4 unsupported；主库/NIST import/write-roundtrip/document-roundtrip 全绿。
+
+### 155.4 限制与后续
+
+- 500 MB 合成点文件峰值仍约 3.08 GB，高于需求 §5.2 的 2 GB 全量加载目标；剩余内存由 `BTreeMap<u64, Entity>` 节点、`Vec<Param>` 顶层向量和同时保留的 mapped geometry 表构成，后续需要 raw 表旁路/流式化或更紧凑的实体索引布局。
+- 真实重型 B-rep/装配/PMI 500 MB 基准尚未建立；当前基准仍为点主导的合成 AP214，不能替代真实 CAD 文件的内存与耗时分布。

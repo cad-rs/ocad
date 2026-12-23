@@ -372,7 +372,7 @@ fn ref_at(params: &[Param], index: usize) -> Option<u64> {
 
 fn text_at(params: &[Param], index: usize) -> Option<String> {
     match params.get(index) {
-        Some(Param::Str(value)) => Some(value.clone()),
+        Some(Param::Str(value)) => Some(value.to_string()),
         _ => None,
     }
 }
@@ -2264,7 +2264,7 @@ fn entity_refs(entity: &ocad_step::Entity) -> Vec<u64> {
 
 fn first_text_param(param: &Param) -> Option<String> {
     match param {
-        Param::Str(text) => Some(text.clone()),
+        Param::Str(text) => Some(text.to_string()),
         Param::List(list) => list.iter().find_map(first_text_param),
         Param::Typed(_, inner) => first_text_param(inner),
         _ => None,
@@ -2323,7 +2323,7 @@ fn external_ref_entries(file: &MappedFile, dir: Option<&Path>) -> Vec<ExternalRe
                 && !text.is_empty()
                 && !text.starts_with('#')
             {
-                assigned = Some(text.clone());
+                assigned = Some(text.to_string());
             }
             if source_name.is_none() {
                 for id in candidate_refs {

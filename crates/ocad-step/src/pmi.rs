@@ -801,7 +801,7 @@ fn angle_factor(entities: &BTreeMap<u64, Entity>, unit: u64) -> f64 {
         _ => 1.0,
     };
     let name = match slice.get(1) {
-        Some(Param::Enumeration(name)) => name.as_str(),
+        Some(Param::Enumeration(name)) => &**name,
         _ => return 1.0,
     };
     if matches!(name, "metre" | "radian" | "steradian") {
@@ -881,7 +881,7 @@ fn measure_item_value_mm(entities: &BTreeMap<u64, Entity>, id: u64) -> Option<(S
         let name = group_slice(entity, "representation_item")
             .and_then(|slice| slice.first())
             .and_then(|param| match param {
-                Param::Str(value) => Some(value.clone()),
+                Param::Str(value) => Some(value.to_string()),
                 _ => None,
             })
             .unwrap_or_default();
@@ -891,7 +891,7 @@ fn measure_item_value_mm(entities: &BTreeMap<u64, Entity>, id: u64) -> Option<(S
     }
     if entity.keyword == "measure_representation_item" {
         let name = match entity.params.first() {
-            Some(Param::Str(value)) => value.clone(),
+            Some(Param::Str(value)) => value.to_string(),
             _ => String::new(),
         };
         let value = number(entity.params.get(1)?)?;
@@ -940,7 +940,7 @@ fn measure_item_value_deg(entities: &BTreeMap<u64, Entity>, id: u64) -> Option<(
         let name = group_slice(entity, "representation_item")
             .and_then(|slice| slice.first())
             .and_then(|param| match param {
-                Param::Str(value) => Some(value.clone()),
+                Param::Str(value) => Some(value.to_string()),
                 _ => None,
             })
             .unwrap_or_default();
@@ -970,7 +970,7 @@ fn measure_item_value_deg(entities: &BTreeMap<u64, Entity>, id: u64) -> Option<(
     }
     if entity.keyword == "measure_representation_item" {
         let name = match entity.params.first() {
-            Some(Param::Str(value)) => value.clone(),
+            Some(Param::Str(value)) => value.to_string(),
             _ => String::new(),
         };
         let value = number(entity.params.get(1)?)?;
@@ -1005,7 +1005,7 @@ fn parse_qualifier(entities: &BTreeMap<u64, Entity>, id: u64) -> Option<PmiQuali
     let qualifier = entities.get(&id)?;
     let kind = qualifier.keyword.to_ascii_uppercase();
     let text = match qualifier.params.first() {
-        Some(Param::Str(value)) => Some(value.clone()),
+        Some(Param::Str(value)) => Some(value.to_string()),
         Some(Param::Int(value)) => Some(value.to_string()),
         Some(Param::Real(value)) => Some(value.to_string()),
         _ => None,
@@ -1226,7 +1226,7 @@ fn tolerance_kind(entity: &Entity) -> Option<ToleranceKind> {
 fn select_token_text(param: &Param) -> Option<String> {
     match param {
         Param::Enumeration(token) => Some(token.to_ascii_uppercase()),
-        Param::Str(value) if !value.is_empty() => Some(value.clone()),
+        Param::Str(value) if !value.is_empty() => Some(value.to_string()),
         Param::Typed(_, inner) => select_token_text(inner),
         Param::List(items) => items.iter().find_map(select_token_text),
         _ => None,

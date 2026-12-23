@@ -40,8 +40,8 @@ pub(crate) fn pt(id: u64, x: f64, y: f64, z: f64) -> Entity {
         id,
         keyword: "cartesian_point".into(),
         params: vec![
-            Param::Str(String::new()),
-            Param::List(vec![r(x), r(y), r(z)]),
+            Param::Str("".into()),
+            Param::List(vec![r(x), r(y), r(z)].into()),
         ],
     }
 }
@@ -52,8 +52,8 @@ pub(crate) fn dir(id: u64, x: f64, y: f64, z: f64) -> Entity {
         id,
         keyword: "direction".into(),
         params: vec![
-            Param::Str(String::new()),
-            Param::List(vec![r(x), r(y), r(z)]),
+            Param::Str("".into()),
+            Param::List(vec![r(x), r(y), r(z)].into()),
         ],
     }
 }
@@ -63,6 +63,6 @@ pub(crate) fn placement(id: u64, loc: u64, axis: u64, ref_dir: u64) -> Entity {
     Entity {
         id,
         keyword: "axis2_placement_3d".into(),
-        params: vec![Param::Str(String::new()), rr(loc), rr(axis), rr(ref_dir)],
+        params: vec![Param::Str("".into()), rr(loc), rr(axis), rr(ref_dir)],
     }
 }

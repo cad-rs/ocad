@@ -112,8 +112,8 @@ pub(crate) fn reference_param(param: Option<&Param>) -> Option<u64> {
 /// Boolean value of `.T.` / `.F.`.
 pub(crate) fn boolean_of(param: &Param) -> Option<bool> {
     match param {
-        Param::Enumeration(token) if token == "t" => Some(true),
-        Param::Enumeration(token) if token == "f" => Some(false),
+        Param::Enumeration(token) if &**token == "t" => Some(true),
+        Param::Enumeration(token) if &**token == "f" => Some(false),
         _ => None,
     }
 }
@@ -125,7 +125,7 @@ pub(crate) fn boolean_at(params: &[Param], index: usize) -> Option<bool> {
 
 /// Boolean flag with `.F.` as the default.
 pub(crate) fn boolean_param(param: Option<&Param>) -> bool {
-    matches!(param, Some(Param::Enumeration(token)) if token == "t")
+    matches!(param, Some(Param::Enumeration(token)) if &**token == "t")
 }
 
 /// Uppercase enumeration token at `index`.
@@ -147,7 +147,7 @@ pub(crate) fn enumeration_param(param: Option<&Param>) -> Option<String> {
 /// Raw string of an optional parameter.
 pub(crate) fn raw_string_param(param: Option<&Param>) -> Option<String> {
     match param {
-        Some(Param::Str(value)) => Some(value.clone()),
+        Some(Param::Str(value)) => Some(value.to_string()),
         _ => None,
     }
 }
@@ -160,7 +160,7 @@ pub(crate) fn text_or_empty(param: Option<&Param>) -> String {
 /// Non-blank string of an optional parameter.
 pub(crate) fn string_param(param: Option<&Param>) -> Option<String> {
     match param {
-        Some(Param::Str(value)) if !value.trim().is_empty() => Some(value.clone()),
+        Some(Param::Str(value)) if !value.trim().is_empty() => Some(value.to_string()),
         _ => None,
     }
 }

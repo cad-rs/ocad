@@ -857,14 +857,14 @@ impl FeaValue {
         match param {
             Param::Unset => Self::Unset,
             Param::Derived => Self::Derived,
-            Param::Str(value) => Self::Str(value.clone()),
-            Param::Binary(value) => Self::Binary(value.clone()),
+            Param::Str(value) => Self::Str(value.to_string()),
+            Param::Binary(value) => Self::Binary(value.to_string()),
             Param::Int(value) => Self::Int(*value),
             Param::Real(value) => Self::Real(*value),
-            Param::Enumeration(value) => Self::Enumeration(value.clone()),
+            Param::Enumeration(value) => Self::Enumeration(value.to_string()),
             Param::Reference(id) => Self::Reference(*id),
             Param::Typed(name, inner) => {
-                Self::Typed(name.clone(), Box::new(Self::from_param(inner)))
+                Self::Typed((**name).clone(), Box::new(Self::from_param(inner)))
             }
             Param::List(items) => Self::List(items.iter().map(Self::from_param).collect()),
         }
@@ -1051,7 +1051,7 @@ fn field_value_list_at(params: &[Param], index: usize) -> Vec<FeaFieldValueRecor
 
 fn collect_strings(param: &Param, out: &mut Vec<String>) {
     match param {
-        Param::Str(value) => out.push(value.clone()),
+        Param::Str(value) => out.push(value.to_string()),
         Param::List(items) => {
             for item in items {
                 collect_strings(item, out);
@@ -1073,7 +1073,7 @@ fn strings_from(params: &[Param], start: usize) -> Vec<String> {
 fn select_text(param: &Param) -> Option<String> {
     match param {
         Param::Enumeration(token) => Some(token.to_ascii_uppercase()),
-        Param::Str(value) if !value.trim().is_empty() => Some(value.clone()),
+        Param::Str(value) if !value.trim().is_empty() => Some(value.to_string()),
         Param::Typed(_, inner) => select_text(inner),
         Param::List(items) => items.iter().find_map(select_text),
         _ => None,
@@ -1099,7 +1099,7 @@ fn measured_values(param: Option<&Param>) -> Vec<Option<f64>> {
     items
         .iter()
         .map(|item| match item {
-            Param::Typed(name, _) if name == "unspecified_value" => None,
+            Param::Typed(name, _) if name.as_str() == "unspecified_value" => None,
             Param::Enumeration(_) | Param::Unset | Param::Derived => None,
             other => number_of(other),
         })

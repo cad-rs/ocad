@@ -73,7 +73,7 @@ impl EntitySink for CountingSink {
                     if let Param::List(items) = param {
                         for item in items {
                             if let Param::Str(name) = item {
-                                self.schemas.push(name.clone());
+                                self.schemas.push(name.to_string());
                             }
                         }
                     }
@@ -81,7 +81,7 @@ impl EntitySink for CountingSink {
             }
             "file_name" => {
                 if let Some(Param::Str(name)) = params.first() {
-                    self.file_name = Some(name.clone());
+                    self.file_name = Some(name.to_string());
                 }
             }
             _ => {}

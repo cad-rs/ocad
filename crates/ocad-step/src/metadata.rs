@@ -1175,7 +1175,7 @@ struct TextStyleRaw {
 
 fn text_value(param: Option<&Param>) -> Option<String> {
     match param? {
-        Param::Str(value) => Some(value.clone()),
+        Param::Str(value) => Some(value.to_string()),
         Param::Typed(_, inner) => text_value(Some(inner)),
         _ => None,
     }
@@ -1434,12 +1434,12 @@ fn extract_group_record(
             let name = text_or_empty(params.first());
             if !name.is_empty() {
                 let description = match params.get(1) {
-                    Some(Param::Str(value)) if !value.is_empty() => Some(value.clone()),
+                    Some(Param::Str(value)) if !value.is_empty() => Some(value.to_string()),
                     _ => None,
                 };
                 let representation_item_name = if keyword == "rep_item_group" {
                     params.get(2).and_then(|param| match param {
-                        Param::Str(value) if !value.is_empty() => Some(value.clone()),
+                        Param::Str(value) if !value.is_empty() => Some(value.to_string()),
                         _ => None,
                     })
                 } else {

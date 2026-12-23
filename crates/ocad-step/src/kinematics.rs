@@ -1095,7 +1095,7 @@ fn collect_tail_param(
         Param::Int(value) => values.push(*value as f64),
         Param::Reference(id) => items.push(*id),
         Param::Enumeration(token) => tokens.push(token.to_ascii_uppercase()),
-        Param::Str(value) if !value.trim().is_empty() => tokens.push(value.clone()),
+        Param::Str(value) if !value.trim().is_empty() => tokens.push(value.to_string()),
         Param::List(parts) => {
             for part in parts {
                 collect_tail_param(part, values, items, tokens);
@@ -1155,7 +1155,7 @@ fn is_pair_keyword(keyword: &str) -> bool {
 fn pair_has_flags(params: &[Param]) -> bool {
     params.len() >= 12
         && params[6..12].iter().all(|param| {
-            matches!(param, Param::Enumeration(token) if token == "t" || token == "f")
+            matches!(param, Param::Enumeration(token) if &**token == "t" || &**token == "f")
                 || matches!(param, Param::Unset)
         })
 }
@@ -1277,7 +1277,7 @@ pub(crate) fn pair_value_tail_layout(kind: &str) -> Option<&'static [FieldKind]>
 
 fn parse_actuation(param: &Param) -> Option<KinematicActuation> {
     match param {
-        Param::Enumeration(token) => match token.as_str() {
+        Param::Enumeration(token) => match &**token {
             "bidirectional" => Some(KinematicActuation::Bidirectional),
             "positive_only" => Some(KinematicActuation::PositiveOnly),
             "negative_only" => Some(KinematicActuation::NegativeOnly),
@@ -1306,7 +1306,7 @@ fn parse_orientation(param: &Param, units: &FileUnits) -> Option<KinematicOrient
 fn record_unexpected_token(param: &Param, tokens: &mut Vec<String>) {
     match param {
         Param::Enumeration(token) => tokens.push(token.to_ascii_uppercase()),
-        Param::Str(value) if !value.trim().is_empty() => tokens.push(value.clone()),
+        Param::Str(value) if !value.trim().is_empty() => tokens.push(value.to_string()),
         _ => {}
     }
 }
@@ -2172,11 +2172,9 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     string("psv"),
                     Param::Reference(3),
                     Param::Reference(6),
-                    Param::List(vec![
-                        Param::Real(0.0),
-                        Param::Real(90.0),
-                        Param::Real(180.0),
-                    ]),
+                    Param::List(
+                        vec![Param::Real(0.0), Param::Real(90.0), Param::Real(180.0)].into(),
+                    ),
                 ],
             },
         );

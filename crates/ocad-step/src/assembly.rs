@@ -1934,7 +1934,7 @@ impl Default for AssemblyFacts {
 
 fn text_at(params: &[Param], at: usize) -> String {
     match params.get(at) {
-        Some(Param::Str(value)) => value.clone(),
+        Some(Param::Str(value)) => value.to_string(),
         _ => String::new(),
     }
 }
@@ -2068,7 +2068,7 @@ impl AssemblyFacts {
         {
             let text = |index: usize| {
                 params.get(index).and_then(|param| match param {
-                    Param::Str(value) if !value.is_empty() => Some(value.clone()),
+                    Param::Str(value) if !value.is_empty() => Some(value.to_string()),
                     _ => None,
                 })
             };
@@ -2123,7 +2123,7 @@ impl AssemblyFacts {
         if simple && entity.keyword == "assembly_component_usage_substitute" {
             let text = |index: usize| {
                 params.get(index).and_then(|param| match param {
-                    Param::Str(value) if !value.is_empty() => Some(value.clone()),
+                    Param::Str(value) if !value.is_empty() => Some(value.to_string()),
                     _ => None,
                 })
             };
@@ -2901,7 +2901,7 @@ transformation&shape_representation_relationship"
                 params: vec![
                     Param::Str("parent".into()),
                     Param::Str("".into()),
-                    Param::List(vec![]),
+                    Param::List(vec![].into()),
                 ],
             },
             Entity {
@@ -2943,7 +2943,7 @@ transformation&shape_representation_relationship"
                 params: vec![
                     Param::Str("child".into()),
                     Param::Str("".into()),
-                    Param::List(vec![]),
+                    Param::List(vec![].into()),
                 ],
             },
             Entity {
@@ -2998,13 +2998,16 @@ transformation&shape_representation_relationship"
                 keyword: "shape_representation".into(),
                 params: vec![
                     Param::Str("".into()),
-                    Param::List(vec![
-                        Param::Reference(104),
-                        Param::Reference(101),
-                        Param::Reference(100),
-                        Param::Reference(110),
-                        Param::Reference(112),
-                    ]),
+                    Param::List(
+                        vec![
+                            Param::Reference(104),
+                            Param::Reference(101),
+                            Param::Reference(100),
+                            Param::Reference(110),
+                            Param::Reference(112),
+                        ]
+                        .into(),
+                    ),
                     Param::Unset,
                 ],
             },
@@ -3016,14 +3019,14 @@ transformation&shape_representation_relationship"
             Entity {
                 id: 111,
                 keyword: "closed_shell".into(),
-                params: vec![Param::Str("".into()), Param::List(vec![])],
+                params: vec![Param::Str("".into()), Param::List(vec![].into())],
             },
             Entity {
                 id: 112,
                 keyword: "shell_based_surface_model".into(),
                 params: vec![
                     Param::Str("".into()),
-                    Param::List(vec![Param::Reference(111)]),
+                    Param::List(vec![Param::Reference(111)].into()),
                 ],
             },
             Entity {
@@ -3031,7 +3034,7 @@ transformation&shape_representation_relationship"
                 keyword: "shape_representation".into(),
                 params: vec![
                     Param::Str("".into()),
-                    Param::List(vec![Param::Reference(54), Param::Reference(55)]),
+                    Param::List(vec![Param::Reference(54), Param::Reference(55)].into()),
                     Param::Unset,
                 ],
             },
@@ -3287,7 +3290,7 @@ transformation&shape_representation_relationship"
                 params: vec![
                     Param::Str("parent".into()),
                     Param::Str("".into()),
-                    Param::List(vec![]),
+                    Param::List(vec![].into()),
                 ],
             },
             Entity {
@@ -3329,7 +3332,7 @@ transformation&shape_representation_relationship"
                 params: vec![
                     Param::Str("child".into()),
                     Param::Str("".into()),
-                    Param::List(vec![]),
+                    Param::List(vec![].into()),
                 ],
             },
             Entity {
@@ -3377,12 +3380,15 @@ transformation&shape_representation_relationship"
                 keyword: "shape_representation".into(),
                 params: vec![
                     Param::Str("".into()),
-                    Param::List(vec![
-                        Param::Reference(101),
-                        Param::Reference(102),
-                        Param::Reference(110),
-                        Param::Reference(112),
-                    ]),
+                    Param::List(
+                        vec![
+                            Param::Reference(101),
+                            Param::Reference(102),
+                            Param::Reference(110),
+                            Param::Reference(112),
+                        ]
+                        .into(),
+                    ),
                     Param::Unset,
                 ],
             },
@@ -3394,20 +3400,24 @@ transformation&shape_representation_relationship"
             Entity {
                 id: 111,
                 keyword: "closed_shell".into(),
-                params: vec![Param::Str("".into()), Param::List(vec![])],
+                params: vec![Param::Str("".into()), Param::List(vec![].into())],
             },
             Entity {
                 id: 112,
                 keyword: "shell_based_surface_model".into(),
                 params: vec![
                     Param::Str("".into()),
-                    Param::List(vec![Param::Reference(111)]),
+                    Param::List(vec![Param::Reference(111)].into()),
                 ],
             },
             Entity {
                 id: 71,
                 keyword: "shape_representation".into(),
-                params: vec![Param::Str("".into()), Param::List(vec![]), Param::Unset],
+                params: vec![
+                    Param::Str("".into()),
+                    Param::List(vec![].into()),
+                    Param::Unset,
+                ],
             },
         ]);
         entities
@@ -3609,7 +3619,7 @@ transformation&shape_representation_relationship"
     #[test]
     fn operator_label_prefixes_resolve_to_the_same_placement() {
         fn prefixed_operator(id: u64, labels: usize) -> Entity {
-            let mut params = vec![Param::Str(String::new()); labels];
+            let mut params = vec![Param::Str("".into()); labels];
             params.extend([
                 Param::Unset,
                 Param::Unset,
@@ -3748,7 +3758,7 @@ transformation&shape_representation_relationship"
                 params: vec![
                     Param::Str("parent".into()),
                     Param::Str("".into()),
-                    Param::List(vec![]),
+                    Param::List(vec![].into()),
                 ],
             },
             Entity {
@@ -3769,7 +3779,7 @@ transformation&shape_representation_relationship"
                     Param::Str("".into()),
                     Param::Reference(61),
                     Param::Unset,
-                    Param::List(vec![Param::Reference(49)]),
+                    Param::List(vec![Param::Reference(49)].into()),
                 ],
             },
             Entity {
@@ -3793,7 +3803,7 @@ transformation&shape_representation_relationship"
                 params: vec![
                     Param::Str("child".into()),
                     Param::Str("".into()),
-                    Param::List(vec![]),
+                    Param::List(vec![].into()),
                 ],
             },
             Entity {
@@ -3814,7 +3824,7 @@ transformation&shape_representation_relationship"
                     Param::Str("".into()),
                     Param::Reference(81),
                     Param::Unset,
-                    Param::List(vec![Param::Reference(49)]),
+                    Param::List(vec![Param::Reference(49)].into()),
                 ],
             },
             Entity {
@@ -3859,11 +3869,14 @@ transformation&shape_representation_relationship"
                 keyword: "shape_representation".into(),
                 params: vec![
                     Param::Str("".into()),
-                    Param::List(vec![
-                        Param::Reference(104),
-                        Param::Reference(101),
-                        Param::Reference(110),
-                    ]),
+                    Param::List(
+                        vec![
+                            Param::Reference(104),
+                            Param::Reference(101),
+                            Param::Reference(110),
+                        ]
+                        .into(),
+                    ),
                     Param::Unset,
                 ],
             },
@@ -3875,14 +3888,14 @@ transformation&shape_representation_relationship"
             Entity {
                 id: 111,
                 keyword: "closed_shell".into(),
-                params: vec![Param::Str("".into()), Param::List(vec![])],
+                params: vec![Param::Str("".into()), Param::List(vec![].into())],
             },
             Entity {
                 id: 71,
                 keyword: "shape_representation".into(),
                 params: vec![
                     Param::Str("".into()),
-                    Param::List(vec![Param::Reference(56), Param::Reference(57)]),
+                    Param::List(vec![Param::Reference(56), Param::Reference(57)].into()),
                     Param::Unset,
                 ],
             },
@@ -3912,7 +3925,7 @@ transformation&shape_representation_relationship"
             params: vec![
                 Param::Str(name.into()),
                 Param::Str("".into()),
-                Param::List(vec![]),
+                Param::List(vec![].into()),
             ],
         };
         let formation = |id, product| Entity {
