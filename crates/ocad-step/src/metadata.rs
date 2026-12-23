@@ -440,6 +440,13 @@ pub struct MetadataModel {
     pub item_colours: BTreeMap<u64, u64>,
     /// Resolved target item -> colour entity id for non-contextual styles.
     pub plain_item_colours: BTreeMap<u64, u64>,
+    /// Resolved target item -> curve-colour entity id.
+    pub item_curve_colours: BTreeMap<u64, u64>,
+    /// Resolved target item -> curve-colour entity id for non-contextual
+    /// styles.
+    pub plain_curve_colours: BTreeMap<u64, u64>,
+    /// Curve-colour entity ids by assembly occurrence and target item.
+    pub contextual_curve_colours: BTreeMap<u64, BTreeMap<u64, u64>>,
     /// Items hidden by an invisible styled item or a hidden layer.
     pub hidden_items: BTreeSet<u64>,
     /// Face presentation items hidden in one assembly occurrence context
@@ -623,6 +630,22 @@ impl MappedFile {
     /// Resolved RGB colour of a non-contextual styled item target.
     pub fn plain_colour_of(&self, item: u64) -> Option<&ColourRgb> {
         let colour = self.metadata.plain_item_colours.get(&item)?;
+        self.metadata.colours.get(colour)
+    }
+
+    /// Resolved RGB curve colour of a non-contextual styled curve target.
+    pub fn plain_curve_colour_of(&self, item: u64) -> Option<&ColourRgb> {
+        let colour = self.metadata.plain_curve_colours.get(&item)?;
+        self.metadata.colours.get(colour)
+    }
+
+    /// Effective curve colour of a styled item target, optionally inside an
+    /// assembly occurrence context.
+    pub fn curve_colour_of(&self, item: u64, occurrence: Option<u64>) -> Option<&ColourRgb> {
+        let colour = occurrence
+            .and_then(|occurrence| self.metadata.contextual_curve_colours.get(&occurrence))
+            .and_then(|items| items.get(&item))
+            .or_else(|| self.metadata.item_curve_colours.get(&item))?;
         self.metadata.colours.get(colour)
     }
 
@@ -811,6 +834,7 @@ pub(crate) struct StyleContextData {
     styled_targets: BTreeMap<u64, u64>,
     containers: BTreeMap<u64, u64>,
     face_items: Vec<u64>,
+    curve_items: Vec<u64>,
 }
 
 impl StyleContextData {
@@ -834,8 +858,19 @@ impl StyleContextData {
         self.face_items.dedup();
     }
 
+    pub(crate) fn set_curve_items(&mut self, curves: impl IntoIterator<Item = u64>) {
+        self.curve_items.clear();
+        self.curve_items.extend(curves);
+        self.curve_items.sort_unstable();
+        self.curve_items.dedup();
+    }
+
     fn is_face_item(&self, item: u64) -> bool {
         self.face_items.binary_search(&item).is_ok()
+    }
+
+    fn is_curve_item(&self, item: u64) -> bool {
+        self.curve_items.binary_search(&item).is_ok()
     }
 
     pub(crate) fn populate_links(
@@ -860,6 +895,12 @@ impl StyleContextData {
             for group in &groups {
                 if matches!(*group, "advanced_face" | "face_surface" | "oriented_face") {
                     self.face_items.push(id);
+                }
+                if matches!(
+                    *group,
+                    "edge_curve" | "oriented_edge" | "subedge" | "seam_edge"
+                ) {
+                    self.curve_items.push(id);
                 }
             }
             let params_for_group = |name: &str| -> Option<&[Param]> {
@@ -1059,6 +1100,18 @@ fn item_is_face(instances: &BTreeMap<u64, Entity>, context: &StyleContextData, i
                 .keyword
                 .split('&')
                 .any(|group| matches!(group, "advanced_face" | "face_surface" | "oriented_face"))
+        })
+}
+
+fn item_is_curve(instances: &BTreeMap<u64, Entity>, context: &StyleContextData, item: u64) -> bool {
+    context.is_curve_item(item)
+        || instances.get(&item).is_some_and(|entity| {
+            entity.keyword.split('&').any(|group| {
+                matches!(
+                    group,
+                    "edge_curve" | "oriented_edge" | "subedge" | "seam_edge"
+                )
+            })
         })
 }
 
@@ -1426,6 +1479,9 @@ pub(crate) fn extract_metadata_with_context(
     let mut colour_assignments: Vec<(bool, u64, u64, u64)> = Vec::new();
     let mut plain_colour_assignments: Vec<(bool, u64, u64, u64)> = Vec::new();
     let mut occurrence_colour_assignments: Vec<(bool, u64, u64, u64)> = Vec::new();
+    let mut curve_colour_assignments: Vec<(bool, u64, u64, u64)> = Vec::new();
+    let mut plain_curve_colour_assignments: Vec<(bool, u64, u64, u64)> = Vec::new();
+    let mut contextual_curve_colour_assignments: Vec<(bool, u64, u64, u64, u64)> = Vec::new();
     let mut face_colour_assignments: Vec<(bool, u64, u64, u64, u64)> = Vec::new();
     let mut raw_styled_items: Vec<RawStyledItem> = Vec::new();
     let mut invisible: BTreeSet<u64> = BTreeSet::new();
@@ -1913,6 +1969,7 @@ pub(crate) fn extract_metadata_with_context(
             style_context,
         } = entry;
         let mut colour = None;
+        let mut curve_colour = None;
         let mut surface_styles = Vec::new();
         let mut curve_styles = Vec::new();
         let mut point_styles = Vec::new();
@@ -1937,6 +1994,9 @@ pub(crate) fn extract_metadata_with_context(
                 if let Some(curve) =
                     resolve_curve_style(*style_ref, &raw_curve_styles, &metadata.style_colours)
                 {
+                    if curve_colour.is_none() {
+                        curve_colour = curve.colour.as_ref().map(|colour| colour.entity);
+                    }
                     curve_styles.push(curve);
                     continue;
                 }
@@ -1973,6 +2033,7 @@ pub(crate) fn extract_metadata_with_context(
             .next_back();
         let contextual = assignment_context.is_some() || !style_context.is_empty();
         let face_item = item_is_face(instances, context, item);
+        let curve_item = item_is_curve(instances, context, item);
         let context_occurrence = if let Some(context) = assignment_context {
             context_resolver.occurrence_of(context, 0)
         } else {
@@ -1997,6 +2058,22 @@ pub(crate) fn extract_metadata_with_context(
                 }
             }
         }
+        if let Some(colour) = curve_colour {
+            curve_colour_assignments.push((over_riding, id, item, colour));
+            if contextual {
+                if let Some(occurrence) = context_occurrence {
+                    contextual_curve_colour_assignments.push((
+                        over_riding,
+                        id,
+                        occurrence,
+                        item,
+                        colour,
+                    ));
+                }
+            } else {
+                plain_curve_colour_assignments.push((over_riding, id, item, colour));
+            }
+        }
         let visible = !invisible.contains(&id);
         if !visible {
             if contextual {
@@ -2004,6 +2081,12 @@ pub(crate) fn extract_metadata_with_context(
                     if face_item {
                         metadata
                             .contextual_hidden_faces
+                            .entry(occurrence)
+                            .or_default()
+                            .insert(item);
+                    } else if curve_item {
+                        metadata
+                            .contextual_hidden_items
                             .entry(occurrence)
                             .or_default()
                             .insert(item);
@@ -2036,10 +2119,13 @@ pub(crate) fn extract_metadata_with_context(
         &mut colour_assignments,
         &mut plain_colour_assignments,
         &mut occurrence_colour_assignments,
+        &mut curve_colour_assignments,
+        &mut plain_curve_colour_assignments,
     ] {
         assignments.sort_by_key(|(overriding, id, ..)| (*overriding, *id));
     }
     face_colour_assignments.sort_by_key(|(overriding, id, ..)| (*overriding, *id));
+    contextual_curve_colour_assignments.sort_by_key(|(overriding, id, ..)| (*overriding, *id));
     for (_, _, target, colour) in colour_assignments {
         metadata.item_colours.insert(target, colour);
     }
@@ -2055,6 +2141,19 @@ pub(crate) fn extract_metadata_with_context(
             .entry(occurrence)
             .or_default()
             .insert(face, colour);
+    }
+    for (_, _, target, colour) in curve_colour_assignments {
+        metadata.item_curve_colours.insert(target, colour);
+    }
+    for (_, _, target, colour) in plain_curve_colour_assignments {
+        metadata.plain_curve_colours.insert(target, colour);
+    }
+    for (_, _, occurrence, target, colour) in contextual_curve_colour_assignments {
+        metadata
+            .contextual_curve_colours
+            .entry(occurrence)
+            .or_default()
+            .insert(target, colour);
     }
     for layer in &metadata.layers {
         if !layer.visible {

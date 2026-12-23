@@ -67,6 +67,8 @@ fn build_definition(
         .map(|mapped| {
             let (face_colours, hidden_faces) =
                 crate::assembly_build::source_face_metadata(file, &mapped.source);
+            let (edge_colours, hidden_edges) =
+                crate::assembly_build::source_edge_metadata(file, &mapped.source);
             StepPart {
                 labels: file.body_labels(&mapped.source),
                 groups: file.body_groups(&mapped.source),
@@ -77,6 +79,8 @@ fn build_definition(
                 transparency: None,
                 face_colours,
                 hidden_faces,
+                edge_colours,
+                hidden_edges,
             }
         })
         .collect();
@@ -120,6 +124,10 @@ fn build_definition(
             occurrence.id,
             child.parts.iter().filter_map(|part| part.source.as_ref()),
         );
+        let edge_maps = face_styles.occurrence_edge_maps(
+            occurrence.id,
+            child.parts.iter().filter_map(|part| part.source.as_ref()),
+        );
         let similarity = file
             .occurrence_transform(occurrence)
             .unwrap_or_else(crate::assembly::Similarity3::identity);
@@ -134,6 +142,8 @@ fn build_definition(
                 .map(|colour| [colour.red, colour.green, colour.blue]),
             face_colours: maps.colours,
             hidden_faces: maps.hidden,
+            edge_colours: edge_maps.colours,
+            hidden_edges: edge_maps.hidden,
         });
     }
     stack.remove(&definition);

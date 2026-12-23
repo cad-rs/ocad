@@ -208,6 +208,10 @@ pub struct StepPart {
     pub face_colours: BTreeMap<u32, [f64; 3]>,
     /// Kernel face indices hidden in the exported file.
     pub hidden_faces: BTreeSet<u32>,
+    /// Per-edge fill (curve) colours keyed by kernel edge index.
+    pub edge_colours: BTreeMap<u32, [f64; 3]>,
+    /// Kernel edge indices hidden in the exported file.
+    pub hidden_edges: BTreeSet<u32>,
 }
 
 impl<'a> From<&'a Body> for StepPart {
@@ -222,6 +226,8 @@ impl<'a> From<&'a Body> for StepPart {
             source: None,
             face_colours: BTreeMap::new(),
             hidden_faces: BTreeSet::new(),
+            edge_colours: BTreeMap::new(),
+            hidden_edges: BTreeSet::new(),
         }
     }
 }
@@ -254,6 +260,18 @@ impl StepPart {
     /// Marks one kernel face hidden in the exported file.
     pub fn with_hidden_face(mut self, face: u32) -> Self {
         self.hidden_faces.insert(face);
+        self
+    }
+
+    /// Attaches a per-edge curve colour keyed by kernel edge index.
+    pub fn with_edge_colour(mut self, edge: u32, colour: [f64; 3]) -> Self {
+        self.edge_colours.insert(edge, colour);
+        self
+    }
+
+    /// Marks one kernel edge hidden in the exported file.
+    pub fn with_hidden_edge(mut self, edge: u32) -> Self {
+        self.hidden_edges.insert(edge);
         self
     }
 }
@@ -376,6 +394,10 @@ pub struct StepOccurrence {
     pub face_colours: BTreeMap<(u32, u32), [f64; 3]>,
     /// Child faces hidden in this occurrence `(body index, face index)`.
     pub hidden_faces: BTreeSet<(u32, u32)>,
+    /// Per-edge curve colours keyed by `(child body index, edge index)`.
+    pub edge_colours: BTreeMap<(u32, u32), [f64; 3]>,
+    /// Child edges hidden in this occurrence `(body index, edge index)`.
+    pub hidden_edges: BTreeSet<(u32, u32)>,
 }
 
 impl StepOccurrence {
@@ -394,6 +416,18 @@ impl StepOccurrence {
     /// Marks one child face hidden in this occurrence.
     pub fn with_hidden_face(mut self, body: u32, face: u32) -> Self {
         self.hidden_faces.insert((body, face));
+        self
+    }
+
+    /// Attaches a per-edge curve colour keyed by child body and edge index.
+    pub fn with_edge_colour(mut self, body: u32, edge: u32, colour: [f64; 3]) -> Self {
+        self.edge_colours.insert((body, edge), colour);
+        self
+    }
+
+    /// Marks one child edge hidden in this occurrence.
+    pub fn with_hidden_edge(mut self, body: u32, edge: u32) -> Self {
+        self.hidden_edges.insert((body, edge));
         self
     }
 }
@@ -816,6 +850,8 @@ fn build_mapped_pmi(
                 .map(|mapped| {
                     let (face_colours, hidden_faces) =
                         crate::assembly_build::source_face_metadata(file, &mapped.source);
+                    let (edge_colours, hidden_edges) =
+                        crate::assembly_build::source_edge_metadata(file, &mapped.source);
                     StepPart {
                         labels: file.body_labels(&mapped.source),
                         groups: file.body_groups(&mapped.source),
@@ -826,6 +862,8 @@ fn build_mapped_pmi(
                         transparency: None,
                         face_colours,
                         hidden_faces,
+                        edge_colours,
+                        hidden_edges,
                     }
                 })
                 .collect::<Vec<_>>();
@@ -877,6 +915,8 @@ fn build_mapped_pmi(
                         colour: None,
                         face_colours: BTreeMap::new(),
                         hidden_faces: BTreeSet::new(),
+                        edge_colours: BTreeMap::new(),
+                        hidden_edges: BTreeSet::new(),
                     })
                     .collect(),
             },
@@ -960,11 +1000,15 @@ fn clear_product_styles(product: &mut StepProduct) {
         part.transparency = None;
         part.face_colours.clear();
         part.hidden_faces.clear();
+        part.edge_colours.clear();
+        part.hidden_edges.clear();
     }
     for child in &mut product.children {
         child.colour = None;
         child.face_colours.clear();
         child.hidden_faces.clear();
+        child.edge_colours.clear();
+        child.hidden_edges.clear();
         clear_product_styles(&mut child.child);
     }
 }
@@ -1186,6 +1230,8 @@ struct WrittenProduct {
     geometry_items: Vec<u64>,
     /// Written face item ids keyed by `(part index, face index)`.
     face_items: BTreeMap<(u32, u32), u64>,
+    /// Written non-degenerate edge curve item ids keyed by `(part index, edge index)`.
+    edge_items: BTreeMap<(u32, u32), u64>,
 }
 
 /// Shared entity table, header and product/unit context.
@@ -1278,6 +1324,7 @@ impl Context {
         let mut styled_items = Vec::new();
         let mut geometry_items = Vec::new();
         let mut face_items = BTreeMap::new();
+        let mut edge_items = BTreeMap::new();
         let mut shape_count = 0usize;
         for (part_index, part) in product.parts.iter().enumerate() {
             let curve_only = part.body.topo().len_faces() == 0
@@ -1288,6 +1335,9 @@ impl Context {
             }
             for colour in part.face_colours.values() {
                 validate_colour(*colour, "face colour")?;
+            }
+            for colour in part.edge_colours.values() {
+                validate_colour(*colour, "edge colour")?;
             }
             if let Some(transparency) = part.transparency {
                 if !transparency.is_finite() {
@@ -1359,11 +1409,69 @@ impl Context {
                     self.hidden_styled_items.push(styled);
                 }
             }
+            let mut edge_styled: BTreeMap<u32, u64> = BTreeMap::new();
+            if !part.edge_colours.is_empty() || !part.hidden_edges.is_empty() {
+                let Some(topology) = topology.as_ref() else {
+                    return Err(WriteError::Invalid("edge styles require B-rep export"));
+                };
+                let mut assignments: BTreeMap<[u64; 3], u64> = BTreeMap::new();
+                for (&edge_index, &colour) in &part.edge_colours {
+                    let Some(item) = topology.edges.get(edge_index as usize).copied().flatten()
+                    else {
+                        return Err(WriteError::Invalid("edge index out of range or degenerate"));
+                    };
+                    let key = colour.map(f64::to_bits);
+                    let assignment = match assignments.get(&key) {
+                        Some(&assignment) => assignment,
+                        None => {
+                            let assignment = self.curve_style_assignment(colour)?;
+                            assignments.insert(key, assignment);
+                            assignment
+                        }
+                    };
+                    let styled = self.add_styled_item(assignment, item)?;
+                    edge_styled.insert(edge_index, styled);
+                    styled_items.push(styled);
+                }
+                for &edge_index in &part.hidden_edges {
+                    let Some(item) = topology.edges.get(edge_index as usize).copied().flatten()
+                    else {
+                        return Err(WriteError::Invalid("edge index out of range or degenerate"));
+                    };
+                    let styled = match edge_styled.get(&edge_index) {
+                        Some(&styled) => styled,
+                        None => {
+                            let default_colour = [1.0, 1.0, 1.0];
+                            let key = default_colour.map(f64::to_bits);
+                            let assignment = match assignments.get(&key) {
+                                Some(&assignment) => assignment,
+                                None => {
+                                    let assignment = self.curve_style_assignment(default_colour)?;
+                                    assignments.insert(key, assignment);
+                                    assignment
+                                }
+                            };
+                            let styled = self.add_styled_item(assignment, item)?;
+                            edge_styled.insert(edge_index, styled);
+                            styled_items.push(styled);
+                            styled
+                        }
+                    };
+                    self.hidden_styled_items.push(styled);
+                }
+            }
             if let Some(topology) = topology.as_ref() {
                 if let Ok(part_index) = u32::try_from(part_index) {
                     for (face_index, face_item) in topology.faces.iter().enumerate() {
                         if let Ok(face_index) = u32::try_from(face_index) {
                             face_items.insert((part_index, face_index), *face_item);
+                        }
+                    }
+                    for (edge_index, edge_item) in topology.edges.iter().enumerate() {
+                        if let (Ok(edge_index), Some(edge_item)) =
+                            (u32::try_from(edge_index), edge_item)
+                        {
+                            edge_items.insert((part_index, edge_index), *edge_item);
                         }
                     }
                 }
@@ -1412,6 +1520,9 @@ impl Context {
             }
             for colour in occurrence.face_colours.values() {
                 validate_colour(*colour, "occurrence face colour")?;
+            }
+            for colour in occurrence.edge_colours.values() {
+                validate_colour(*colour, "occurrence edge colour")?;
             }
             let written = match occurrence.child.share_key {
                 Some(key) => {
@@ -1473,6 +1584,7 @@ impl Context {
             name: product.name.clone(),
             geometry_items,
             face_items,
+            edge_items,
         })
     }
 
@@ -1759,7 +1871,9 @@ impl Context {
         ));
         let has_face_styles =
             !occurrence.face_colours.is_empty() || !occurrence.hidden_faces.is_empty();
-        if occurrence.colour.is_some() || has_face_styles {
+        let has_edge_styles =
+            !occurrence.edge_colours.is_empty() || !occurrence.hidden_edges.is_empty();
+        if occurrence.colour.is_some() || has_face_styles || has_edge_styles {
             let Some(axis) = placement_axis else {
                 return Err(WriteError::Invalid(
                     "occurrence style requires rigid placement",
@@ -1773,6 +1887,11 @@ impl Context {
             if has_face_styles && child.face_items.is_empty() {
                 return Err(WriteError::Invalid(
                     "occurrence face style requires child geometry",
+                ));
+            }
+            if has_edge_styles && child.edge_items.is_empty() {
+                return Err(WriteError::Invalid(
+                    "occurrence edge style requires child geometry",
                 ));
             }
             let context_rep = self.builder.add(format!(
@@ -1817,6 +1936,42 @@ impl Context {
                         )?;
                         let styled = self.add_styled_item(assignment, item)?;
                         face_styled.insert(key, styled);
+                        styled_items.push(styled);
+                        styled
+                    }
+                };
+                self.hidden_styled_items.push(styled);
+            }
+            let mut curve_assignments: BTreeMap<[u64; 3], u64> = BTreeMap::new();
+            let mut edge_styled: BTreeMap<(u32, u32), u64> = BTreeMap::new();
+            for (&key, &colour) in &occurrence.edge_colours {
+                let Some(&item) = child.edge_items.get(&key) else {
+                    return Err(WriteError::Invalid("occurrence edge index out of range"));
+                };
+                let assignment = self.context_curve_style_assignment(
+                    context_rep,
+                    colour,
+                    &mut curve_assignments,
+                )?;
+                let styled = self.add_styled_item(assignment, item)?;
+                edge_styled.insert(key, styled);
+                styled_items.push(styled);
+            }
+            for &key in &occurrence.hidden_edges {
+                let Some(&item) = child.edge_items.get(&key) else {
+                    return Err(WriteError::Invalid("occurrence edge index out of range"));
+                };
+                let styled = match edge_styled.get(&key) {
+                    Some(&styled) => styled,
+                    None => {
+                        let default_colour = [1.0, 1.0, 1.0];
+                        let assignment = self.context_curve_style_assignment(
+                            context_rep,
+                            default_colour,
+                            &mut curve_assignments,
+                        )?;
+                        let styled = self.add_styled_item(assignment, item)?;
+                        edge_styled.insert(key, styled);
                         styled_items.push(styled);
                         styled
                     }
@@ -1946,6 +2101,46 @@ impl Context {
         let usage = self.surface_style_usage(colour, None)?;
         let assignment = self.builder.add(format!(
             "PRESENTATION_STYLE_BY_CONTEXT((#{usage}),#{context_rep})"
+        ));
+        assignments.insert(key, assignment);
+        Ok(assignment)
+    }
+
+    fn curve_style_usage(&mut self, colour: [f64; 3]) -> Result<u64, WriteError> {
+        let red = self.builder.real(colour[0])?;
+        let green = self.builder.real(colour[1])?;
+        let blue = self.builder.real(colour[2])?;
+        let rgb = self
+            .builder
+            .add(format!("COLOUR_RGB('',{red},{green},{blue})"));
+        let font = self
+            .builder
+            .add("DRAUGHTING_PRE_DEFINED_CURVE_FONT('continuous')".into());
+        Ok(self.builder.add(format!(
+            "CURVE_STYLE('',#{font},POSITIVE_LENGTH_MEASURE(0.1),#{rgb})"
+        )))
+    }
+
+    fn curve_style_assignment(&mut self, colour: [f64; 3]) -> Result<u64, WriteError> {
+        let style = self.curve_style_usage(colour)?;
+        Ok(self
+            .builder
+            .add(format!("PRESENTATION_STYLE_ASSIGNMENT((#{style}))")))
+    }
+
+    fn context_curve_style_assignment(
+        &mut self,
+        context_rep: u64,
+        colour: [f64; 3],
+        assignments: &mut BTreeMap<[u64; 3], u64>,
+    ) -> Result<u64, WriteError> {
+        let key = colour.map(f64::to_bits);
+        if let Some(&assignment) = assignments.get(&key) {
+            return Ok(assignment);
+        }
+        let style = self.curve_style_usage(colour)?;
+        let assignment = self.builder.add(format!(
+            "PRESENTATION_STYLE_BY_CONTEXT((#{style}),#{context_rep})"
         ));
         assignments.insert(key, assignment);
         Ok(assignment)
@@ -4594,6 +4789,8 @@ mod tests {
             source: None,
             face_colours: BTreeMap::new(),
             hidden_faces: BTreeSet::new(),
+            edge_colours: BTreeMap::new(),
+            hidden_edges: BTreeSet::new(),
         };
         let text = write_parts(&[part], &StepWriteOptions::default()).unwrap();
         let mut driver = Driver::new();
@@ -4694,6 +4891,8 @@ mod tests {
             source: None,
             face_colours: BTreeMap::new(),
             hidden_faces: BTreeSet::new(),
+            edge_colours: BTreeMap::new(),
+            hidden_edges: BTreeSet::new(),
         };
         assert_eq!(
             write_parts(&[part], &StepWriteOptions::default()),
@@ -4710,6 +4909,8 @@ mod tests {
             source: None,
             face_colours: BTreeMap::new(),
             hidden_faces: BTreeSet::new(),
+            edge_colours: BTreeMap::new(),
+            hidden_edges: BTreeSet::new(),
         };
         assert_eq!(
             write_parts(&[part], &StepWriteOptions::default()),
@@ -4726,6 +4927,8 @@ mod tests {
             source: None,
             face_colours: BTreeMap::new(),
             hidden_faces: BTreeSet::new(),
+            edge_colours: BTreeMap::new(),
+            hidden_edges: BTreeSet::new(),
         };
         assert_eq!(
             write_parts(&[part], &StepWriteOptions::default()),
@@ -4746,6 +4949,8 @@ mod tests {
             source: None,
             face_colours: BTreeMap::new(),
             hidden_faces: BTreeSet::new(),
+            edge_colours: BTreeMap::new(),
+            hidden_edges: BTreeSet::new(),
         };
         let text = write_parts(&[part], &StepWriteOptions::default()).unwrap();
         assert!(text.contains("SURFACE_STYLE_TRANSPARENT("));
@@ -5595,6 +5800,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 source: None,
                 face_colours: BTreeMap::new(),
                 hidden_faces: BTreeSet::new(),
+                edge_colours: BTreeMap::new(),
+                hidden_edges: BTreeSet::new(),
             }],
             children: vec![StepOccurrence {
                 child: StepProduct {
@@ -5610,6 +5817,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                         source: None,
                         face_colours: BTreeMap::new(),
                         hidden_faces: BTreeSet::new(),
+                        edge_colours: BTreeMap::new(),
+                        hidden_edges: BTreeSet::new(),
                     }],
                     children: Vec::new(),
                 },
@@ -5623,6 +5832,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 colour: None,
                 face_colours: BTreeMap::new(),
                 hidden_faces: BTreeSet::new(),
+                edge_colours: BTreeMap::new(),
+                hidden_edges: BTreeSet::new(),
             }],
         };
         let text = write_assembly(&root, &StepWriteOptions::default()).unwrap();
@@ -5690,6 +5901,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 colour: None,
                 face_colours: BTreeMap::new(),
                 hidden_faces: BTreeSet::new(),
+                edge_colours: BTreeMap::new(),
+                hidden_edges: BTreeSet::new(),
             }],
         };
         let written = write_assembly_with_topology(&root, &StepWriteOptions::default()).unwrap();
@@ -5744,6 +5957,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 colour: None,
                 face_colours: BTreeMap::new(),
                 hidden_faces: BTreeSet::new(),
+                edge_colours: BTreeMap::new(),
+                hidden_edges: BTreeSet::new(),
             }],
         };
         let text = write_assembly(&root, &StepWriteOptions::default()).unwrap();
@@ -5822,6 +6037,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     colour: None,
                     face_colours: BTreeMap::new(),
                     hidden_faces: BTreeSet::new(),
+                    edge_colours: BTreeMap::new(),
+                    hidden_edges: BTreeSet::new(),
                 },
                 StepOccurrence {
                     child,
@@ -5837,6 +6054,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     colour: None,
                     face_colours: BTreeMap::new(),
                     hidden_faces: BTreeSet::new(),
+                    edge_colours: BTreeMap::new(),
+                    hidden_edges: BTreeSet::new(),
                 },
             ],
         };
@@ -5865,6 +6084,130 @@ ENDSEC;\nEND-ISO-10303-21;\n";
     /// A root with no own geometry is a pure assembly: its representation
     /// holds only the placement axes, and the children still resolve.
     #[test]
+    fn writes_edge_styles_and_hidden_edges() {
+        let body = box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
+        assert!(body.topo().len_edges() >= 3);
+        let part = StepPart::from(&body)
+            .with_edge_colour(0, [1.0, 0.0, 0.0])
+            .with_edge_colour(1, [0.0, 1.0, 0.0])
+            .with_hidden_edge(1)
+            .with_hidden_edge(2);
+        let written = write_parts_with_topology(&[part], &StepWriteOptions::default()).unwrap();
+        assert!(written.text.contains("CURVE_STYLE("));
+        assert!(
+            written
+                .text
+                .contains("DRAUGHTING_PRE_DEFINED_CURVE_FONT('continuous')")
+        );
+        let mut driver = Driver::new();
+        let mut mapper = GeometryMapper::new();
+        driver.feed(written.text.as_bytes(), &mut mapper).unwrap();
+        driver.finish(&mut mapper).unwrap();
+        let file = mapper.finalize().unwrap();
+        let edges: Vec<u64> = written.bodies[0]
+            .edges
+            .iter()
+            .map(|edge| edge.expect("non-degenerate box edge"))
+            .collect();
+        let curve_colour = |index: usize| {
+            file.plain_curve_colour_of(edges[index])
+                .map(|colour| [colour.red, colour.green, colour.blue])
+        };
+        assert_eq!(curve_colour(0), Some([1.0, 0.0, 0.0]));
+        assert_eq!(curve_colour(1), Some([0.0, 1.0, 0.0]));
+        assert_eq!(curve_colour(2), Some([1.0, 1.0, 1.0]));
+        assert!(file.item_visible(edges[0]));
+        assert!(!file.item_visible(edges[1]));
+        assert!(!file.item_visible(edges[2]));
+
+        let out_of_range = StepPart::from(&body).with_edge_colour(99, [1.0, 0.0, 0.0]);
+        assert_eq!(
+            write_parts(&[out_of_range], &StepWriteOptions::default()),
+            Err(WriteError::Invalid("edge index out of range or degenerate"))
+        );
+        let tessellated = StepWriteOptions {
+            tessellated: true,
+            ..StepWriteOptions::default()
+        };
+        let styled = StepPart::from(&body).with_edge_colour(0, [1.0, 0.0, 0.0]);
+        assert_eq!(
+            write_parts(&[styled], &tessellated),
+            Err(WriteError::Invalid("edge styles require B-rep export"))
+        );
+    }
+
+    #[test]
+    fn writes_occurrence_edge_styles_and_hidden_edges() {
+        let child_body = box_solid([0.0, 0.0, 0.0], 1.0, 2.0, 3.0).unwrap();
+        assert!(child_body.topo().len_edges() >= 3);
+        let child = StepProduct {
+            name: "child".to_string(),
+            share_key: Some(7),
+            parts: vec![StepPart::from(&child_body)],
+            children: Vec::new(),
+        };
+        let root = StepProduct {
+            name: "root".to_string(),
+            share_key: Some(1),
+            parts: Vec::new(),
+            children: vec![StepOccurrence {
+                child,
+                transform: Rigid3::identity(),
+                scale: 1.0,
+                name: "styled".to_string(),
+                source_id: Some(40),
+                colour: None,
+                face_colours: BTreeMap::new(),
+                hidden_faces: BTreeSet::new(),
+                edge_colours: BTreeMap::from([((0, 0), [0.0, 0.0, 1.0])]),
+                hidden_edges: BTreeSet::from([(0, 1)]),
+            }],
+        };
+        let text = write_assembly(&root, &StepWriteOptions::default()).unwrap();
+        assert!(text.contains("CURVE_STYLE("));
+        assert!(text.contains("INVISIBILITY(("));
+        let file = parse_step_text(&text);
+        let occurrence = file
+            .assembly()
+            .occurrences
+            .iter()
+            .find(|occurrence| occurrence.name == "styled")
+            .unwrap();
+        let child_definition = file
+            .assembly()
+            .products
+            .iter()
+            .find(|product| product.name == "child")
+            .unwrap()
+            .definition;
+        let bodies = file
+            .definition_bodies_with_sources(child_definition, &Tolerances::spike())
+            .unwrap();
+        let source = &bodies[0].source;
+        let edge = |index: usize| source.edges[index].unwrap();
+        let colour = |index: usize| {
+            file.curve_colour_of(edge(index), Some(occurrence.id))
+                .map(|colour| [colour.red, colour.green, colour.blue])
+        };
+        assert_eq!(colour(0), Some([0.0, 0.0, 1.0]));
+        assert_eq!(colour(1), Some([1.0, 1.0, 1.0]));
+        assert!(
+            file.metadata()
+                .contextual_hidden_items
+                .get(&occurrence.id)
+                .is_some_and(|hidden| hidden.contains(&edge(1)))
+        );
+        let tree = crate::assembly_tree::assembly_product_tree(&file, &Tolerances::spike())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            tree.children[0].edge_colours.get(&(0, 0)),
+            Some(&[0.0, 0.0, 1.0])
+        );
+        assert!(tree.children[0].hidden_edges.contains(&(0, 1)));
+    }
+
+    #[test]
     fn writes_occurrence_colour_with_context_style() {
         let child_body = box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
         let child = StepProduct {
@@ -5887,6 +6230,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     colour: Some([0.2, 0.4, 0.6]),
                     face_colours: BTreeMap::new(),
                     hidden_faces: BTreeSet::new(),
+                    edge_colours: BTreeMap::new(),
+                    hidden_edges: BTreeSet::new(),
                 },
                 StepOccurrence {
                     child,
@@ -5900,6 +6245,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     colour: None,
                     face_colours: BTreeMap::new(),
                     hidden_faces: BTreeSet::new(),
+                    edge_colours: BTreeMap::new(),
+                    hidden_edges: BTreeSet::new(),
                 },
             ],
         };
@@ -5954,6 +6301,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     ((0, 1), [0.0, 1.0, 0.0]),
                 ]),
                 hidden_faces: BTreeSet::from([(0, 1), (0, 2)]),
+                edge_colours: BTreeMap::new(),
+                hidden_edges: BTreeSet::new(),
             }],
         };
         let text = write_assembly(&root, &StepWriteOptions::default()).unwrap();
@@ -6020,6 +6369,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     colour: None,
                     face_colours: BTreeMap::new(),
                     hidden_faces: BTreeSet::new(),
+                    edge_colours: BTreeMap::new(),
+                    hidden_edges: BTreeSet::new(),
                 },
                 StepOccurrence {
                     child: StepProduct::from_parts("upper", vec![StepPart::from(&b)]),
@@ -6035,6 +6386,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     colour: None,
                     face_colours: BTreeMap::new(),
                     hidden_faces: BTreeSet::new(),
+                    edge_colours: BTreeMap::new(),
+                    hidden_edges: BTreeSet::new(),
                 },
             ],
         };
@@ -6597,6 +6950,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 colour: None,
                 face_colours: BTreeMap::new(),
                 hidden_faces: BTreeSet::new(),
+                edge_colours: BTreeMap::new(),
+                hidden_edges: BTreeSet::new(),
             }],
         };
         let text = write_assembly(&root, &options).unwrap();

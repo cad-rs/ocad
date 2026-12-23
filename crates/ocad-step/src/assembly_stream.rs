@@ -150,6 +150,7 @@ struct StructurePass {
     body_items: BTreeSet<u64>,
     brep_item_keywords: BTreeMap<u64, std::borrow::Cow<'static, str>>,
     face_items: Vec<u64>,
+    curve_items: Vec<u64>,
     facts: AssemblyFacts,
 }
 
@@ -200,6 +201,9 @@ impl StructurePass {
         let mut face_items = self.face_items;
         face_items.sort_unstable();
         face_items.dedup();
+        let mut curve_items = self.curve_items;
+        curve_items.sort_unstable();
+        curve_items.dedup();
         let mut entities = self.entities;
         for (id, keyword) in self.brep_item_keywords {
             entities.entry(id).or_insert_with(|| Entity {
@@ -214,6 +218,7 @@ impl StructurePass {
             wanted_geometry,
             body_items: self.body_items,
             face_items,
+            curve_items,
             frames,
             facts: self.facts,
         }
@@ -226,6 +231,7 @@ struct PreparedStructure {
     wanted_geometry: BTreeSet<u64>,
     body_items: BTreeSet<u64>,
     face_items: Vec<u64>,
+    curve_items: Vec<u64>,
     frames: Vec<CompactFrame>,
     facts: AssemblyFacts,
 }
@@ -239,6 +245,14 @@ impl EntitySink for StructurePass {
             .any(|group| matches!(*group, "advanced_face" | "face_surface" | "oriented_face"))
         {
             self.face_items.push(entity.id);
+        }
+        if groups.iter().any(|group| {
+            matches!(
+                *group,
+                "edge_curve" | "oriented_edge" | "subedge" | "seam_edge"
+            )
+        }) {
+            self.curve_items.push(entity.id);
         }
         if simple && groups[0] == "axis2_placement_3d" {
             if let Some(frame) = compact_frame(&entity) {
@@ -690,6 +704,7 @@ fn assemble_structure_file(
         complex_groups,
         body_items,
         face_items,
+        curve_items,
         frames,
         facts,
         ..
@@ -733,6 +748,7 @@ fn assemble_structure_file(
     file.complex_groups = complex_groups;
     let mut context = facts.finalize(&entities, &mut file)?;
     context.set_face_items(face_items);
+    context.set_curve_items(curve_items);
     let metadata = crate::metadata::extract_metadata_with_context(
         &entities,
         &file.complex_groups,

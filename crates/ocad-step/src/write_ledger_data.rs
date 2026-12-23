@@ -253,6 +253,7 @@ pub const WRITE: &[&str] = &[
     "manifold_surface_shape_representation",
     "mapped_item",
     "mass_measure_with_unit",
+    "mass_unit",
     "measure_qualification",
     "measure_representation_item",
     "measure_with_unit",

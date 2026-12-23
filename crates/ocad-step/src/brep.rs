@@ -12255,6 +12255,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             source: None,
             face_colours: BTreeMap::new(),
             hidden_faces: BTreeSet::new(),
+            edge_colours: BTreeMap::new(),
+            hidden_edges: BTreeSet::new(),
         };
         let out =
             crate::write::write_parts(&[part], &crate::write::StepWriteOptions::default()).unwrap();
@@ -12625,6 +12627,8 @@ ENDSEC;\nEND-ISO-10303-21;\n",
                     source: None,
                     face_colours: BTreeMap::new(),
                     hidden_faces: BTreeSet::new(),
+                    edge_colours: BTreeMap::new(),
+                    hidden_edges: BTreeSet::new(),
                 }],
                 &crate::write::StepWriteOptions::default(),
             )

@@ -64,11 +64,18 @@ pub(crate) struct OccurrenceFaceMetadata {
     pub(crate) hidden: BTreeSet<(u32, u32)>,
 }
 
+pub(crate) struct OccurrenceEdgeMetadata {
+    pub(crate) colours: BTreeMap<(u32, u32), [f64; 3]>,
+    pub(crate) hidden: BTreeSet<(u32, u32)>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct FaceStyleTables {
     plain_colours: BTreeMap<u64, [f64; 3]>,
+    plain_curve_colours: BTreeMap<u64, [f64; 3]>,
     hidden_items: BTreeSet<u64>,
     contextual_colours: BTreeMap<u64, BTreeMap<u64, [f64; 3]>>,
+    contextual_curve_colours: BTreeMap<u64, BTreeMap<u64, [f64; 3]>>,
     contextual_hidden_faces: BTreeMap<u64, BTreeSet<u64>>,
     contextual_hidden_items: BTreeMap<u64, BTreeSet<u64>>,
 }
@@ -84,32 +91,45 @@ impl FaceStyleTables {
                     .map(|colour| (item, [colour.red, colour.green, colour.blue]))
             })
             .collect();
-        let contextual_colours = model
-            .contextual_face_colours
-            .iter()
-            .filter_map(|(&occurrence, faces)| {
-                let resolved: BTreeMap<u64, [f64; 3]> = faces
-                    .iter()
-                    .filter_map(|(&face, &colour)| {
-                        let rgb = file
-                            .style_colour(colour)
-                            .and_then(|style| style.rgb)
-                            .or_else(|| {
-                                model
-                                    .colours
-                                    .get(&colour)
-                                    .map(|colour| [colour.red, colour.green, colour.blue])
-                            })?;
-                        Some((face, rgb))
-                    })
-                    .collect();
-                (!resolved.is_empty()).then_some((occurrence, resolved))
+        let plain_curve_colours = model
+            .plain_curve_colours
+            .keys()
+            .filter_map(|&item| {
+                file.plain_curve_colour_of(item)
+                    .map(|colour| (item, [colour.red, colour.green, colour.blue]))
             })
             .collect();
+        let resolve_map = |input: &BTreeMap<u64, BTreeMap<u64, u64>>| {
+            input
+                .iter()
+                .filter_map(|(&occurrence, items)| {
+                    let resolved: BTreeMap<u64, [f64; 3]> = items
+                        .iter()
+                        .filter_map(|(&item, &colour)| {
+                            let rgb = file
+                                .style_colour(colour)
+                                .and_then(|style| style.rgb)
+                                .or_else(|| {
+                                    model
+                                        .colours
+                                        .get(&colour)
+                                        .map(|colour| [colour.red, colour.green, colour.blue])
+                                })?;
+                            Some((item, rgb))
+                        })
+                        .collect();
+                    (!resolved.is_empty()).then_some((occurrence, resolved))
+                })
+                .collect()
+        };
+        let contextual_colours = resolve_map(&model.contextual_face_colours);
+        let contextual_curve_colours = resolve_map(&model.contextual_curve_colours);
         Self {
             plain_colours,
+            plain_curve_colours,
             hidden_items: model.hidden_items.clone(),
             contextual_colours,
+            contextual_curve_colours,
             contextual_hidden_faces: model.contextual_hidden_faces.clone(),
             contextual_hidden_items: model.contextual_hidden_items.clone(),
         }
@@ -158,6 +178,48 @@ impl FaceStyleTables {
         OccurrenceFaceMetadata {
             colours: face_colours,
             hidden: hidden_faces,
+        }
+    }
+
+    pub(crate) fn occurrence_edge_maps<'a>(
+        &self,
+        step_occurrence: u64,
+        sources: impl IntoIterator<Item = &'a BodySource>,
+    ) -> OccurrenceEdgeMetadata {
+        let contextual_colours = self.contextual_curve_colours.get(&step_occurrence);
+        let contextual_hidden_items = self.contextual_hidden_items.get(&step_occurrence);
+        let mut edge_colours = BTreeMap::new();
+        let mut hidden = BTreeSet::new();
+        if contextual_colours.is_none() && contextual_hidden_items.is_none() {
+            return OccurrenceEdgeMetadata {
+                colours: edge_colours,
+                hidden,
+            };
+        }
+        for (body_index, source) in sources.into_iter().enumerate() {
+            let Ok(body_index) = u32::try_from(body_index) else {
+                continue;
+            };
+            for (edge_index, edge) in source.edges.iter().enumerate() {
+                let Some(edge) = *edge else {
+                    continue;
+                };
+                let Ok(edge_index) = u32::try_from(edge_index) else {
+                    continue;
+                };
+                if let Some(colour) = contextual_colours
+                    .and_then(|items| items.get(&edge).or_else(|| items.get(&source.item)))
+                {
+                    edge_colours.insert((body_index, edge_index), *colour);
+                }
+                if contextual_hidden_items.is_some_and(|hidden_set| hidden_set.contains(&edge)) {
+                    hidden.insert((body_index, edge_index));
+                }
+            }
+        }
+        OccurrenceEdgeMetadata {
+            colours: edge_colours,
+            hidden,
         }
     }
 }
@@ -341,6 +403,8 @@ impl StepAssembly {
             if existing.is_some()
                 || !metadata.face_colours.is_empty()
                 || !metadata.hidden_faces.is_empty()
+                || !metadata.edge_colours.is_empty()
+                || !metadata.hidden_edges.is_empty()
             {
                 self.assembly
                     .set_instance_metadata(instance, Some(metadata))
@@ -409,6 +473,23 @@ fn apply_definition_face_metadata(
                 metadata.hidden_faces.insert((body_index, face_index));
             }
         }
+        let body_edge_colour = table.plain_curve_colours.get(&source.item);
+        for (edge_index, edge) in source.edges.iter().enumerate() {
+            let Some(edge) = *edge else {
+                continue;
+            };
+            let Ok(edge_index) = u32::try_from(edge_index) else {
+                continue;
+            };
+            if let Some(colour) = table.plain_curve_colours.get(&edge).or(body_edge_colour) {
+                metadata
+                    .edge_colours
+                    .insert((body_index, edge_index), *colour);
+            }
+            if table.hidden_items.contains(&edge) {
+                metadata.hidden_edges.insert((body_index, edge_index));
+            }
+        }
     }
     metadata
 }
@@ -422,6 +503,9 @@ fn apply_occurrence_face_metadata(
     let maps = table.occurrence_face_maps(step_occurrence, sources.iter());
     metadata.face_colours.extend(maps.colours);
     metadata.hidden_faces.extend(maps.hidden);
+    let edges = table.occurrence_edge_maps(step_occurrence, sources.iter());
+    metadata.edge_colours.extend(edges.colours);
+    metadata.hidden_edges.extend(edges.hidden);
     metadata
 }
 
@@ -729,6 +813,30 @@ pub(crate) fn source_face_metadata(
     (face_colours, hidden_faces)
 }
 
+pub(crate) fn source_edge_metadata(
+    file: &MappedFile,
+    source: &BodySource,
+) -> (BTreeMap<u32, [f64; 3]>, BTreeSet<u32>) {
+    let mut edge_colours = BTreeMap::new();
+    let mut hidden_edges = BTreeSet::new();
+    let body_colour = file.plain_curve_colour_of(source.item);
+    for (edge_index, edge) in source.edges.iter().enumerate() {
+        let Some(edge) = *edge else {
+            continue;
+        };
+        let Ok(edge_index) = u32::try_from(edge_index) else {
+            continue;
+        };
+        if let Some(colour) = file.plain_curve_colour_of(edge).or(body_colour) {
+            edge_colours.insert(edge_index, [colour.red, colour.green, colour.blue]);
+        }
+        if !file.item_visible(edge) {
+            hidden_edges.insert(edge_index);
+        }
+    }
+    (edge_colours, hidden_edges)
+}
+
 fn definition_visible(file: &MappedFile, definition: u64) -> bool {
     let mut targets = Vec::new();
     if let Some(product) = file.product_of_definition(definition) {
@@ -773,7 +881,12 @@ fn occurrence_metadata(
     if let Some(sources) = sources {
         metadata = apply_occurrence_face_metadata(face_styles, occurrence.id, metadata, sources);
     }
-    if !has_base && metadata.face_colours.is_empty() && metadata.hidden_faces.is_empty() {
+    if !has_base
+        && metadata.face_colours.is_empty()
+        && metadata.hidden_faces.is_empty()
+        && metadata.edge_colours.is_empty()
+        && metadata.hidden_edges.is_empty()
+    {
         return None;
     }
     Some(metadata)
@@ -1577,12 +1690,32 @@ ENDSEC;\nEND-ISO-10303-21;\n";
 #250=PRESENTATION_STYLE_BY_CONTEXT((),#151);\n\
 #251=STYLED_ITEM('hide face',(#250),#34);\n\
 #252=INVISIBILITY((#251));\n\
+#260=COLOUR_RGB('edge base',0.06,0.16,0.26);\n\
+#261=CURVE_STYLE('edge base',DRAUGHTING_PRE_DEFINED_CURVE_FONT('continuous'),POSITIVE_LENGTH_MEASURE(0.1),#260);\n\
+#262=PRESENTATION_STYLE_ASSIGNMENT((#261));\n\
+#263=STYLED_ITEM('edge base',(#262),#25);\n\
+#270=COLOUR_RGB('edge ctx',0.36,0.46,0.56);\n\
+#271=CURVE_STYLE('edge ctx',DRAUGHTING_PRE_DEFINED_CURVE_FONT('continuous'),POSITIVE_LENGTH_MEASURE(0.1),#270);\n\
+#272=PRESENTATION_STYLE_BY_CONTEXT((#271),#121);\n\
+#273=STYLED_ITEM('edge ctx',(#272),#25);\n\
+#280=PRESENTATION_STYLE_BY_CONTEXT((),#151);\n\
+#281=STYLED_ITEM('edge hide',(#280),#25);\n\
+#282=INVISIBILITY((#281));\n\
 ENDSEC;\nEND-ISO-10303-21;\n";
 
     #[test]
     fn face_styles_land_in_definition_and_occurrence_metadata() {
         let tolerances = Tolerances::spike();
         let file = parse_text(FACE_ASSEMBLY);
+        let source_bodies = file
+            .definition_bodies_with_sources(104, &tolerances)
+            .unwrap();
+        let edge_index = source_bodies[0]
+            .source
+            .edges
+            .iter()
+            .position(|edge| *edge == Some(25))
+            .expect("edge #25") as u32;
         assert_eq!(
             file.plain_colour_of(34)
                 .map(|colour| [colour.red, colour.green, colour.blue]),
@@ -1596,6 +1729,10 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let part = step.part_id(104).unwrap();
         let definition = step.assembly().definition(part).unwrap().metadata();
         assert_eq!(definition.face_colours.get(&(0, 0)), Some(&[0.1, 0.2, 0.3]));
+        assert_eq!(
+            definition.edge_colours.get(&(0, edge_index)),
+            Some(&[0.06, 0.16, 0.26])
+        );
         assert!(definition.hidden_faces.is_empty());
 
         let first = step.occurrence_id(120).unwrap();
@@ -1605,6 +1742,10 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             first_metadata.face_colours.get(&(0, 0)),
             Some(&[0.7, 0.8, 0.9])
         );
+        assert_eq!(
+            first_metadata.edge_colours.get(&(0, edge_index)),
+            Some(&[0.36, 0.46, 0.56])
+        );
         assert!(first_metadata.hidden_faces.is_empty());
         let second_metadata = step
             .assembly()
@@ -1613,6 +1754,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             .metadata()
             .unwrap();
         assert!(second_metadata.hidden_faces.contains(&(0, 0)));
+        assert!(second_metadata.hidden_edges.contains(&(0, edge_index)));
         assert!(second_metadata.face_colours.is_empty());
 
         let placed = step.assembly().placed_parts().unwrap();
@@ -1710,10 +1852,19 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let child = &tree.children[0].child;
         assert_eq!(child.parts[0].face_colours.get(&0), Some(&[0.1, 0.2, 0.3]));
         assert_eq!(
+            child.parts[0].edge_colours.get(&edge_index),
+            Some(&[0.06, 0.16, 0.26])
+        );
+        assert_eq!(
             tree.children[0].face_colours.get(&(0, 0)),
             Some(&[0.7, 0.8, 0.9])
         );
+        assert_eq!(
+            tree.children[0].edge_colours.get(&(0, edge_index)),
+            Some(&[0.36, 0.46, 0.56])
+        );
         assert!(tree.children[1].hidden_faces.contains(&(0, 0)));
+        assert!(tree.children[1].hidden_edges.contains(&(0, edge_index)));
 
         let document = crate::write::write_mapped_document_step(
             &file,
@@ -1746,6 +1897,10 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             Some(&[0.1, 0.2, 0.3]),
             "written document:\n{document}"
         );
+        assert_eq!(
+            back_definition.edge_colours.get(&(0, edge_index)),
+            Some(&[0.06, 0.16, 0.26])
+        );
         let occurrences = &back.assembly().occurrences;
         for occurrence in occurrences {
             if occurrence.name == "part_1" {
@@ -1756,6 +1911,10 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     .metadata()
                     .unwrap();
                 assert_eq!(metadata.face_colours.get(&(0, 0)), Some(&[0.7, 0.8, 0.9]));
+                assert_eq!(
+                    metadata.edge_colours.get(&(0, edge_index)),
+                    Some(&[0.36, 0.46, 0.56])
+                );
             }
             if occurrence.name == "part_2" {
                 let metadata = back_step
@@ -1765,6 +1924,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     .metadata()
                     .unwrap();
                 assert!(metadata.hidden_faces.contains(&(0, 0)));
+                assert!(metadata.hidden_edges.contains(&(0, edge_index)));
             }
         }
     }

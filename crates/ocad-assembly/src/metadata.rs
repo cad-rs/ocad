@@ -17,6 +17,10 @@ pub struct Metadata {
     pub face_colours: BTreeMap<(u32, u32), [f64; 3]>,
     /// Per-face hidden flags keyed by `(body index, face index)`.
     pub hidden_faces: BTreeSet<(u32, u32)>,
+    /// Per-edge fill (curve) colours keyed by `(body index, edge index)`.
+    pub edge_colours: BTreeMap<(u32, u32), [f64; 3]>,
+    /// Per-edge hidden flags keyed by `(body index, edge index)`.
+    pub hidden_edges: BTreeSet<(u32, u32)>,
 }
 
 impl Metadata {
@@ -71,6 +75,31 @@ impl Metadata {
         !self.hidden_faces.contains(&(body, face))
     }
 
+    /// Attaches a per-edge RGB colour keyed by body and edge index.
+    pub fn with_edge_colour(mut self, body: u32, edge: u32, colour: [f64; 3]) -> Self {
+        self.edge_colours.insert((body, edge), colour);
+        self
+    }
+
+    /// Marks one edge hidden.
+    pub fn with_hidden_edge(mut self, body: u32, edge: u32) -> Self {
+        self.hidden_edges.insert((body, edge));
+        self
+    }
+
+    /// Effective colour of one edge, falling back to the part colour.
+    pub fn edge_colour(&self, body: u32, edge: u32) -> Option<[f64; 3]> {
+        self.edge_colours
+            .get(&(body, edge))
+            .copied()
+            .or(self.colour)
+    }
+
+    /// Whether one edge is visible.
+    pub fn edge_visible(&self, body: u32, edge: u32) -> bool {
+        !self.hidden_edges.contains(&(body, edge))
+    }
+
     /// Layers this metadata over `base`: each field set here replaces the
     /// base field, while empty names, empty descriptions and missing numbers
     /// or colours keep the base value. Used to resolve an occurrence's
@@ -99,6 +128,16 @@ impl Metadata {
                 hidden.extend(self.hidden_faces.iter().copied());
                 hidden
             },
+            edge_colours: {
+                let mut colours = base.edge_colours.clone();
+                colours.extend(self.edge_colours.iter().map(|(key, value)| (*key, *value)));
+                colours
+            },
+            hidden_edges: {
+                let mut hidden = base.hidden_edges.clone();
+                hidden.extend(self.hidden_edges.iter().copied());
+                hidden
+            },
         }
     }
 }
@@ -117,6 +156,12 @@ mod tests {
             .with_face_colour(0, 2, [0.0, 1.0, 0.0])
             .with_face_colour(1, 0, [0.0, 0.0, 1.0])
             .with_hidden_face(1, 3);
+        let base = base
+            .with_edge_colour(0, 1, [0.2, 0.2, 0.2])
+            .with_hidden_edge(0, 0);
+        let overlay = overlay
+            .with_edge_colour(0, 1, [0.8, 0.8, 0.0])
+            .with_hidden_edge(1, 0);
         let effective = overlay.overlay(&base);
         assert_eq!(effective.face_colour(0, 2), Some([0.0, 1.0, 0.0]));
         assert_eq!(effective.face_colour(1, 0), Some([0.0, 0.0, 1.0]));
@@ -124,5 +169,10 @@ mod tests {
         assert!(!effective.face_visible(0, 1));
         assert!(!effective.face_visible(1, 3));
         assert!(effective.face_visible(0, 2));
+        assert_eq!(effective.edge_colour(0, 1), Some([0.8, 0.8, 0.0]));
+        assert_eq!(effective.edge_colour(0, 9), Some([0.1, 0.1, 0.1]));
+        assert!(!effective.edge_visible(0, 0));
+        assert!(!effective.edge_visible(1, 0));
+        assert!(effective.edge_visible(0, 1));
     }
 }
