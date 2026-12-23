@@ -7,6 +7,7 @@
 //! optional shape-processing hook: transfer first, then a repair pass over
 //! the transferred shape before it reaches the application.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -49,6 +50,8 @@ pub fn healthy_box_text() -> String {
         labels: Default::default(),
         groups: Default::default(),
         source: None,
+        face_colours: BTreeMap::new(),
+        hidden_faces: BTreeSet::new(),
     };
     ocad_step::write_parts(&[part], &StepWriteOptions::default()).unwrap()
 }
@@ -503,6 +506,8 @@ pub fn heal_case(case: &str, text: &str) -> (CaseRow, String) {
         labels: Default::default(),
         groups: Default::default(),
         source: None,
+        face_colours: BTreeMap::new(),
+        hidden_faces: BTreeSet::new(),
     };
     let out = match ocad_step::write_parts(&[part], &StepWriteOptions::default()) {
         Ok(text) => text,

@@ -12253,6 +12253,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             labels: Default::default(),
             groups: Default::default(),
             source: None,
+            face_colours: BTreeMap::new(),
+            hidden_faces: BTreeSet::new(),
         };
         let out =
             crate::write::write_parts(&[part], &crate::write::StepWriteOptions::default()).unwrap();
@@ -12621,6 +12623,8 @@ ENDSEC;\nEND-ISO-10303-21;\n",
                     labels: Default::default(),
                     groups: Default::default(),
                     source: None,
+                    face_colours: BTreeMap::new(),
+                    hidden_faces: BTreeSet::new(),
                 }],
                 &crate::write::StepWriteOptions::default(),
             )

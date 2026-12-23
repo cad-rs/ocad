@@ -1,6 +1,7 @@
 //! Inspects one STEP file: parser summary, mapped geometry/topology counts,
 //! and optional round-trip volume and per-face diagnostics.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 
@@ -148,6 +149,8 @@ fn print_volumes(file: &MappedFile) -> Result<(), String> {
             labels: Default::default(),
             groups: Default::default(),
             source: None,
+            face_colours: BTreeMap::new(),
+            hidden_faces: BTreeSet::new(),
         })
         .collect();
     let text = write_parts(&parts, &StepWriteOptions::default())

@@ -58,17 +58,24 @@ fn build_definition(
         .product_of_definition(definition)
         .map(|p| p.name.clone())
         .unwrap_or_else(|| fallback_label.to_string());
+    let colour = crate::assembly_build::definition_colour(file, definition);
     let parts: Vec<StepPart> = file
         .definition_bodies_with_sources(definition, t)?
         .into_iter()
-        .map(|mapped| StepPart {
-            labels: file.body_labels(&mapped.source),
-            groups: file.body_groups(&mapped.source),
-            source: Some(mapped.source),
-            body: mapped.body,
-            name: String::new(),
-            colour: None,
-            transparency: None,
+        .map(|mapped| {
+            let (face_colours, hidden_faces) =
+                crate::assembly_build::source_face_metadata(file, &mapped.source);
+            StepPart {
+                labels: file.body_labels(&mapped.source),
+                groups: file.body_groups(&mapped.source),
+                source: Some(mapped.source),
+                body: mapped.body,
+                name: String::new(),
+                colour,
+                transparency: None,
+                face_colours,
+                hidden_faces,
+            }
         })
         .collect();
     let mut children = Vec::new();
@@ -108,6 +115,7 @@ fn build_definition(
             transform: ocad_math::Rigid3::new(similarity.rotation, similarity.translation),
             scale: similarity.scale,
             name: occurrence.name.clone(),
+            source_id: Some(occurrence.id),
         });
     }
     stack.remove(&definition);

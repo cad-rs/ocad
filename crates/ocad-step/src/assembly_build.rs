@@ -684,6 +684,29 @@ fn definition_metadata(file: &MappedFile, definition: u64) -> Metadata {
     metadata
 }
 
+pub(crate) fn source_face_metadata(
+    file: &MappedFile,
+    source: &BodySource,
+) -> (BTreeMap<u32, [f64; 3]>, BTreeSet<u32>) {
+    let mut face_colours = BTreeMap::new();
+    let mut hidden_faces = BTreeSet::new();
+    for (face_index, face) in source.faces.iter().enumerate() {
+        let Some(face) = *face else {
+            continue;
+        };
+        let Ok(face_index) = u32::try_from(face_index) else {
+            continue;
+        };
+        if let Some(colour) = file.plain_colour_of(face) {
+            face_colours.insert(face_index, [colour.red, colour.green, colour.blue]);
+        }
+        if !file.item_visible(face) {
+            hidden_faces.insert(face_index);
+        }
+    }
+    (face_colours, hidden_faces)
+}
+
 fn definition_visible(file: &MappedFile, definition: u64) -> bool {
     let mut targets = Vec::new();
     if let Some(product) = file.product_of_definition(definition) {
@@ -734,7 +757,7 @@ fn occurrence_metadata(
     Some(metadata)
 }
 
-fn definition_colour(file: &MappedFile, definition: u64) -> Option<[f64; 3]> {
+pub(crate) fn definition_colour(file: &MappedFile, definition: u64) -> Option<[f64; 3]> {
     let mut candidates = Vec::new();
     if let Some(product) = file.product_of_definition(definition) {
         candidates.push(product.definition);
@@ -1658,5 +1681,64 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             .metadata()
             .unwrap();
         assert!(streamed_second.hidden_faces.contains(&(0, 0)));
+
+        let tree = crate::assembly_tree::assembly_product_tree(&file, &tolerances)
+            .unwrap()
+            .unwrap();
+        let child = &tree.children[0].child;
+        assert_eq!(child.parts[0].face_colours.get(&0), Some(&[0.1, 0.2, 0.3]));
+
+        let document = crate::write::write_mapped_document_step(
+            &file,
+            &tolerances,
+            &crate::write::StepWriteOptions::default(),
+        )
+        .unwrap();
+        let back = parse_text(&document);
+        let back_step =
+            build_step_assembly(&back, &tolerances, &AssemblyBuildOptions::with_geometry())
+                .unwrap();
+        let back_definition_id = back
+            .assembly()
+            .products
+            .iter()
+            .find(|product| product.name == "Part")
+            .map(|product| product.definition)
+            .expect("part product");
+        let back_part = back_step
+            .part_id(back_definition_id)
+            .or_else(|| back_step.definition_id(back_definition_id))
+            .expect("back part definition");
+        let back_definition = back_step
+            .assembly()
+            .definition(back_part)
+            .unwrap()
+            .metadata();
+        assert_eq!(
+            back_definition.face_colours.get(&(0, 0)),
+            Some(&[0.1, 0.2, 0.3]),
+            "written document:\n{document}"
+        );
+        let occurrences = &back.assembly().occurrences;
+        for occurrence in occurrences {
+            if occurrence.name == "part_1" {
+                let metadata = back_step
+                    .assembly()
+                    .instance(back_step.occurrence_id(occurrence.id).unwrap())
+                    .unwrap()
+                    .metadata()
+                    .unwrap();
+                assert_eq!(metadata.face_colours.get(&(0, 0)), Some(&[0.7, 0.8, 0.9]));
+            }
+            if occurrence.name == "part_2" {
+                let metadata = back_step
+                    .assembly()
+                    .instance(back_step.occurrence_id(occurrence.id).unwrap())
+                    .unwrap()
+                    .metadata()
+                    .unwrap();
+                assert!(metadata.hidden_faces.contains(&(0, 0)));
+            }
+        }
     }
 }

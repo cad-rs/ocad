@@ -204,6 +204,10 @@ pub struct StepPart {
     /// Optional STEP provenance of the body topology; semantic writers use
     /// it to rewrite original entity references to the emitted topology.
     pub source: Option<crate::source::BodySource>,
+    /// Per-face fill colours keyed by kernel face index.
+    pub face_colours: BTreeMap<u32, [f64; 3]>,
+    /// Kernel face indices hidden in the exported file.
+    pub hidden_faces: BTreeSet<u32>,
 }
 
 impl<'a> From<&'a Body> for StepPart {
@@ -216,6 +220,8 @@ impl<'a> From<&'a Body> for StepPart {
             labels: crate::source::BodyLabels::default(),
             groups: Vec::new(),
             source: None,
+            face_colours: BTreeMap::new(),
+            hidden_faces: BTreeSet::new(),
         }
     }
 }
@@ -236,6 +242,18 @@ impl StepPart {
     /// Attaches the source STEP provenance of the body topology.
     pub fn with_source(mut self, source: crate::source::BodySource) -> Self {
         self.source = Some(source);
+        self
+    }
+
+    /// Attaches a per-face fill colour keyed by kernel face index.
+    pub fn with_face_colour(mut self, face: u32, colour: [f64; 3]) -> Self {
+        self.face_colours.insert(face, colour);
+        self
+    }
+
+    /// Marks one kernel face hidden in the exported file.
+    pub fn with_hidden_face(mut self, face: u32) -> Self {
+        self.hidden_faces.insert(face);
         self
     }
 }
@@ -302,6 +320,8 @@ pub struct WrittenStep {
     pub product_shapes: std::collections::BTreeMap<u64, u64>,
     /// Source product-definition/share key -> written shape representation id.
     pub product_representations: std::collections::BTreeMap<u64, u64>,
+    /// Source occurrence id -> written occurrence product-definition shape id.
+    pub occurrence_shapes: std::collections::BTreeMap<u64, u64>,
 }
 
 /// One assembly node: a named product, its own geometry, and the children
@@ -347,6 +367,9 @@ pub struct StepOccurrence {
     /// Occurrence label written as the usage occurrence's name; an empty
     /// label falls back to the child product's name.
     pub name: String,
+    /// Source occurrence id carried through a rebuild so written occurrence
+    /// shapes can be mapped back to their source entities.
+    pub source_id: Option<u64>,
 }
 
 /// Why a body could not be written as STEP.
@@ -464,7 +487,7 @@ pub fn write_mapped_pmi_step(
     t: &ocad_math::Tolerances,
     options: &StepWriteOptions,
 ) -> Result<String, WriteError> {
-    let build = build_mapped_pmi(file, t, options, false, false, true)?;
+    let build = build_mapped_pmi(file, t, options, false, false, true, true)?;
     crate::pmi_write::write_pmi_step_with_external(
         &build.model,
         &build.options,
@@ -483,7 +506,7 @@ pub fn write_mapped_document_step(
     t: &ocad_math::Tolerances,
     options: &StepWriteOptions,
 ) -> Result<String, WriteError> {
-    let build = build_mapped_pmi(file, t, options, true, true, false)?;
+    let build = build_mapped_pmi(file, t, options, true, true, false, false)?;
     let effective = build.options;
     let (pmi_defined, mut rows) = if crate::pmi_write::model_is_empty(&build.model) {
         (
@@ -550,6 +573,8 @@ pub fn write_mapped_document_step(
     }
     for (&pds, &definition) in &file.assembly().product_definition_shapes {
         if let Some(&written) = build.geometry.product_shapes.get(&definition) {
+            remap.insert(pds, written);
+        } else if let Some(&written) = build.geometry.occurrence_shapes.get(&definition) {
             remap.insert(pds, written);
         }
     }
@@ -749,6 +774,7 @@ fn build_mapped_pmi(
     align_units_always: bool,
     reserve_raw_ids: bool,
     include_part_groups: bool,
+    include_part_styles: bool,
 ) -> Result<MappedPmiBuild, WriteError> {
     let mut root = if !file.assembly().occurrences.is_empty() {
         crate::assembly_tree::assembly_product_tree(file, t)
@@ -761,14 +787,20 @@ fn build_mapped_pmi(
                 .definition_bodies_with_sources(product.definition, t)
                 .map_err(|error| WriteError::Import(error.to_string()))?
                 .into_iter()
-                .map(|mapped| StepPart {
-                    labels: file.body_labels(&mapped.source),
-                    groups: file.body_groups(&mapped.source),
-                    source: Some(mapped.source),
-                    body: mapped.body,
-                    name: String::new(),
-                    colour: None,
-                    transparency: None,
+                .map(|mapped| {
+                    let (face_colours, hidden_faces) =
+                        crate::assembly_build::source_face_metadata(file, &mapped.source);
+                    StepPart {
+                        labels: file.body_labels(&mapped.source),
+                        groups: file.body_groups(&mapped.source),
+                        source: Some(mapped.source),
+                        body: mapped.body,
+                        name: String::new(),
+                        colour: crate::assembly_build::definition_colour(file, product.definition),
+                        transparency: None,
+                        face_colours,
+                        hidden_faces,
+                    }
                 })
                 .collect::<Vec<_>>();
             if !parts.is_empty() {
@@ -813,6 +845,8 @@ fn build_mapped_pmi(
                         ),
                         scale: 1.0,
                         name: String::new(),
+
+                        source_id: None,
                     })
                     .collect(),
             },
@@ -820,6 +854,9 @@ fn build_mapped_pmi(
     };
     if !include_part_groups {
         clear_product_groups(&mut root);
+    }
+    if !include_part_styles {
+        clear_product_styles(&mut root);
     }
     let mut attached_items = std::collections::BTreeSet::new();
     for dimension in &file.pmi.dimensions {
@@ -885,6 +922,18 @@ fn build_mapped_pmi(
         model,
         options: effective_options,
     })
+}
+
+fn clear_product_styles(product: &mut StepProduct) {
+    for part in &mut product.parts {
+        part.colour = None;
+        part.transparency = None;
+        part.face_colours.clear();
+        part.hidden_faces.clear();
+    }
+    for child in &mut product.children {
+        clear_product_styles(&mut child.child);
+    }
 }
 
 fn clear_product_groups(product: &mut StepProduct) {
@@ -1016,9 +1065,11 @@ fn write_assembly_with_topology_at(
     if !ctx.any_geometry {
         return Err(WriteError::NoBodies);
     }
+    ctx.emit_invisibility();
     let bodies = std::mem::take(&mut ctx.topologies);
     let product_shapes = std::mem::take(&mut ctx.product_shapes);
     let product_representations = std::mem::take(&mut ctx.product_representations);
+    let occurrence_shapes = std::mem::take(&mut ctx.occurrence_shapes);
     let (text, entities) = ctx.finish()?;
     Ok(WrittenStep {
         text,
@@ -1028,6 +1079,7 @@ fn write_assembly_with_topology_at(
         root_definition_shape: written_root.definition_shape,
         product_shapes,
         product_representations,
+        occurrence_shapes,
     })
 }
 
@@ -1112,6 +1164,10 @@ struct Context {
     product_shapes: std::collections::BTreeMap<u64, u64>,
     /// Source definition/share key -> written shape representation id.
     product_representations: std::collections::BTreeMap<u64, u64>,
+    /// Source occurrence id -> written occurrence product-definition shape id.
+    occurrence_shapes: std::collections::BTreeMap<u64, u64>,
+    /// Styled items whose targets are hidden in the exported file.
+    hidden_styled_items: Vec<u64>,
 }
 
 impl Context {
@@ -1159,6 +1215,8 @@ impl Context {
             topologies: Vec::new(),
             product_shapes: std::collections::BTreeMap::new(),
             product_representations: std::collections::BTreeMap::new(),
+            occurrence_shapes: std::collections::BTreeMap::new(),
+            hidden_styled_items: Vec::new(),
         })
     }
 
@@ -1180,12 +1238,10 @@ impl Context {
                 && part.body.topo().len_shells() == 0
                 && part.body.topo().len_solids() == 0;
             if let Some(colour) = part.colour {
-                if colour
-                    .iter()
-                    .any(|c| !c.is_finite() || !(0.0..=1.0).contains(c))
-                {
-                    return Err(WriteError::NonFinite("colour"));
-                }
+                validate_colour(colour, "colour")?;
+            }
+            for colour in part.face_colours.values() {
+                validate_colour(*colour, "face colour")?;
             }
             if let Some(transparency) = part.transparency {
                 if !transparency.is_finite() {
@@ -1208,6 +1264,55 @@ impl Context {
                 let topology = writer.written_topology(&items, part.source.as_ref())?;
                 (items, Some(topology))
             };
+            let mut face_styled: BTreeMap<u32, u64> = BTreeMap::new();
+            if !part.face_colours.is_empty() || !part.hidden_faces.is_empty() {
+                let Some(topology) = topology.as_ref() else {
+                    return Err(WriteError::Invalid("face styles require B-rep export"));
+                };
+                let mut assignments: BTreeMap<[u64; 3], u64> = BTreeMap::new();
+                for (&face_index, &colour) in &part.face_colours {
+                    let Some(&item) = topology.faces.get(face_index as usize) else {
+                        return Err(WriteError::Invalid("face index out of range"));
+                    };
+                    let key = colour.map(f64::to_bits);
+                    let assignment = match assignments.get(&key) {
+                        Some(&assignment) => assignment,
+                        None => {
+                            let assignment = self.style_assignment(colour, None)?;
+                            assignments.insert(key, assignment);
+                            assignment
+                        }
+                    };
+                    let styled = self.add_styled_item(assignment, item)?;
+                    face_styled.insert(face_index, styled);
+                    styled_items.push(styled);
+                }
+                for &face_index in &part.hidden_faces {
+                    let Some(&item) = topology.faces.get(face_index as usize) else {
+                        return Err(WriteError::Invalid("face index out of range"));
+                    };
+                    let styled = match face_styled.get(&face_index) {
+                        Some(&styled) => styled,
+                        None => {
+                            let default_colour = [1.0, 1.0, 1.0];
+                            let key = default_colour.map(f64::to_bits);
+                            let assignment = match assignments.get(&key) {
+                                Some(&assignment) => assignment,
+                                None => {
+                                    let assignment = self.style_assignment(default_colour, None)?;
+                                    assignments.insert(key, assignment);
+                                    assignment
+                                }
+                            };
+                            let styled = self.add_styled_item(assignment, item)?;
+                            face_styled.insert(face_index, styled);
+                            styled_items.push(styled);
+                            styled
+                        }
+                    };
+                    self.hidden_styled_items.push(styled);
+                }
+            }
             if let Some(topology) = topology {
                 self.topologies.push(topology);
             }
@@ -1270,10 +1375,10 @@ impl Context {
                 None => self.write_product(&child.child, true)?,
             };
             let placement = self.placement_target(child.transform, child.scale)?;
-            children.push((written, placement, child.name.clone()));
+            children.push((written, placement, child.name.clone(), child.source_id));
         }
         let (_, definition) = self.product_chain(&product.name)?;
-        for (_, placement, _) in &children {
+        for (_, placement, _, _) in &children {
             items.push(placement.id());
         }
         let representation = self.representation(
@@ -1294,8 +1399,15 @@ impl Context {
         self.builder.add(format!(
             "SHAPE_DEFINITION_REPRESENTATION(#{shape},#{representation})"
         ));
-        for (written, placement, label) in children {
-            self.occurrence(definition, representation, &written, placement, &label)?;
+        for (written, placement, label, source_id) in children {
+            self.occurrence(
+                definition,
+                representation,
+                &written,
+                placement,
+                &label,
+                source_id,
+            )?;
         }
         Ok(WrittenProduct {
             definition,
@@ -1546,6 +1658,7 @@ impl Context {
         child: &WrittenProduct,
         placement: PlacementTarget,
         label: &str,
+        source_id: Option<u64>,
     ) -> Result<(), WriteError> {
         self.occurrence_count += 1;
         let origin = child
@@ -1561,6 +1674,9 @@ impl Context {
         let occurrence_shape = self
             .builder
             .add(format!("PRODUCT_DEFINITION_SHAPE('Placement','',#{nauo})"));
+        if let Some(source_id) = source_id {
+            self.occurrence_shapes.insert(source_id, occurrence_shape);
+        }
         let transformation = match placement {
             PlacementTarget::Axis(axis) => self.builder.add(format!(
                 "ITEM_DEFINED_TRANSFORMATION('','',#{origin},#{axis})"
@@ -1619,6 +1735,18 @@ impl Context {
         if items.is_empty() {
             return Ok(Vec::new());
         }
+        let assignment = self.style_assignment(colour, transparency)?;
+        items
+            .iter()
+            .map(|item| self.add_styled_item(assignment, *item))
+            .collect()
+    }
+
+    fn style_assignment(
+        &mut self,
+        colour: [f64; 3],
+        transparency: Option<f64>,
+    ) -> Result<u64, WriteError> {
         let red = self.builder.real(colour[0])?;
         let green = self.builder.real(colour[1])?;
         let blue = self.builder.real(colour[2])?;
@@ -1652,17 +1780,25 @@ impl Context {
         let usage = self
             .builder
             .add(format!("SURFACE_STYLE_USAGE(.BOTH.,#{side})"));
-        let assignment = self
+        Ok(self
             .builder
-            .add(format!("PRESENTATION_STYLE_ASSIGNMENT((#{usage}))"));
-        let mut styled = Vec::with_capacity(items.len());
-        for item in items {
-            styled.push(
-                self.builder
-                    .add(format!("STYLED_ITEM('',(#{assignment}),#{item})")),
-            );
+            .add(format!("PRESENTATION_STYLE_ASSIGNMENT((#{usage}))")))
+    }
+
+    fn add_styled_item(&mut self, assignment: u64, item: u64) -> Result<u64, WriteError> {
+        Ok(self
+            .builder
+            .add(format!("STYLED_ITEM('',(#{assignment}),#{item})")))
+    }
+
+    fn emit_invisibility(&mut self) {
+        if self.hidden_styled_items.is_empty() {
+            return;
         }
-        Ok(styled)
+        self.hidden_styled_items.sort_unstable();
+        self.hidden_styled_items.dedup();
+        let list = refs(&self.hidden_styled_items);
+        self.builder.add(format!("INVISIBILITY(({list}))"));
     }
 
     fn finish(self) -> Result<(String, BTreeMap<u64, String>), WriteError> {
@@ -3285,6 +3421,16 @@ fn logical(value: bool) -> &'static str {
     if value { ".T." } else { ".F." }
 }
 
+fn validate_colour(colour: [f64; 3], field: &'static str) -> Result<(), WriteError> {
+    if colour
+        .iter()
+        .any(|component| !component.is_finite() || !(0.0..=1.0).contains(component))
+    {
+        return Err(WriteError::NonFinite(field));
+    }
+    Ok(())
+}
+
 fn refs(ids: &[u64]) -> String {
     ids.iter()
         .map(|id| format!("#{id}"))
@@ -4286,6 +4432,8 @@ mod tests {
             labels: Default::default(),
             groups: Default::default(),
             source: None,
+            face_colours: BTreeMap::new(),
+            hidden_faces: BTreeSet::new(),
         };
         let text = write_parts(&[part], &StepWriteOptions::default()).unwrap();
         let mut driver = Driver::new();
@@ -4308,6 +4456,55 @@ mod tests {
             file.metadata().styled_items.len()
         );
         assert!(presentation[0].context.is_some());
+    }
+
+    #[test]
+    fn writes_face_styles_and_hidden_faces() {
+        let body = box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
+        assert!(body.topo().len_faces() >= 3);
+        let part = StepPart::from(&body)
+            .with_face_colour(0, [1.0, 0.0, 0.0])
+            .with_face_colour(1, [0.0, 1.0, 0.0])
+            .with_hidden_face(1)
+            .with_hidden_face(2);
+        let written = write_parts_with_topology(&[part], &StepWriteOptions::default()).unwrap();
+        assert_eq!(written.text.matches("INVISIBILITY((").count(), 1);
+        let faces = &written.bodies[0].faces;
+        let mut driver = Driver::new();
+        let mut mapper = GeometryMapper::new();
+        driver.feed(written.text.as_bytes(), &mut mapper).unwrap();
+        driver.finish(&mut mapper).unwrap();
+        let file = mapper.finalize().unwrap();
+        let colour = |face: u64| {
+            file.plain_colour_of(face)
+                .map(|colour| [colour.red, colour.green, colour.blue])
+        };
+        assert_eq!(colour(faces[0]), Some([1.0, 0.0, 0.0]));
+        assert_eq!(colour(faces[1]), Some([0.0, 1.0, 0.0]));
+        assert_eq!(colour(faces[2]), Some([1.0, 1.0, 1.0]));
+        assert!(file.item_visible(faces[0]));
+        assert!(!file.item_visible(faces[1]));
+        assert!(!file.item_visible(faces[2]));
+
+        let out_of_range = StepPart::from(&body).with_face_colour(99, [1.0, 0.0, 0.0]);
+        assert_eq!(
+            write_parts(&[out_of_range], &StepWriteOptions::default()),
+            Err(WriteError::Invalid("face index out of range"))
+        );
+        let hidden_out_of_range = StepPart::from(&body).with_hidden_face(99);
+        assert_eq!(
+            write_parts(&[hidden_out_of_range], &StepWriteOptions::default()),
+            Err(WriteError::Invalid("face index out of range"))
+        );
+        let tessellated = StepWriteOptions {
+            tessellated: true,
+            ..StepWriteOptions::default()
+        };
+        let styled = StepPart::from(&body).with_face_colour(0, [1.0, 0.0, 0.0]);
+        assert_eq!(
+            write_parts(&[styled], &tessellated),
+            Err(WriteError::Invalid("face styles require B-rep export"))
+        );
     }
 
     #[test]
@@ -4335,6 +4532,8 @@ mod tests {
             labels: Default::default(),
             groups: Default::default(),
             source: None,
+            face_colours: BTreeMap::new(),
+            hidden_faces: BTreeSet::new(),
         };
         assert_eq!(
             write_parts(&[part], &StepWriteOptions::default()),
@@ -4349,6 +4548,8 @@ mod tests {
             labels: Default::default(),
             groups: Default::default(),
             source: None,
+            face_colours: BTreeMap::new(),
+            hidden_faces: BTreeSet::new(),
         };
         assert_eq!(
             write_parts(&[part], &StepWriteOptions::default()),
@@ -4363,6 +4564,8 @@ mod tests {
             labels: Default::default(),
             groups: Default::default(),
             source: None,
+            face_colours: BTreeMap::new(),
+            hidden_faces: BTreeSet::new(),
         };
         assert_eq!(
             write_parts(&[part], &StepWriteOptions::default()),
@@ -4381,6 +4584,8 @@ mod tests {
             labels: Default::default(),
             groups: Default::default(),
             source: None,
+            face_colours: BTreeMap::new(),
+            hidden_faces: BTreeSet::new(),
         };
         let text = write_parts(&[part], &StepWriteOptions::default()).unwrap();
         assert!(text.contains("SURFACE_STYLE_TRANSPARENT("));
@@ -5228,6 +5433,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 labels: Default::default(),
                 groups: Default::default(),
                 source: None,
+                face_colours: BTreeMap::new(),
+                hidden_faces: BTreeSet::new(),
             }],
             children: vec![StepOccurrence {
                 child: StepProduct {
@@ -5241,6 +5448,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                         labels: Default::default(),
                         groups: Default::default(),
                         source: None,
+                        face_colours: BTreeMap::new(),
+                        hidden_faces: BTreeSet::new(),
                     }],
                     children: Vec::new(),
                 },
@@ -5250,6 +5459,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 ),
                 scale: 1.0,
                 name: String::new(),
+
+                source_id: None,
             }],
         };
         let text = write_assembly(&root, &StepWriteOptions::default()).unwrap();
@@ -5311,6 +5522,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 ),
                 scale: 1.0,
                 name: String::new(),
+
+                source_id: None,
             }],
         };
         let written = write_assembly_with_topology(&root, &StepWriteOptions::default()).unwrap();
@@ -5359,6 +5572,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 ),
                 scale: 2.0,
                 name: String::new(),
+
+                source_id: None,
             }],
         };
         let text = write_assembly(&root, &StepWriteOptions::default()).unwrap();
@@ -5431,6 +5646,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     ),
                     scale: 1.0,
                     name: String::new(),
+
+                    source_id: None,
                 },
                 StepOccurrence {
                     child,
@@ -5440,6 +5657,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     ),
                     scale: 1.0,
                     name: String::new(),
+
+                    source_id: None,
                 },
             ],
         };
@@ -5481,6 +5700,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     transform: Rigid3::identity(),
                     scale: 1.0,
                     name: String::new(),
+
+                    source_id: None,
                 },
                 StepOccurrence {
                     child: StepProduct::from_parts("upper", vec![StepPart::from(&b)]),
@@ -5490,6 +5711,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     ),
                     scale: 1.0,
                     name: String::new(),
+
+                    source_id: None,
                 },
             ],
         };
@@ -6046,6 +6269,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 ),
                 scale: 1.0,
                 name: String::new(),
+
+                source_id: None,
             }],
         };
         let text = write_assembly(&root, &options).unwrap();
