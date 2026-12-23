@@ -306,38 +306,51 @@ mod probe_tests {
         words.iter().map(|word| (*word).to_string()).collect()
     }
 
-    // Diagnostic probe (not a regression test): replays the failing dhdd
-    // nine-pick chamfer in-process. Findings banked in
-    // temp/void-rim-probes/HANDOFF-stage2-straight-edges.md: the straight
-    // picks join COPLANAR face pairs (three faces in the x=1 plane) and the
-    // rim rebuild flips a face's orientation fields, so the corner-cut
-    // boolean returns an empty body on the rebuilt shape.
+    // Diagnostic probe (not a regression test): inspects the reference
+    // ALL9 result body to learn what the reference produced at dhdd's
+    // coplanar face seams.
     #[test]
-    fn probe_dhdd_straight_edge_boolean() {
-        let Ok(data_dir) = std::env::var("OCCT_DATA_DIR") else {
-            panic!("set OCCT_DATA_DIR");
-        };
+    fn probe_reference_all9_result() {
+        let path = "/Users/alex/works/ocad/temp/void-rim-probes/ref_dhdd_all9.brep";
         let mut session = Session::new();
-        restore::restore(
-            &mut session,
-            &args(&[&format!("{data_dir}/brep/CCH_001_dhdd.rle"), "b"]),
-        )
-        .unwrap();
-        crate::commands::copy(&mut session, &args(&["b", "Ed"])).unwrap();
-        crate::shapes::explode(&mut session, &args(&["Ed", "E"])).unwrap();
-        crate::commands::copy(&mut session, &args(&["b", "sh"])).unwrap();
-        crate::shapes::explode(&mut session, &args(&["sh", "F"])).unwrap();
-        let outcome = chamf(
-            &mut session,
-            &args(&[
-                "result", "b", "Ed_1", "sh_2", "A", "0.2", "30", "Ed_2", "sh_4", "A", "0.2", "30",
-                "Ed_3", "sh_5", "A", "0.2", "30", "Ed_4", "sh_2", "A", "0.2", "30", "Ed_5", "sh_2",
-                "A", "0.2", "30", "Ed_6", "sh_2", "A", "0.2", "30", "Ed_7", "sh_4", "A", "0.2",
-                "30", "Ed_8", "sh_5", "A", "0.2", "30", "Ed_9", "sh_4", "A", "0.2", "30",
-            ]),
+        restore::restore(&mut session, &args(&[path, "ref"])).unwrap();
+        let body = session.shape("ref").unwrap();
+        println!(
+            "reference result: faces {} edges {} solids {}",
+            body.topo().len_faces(),
+            body.topo().len_edges(),
+            body.topo().len_solids()
         );
-        // The case currently fails at the boolean layer; this probe exists
-        // to reproduce that in 0.1s while the defect is open.
-        assert!(outcome.is_err(), "the dhdd repro should still fail");
+        for i in 0..body.topo().len_faces() as u32 {
+            let face = FaceId(i);
+            let Ok(geometry) = body.face(face) else {
+                continue;
+            };
+            let kind = match &geometry.surface {
+                ocad_brep::Surface::Plane(plane) => format!(
+                    "plane o=({:.3},{:.3},{:.3}) n=({:.2},{:.2},{:.2})",
+                    plane.origin().x,
+                    plane.origin().y,
+                    plane.origin().z,
+                    plane.normal().x,
+                    plane.normal().y,
+                    plane.normal().z
+                ),
+                ocad_brep::Surface::Cylinder(cylinder) => format!(
+                    "cylinder r={:.3} axis=({:.2},{:.2},{:.2})",
+                    cylinder.radius(),
+                    cylinder.axis().x,
+                    cylinder.axis().y,
+                    cylinder.axis().z
+                ),
+                ocad_brep::Surface::Cone(_) => "cone".to_string(),
+                ocad_brep::Surface::Torus(_) => "torus".to_string(),
+                _ => "other".to_string(),
+            };
+            let loops = body.topo().face_loops(face).unwrap_or_default();
+            let sizes: Vec<usize> = loops.iter().map(|loop_| loop_.uses.len()).collect();
+            let sense = if geometry.sense { "F" } else { "R" };
+            println!("  f{face:?} s{sense} {kind} loops={sizes:?}");
+        }
     }
 }
