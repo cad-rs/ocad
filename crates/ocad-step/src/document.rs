@@ -1140,4 +1140,61 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert!(text.contains("FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));"));
         assert!(text.contains("#7=CARTESIAN_POINT('',(1.0,2.0,3.0));"));
     }
+    #[test]
+    fn merged_annotation_and_style_domains_agree_on_draughting_model_name() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));ENDSEC;\nDATA;\n\
+#1=DRAUGHTING_MODEL('',(#2),$);\n\
+#2=CARTESIAN_POINT('',(0.,0.,0.));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        assert_eq!(file.annotations.models.len(), 1);
+        assert_eq!(file.metadata.presentation_representations.len(), 1);
+        let written = write_document_with_domains(
+            &file,
+            &[DocumentDomain::Annotation, DocumentDomain::Style],
+            &StepWriteOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            written.contains("#1=DRAUGHTING_MODEL('',(#2),$);"),
+            "{written}"
+        );
+        let back = parse_text(&written);
+        assert_eq!(back.annotations.models.len(), 1);
+        assert_eq!(back.metadata.presentation_representations.len(), 1);
+    }
+
+    #[test]
+    fn merged_pmi_and_feature_domains_preserve_shape_aspect_subtype_keyword() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));ENDSEC;\nDATA;\n\
+#10=SHAPE_ASPECT('base','',$,.T.);\n\
+#11=CENTRE_OF_SYMMETRY('sym','desc',#10,.T.);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        assert_eq!(file.features.feature_shape_aspects.len(), 1);
+        assert!(
+            file.pmi
+                .shape_aspects
+                .iter()
+                .any(|aspect| aspect.keyword == "centre_of_symmetry")
+        );
+        let written = write_document_with_domains(
+            &file,
+            &[DocumentDomain::Pmi, DocumentDomain::Feature],
+            &StepWriteOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            written.contains("#11=CENTRE_OF_SYMMETRY('sym','desc',#10,.T.);"),
+            "{written}"
+        );
+        let back = parse_text(&written);
+        assert_eq!(back.features.feature_shape_aspects.len(), 1);
+        assert!(
+            back.pmi
+                .shape_aspects
+                .iter()
+                .any(|aspect| aspect.keyword == "centre_of_symmetry")
+        );
+    }
 }

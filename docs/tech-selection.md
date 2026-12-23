@@ -11100,3 +11100,29 @@ unknown panic 类失败清零）。
 
 - 解析总时间中 `finalize` 仍约 1.0 s（resolve ~0.3 s，pmi ~0.28 s，各语义提取器逐实体扫描）；后续继续优化提取器预过滤与写侧 `stream_document` 格式分配；
 - 峰值内存仍由 `instances` 原始实体树（`Vec<Param>` + 嵌套 `List`）主导，下一步可评估参数表示紧凑化或流式解析旁路；500 MB 规模复测留待最终批次记录.
+
+
+## 150. 语义域写侧修复：文档模型名称与 shape aspect 子类型保真 (0.401, 2026-12-23)
+
+### 150.1 参考 (规则 6, 只读)
+
+无外部参考：由新增真实语料多语义域合并写回探针暴露（rcad-pro 资产 / agent-eval 共 52 个 STEP、NIST 33 件、主库 27 件），单域写回均成功、合并写回在共享实体上冲突或丢子类型。
+
+### 150.2 决策
+
+- **`DRAUGHTING_MODEL` 必填名称统一为字符串**：`annotation_write` 原用 `string_opt(record.name.as_deref())`，模型抽取把空字符串视为 `None` 后写成 `$`，与 style 域的 `''` 在合并写回时冲突；改为始终输出 `''`/原文（`string_opt(Some(...unwrap_or("")))`）。这同时修正了写侧对 schema 必填 `representation.name` 输出非法的 `$`。
+- **PMI shape aspect 保留源子类型关键字**：`parse_shape_aspect` 已保存源关键字（如 `centre_of_symmetry`），但 `pmi_write` 的固定匹配表无法覆盖全部 4 属性 shape aspect 子类型，未知项回退为基类 `SHAPE_ASPECT`，既丢语义又与 feature 域写同 id 实体冲突；改为源关键字非空时按大写输出，空关键字（手工构造/复杂实例规范名）才回退 `shape_aspect_keyword(kind)`。
+- **回归测试**：document 测试覆盖 Annotation+Style 合并写 `DRAUGHTING_MODEL('',...)` 一致、PMI+Feature 合并写 `CENTRE_OF_SYMMETRY` 保留且重解析相等；`ocad-step` 测试数 451 → 453。
+
+### 150.3 实现与验证
+
+- 代码: `crates/ocad-step/src/{annotation_write.rs, pmi_write.rs, document.rs}`。
+- 探针: 多语义域 `write_document_with_domains`（域按非空模型选择）合并写回并重解析比较计数：修复前新样本 7 件、NIST 1 件报冲突；修复后新样本 52/52、NIST 33/33、主库 27/27 均 0 errors。
+- 测试: `ocad-step` 453 passed；`cargo xtask ci` 通过；`fixture-corpus step` 21/21 clean；`conformance step` 14 pass / 0 fail / 4 unsupported；主库/NIST import、write-roundtrip、document-roundtrip 全绿。
+- 附加观察（未改动）: 新样本 `simple_tetra.step` 的 `EDGE_CURVE`/`ADVANCED_FACE` 几何引用为 `$` 且 loop 方向不连贯，当前按缺失几何拒绝；不属于有效 STEP B-rep，未为它发明推导几何.
+
+### 150.4 限制与后续
+
+- 多域写回仍由各域 writer 各自输出共享实体，靠文本一致合并；若后续引入第三套共享实体写法，建议收敛到共享 canonical 行生成器；
+- 空名称/空描述在 `string_opt` 下仍输出 `$`，只修复了确认必填的 `DRAUGHTING_MODEL.name`；后续可按 schema 属性可选性统一必填字符串输出策略；
+- 其他语义域（如 tessellated/csg）尚未纳入 `DocumentDomain` 合并写回，保持后续能力项.

@@ -210,7 +210,8 @@ impl AnnotationWriter<'_> {
         for record in &model.models {
             let body = format!(
                 "DRAUGHTING_MODEL({},{},{})",
-                self.table.string_opt(record.name.as_deref()),
+                self.table
+                    .string_opt(Some(record.name.as_deref().unwrap_or(""))),
                 self.refs.reference_list(&record.items, RefRole::Other),
                 self.refs.reference(record.context, RefRole::Context)
             );
