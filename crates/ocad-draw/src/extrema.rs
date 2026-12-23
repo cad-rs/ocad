@@ -662,12 +662,12 @@ fn face_interior_foot(body: &Body, face: FaceId, query: Point3<f64>) -> Option<P
     let mut crossings = 0usize;
     let mut resolved = false;
     for loop_ in loops {
+        let mut previous: Option<(f64, f64)> = None;
         for use_ in &loop_.uses {
             let edge_geometry = body.edge(use_.edge).ok()?;
             if edge_geometry.degenerated {
                 continue;
             }
-            let mut previous: Option<(f64, f64)> = None;
             let steps = 48usize;
             for step in 0..=steps {
                 let parameter = edge_geometry.range.0

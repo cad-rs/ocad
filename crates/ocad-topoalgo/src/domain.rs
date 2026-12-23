@@ -1470,7 +1470,7 @@ pub fn edge_uv_distance(
             let (_, vc) = surface_to_uv(surface, c.center())?;
             let dv = v - vc;
             let scale = vc.abs() * s.semi_angle().tan().abs();
-            let (start_u, sweep) = arc_extent(surface, c, range);
+            let (start_u, sweep) = arc_extent(s.axis(), c, range);
             let rel = (u - start_u).rem_euclid(tau);
             let dang = if sweep >= 0.0 {
                 if rel <= sweep {
@@ -1524,7 +1524,7 @@ pub fn edge_uv_distance(
             let (_, vc) = surface_to_uv(surface, c.center())?;
             let dv = v - vc;
             let scale = (s.radius() * vc.cos()).abs();
-            let (start_u, sweep) = arc_extent(surface, c, range);
+            let (start_u, sweep) = arc_extent(s.z_dir(), c, range);
             let rel = (u - start_u).rem_euclid(tau);
             let dang = if sweep >= 0.0 {
                 if rel <= sweep {
@@ -2592,7 +2592,7 @@ pub fn count_ray_crossing(
                 if du_a <= t.angular || du_b <= t.angular {
                     return Ok(0); // grazing an endpoint
                 }
-                let (start_u, sweep) = arc_extent(surface, c, range);
+                let (start_u, sweep) = arc_extent(axis, c, range);
                 let rel = (u - start_u).rem_euclid(std::f64::consts::TAU);
                 let inside_span = if sweep >= 0.0 {
                     rel <= sweep + t.angular
@@ -2701,23 +2701,20 @@ fn surface_param_normal(surface: &Surface) -> Vector3<f64> {
 }
 
 /// The angular extent of a latitude arc on a revolution wall as
-/// `(start_u, signed_sweep)` in the surface's own angular frame. The
-/// circle's own parameter frame need not match the surface frame (a
-/// boolean-rebuilt face keeps source circle frames), so the start angle
-/// is projected through the surface and the sweep sign follows the
-/// surface frame's normal.
-fn arc_extent(surface: &Surface, c: &ocad_geom::Circle3, range: (f64, f64)) -> (f64, f64) {
-    let frame_normal = surface_param_normal(surface);
-    let winding = if c.normal().dot(&frame_normal) >= 0.0 {
+/// `(start_u, signed_sweep)` (the wall-generic form of the cylinder
+/// helper).
+fn arc_extent(axis: Vector3<f64>, c: &ocad_geom::Circle3, range: (f64, f64)) -> (f64, f64) {
+    let winding = if c.normal().dot(&axis) >= 0.0 {
         1.0
     } else {
         -1.0
     };
-    let start_u = surface_to_uv(surface, c.point(range.0))
-        .map(|(u, _)| u)
-        .unwrap_or(range.0);
+    // The sweep follows the arc's own parametrized direction, signed by
+    // the winding around the wall axis; the wrapped comparisons in the
+    // callers only need a consistent origin on the same circle, which the
+    // arc's parameter start provides.
     let span = (range.1 - range.0) * winding;
-    (start_u, span)
+    (range.0, span)
 }
 
 /// Signed uv area of one loop, in the face's own (u, v) coordinates.
