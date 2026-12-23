@@ -11302,3 +11302,28 @@ unknown panic 类失败清零）。
 
 - 采样显示 500 MB 合成文件 parse 仍由词法/语法 feed（约 75%）和 `GeometryMapper` 实体表插入主导；后续若需继续提速，需要针对 token 队列/数字解析和 BTreeMap 实体表做结构级优化。
 - 语义提取门禁只验证提取器不报错与字段计数，真实运动学语料仍为空，FEA/feature 在 OCCT 语料中命中有限。
+
+
+## 157. STEP 词法 token 缓冲预分配 (0.407, 2026-12-24)
+
+### 157.1 参考 (规则 6, 只读)
+
+无外部参考：来自本批 `sample` 采样（500 MB `step-bench` parse 约 75% 在 `Lexer::feed`/`Driver::feed`）与 `step-bench` 50 MB/500 MB 复测，行为以 `ocad-step` 单测、语料门和解析测试为契约。
+
+### 157.2 决策
+
+- **Lexer token 向量预分配**：`Lexer::feed` 原来每块从 `Vec::new()` 开始，大块（step-bench 1 MB）会经历多轮几何扩容与 token 搬移，并造成更高临时峰值；改为 `Vec::with_capacity(chunk.len() / 3)`（STEP 语料约 0.3 token/字节），容量匹配后消除逐块扩容/搬移，保留既有 token 顺序与公开 `feed` API。
+- 尝试过 `Lexer::feed_tokens` 直接向 `Driver.pending` 转发以减少中间 Vec，但 `VecDeque` 幂次扩容使 50 MB 峰值从 322.9 MB 回升到 329.9 MB 且 parse 只快约 1.7%，因此未保留；保留预分配方案。
+
+### 157.3 实现与验证
+
+- 代码: `crates/ocad-step/src/lexer.rs`。
+- 性能（release, arm64 macOS）：
+  - 50 MB 五次运行：parse 0.864 / 0.861 / 0.858 / 0.862 / 0.860 s，中位 **0.861 s / 58.1 MB/s**（0.406 中位 0.956 s / 52.3 MB/s，吞吐约 +11%）；write 0.164 / 0.165 / 0.165 / 0.196 / 0.190 s（中位 0.165 s）；peak RSS 322.9 / 322.9 / 321.9 / 322.9 / 323.0 MB，中位 **322.9 MB**（0.406 中位 426.8 MB，−24.3%）；
+  - 500 MB 单次：parse **8.658 s / 57.8 MB/s**（0.405 9.980 s / 50.1 MB/s，吞吐 +15.4%；`903021d` 12.350 s / 40.5 MB/s，吞吐 +42.7%），write **1.929 s / 259.3 MB/s**（0.405 单次 2.583 s），peak RSS **2,941.5 MB**（0.405 3,081.2 MB，−4.5%；`903021d` 3,357.1 MB，−12.4%）。
+- 门禁: `ocad-step` 460 passed、`xtask` 50 passed、`cargo xtask ci` 通过；新样本/NIST/主库/OCCT 语义门禁、fixture/conformance 与主库/NIST 核心门全绿。
+
+### 157.4 限制与后续
+
+- 500 MB 合成点文件峰值仍约 2.94 GB，高于需求 §5.2 的 2 GB；剩余主要在 raw entity 表（Entity + 顶层参数 Vec + BTreeMap 节点）与 mapped geometry 表，需要进一步结构级紧凑存储或流式旁路。
+- 合成文件仍以点实体为主，真实重型 B-rep/装配/PMI 基准尚未建立。

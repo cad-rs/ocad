@@ -115,7 +115,7 @@ impl Lexer {
     /// Feeds a chunk and returns every token completed by it.
     pub fn feed(&mut self, chunk: &[u8]) -> Result<Vec<Token>, StepError> {
         self.buf.extend_from_slice(chunk);
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(chunk.len() / 3);
         while let Some(token) = self.lex_one()? {
             out.push(token);
         }
