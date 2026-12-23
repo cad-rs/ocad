@@ -27,7 +27,7 @@ use ocad_geom::{Curve2, ParamCurve2};
 use ocad_geomalgo::SectionCurve;
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeUse, FaceId, Loop, Sense, SolidId, VertexId};
-use ocad_topoalgo::{ClassifyCache, PointClass, classify_point, classify_point_cached};
+use ocad_topoalgo::{ClassifyCache, PointClass, classify_point_in_body};
 
 /// Boolean operation kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,7 +124,7 @@ fn relation_dispatch(
 ) -> Result<Option<Body>, BoolError> {
     // The dispatch's arms address whole bodies (clone, merge); a multi-solid
     // operand is outside the single-body contract.
-    if a.solid_faces(SolidId(0)).is_err() || b.solid_faces(SolidId(0)).is_err() {
+    if a.topo().len_solids() != 1 || b.topo().len_solids() != 1 {
         return Ok(None);
     }
     let (Some(bounds_a), Some(bounds_b)) = (operand_bounds(a), operand_bounds(b)) else {
@@ -304,8 +304,9 @@ fn probe_points(body: &Body, t: &Tolerances) -> Option<Vec<Point3<f64>>> {
         };
         // A probe is a boundary point of its own body; a window center
         // that landed off the trim is not one and says nothing.
+        let mut cache = ClassifyCache::new();
         if matches!(
-            classify_point(body, SolidId(0), point, t),
+            classify_point_in_body(body, point, t, &mut cache),
             Ok(PointClass::OnBoundary)
         ) {
             probes.push(point);
@@ -323,8 +324,9 @@ fn probe_tally(probes: &[Point3<f64>], other: &Body, t: &Tolerances) -> Option<P
     // The probe budget keeps a wide body from flooding the classifier;
     // the suite operands settle within a handful.
     let mut tally = ProbeTally::default();
+    let mut cache = ClassifyCache::new();
     for &p in probes.iter().take(48) {
-        match classify_point(other, SolidId(0), p, t) {
+        match classify_point_in_body(other, p, t, &mut cache) {
             Ok(PointClass::Inside) => tally.inside += 1,
             Ok(PointClass::Outside) => tally.outside += 1,
             Ok(PointClass::OnBoundary) => tally.boundary += 1,
@@ -563,7 +565,7 @@ pub(crate) fn same_carrier_solid_containment(
     if !matches!(op, BoolOp::Common | BoolOp::Fuse | BoolOp::Cut) {
         return None;
     }
-    if a.solid_faces(SolidId(0)).is_err() || b.solid_faces(SolidId(0)).is_err() {
+    if a.topo().len_solids() != 1 || b.topo().len_solids() != 1 {
         return None;
     }
     if !shares_sphere_carrier(a, b) {
@@ -867,7 +869,7 @@ fn sheet_same_carrier_containment(op: BoolOp, a: &Body, b: &Body, t: &Tolerances
     if faces_of(a).len() != 1 || faces_of(b).len() != 1 {
         return None;
     }
-    if a.solid_faces(SolidId(0)).is_ok() || b.solid_faces(SolidId(0)).is_ok() {
+    if a.topo().len_solids() > 0 || b.topo().len_solids() > 0 {
         return None;
     }
     let fa = faces_of(a)[0];
@@ -1293,8 +1295,8 @@ pub fn boolean(op: BoolOp, a: &Body, b: &Body, t: &Tolerances) -> Result<Body, B
     // orientation is region-interior-left; the shell may come out globally
     // inverted, in which case the exact volume measures negative and the
     // shell is rebuilt with every loop reversed.
-    let a_sheet = a.solid_faces(SolidId(0)).is_err();
-    let b_sheet = b.solid_faces(SolidId(0)).is_err();
+    let a_sheet = a.topo().len_solids() == 0;
+    let b_sheet = b.topo().len_solids() == 0;
     let mixed_sheet_result =
         (matches!(op, BoolOp::Common | BoolOp::Cut) && a_sheet != b_sheet) || (a_sheet && b_sheet);
     let body = rebuild(op, a, b, &split, &regions, t, false, mixed_sheet_result)?;
@@ -7298,7 +7300,6 @@ fn region_kept(
     // enough to stay well inside the region.
     let eps = 1.0e-4;
     let hug = 1.0e-6;
-    let solid = SolidId(0);
     let own_cache = match side {
         Side::A => 0,
         Side::B => 1,
@@ -7309,7 +7310,7 @@ fn region_kept(
                      p: Point3<f64>|
      -> Result<PointClass, BoolError> {
         let cache = &mut caches[if own_probe { own_cache } else { other_cache }];
-        classify_point_cached(body, solid, p, t, cache).map_err(|e| match e {
+        classify_point_in_body(body, p, t, cache).map_err(|e| match e {
             ocad_topoalgo::ClassifyError::Unsupported => BoolError::UnsupportedGeometry(format!(
                 "classification at ({:.6},{:.6},{:.6}) face {:?}",
                 p.coords.x, p.coords.y, p.coords.z, face
@@ -7327,8 +7328,8 @@ fn region_kept(
     // witness just inside the region boundary. Pieces riding the other
     // operand's boundary yield no witness and hand the decision to the
     // next piece or the centroid fallback.
-    let own_sheet = own.solid_faces(SolidId(0)).is_err();
-    let other_sheet = other.solid_faces(SolidId(0)).is_err();
+    let own_sheet = own.topo().len_solids() == 0;
+    let other_sheet = other.topo().len_solids() == 0;
     if own_sheet && other_sheet && matches!(op, BoolOp::Common | BoolOp::Cut | BoolOp::Fuse) {
         let witness_uv = left_of_cycle(outer, pieces, &geometry.surface, t)?;
         let witness =
@@ -8114,9 +8115,19 @@ fn rebuild(
 // ---------------------------------------------------------------------------
 
 fn validate(body: &Body, _t: &Tolerances, sheet_result: bool) -> Result<(), BoolError> {
-    let faces: Vec<FaceId> = match body.solid_faces(SolidId(0)) {
-        Ok(uses) => uses.iter().map(|use_| use_.face).collect(),
-        Err(_) => faces_of(body),
+    let solids = body.topo().len_solids();
+    let faces: Vec<FaceId> = if solids == 0 {
+        faces_of(body)
+    } else {
+        let mut set = BTreeSet::new();
+        for index in 0..solids as u32 {
+            if let Ok(uses) = body.solid_faces(SolidId(index)) {
+                for use_ in uses {
+                    set.insert(use_.face);
+                }
+            }
+        }
+        set.into_iter().collect()
     };
     // An empty result is legal once the material-lost guard has passed;
     // the relation arms and the pipeline's empty cut both serve it.

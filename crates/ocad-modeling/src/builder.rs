@@ -15,8 +15,8 @@ use ocad_build::BodyBuilder;
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, SolidId, VertexId};
 use ocad_topoalgo::{
-    ClassifyCache, PointClass, SplitEngine, SplitTolerance, classify_point_cached, point_in_domain,
-    surface_to_uv,
+    ClassifyCache, PointClass, SplitEngine, SplitTolerance, classify_point_cached,
+    classify_point_in_body, point_in_domain, surface_to_uv,
 };
 
 use crate::boolean::{BoolError, BoolOp, Side, all_regions, split_table_to_split};
@@ -562,6 +562,81 @@ fn same_surface_section_edges(a: &Body, b: &Body, t: &Tolerances) -> Vec<Section
     unique
 }
 
+/// Clips a contact curve to the actual trimmed domains of its two faces
+/// (boundaries included), matching the reference face-face solver's
+/// pcurve-domain trimming.
+fn clip_contact_curve_to_faces(
+    curve: &Curve3,
+    range: (f64, f64),
+    a: &Body,
+    face_a: FaceId,
+    b: &Body,
+    face_b: FaceId,
+    t: &Tolerances,
+) -> Vec<(f64, f64)> {
+    let inside = |param: f64| -> bool {
+        let Ok(point) = curve.point(param) else {
+            return false;
+        };
+        let in_face = |body: &Body, face: FaceId| -> bool {
+            let Ok(geometry) = body.face(face) else {
+                return false;
+            };
+            let Ok((u, v)) = surface_to_uv(&geometry.surface, point) else {
+                return false;
+            };
+            matches!(
+                point_in_domain(body, face, u, v, t),
+                Ok(ocad_topoalgo::DomainSide::Inside | ocad_topoalgo::DomainSide::OnBoundary)
+            )
+        };
+        in_face(a, face_a) && in_face(b, face_b)
+    };
+    let (lo, hi) = if range.0 <= range.1 {
+        (range.0, range.1)
+    } else {
+        (range.1, range.0)
+    };
+    if hi - lo <= 1.0e-14 {
+        return Vec::new();
+    }
+    const SAMPLES: usize = 256;
+    let mut ranges = Vec::new();
+    let mut previous_t = lo;
+    let mut previous_in = inside(lo);
+    let mut start = previous_in.then_some(lo);
+    for index in 1..=SAMPLES {
+        let current_t = lo + (hi - lo) * (index as f64) / (SAMPLES as f64);
+        let current_in = inside(current_t);
+        if current_in != previous_in {
+            let mut left = previous_t;
+            let mut right = current_t;
+            for _ in 0..50 {
+                let mid = 0.5 * (left + right);
+                if inside(mid) == previous_in {
+                    left = mid;
+                } else {
+                    right = mid;
+                }
+            }
+            let crossing = 0.5 * (left + right);
+            if previous_in {
+                if let Some(begin) = start.take() {
+                    ranges.push((begin.min(crossing), begin.max(crossing)));
+                }
+            } else {
+                start = Some(crossing);
+            }
+        }
+        previous_t = current_t;
+        previous_in = current_in;
+    }
+    if let Some(begin) = start {
+        ranges.push((begin.min(hi), begin.max(hi)));
+    }
+    ranges
+}
+
 /// Runs the split engine over two solid bodies and returns the section
 /// curves as an edge-and-vertex body (the staged `bopsection` consumer).
 pub fn section_with_builder(a: &Body, b: &Body, t: &Tolerances) -> Result<Body, BoolError> {
@@ -603,6 +678,63 @@ pub fn section_with_builder(a: &Body, b: &Body, t: &Tolerances) -> Result<Body, 
                 tolerance: section.tolerance.max(t.linear).max(1.0e-9),
             };
             push_section_candidate(&mut candidates, edge, dedup_tol);
+        }
+    }
+    if split.section_count() > 0 {
+        let mut curve_faces: Vec<Option<(Side, FaceId, Side, FaceId)>> =
+            vec![None; engine.table.section_curves().len()];
+        for contact in engine.table.contacts_ff() {
+            let row1 = engine.table.row(contact.f1);
+            let row2 = engine.table.row(contact.f2);
+            let pair = match (row1.operand, row2.operand) {
+                (0, 1) => (Side::A, FaceId(row1.source), Side::B, FaceId(row2.source)),
+                (1, 0) => (Side::B, FaceId(row2.source), Side::A, FaceId(row1.source)),
+                _ => continue,
+            };
+            for &curve_index in &contact.curves {
+                if let Some(slot) = curve_faces.get_mut(curve_index) {
+                    *slot = Some(pair);
+                }
+            }
+        }
+        for (curve_index, section) in engine.table.section_curves().iter().enumerate() {
+            if !section.segments.is_empty() {
+                continue;
+            }
+            let Some((side_a, face_a, side_b, face_b)) =
+                curve_faces.get(curve_index).and_then(|pair| *pair)
+            else {
+                continue;
+            };
+            let raw_candidate = SectionEdge {
+                curve: section.curve.clone(),
+                range: section.t_range,
+                tolerance: section.tolerance.max(t.linear).max(1.0e-9),
+            };
+            if covered_by_candidate(&raw_candidate, &candidates, dedup_tol.max(1.0e-4)) {
+                continue;
+            }
+            let body_a = &engine.bodies[side_a as usize];
+            let body_b = &engine.bodies[side_b as usize];
+            for range in clip_contact_curve_to_faces(
+                &section.curve,
+                section.t_range,
+                body_a,
+                face_a,
+                body_b,
+                face_b,
+                t,
+            ) {
+                if range.1 - range.0 <= 1.0e-12 {
+                    continue;
+                }
+                let edge = SectionEdge {
+                    curve: section.curve.clone(),
+                    range,
+                    tolerance: section.tolerance.max(t.linear).max(1.0e-9),
+                };
+                push_section_candidate(&mut candidates, edge, dedup_tol);
+            }
         }
     }
     for edge in same_surface_section_edges(a, b, t) {
@@ -1255,13 +1387,8 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
         }
         // Internal faces: images of the other operand inside this solid.
         for img in mapped.iter().filter(|img| img.side == other_side) {
-            let cls = classify_point_cached(
-                own_body,
-                SolidId(0),
-                img.sample,
-                t,
-                &mut own_caches[side as usize],
-            );
+            let cls =
+                classify_point_in_body(own_body, img.sample, t, &mut own_caches[side as usize]);
             if cls == Ok(PointClass::Inside) {
                 push_occurrence((img.face, false), &mut occurrences);
                 push_occurrence((img.face, true), &mut occurrences);
@@ -1379,9 +1506,8 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
                 for _ in 0..24 {
                     let p_in = sample - step * normal;
                     if point_in_faces(&shell, p_in) {
-                        match classify_point_cached(
+                        match classify_point_in_body(
                             other_body,
-                            SolidId(0),
                             p_in,
                             t,
                             &mut own_caches[other_side as usize],

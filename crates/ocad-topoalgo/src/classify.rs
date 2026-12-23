@@ -856,6 +856,34 @@ pub fn classify_point(
     classify_point_cached(body, solid, p, t, &mut cache)
 }
 
+/// Classifies a point against every solid of a body: inside if any solid
+/// contains it, with a boundary hit winning over an outside reading from
+/// another component.
+pub fn classify_point_in_body(
+    body: &Body,
+    p: Point3<f64>,
+    t: &Tolerances,
+    cache: &mut ClassifyCache,
+) -> Result<PointClass, ClassifyError> {
+    let solids = body.topo().len_solids();
+    if solids == 0 {
+        return Err(ClassifyError::Missing);
+    }
+    let mut inside = false;
+    for index in 0..solids as u32 {
+        match classify_point_cached(body, SolidId(index), p, t, cache)? {
+            PointClass::Inside => inside = true,
+            PointClass::OnBoundary => return Ok(PointClass::OnBoundary),
+            PointClass::Outside => {}
+        }
+    }
+    Ok(if inside {
+        PointClass::Inside
+    } else {
+        PointClass::Outside
+    })
+}
+
 /// [`classify_point`] backed by a per-body face-domain cache.
 pub fn classify_point_cached(
     body: &Body,
