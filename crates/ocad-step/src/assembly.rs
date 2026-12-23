@@ -65,6 +65,52 @@ pub struct OccurrenceRecord {
     pub placement: Option<InstancePlacement>,
 }
 
+/// One `ASSEMBLY_COMPONENT_USAGE` subtype record other than a plain
+/// `NEXT_ASSEMBLY_USAGE_OCCURRENCE`: quantified usage, higher usage and the
+/// bare base class.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComponentUsageRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Lowercase source keyword.
+    pub keyword: String,
+    /// Product-definition relationship identifier.
+    pub identifier: Option<String>,
+    /// Relationship name.
+    pub name: Option<String>,
+    /// Relationship description.
+    pub description: Option<String>,
+    /// Relating product-definition reference.
+    pub relating_definition: Option<u64>,
+    /// Related product-definition reference.
+    pub related_definition: Option<u64>,
+    /// Reference designator when present.
+    pub reference_designator: Option<String>,
+    /// Quantified-usage quantity reference or numeric value kind.
+    pub quantity: Option<u64>,
+    /// Quantified-usage quantity type keyword when present.
+    pub quantity_kind: Option<String>,
+    /// Specified-higher-usage upper usage reference.
+    pub upper_usage: Option<u64>,
+    /// Specified-higher-usage next usage reference.
+    pub next_usage: Option<u64>,
+}
+
+/// One `ASSEMBLY_COMPONENT_USAGE_SUBSTITUTE` record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComponentUsageSubstituteRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Substitute name.
+    pub name: Option<String>,
+    /// Substitute definition text.
+    pub definition: Option<String>,
+    /// Base component-usage reference.
+    pub base: Option<u64>,
+    /// Substitute component-usage reference.
+    pub substitute: Option<u64>,
+}
+
 /// Where and how an occurrence sits inside the parent's representation.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct InstancePlacement {
@@ -220,6 +266,10 @@ pub struct AssemblyModel {
     pub products: Vec<ProductRecord>,
     /// Occurrences in entity-id order.
     pub occurrences: Vec<OccurrenceRecord>,
+    /// Non-NAUO assembly component usage records in entity-id order.
+    pub component_usages: Vec<ComponentUsageRecord>,
+    /// Component usage substitute records in entity-id order.
+    pub component_usage_substitutes: Vec<ComponentUsageSubstituteRecord>,
     /// Shape-representation items (`SHAPE_REPRESENTATION` and subtypes),
     /// keyed by representation id — the geometry anchors for the walkers.
     pub rep_items: BTreeMap<u64, Vec<u64>>,
@@ -1850,6 +1900,8 @@ pub(crate) struct AssemblyFacts {
     cdsr_relationship: BTreeMap<u64, u64>,
     cdsr_pds: BTreeMap<u64, u64>,
     occurrences: Vec<OccurrenceRecord>,
+    component_usages: Vec<ComponentUsageRecord>,
+    component_usage_substitutes: Vec<ComponentUsageSubstituteRecord>,
     rep_links: Vec<(u64, u64, u64)>,
 }
 
@@ -1874,6 +1926,8 @@ impl Default for AssemblyFacts {
             cdsr_relationship: BTreeMap::new(),
             cdsr_pds: BTreeMap::new(),
             occurrences: Vec::new(),
+            component_usages: Vec::new(),
+            component_usage_substitutes: Vec::new(),
             rep_links: Vec::new(),
         }
     }
@@ -2009,6 +2063,82 @@ impl AssemblyFacts {
             });
             return true;
         }
+        if simple
+            && (entity.keyword == "assembly_component_usage"
+                || entity.keyword == "quantified_assembly_component_usage"
+                || entity.keyword == "specified_higher_usage_occurrence")
+        {
+            let text = |index: usize| {
+                params.get(index).and_then(|param| match param {
+                    Param::Str(value) if !value.is_empty() => Some(value.clone()),
+                    _ => None,
+                })
+            };
+            let quantity_param = if entity.keyword == "quantified_assembly_component_usage" {
+                params.get(6)
+            } else {
+                None
+            };
+            let (quantity, quantity_kind) = match quantity_param {
+                Some(Param::Reference(id)) => (Some(*id), None),
+                Some(Param::Int(value)) => (None, Some(format!("INTEGER={value}"))),
+                Some(Param::Real(value)) => (None, Some(format!("REAL={value}"))),
+                Some(Param::Enumeration(token)) => (None, Some(token.to_ascii_uppercase())),
+                Some(Param::Typed(name, inner)) => {
+                    let inner = match inner.as_ref() {
+                        Param::Reference(id) => format!("#{id}"),
+                        Param::Int(value) => value.to_string(),
+                        Param::Real(value) => value.to_string(),
+                        Param::Str(value) => format!("'{value}'"),
+                        Param::Enumeration(token) => format!(".{}.", token.to_ascii_uppercase()),
+                        _ => "$".to_string(),
+                    };
+                    (
+                        None,
+                        Some(format!("{}({inner})", name.to_ascii_uppercase())),
+                    )
+                }
+                _ => (None, None),
+            };
+            let (upper_usage, next_usage) = if entity.keyword == "specified_higher_usage_occurrence"
+            {
+                (ref_id(params.get(6)).ok(), ref_id(params.get(7)).ok())
+            } else {
+                (None, None)
+            };
+            self.component_usages.push(ComponentUsageRecord {
+                entity_id: entity.id,
+                keyword: entity.keyword.to_string(),
+                identifier: text(0),
+                name: text(1),
+                description: text(2),
+                relating_definition: ref_id(params.get(3)).ok(),
+                related_definition: ref_id(params.get(4)).ok(),
+                reference_designator: text(5),
+                quantity,
+                quantity_kind,
+                upper_usage,
+                next_usage,
+            });
+            return true;
+        }
+        if simple && entity.keyword == "assembly_component_usage_substitute" {
+            let text = |index: usize| {
+                params.get(index).and_then(|param| match param {
+                    Param::Str(value) if !value.is_empty() => Some(value.clone()),
+                    _ => None,
+                })
+            };
+            self.component_usage_substitutes
+                .push(ComponentUsageSubstituteRecord {
+                    entity_id: entity.id,
+                    name: text(0),
+                    definition: text(1),
+                    base: ref_id(params.get(2)).ok(),
+                    substitute: ref_id(params.get(3)).ok(),
+                });
+            return true;
+        }
         if simple && entity.keyword == "item_defined_transformation" {
             if let (Ok(item1), Ok(item2)) = (ref_id(params.get(2)), ref_id(params.get(3))) {
                 self.transformation_items.insert(entity.id, (item1, item2));
@@ -2049,7 +2179,17 @@ impl AssemblyFacts {
         instances: &BTreeMap<u64, Entity>,
         file: &mut MappedFile,
     ) -> Result<crate::metadata::StyleContextData, StepError> {
-        let mut assembly = AssemblyModel::default();
+        let mut assembly = AssemblyModel {
+            component_usages: std::mem::take(&mut self.component_usages),
+            component_usage_substitutes: std::mem::take(&mut self.component_usage_substitutes),
+            ..AssemblyModel::default()
+        };
+        assembly
+            .component_usages
+            .sort_by_key(|record| record.entity_id);
+        assembly
+            .component_usage_substitutes
+            .sort_by_key(|record| record.entity_id);
         self.occurrences.sort_by_key(|occurrence| occurrence.id);
         for occurrence in &mut self.occurrences {
             if let Some(&definition) = self.pds_definition.get(&occurrence.parent_definition) {
@@ -2211,6 +2351,8 @@ pub(crate) fn extract_assembly(
         cdsr_relationship: BTreeMap::new(),
         cdsr_pds: BTreeMap::new(),
         occurrences: Vec::new(),
+        component_usages: Vec::new(),
+        component_usage_substitutes: Vec::new(),
         rep_links: Vec::new(),
     };
     for entity in instances.values() {
@@ -3895,5 +4037,50 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             moved.transform_bounds(&Point3::new(1.0, 2.0, 3.0), &Point3::new(2.0, 4.0, 5.0));
         assert!((lo - Point3::new(11.0, 1.0, 5.0)).norm() < 1e-12);
         assert!((hi - Point3::new(12.0, 3.0, 7.0)).norm() < 1e-12);
+    }
+    #[test]
+    fn assembly_component_usage_records_extract() {
+        let file = crate::test_support::parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));ENDSEC;\nDATA;\n\
+#1=PRODUCT_DEFINITION('p','',#2,#3);\n\
+#2=PRODUCT_DEFINITION_FORMATION('','',#4);\n\
+#4=PRODUCT('p','p','',(#3));\n\
+#3=APPLICATION_CONTEXT('x');\n\
+#5=PRODUCT_DEFINITION('c','',#6,#3);\n\
+#6=PRODUCT_DEFINITION_FORMATION('','',#7);\n\
+#7=PRODUCT('c','c','',(#3));\n\
+#10=ASSEMBLY_COMPONENT_USAGE('id','name','desc',#1,#5,'designator');\n\
+#11=QUANTIFIED_ASSEMBLY_COMPONENT_USAGE('qid','qname','qdesc',#1,#5,'qref',#15);\n\
+#15=MEASURE_WITH_UNIT(2.,#9);\n\
+#12=SPECIFIED_HIGHER_USAGE_OCCURRENCE('hid','hname','hdesc',#1,#5,'href',#10,#13);\n\
+#13=NEXT_ASSEMBLY_USAGE_OCCURRENCE('nid','nname','ndesc',#1,#5,'nref');\n\
+#14=ASSEMBLY_COMPONENT_USAGE_SUBSTITUTE('sub','def',#10,#12);\n\
+#9=PLANE_ANGLE_UNIT();\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        let assembly = file.assembly();
+        assert_eq!(assembly.component_usages.len(), 3);
+        let usage = &assembly.component_usages[0];
+        assert_eq!(usage.keyword, "assembly_component_usage");
+        assert_eq!(usage.identifier.as_deref(), Some("id"));
+        assert_eq!(usage.name.as_deref(), Some("name"));
+        assert_eq!(usage.description.as_deref(), Some("desc"));
+        assert_eq!(usage.relating_definition, Some(1));
+        assert_eq!(usage.related_definition, Some(5));
+        assert_eq!(usage.reference_designator.as_deref(), Some("designator"));
+        let quantified = &assembly.component_usages[1];
+        assert_eq!(quantified.keyword, "quantified_assembly_component_usage");
+        assert_eq!(quantified.quantity, Some(15));
+        assert_eq!(quantified.quantity_kind, None);
+        let higher = &assembly.component_usages[2];
+        assert_eq!(higher.keyword, "specified_higher_usage_occurrence");
+        assert_eq!(higher.upper_usage, Some(10));
+        assert_eq!(higher.next_usage, Some(13));
+        assert_eq!(assembly.component_usage_substitutes.len(), 1);
+        let substitute = &assembly.component_usage_substitutes[0];
+        assert_eq!(substitute.name.as_deref(), Some("sub"));
+        assert_eq!(substitute.definition.as_deref(), Some("def"));
+        assert_eq!(substitute.base, Some(10));
+        assert_eq!(substitute.substitute, Some(12));
     }
 }

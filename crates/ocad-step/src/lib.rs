@@ -69,7 +69,8 @@ pub use annotation::{
 };
 pub use annotation_write::{write_annotation_step, write_annotation_step_with_external};
 pub use assembly::{
-    AssemblyModel, InstancePlacement, OccurrenceRecord, ProductRecord, Rigid3, Similarity3,
+    AssemblyModel, ComponentUsageRecord, ComponentUsageSubstituteRecord, InstancePlacement,
+    OccurrenceRecord, ProductRecord, Rigid3, Similarity3,
 };
 pub use assembly_build::{AssemblyBuildOptions, StepAssembly, build_step_assembly};
 pub use assembly_stream::{
