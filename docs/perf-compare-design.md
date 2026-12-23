@@ -1,7 +1,7 @@
 # 跨内核 CAD 操作与 STEP I/O 性能比较工具设计（暂名 cadperf）
 
 - 日期: 2026-12-23
-- 状态: P0 已完成；P1 进行中（2026-12-23：springrep 与 solidcore 适配器已支持基元、布尔、圆角/倒角、STEP 读写，10 个闭式用例在双内核全部通过，并支持 `--memory` 独立进程峰值 RSS 轮；ocad 适配器已按当前已稳定的基元/布尔/STEP 读写 API 接入（其余操作暂报 unsupported）；brepkit（基元/布尔/STEP）与 cadrs（基元/布尔/STEP）适配器已接入并通过用例。其余内核、Linux 实测与报告台账待续）。当前比较已调研的 Rust 内核加上受限 ocad 适配器（OCCT 参照列后续可能加入，目前不确定）
+- 状态: P0 已完成；P1 进行中（2026-12-23：springrep 与 solidcore 适配器已支持基元、布尔、圆角/倒角、STEP 读写，10 个闭式用例在双内核全部通过，并支持 `--memory` 独立进程峰值 RSS 轮；ocad 适配器已按当前已稳定的基元/布尔/STEP 读写 API 接入（其余操作暂报 unsupported）；brepkit、cadrs 与 popkern（基元/布尔/STEP）适配器已接入并通过用例；scx 源码已按 pin 拉取但要求 rustc 1.100（本机尚为 1.99.1），Workpiece 待接入。其余内核、Linux 实测与报告台账待续）。当前比较已调研的 Rust 内核加上受限 ocad 适配器（OCCT 参照列后续可能加入，目前不确定）
 - 对应需求: `docs/requirements.md` §5.2（性能对标方法、计分规则、单线程基线）、§5.6（语料与基准）、§5.7（许可）；竞品调研见 `docs/competitor-survey.md`
 - 相关工具: `cargo xtask step-bench` / `assembly-bench` / `step-assembly-bench`（ocad 自身回归门，保留）；`xtask/src/conformance_adapter.rs` 与 `brep-conformance`（正确性口径）
 
@@ -211,7 +211,7 @@ cargo xtask perf ... (驱动，位于根 workspace)
 | `scx` | `tangency-labs/scx`，独立 pin（其内部 pin 的 solidcore 版本不用于替换本行 solidcore） | Apache-2.0 | `perf/adapters/scx/`（与 solidcore 完全分开的包与锁文件） | **独立列**；能力缺口/拒绝按实际统计，不与 solidcore 合并 |
 | `cadrs` | `netrondev/cadrs`，独立 pin | MIT OR Apache-2.0 | `perf/adapters/cadrs/` | 已接入：只需 `cadrs_kernel`，避开 Bevy 应用依赖；记录其 nightly 工具链（当前稳定工具链可构建内核） |
 | `brepkit` | `andymai/brepkit`，独立 pin | AGPL-3.0-only | `perf/adapters/brepkit/` | 已接入：基元/布尔/STEP 读写（独立拓扑）；独立构建、独立进程，绝不链接进 ocad；发布前核对 AGPL 义务 |
-| `popkern` | `popkern-dev/popkern`，独立 pin | AGPL-3.0-only（以快照 Cargo.toml 为准，修正调研名录里的笼统“开源”） | `perf/adapters/popkern/` | 同上；记录 1.99 工具链 |
+| `popkern` | `popkern-dev/popkern`，独立 pin | AGPL-3.0-only（以快照 Cargo.toml 为准，修正调研名录里的笼统“开源”） | `perf/adapters/popkern/` | 已接入：基元（box/cylinder/sphere/torus）/布尔/STEP 读写，cone/圆角/倒角暂 unsupported；独立构建、独立进程 |
 | `springrep` | `springcraft-ai/springrep`，独立 pin | MIT OR Apache-2.0 | `perf/adapters/springrep/` | 零外部依赖，适合作为协议验证的首个外部适配器 |
 | `Workpiece` | `geop-cad/Workpiece`，独立 pin | MIT OR Apache-2.0 | `perf/adapters/Workpiece/` | 只依赖核心库/step 操作，避开桌面/渲染宿主 |
 
