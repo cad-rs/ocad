@@ -99,6 +99,9 @@ pub struct MappedItemRecord {
     pub transform: Option<MappingTransform>,
     /// Whether the record is a `CAMERA_IMAGE` complex instance.
     pub camera_image: bool,
+    /// Camera-image subtype keyword (`camera_image`, `camera_image_3d_with_scale`,
+    /// `camera_image_2d_with_scale`) when this is a camera-image record.
+    pub camera_image_kind: Option<String>,
 }
 
 /// All representation-mapping records extracted from one file.
@@ -297,6 +300,11 @@ fn extract_model(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> Mappin
             transform,
             camera_image: has_group(entity, "camera_image")
                 || (simple && entity.keyword.starts_with("camera_image")),
+            camera_image_kind: entity
+                .keyword
+                .split('&')
+                .find(|group| group.starts_with("camera_image"))
+                .map(str::to_string),
         });
     }
     out

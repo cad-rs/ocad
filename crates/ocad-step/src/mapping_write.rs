@@ -418,7 +418,17 @@ impl MappingWriter<'_> {
             let name = self.string_opt(record.name.as_deref());
             let source = self.reference(record.mapping_source, RefRole::Other);
             let target = self.reference(record.mapping_target, RefRole::Placement);
-            let body = if record.camera_image {
+            let body = if let Some(kind) = &record.camera_image_kind {
+                let kind = kind.to_ascii_uppercase();
+                let parent = if kind == "CAMERA_IMAGE" {
+                    String::new()
+                } else {
+                    " CAMERA_IMAGE()".to_string()
+                };
+                format!(
+                    "( {kind}(){parent} GEOMETRIC_REPRESENTATION_ITEM() MAPPED_ITEM({source},{target}) REPRESENTATION_ITEM({name}) )"
+                )
+            } else if record.camera_image {
                 format!(
                     "( CAMERA_IMAGE() GEOMETRIC_REPRESENTATION_ITEM() MAPPED_ITEM({source},{target}) REPRESENTATION_ITEM({name}) )"
                 )
@@ -659,6 +669,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             assert_eq!(left.mapped_representation, right.mapped_representation);
             assert_eq!(left.mapping_origin, right.mapping_origin);
             assert_eq!(left.camera_image, right.camera_image);
+            assert_eq!(left.camera_image_kind, right.camera_image_kind);
             match (left.transform, right.transform) {
                 (None, None) => {}
                 (Some(a), Some(b)) => assert!(transforms_close(&a, &b), "{a:?} vs {b:?}"),

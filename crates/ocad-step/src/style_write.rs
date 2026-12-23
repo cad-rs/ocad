@@ -820,11 +820,12 @@ impl StyleWriter<'_> {
                 Some(context) => self.reference(context, RefRole::Context)?,
                 None => "$".into(),
             };
+            let name = format!("'{}'", escape_text(&record.name));
             self.put(
                 record.id,
                 format!(
-                    "MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('{}',{items},{context})",
-                    escape_text(&record.name)
+                    "{}({name},{items},{context})",
+                    record.keyword.to_ascii_uppercase()
                 ),
             )?;
         }
@@ -1061,6 +1062,7 @@ mod tests {
 #43=STYLED_ITEM('context',(#42),#6);\n\
 #44=OVER_RIDING_STYLED_ITEM('override',(#30),#6,#31);\n\
 #45=MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('md',(#31,#43,#44),#4);\n\
+#51=MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_AREA('area',(#6),#4);\n\
 #46=MECHANICAL_DESIGN_AND_DRAUGHTING_RELATIONSHIP('rel','desc',#45,#4);\n\
 #47=STYLED_ITEM('hidden',(#30),#6);\n\
 #48=INVISIBILITY((#47));\n\
@@ -1106,6 +1108,10 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(
             round.presentation_representations,
             model.presentation_representations
+        );
+        assert!(
+            text.contains("MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_AREA('area',(#6),#4);"),
+            "area keyword lost:\n{text}"
         );
         assert_eq!(
             round.presentation_relationships,

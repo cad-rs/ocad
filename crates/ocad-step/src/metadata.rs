@@ -241,6 +241,9 @@ pub struct ContextDependentInvisibilityRecord {
 pub struct PresentationRepresentationRecord {
     /// Presentation representation entity id.
     pub id: u64,
+    /// Lowercase source keyword (`mechanical_design_geometric_presentation_representation`,
+    /// `mechanical_design_geometric_presentation_area`, `draughting_model`, ...).
+    pub keyword: String,
     /// Representation name.
     pub name: String,
     /// Presentation item references in written order.
@@ -1634,6 +1637,7 @@ pub(crate) fn extract_metadata_with_context(
                     .presentation_representations
                     .push(PresentationRepresentationRecord {
                         id,
+                        keyword: keyword.to_string(),
                         name: text_or_empty(params.first()),
                         items: list_references(params.get(1)),
                         context: reference_param(params.get(2)),
