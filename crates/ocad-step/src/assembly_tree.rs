@@ -116,6 +116,9 @@ fn build_definition(
             scale: similarity.scale,
             name: occurrence.name.clone(),
             source_id: Some(occurrence.id),
+            colour: file
+                .colour_of(occurrence.id)
+                .map(|colour| [colour.red, colour.green, colour.blue]),
         });
     }
     stack.remove(&definition);

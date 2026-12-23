@@ -370,6 +370,16 @@ pub struct StepOccurrence {
     /// Source occurrence id carried through a rebuild so written occurrence
     /// shapes can be mapped back to their source entities.
     pub source_id: Option<u64>,
+    /// Optional RGB fill colour for the occurrence's placed geometry.
+    pub colour: Option<[f64; 3]>,
+}
+
+impl StepOccurrence {
+    /// Attaches an occurrence-level RGB fill colour.
+    pub fn with_colour(mut self, colour: [f64; 3]) -> Self {
+        self.colour = Some(colour);
+        self
+    }
 }
 
 /// Why a body could not be written as STEP.
@@ -847,6 +857,8 @@ fn build_mapped_pmi(
                         name: String::new(),
 
                         source_id: None,
+
+                        colour: None,
                     })
                     .collect(),
             },
@@ -932,6 +944,7 @@ fn clear_product_styles(product: &mut StepProduct) {
         part.hidden_faces.clear();
     }
     for child in &mut product.children {
+        child.colour = None;
         clear_product_styles(&mut child.child);
     }
 }
@@ -1129,6 +1142,15 @@ impl PlacementTarget {
     }
 }
 
+/// One occurrence link passed to the writer's occurrence emitter.
+struct OccurrenceLink<'a> {
+    child: &'a WrittenProduct,
+    placement: PlacementTarget,
+    label: &'a str,
+    source_id: Option<u64>,
+    colour: Option<[f64; 3]>,
+}
+
 /// A product node after its chain, representation and placement axes exist.
 #[derive(Debug, Clone)]
 struct WrittenProduct {
@@ -1142,6 +1164,8 @@ struct WrittenProduct {
     origin_axis: Option<u64>,
     /// Product name, for the occurrence's instance name.
     name: String,
+    /// Geometry representation items an occurrence style can target.
+    geometry_items: Vec<u64>,
 }
 
 /// Shared entity table, header and product/unit context.
@@ -1232,6 +1256,7 @@ impl Context {
         let mut surface_items = Vec::new();
         let mut curve_items = Vec::new();
         let mut styled_items = Vec::new();
+        let mut geometry_items = Vec::new();
         let mut shape_count = 0usize;
         for part in &product.parts {
             let curve_only = part.body.topo().len_faces() == 0
@@ -1327,23 +1352,13 @@ impl Context {
                     surface_items.push(item);
                 }
                 part_items.push(item);
+                geometry_items.push(item);
             }
             items.extend(part_items.iter().copied());
             if let Some(colour) = part.colour {
                 styled_items.extend(self.style_items(&part_items, colour, part.transparency)?);
             }
             self.any_geometry = true;
-        }
-        if !styled_items.is_empty() {
-            let list = styled_items
-                .iter()
-                .map(|id| format!("#{id}"))
-                .collect::<Vec<_>>()
-                .join(",");
-            self.builder.add(format!(
-                "MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',({list}),#{})",
-                self.context
-            ));
         }
         let origin_axis = if is_child {
             let axis = self.builder.axis2(
@@ -1362,6 +1377,9 @@ impl Context {
         // occurrence records are written per instance.
         let mut children = Vec::with_capacity(product.children.len());
         for child in &product.children {
+            if let Some(colour) = child.colour {
+                validate_colour(colour, "occurrence colour")?;
+            }
             let written = match child.child.share_key {
                 Some(key) => {
                     if let Some(shared) = self.written.get(&key) {
@@ -1375,10 +1393,16 @@ impl Context {
                 None => self.write_product(&child.child, true)?,
             };
             let placement = self.placement_target(child.transform, child.scale)?;
-            children.push((written, placement, child.name.clone(), child.source_id));
+            children.push((
+                written,
+                placement,
+                child.name.clone(),
+                child.source_id,
+                child.colour,
+            ));
         }
         let (_, definition) = self.product_chain(&product.name)?;
-        for (_, placement, _, _) in &children {
+        for (_, placement, _, _, _) in &children {
             items.push(placement.id());
         }
         let representation = self.representation(
@@ -1399,15 +1423,22 @@ impl Context {
         self.builder.add(format!(
             "SHAPE_DEFINITION_REPRESENTATION(#{shape},#{representation})"
         ));
-        for (written, placement, label, source_id) in children {
-            self.occurrence(
-                definition,
-                representation,
-                &written,
+        for (written, placement, label, source_id, colour) in children {
+            let link = OccurrenceLink {
+                child: &written,
                 placement,
-                &label,
+                label: &label,
                 source_id,
-            )?;
+                colour,
+            };
+            self.occurrence(definition, representation, link, &mut styled_items)?;
+        }
+        if !styled_items.is_empty() {
+            let list = refs(&styled_items);
+            self.builder.add(format!(
+                "MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',({list}),#{})",
+                self.context
+            ));
         }
         Ok(WrittenProduct {
             definition,
@@ -1415,6 +1446,7 @@ impl Context {
             representation,
             origin_axis,
             name: product.name.clone(),
+            geometry_items,
         })
     }
 
@@ -1655,11 +1687,16 @@ impl Context {
         &mut self,
         parent: u64,
         parent_rep: u64,
-        child: &WrittenProduct,
-        placement: PlacementTarget,
-        label: &str,
-        source_id: Option<u64>,
+        link: OccurrenceLink<'_>,
+        styled_items: &mut Vec<u64>,
     ) -> Result<(), WriteError> {
+        let OccurrenceLink {
+            child,
+            placement,
+            label,
+            source_id,
+            colour,
+        } = link;
         self.occurrence_count += 1;
         let origin = child
             .origin_axis
@@ -1677,6 +1714,10 @@ impl Context {
         if let Some(source_id) = source_id {
             self.occurrence_shapes.insert(source_id, occurrence_shape);
         }
+        let placement_axis = match placement {
+            PlacementTarget::Axis(axis) => Some(axis),
+            PlacementTarget::Operator(_) => None,
+        };
         let transformation = match placement {
             PlacementTarget::Axis(axis) => self.builder.add(format!(
                 "ITEM_DEFINED_TRANSFORMATION('','',#{origin},#{axis})"
@@ -1690,6 +1731,33 @@ impl Context {
         self.builder.add(format!(
             "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#{relationship},#{occurrence_shape})"
         ));
+        if let Some(colour) = colour {
+            let Some(axis) = placement_axis else {
+                return Err(WriteError::Invalid(
+                    "occurrence colour requires rigid placement",
+                ));
+            };
+            if child.geometry_items.is_empty() {
+                return Err(WriteError::Invalid(
+                    "occurrence colour requires child geometry",
+                ));
+            }
+            let context_rep = self.builder.add(format!(
+                "SHAPE_REPRESENTATION('',(#{axis}),#{})",
+                self.context
+            ));
+            self.builder.add(format!(
+                "SHAPE_DEFINITION_REPRESENTATION(#{occurrence_shape},#{context_rep})"
+            ));
+            let usage = self.surface_style_usage(colour, None)?;
+            let assignment = self.builder.add(format!(
+                "PRESENTATION_STYLE_BY_CONTEXT((#{usage}),#{context_rep})"
+            ));
+            for &item in &child.geometry_items {
+                let styled = self.add_styled_item(assignment, item)?;
+                styled_items.push(styled);
+            }
+        }
         Ok(())
     }
 
@@ -1747,6 +1815,17 @@ impl Context {
         colour: [f64; 3],
         transparency: Option<f64>,
     ) -> Result<u64, WriteError> {
+        let usage = self.surface_style_usage(colour, transparency)?;
+        Ok(self
+            .builder
+            .add(format!("PRESENTATION_STYLE_ASSIGNMENT((#{usage}))")))
+    }
+
+    fn surface_style_usage(
+        &mut self,
+        colour: [f64; 3],
+        transparency: Option<f64>,
+    ) -> Result<u64, WriteError> {
         let red = self.builder.real(colour[0])?;
         let green = self.builder.real(colour[1])?;
         let blue = self.builder.real(colour[2])?;
@@ -1777,12 +1856,9 @@ impl Context {
         let side = self
             .builder
             .add(format!("SURFACE_SIDE_STYLE('',({side_items}))"));
-        let usage = self
-            .builder
-            .add(format!("SURFACE_STYLE_USAGE(.BOTH.,#{side})"));
         Ok(self
             .builder
-            .add(format!("PRESENTATION_STYLE_ASSIGNMENT((#{usage}))")))
+            .add(format!("SURFACE_STYLE_USAGE(.BOTH.,#{side})")))
     }
 
     fn add_styled_item(&mut self, assignment: u64, item: u64) -> Result<u64, WriteError> {
@@ -5459,8 +5535,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 ),
                 scale: 1.0,
                 name: String::new(),
-
                 source_id: None,
+                colour: None,
             }],
         };
         let text = write_assembly(&root, &StepWriteOptions::default()).unwrap();
@@ -5524,6 +5600,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 name: String::new(),
 
                 source_id: None,
+
+                colour: None,
             }],
         };
         let written = write_assembly_with_topology(&root, &StepWriteOptions::default()).unwrap();
@@ -5574,6 +5652,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 name: String::new(),
 
                 source_id: None,
+
+                colour: None,
             }],
         };
         let text = write_assembly(&root, &StepWriteOptions::default()).unwrap();
@@ -5648,6 +5728,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     name: String::new(),
 
                     source_id: None,
+
+                    colour: None,
                 },
                 StepOccurrence {
                     child,
@@ -5659,6 +5741,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     name: String::new(),
 
                     source_id: None,
+
+                    colour: None,
                 },
             ],
         };
@@ -5687,6 +5771,66 @@ ENDSEC;\nEND-ISO-10303-21;\n";
     /// A root with no own geometry is a pure assembly: its representation
     /// holds only the placement axes, and the children still resolve.
     #[test]
+    fn writes_occurrence_colour_with_context_style() {
+        let child_body = box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
+        let child = StepProduct {
+            name: "child".to_string(),
+            share_key: Some(7),
+            parts: vec![StepPart::from(&child_body)],
+            children: Vec::new(),
+        };
+        let root = StepProduct {
+            name: "root".to_string(),
+            share_key: Some(1),
+            parts: Vec::new(),
+            children: vec![
+                StepOccurrence {
+                    child: child.clone(),
+                    transform: Rigid3::identity(),
+                    scale: 1.0,
+                    name: "coloured".to_string(),
+                    source_id: Some(20),
+                    colour: Some([0.2, 0.4, 0.6]),
+                },
+                StepOccurrence {
+                    child,
+                    transform: Rigid3::new(
+                        nalgebra::Matrix3::identity(),
+                        nalgebra::Vector3::new(5.0, 0.0, 0.0),
+                    ),
+                    scale: 1.0,
+                    name: "plain".to_string(),
+                    source_id: Some(21),
+                    colour: None,
+                },
+            ],
+        };
+        let text = write_assembly(&root, &StepWriteOptions::default()).unwrap();
+        assert!(text.contains("PRESENTATION_STYLE_BY_CONTEXT("));
+        let file = parse_step_text(&text);
+        let coloured = file
+            .assembly()
+            .occurrences
+            .iter()
+            .find(|occurrence| occurrence.name == "coloured")
+            .unwrap();
+        let plain = file
+            .assembly()
+            .occurrences
+            .iter()
+            .find(|occurrence| occurrence.name == "plain")
+            .unwrap();
+        let colour = file.colour_of(coloured.id).unwrap();
+        assert_eq!([colour.red, colour.green, colour.blue], [0.2, 0.4, 0.6]);
+        assert!(file.colour_of(plain.id).is_none());
+        let tree = crate::assembly_tree::assembly_product_tree(&file, &Tolerances::spike())
+            .unwrap()
+            .unwrap();
+        assert_eq!(tree.children[0].colour, Some([0.2, 0.4, 0.6]));
+        assert_eq!(tree.children[1].colour, None);
+    }
+
+    #[test]
     fn writes_a_pure_assembly_root() {
         let a = box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
         let b = box_solid([0.0, 0.0, 0.0], 2.0, 2.0, 2.0).unwrap();
@@ -5702,6 +5846,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     name: String::new(),
 
                     source_id: None,
+
+                    colour: None,
                 },
                 StepOccurrence {
                     child: StepProduct::from_parts("upper", vec![StepPart::from(&b)]),
@@ -5713,6 +5859,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     name: String::new(),
 
                     source_id: None,
+
+                    colour: None,
                 },
             ],
         };
@@ -6271,6 +6419,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 name: String::new(),
 
                 source_id: None,
+
+                colour: None,
             }],
         };
         let text = write_assembly(&root, &options).unwrap();
