@@ -52,6 +52,9 @@ pub fn healthy_box_text() -> String {
         source: None,
         face_colours: BTreeMap::new(),
         hidden_faces: BTreeSet::new(),
+        edge_colours: BTreeMap::new(),
+        hidden_edges: BTreeSet::new(),
+        hidden: false,
     };
     ocad_step::write_parts(&[part], &StepWriteOptions::default()).unwrap()
 }
@@ -508,6 +511,9 @@ pub fn heal_case(case: &str, text: &str) -> (CaseRow, String) {
         source: None,
         face_colours: BTreeMap::new(),
         hidden_faces: BTreeSet::new(),
+        edge_colours: BTreeMap::new(),
+        hidden_edges: BTreeSet::new(),
+        hidden: false,
     };
     let out = match ocad_step::write_parts(&[part], &StepWriteOptions::default()) {
         Ok(text) => text,

@@ -151,6 +151,9 @@ fn print_volumes(file: &MappedFile) -> Result<(), String> {
             source: None,
             face_colours: BTreeMap::new(),
             hidden_faces: BTreeSet::new(),
+            edge_colours: BTreeMap::new(),
+            hidden_edges: BTreeSet::new(),
+            hidden: false,
         })
         .collect();
     let text = write_parts(&parts, &StepWriteOptions::default())

@@ -11170,6 +11170,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let units = FileUnits {
             length_to_mm: 25.4,
             angle_to_rad: std::f64::consts::PI / 180.0,
+            ..FileUnits::default()
         };
         let transform = |id: u64| {
             surface_parameter_transform(&file.model, file.model.surface(id).unwrap(), &units, 8)

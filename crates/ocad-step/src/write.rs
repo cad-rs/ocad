@@ -212,6 +212,8 @@ pub struct StepPart {
     pub edge_colours: BTreeMap<u32, [f64; 3]>,
     /// Kernel edge indices hidden in the exported file.
     pub hidden_edges: BTreeSet<u32>,
+    /// When true the part's styled items are listed in INVISIBILITY.
+    pub hidden: bool,
 }
 
 impl<'a> From<&'a Body> for StepPart {
@@ -228,6 +230,7 @@ impl<'a> From<&'a Body> for StepPart {
             hidden_faces: BTreeSet::new(),
             edge_colours: BTreeMap::new(),
             hidden_edges: BTreeSet::new(),
+            hidden: false,
         }
     }
 }
@@ -272,6 +275,18 @@ impl StepPart {
     /// Marks one kernel edge hidden in the exported file.
     pub fn with_hidden_edge(mut self, edge: u32) -> Self {
         self.hidden_edges.insert(edge);
+        self
+    }
+
+    /// Attaches a part-level RGB fill colour.
+    pub fn with_colour(mut self, colour: [f64; 3]) -> Self {
+        self.colour = Some(colour);
+        self
+    }
+
+    /// Hides or shows the whole exported part.
+    pub fn with_hidden(mut self, hidden: bool) -> Self {
+        self.hidden = hidden;
         self
     }
 }
@@ -398,6 +413,8 @@ pub struct StepOccurrence {
     pub edge_colours: BTreeMap<(u32, u32), [f64; 3]>,
     /// Child edges hidden in this occurrence `(body index, edge index)`.
     pub hidden_edges: BTreeSet<(u32, u32)>,
+    /// When true the placed occurrence is hidden in the exported file.
+    pub hidden: bool,
 }
 
 impl StepOccurrence {
@@ -428,6 +445,12 @@ impl StepOccurrence {
     /// Marks one child edge hidden in this occurrence.
     pub fn with_hidden_edge(mut self, body: u32, edge: u32) -> Self {
         self.hidden_edges.insert((body, edge));
+        self
+    }
+
+    /// Hides or shows the whole placed occurrence.
+    pub fn with_hidden(mut self, hidden: bool) -> Self {
+        self.hidden = hidden;
         self
     }
 }
@@ -864,6 +887,10 @@ fn build_mapped_pmi(
                         hidden_faces,
                         edge_colours,
                         hidden_edges,
+                        hidden: !crate::assembly_build::definition_visible(
+                            file,
+                            product.definition,
+                        ),
                     }
                 })
                 .collect::<Vec<_>>();
@@ -917,6 +944,7 @@ fn build_mapped_pmi(
                         hidden_faces: BTreeSet::new(),
                         edge_colours: BTreeMap::new(),
                         hidden_edges: BTreeSet::new(),
+                        hidden: false,
                     })
                     .collect(),
             },
@@ -1002,6 +1030,7 @@ fn clear_product_styles(product: &mut StepProduct) {
         part.hidden_faces.clear();
         part.edge_colours.clear();
         part.hidden_edges.clear();
+        part.hidden = false;
     }
     for child in &mut product.children {
         child.colour = None;
@@ -1009,6 +1038,7 @@ fn clear_product_styles(product: &mut StepProduct) {
         child.hidden_faces.clear();
         child.edge_colours.clear();
         child.hidden_edges.clear();
+        child.hidden = false;
         clear_product_styles(&mut child.child);
     }
 }
@@ -1360,6 +1390,7 @@ impl Context {
                 let topology = writer.written_topology(&items, part.source.as_ref())?;
                 (items, Some(topology))
             };
+            let part_styled_start = styled_items.len();
             let mut face_styled: BTreeMap<u32, u64> = BTreeMap::new();
             if !part.face_colours.is_empty() || !part.hidden_faces.is_empty() {
                 let Some(topology) = topology.as_ref() else {
@@ -1495,6 +1526,17 @@ impl Context {
             items.extend(part_items.iter().copied());
             if let Some(colour) = part.colour {
                 styled_items.extend(self.style_items(&part_items, colour, part.transparency)?);
+            }
+            if part.hidden {
+                if part.colour.is_none() && !part_items.is_empty() {
+                    let assignment = self.style_assignment([1.0, 1.0, 1.0], None)?;
+                    for &item in &part_items {
+                        let styled = self.add_styled_item(assignment, item)?;
+                        styled_items.push(styled);
+                    }
+                }
+                self.hidden_styled_items
+                    .extend(styled_items[part_styled_start..].iter().copied());
             }
             self.any_geometry = true;
         }
@@ -1873,7 +1915,9 @@ impl Context {
             !occurrence.face_colours.is_empty() || !occurrence.hidden_faces.is_empty();
         let has_edge_styles =
             !occurrence.edge_colours.is_empty() || !occurrence.hidden_edges.is_empty();
-        if occurrence.colour.is_some() || has_face_styles || has_edge_styles {
+        let styled_start = styled_items.len();
+        let mut geometry_styled = false;
+        if occurrence.colour.is_some() || has_face_styles || has_edge_styles || occurrence.hidden {
             let Some(axis) = placement_axis else {
                 return Err(WriteError::Invalid(
                     "occurrence style requires rigid placement",
@@ -1909,6 +1953,7 @@ impl Context {
                     let styled = self.add_styled_item(assignment, item)?;
                     styled_items.push(styled);
                 }
+                geometry_styled = true;
             }
             let mut face_styled: BTreeMap<(u32, u32), u64> = BTreeMap::new();
             for (&key, &colour) in &occurrence.face_colours {
@@ -1977,6 +2022,26 @@ impl Context {
                     }
                 };
                 self.hidden_styled_items.push(styled);
+            }
+            if occurrence.hidden {
+                if !geometry_styled {
+                    if child.geometry_items.is_empty() {
+                        return Err(WriteError::Invalid(
+                            "occurrence visibility requires child geometry",
+                        ));
+                    }
+                    let assignment = self.context_style_assignment(
+                        context_rep,
+                        [1.0, 1.0, 1.0],
+                        &mut assignments,
+                    )?;
+                    for &item in &child.geometry_items {
+                        let styled = self.add_styled_item(assignment, item)?;
+                        styled_items.push(styled);
+                    }
+                }
+                self.hidden_styled_items
+                    .extend(styled_items[styled_start..].iter().copied());
             }
         }
         Ok(())
@@ -4936,6 +5001,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             hidden_faces: BTreeSet::new(),
             edge_colours: BTreeMap::new(),
             hidden_edges: BTreeSet::new(),
+            hidden: false,
         };
         let text = write_parts(&[part], &StepWriteOptions::default()).unwrap();
         let mut driver = Driver::new();
@@ -5038,6 +5104,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             hidden_faces: BTreeSet::new(),
             edge_colours: BTreeMap::new(),
             hidden_edges: BTreeSet::new(),
+            hidden: false,
         };
         assert_eq!(
             write_parts(&[part], &StepWriteOptions::default()),
@@ -5056,6 +5123,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             hidden_faces: BTreeSet::new(),
             edge_colours: BTreeMap::new(),
             hidden_edges: BTreeSet::new(),
+            hidden: false,
         };
         assert_eq!(
             write_parts(&[part], &StepWriteOptions::default()),
@@ -5074,6 +5142,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             hidden_faces: BTreeSet::new(),
             edge_colours: BTreeMap::new(),
             hidden_edges: BTreeSet::new(),
+            hidden: false,
         };
         assert_eq!(
             write_parts(&[part], &StepWriteOptions::default()),
@@ -5096,6 +5165,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             hidden_faces: BTreeSet::new(),
             edge_colours: BTreeMap::new(),
             hidden_edges: BTreeSet::new(),
+            hidden: false,
         };
         let text = write_parts(&[part], &StepWriteOptions::default()).unwrap();
         assert!(text.contains("SURFACE_STYLE_TRANSPARENT("));
@@ -5947,6 +6017,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 hidden_faces: BTreeSet::new(),
                 edge_colours: BTreeMap::new(),
                 hidden_edges: BTreeSet::new(),
+                hidden: false,
             }],
             children: vec![StepOccurrence {
                 child: StepProduct {
@@ -5964,6 +6035,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                         hidden_faces: BTreeSet::new(),
                         edge_colours: BTreeMap::new(),
                         hidden_edges: BTreeSet::new(),
+                        hidden: false,
                     }],
                     children: Vec::new(),
                 },
@@ -5979,6 +6051,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 hidden_faces: BTreeSet::new(),
                 edge_colours: BTreeMap::new(),
                 hidden_edges: BTreeSet::new(),
+                hidden: false,
             }],
         };
         let text = write_assembly(&root, &StepWriteOptions::default()).unwrap();
@@ -6048,6 +6121,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 hidden_faces: BTreeSet::new(),
                 edge_colours: BTreeMap::new(),
                 hidden_edges: BTreeSet::new(),
+                hidden: false,
             }],
         };
         let written = write_assembly_with_topology(&root, &StepWriteOptions::default()).unwrap();
@@ -6104,6 +6178,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 hidden_faces: BTreeSet::new(),
                 edge_colours: BTreeMap::new(),
                 hidden_edges: BTreeSet::new(),
+                hidden: false,
             }],
         };
         let text = write_assembly(&root, &StepWriteOptions::default()).unwrap();
@@ -6184,6 +6259,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     hidden_faces: BTreeSet::new(),
                     edge_colours: BTreeMap::new(),
                     hidden_edges: BTreeSet::new(),
+                    hidden: false,
                 },
                 StepOccurrence {
                     child,
@@ -6201,6 +6277,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     hidden_faces: BTreeSet::new(),
                     edge_colours: BTreeMap::new(),
                     hidden_edges: BTreeSet::new(),
+                    hidden: false,
                 },
             ],
         };
@@ -6306,6 +6383,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 hidden_faces: BTreeSet::new(),
                 edge_colours: BTreeMap::from([((0, 0), [0.0, 0.0, 1.0])]),
                 hidden_edges: BTreeSet::from([(0, 1)]),
+                hidden: false,
             }],
         };
         let text = write_assembly(&root, &StepWriteOptions::default()).unwrap();
@@ -6353,6 +6431,86 @@ ENDSEC;\nEND-ISO-10303-21;\n";
     }
 
     #[test]
+    fn writes_hidden_parts_and_occurrences() {
+        let body = box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
+        let part = StepPart::from(&body).with_hidden(true);
+        let text = write_parts(&[part], &StepWriteOptions::default()).unwrap();
+        assert!(text.contains("INVISIBILITY(("));
+        let file = parse_step_text(&text);
+        assert_eq!(file.metadata().styled_items.len(), 1);
+        assert!(!file.metadata().styled_items[0].visible);
+        let step = crate::build_step_assembly(
+            &file,
+            &Tolerances::spike(),
+            &crate::AssemblyBuildOptions::structure_only(),
+        )
+        .unwrap();
+        let root = step.root_instance(0).or_else(|| {
+            file.assembly()
+                .products
+                .first()
+                .and_then(|product| step.root_instance(product.definition))
+        });
+        if let Some(root) = root {
+            assert!(!step.assembly().instance(root).unwrap().visible());
+        }
+
+        let coloured = StepPart::from(&body)
+            .with_colour([0.2, 0.4, 0.6])
+            .with_hidden(true);
+        let colour_text = write_parts(&[coloured], &StepWriteOptions::default()).unwrap();
+        let colour_file = parse_step_text(&colour_text);
+        assert_eq!(colour_file.metadata().styled_items.len(), 1);
+        assert!(!colour_file.metadata().styled_items[0].visible);
+
+        let child = StepProduct {
+            name: "child".to_string(),
+            share_key: Some(7),
+            parts: vec![StepPart::from(&body)],
+            children: Vec::new(),
+        };
+        let root = StepProduct {
+            name: "root".to_string(),
+            share_key: Some(1),
+            parts: Vec::new(),
+            children: vec![StepOccurrence {
+                child,
+                transform: Rigid3::identity(),
+                scale: 1.0,
+                name: "hidden".to_string(),
+                source_id: Some(50),
+                colour: None,
+                face_colours: BTreeMap::new(),
+                hidden_faces: BTreeSet::new(),
+                edge_colours: BTreeMap::new(),
+                hidden_edges: BTreeSet::new(),
+                hidden: true,
+            }],
+        };
+        let text = write_assembly(&root, &StepWriteOptions::default()).unwrap();
+        let file = parse_step_text(&text);
+        let occurrence = file
+            .assembly()
+            .occurrences
+            .iter()
+            .find(|occurrence| occurrence.name == "hidden")
+            .unwrap();
+        assert!(file.metadata().hidden_items.contains(&occurrence.id));
+        let step = crate::build_step_assembly(
+            &file,
+            &Tolerances::spike(),
+            &crate::AssemblyBuildOptions::with_geometry(),
+        )
+        .unwrap();
+        let instance = step.occurrence_id(occurrence.id).unwrap();
+        assert!(!step.assembly().instance(instance).unwrap().visible());
+        let tree = crate::assembly_tree::assembly_product_tree(&file, &Tolerances::spike())
+            .unwrap()
+            .unwrap();
+        assert!(tree.children[0].hidden);
+    }
+
+    #[test]
     fn writes_occurrence_colour_with_context_style() {
         let child_body = box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
         let child = StepProduct {
@@ -6377,6 +6535,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     hidden_faces: BTreeSet::new(),
                     edge_colours: BTreeMap::new(),
                     hidden_edges: BTreeSet::new(),
+                    hidden: false,
                 },
                 StepOccurrence {
                     child,
@@ -6392,6 +6551,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     hidden_faces: BTreeSet::new(),
                     edge_colours: BTreeMap::new(),
                     hidden_edges: BTreeSet::new(),
+                    hidden: false,
                 },
             ],
         };
@@ -6448,6 +6608,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 hidden_faces: BTreeSet::from([(0, 1), (0, 2)]),
                 edge_colours: BTreeMap::new(),
                 hidden_edges: BTreeSet::new(),
+                hidden: false,
             }],
         };
         let text = write_assembly(&root, &StepWriteOptions::default()).unwrap();
@@ -6516,6 +6677,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     hidden_faces: BTreeSet::new(),
                     edge_colours: BTreeMap::new(),
                     hidden_edges: BTreeSet::new(),
+                    hidden: false,
                 },
                 StepOccurrence {
                     child: StepProduct::from_parts("upper", vec![StepPart::from(&b)]),
@@ -6533,6 +6695,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     hidden_faces: BTreeSet::new(),
                     edge_colours: BTreeMap::new(),
                     hidden_edges: BTreeSet::new(),
+                    hidden: false,
                 },
             ],
         };
@@ -7097,6 +7260,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 hidden_faces: BTreeSet::new(),
                 edge_colours: BTreeMap::new(),
                 hidden_edges: BTreeSet::new(),
+                hidden: false,
             }],
         };
         let text = write_assembly(&root, &options).unwrap();

@@ -837,7 +837,7 @@ pub(crate) fn source_edge_metadata(
     (edge_colours, hidden_edges)
 }
 
-fn definition_visible(file: &MappedFile, definition: u64) -> bool {
+pub(crate) fn definition_visible(file: &MappedFile, definition: u64) -> bool {
     let mut targets = Vec::new();
     if let Some(product) = file.product_of_definition(definition) {
         targets.push(product.definition);
@@ -852,7 +852,10 @@ fn definition_visible(file: &MappedFile, definition: u64) -> bool {
     targets.into_iter().all(|id| file.item_visible(id))
 }
 
-fn occurrence_visible(file: &MappedFile, occurrence: &crate::assembly::OccurrenceRecord) -> bool {
+pub(crate) fn occurrence_visible(
+    file: &MappedFile,
+    occurrence: &crate::assembly::OccurrenceRecord,
+) -> bool {
     if !file.item_visible(occurrence.id) {
         return false;
     }

@@ -834,6 +834,12 @@ const LEDGER: &[(&str, Status, &str)] = &[
     ("loop_and_path", Status::Read, "other"),
     ("low_order_kinematic_pair", Status::Read, "kinematics"),
     ("low_order_kinematic_pair_value", Status::Read, "kinematics"),
+    ("high_order_kinematic_pair", Status::Read, "kinematics"),
+    (
+        "low_order_kinematic_pair_with_motion_coupling",
+        Status::Read,
+        "kinematics",
+    ),
     (
         "low_order_kinematic_pair_with_range",
         Status::Read,

@@ -81,6 +81,7 @@ fn build_definition(
                 hidden_faces,
                 edge_colours,
                 hidden_edges,
+                hidden: !crate::assembly_build::definition_visible(file, definition),
             }
         })
         .collect();
@@ -144,6 +145,7 @@ fn build_definition(
             hidden_faces: maps.hidden,
             edge_colours: edge_maps.colours,
             hidden_edges: edge_maps.hidden,
+            hidden: !crate::assembly_build::occurrence_visible(file, occurrence),
         });
     }
     stack.remove(&definition);

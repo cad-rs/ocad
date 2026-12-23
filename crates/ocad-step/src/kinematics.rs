@@ -2179,6 +2179,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let units = FileUnits {
             length_to_mm: 25.4,
             angle_to_rad: std::f64::consts::PI / 180.0,
+            ..FileUnits::default()
         };
         let model = extract_model(&instances, &BTreeMap::new(), &units);
         let close = |actual: f64, expected: f64| {

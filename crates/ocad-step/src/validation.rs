@@ -12,7 +12,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nalgebra::{Point3, Vector3};
+use ocad_brep::{Body, Curve3, Surface};
 use ocad_math::Tolerances;
+use ocad_topo::FaceId;
 
 use crate::access::{
     first_string, has_group, keyword_has_group, number_of, reference_at, reference_of,
@@ -255,7 +257,7 @@ fn measure_definition(file: &MappedFile, definition: u64, t: &Tolerances) -> Mea
             let volume = volume.abs();
             part.solid_volume += volume;
             part.solid_area += area;
-            match mesh_centroid(body, true) {
+            match planar_solid_centroid(body).or_else(|| mesh_centroid(body, true)) {
                 Some(centroid) if volume > 0.0 => {
                     solid_moment += centroid.coords * volume;
                     solid_weight += volume;
@@ -277,7 +279,7 @@ fn measure_definition(file: &MappedFile, definition: u64, t: &Tolerances) -> Mea
                 }
             }
             part.sheet_area += area;
-            match mesh_centroid(body, false) {
+            match planar_sheet_centroid(body).or_else(|| mesh_centroid(body, false)) {
                 Some(centroid) if area > 0.0 => {
                     sheet_moment += centroid.coords * area;
                     sheet_weight += area;
@@ -297,6 +299,132 @@ fn measure_definition(file: &MappedFile, definition: u64, t: &Tolerances) -> Mea
         None
     };
     part
+}
+
+fn planar_face_moments(
+    body: &Body,
+    face: FaceId,
+    n_out: Vector3<f64>,
+) -> Option<(Point3<f64>, f64)> {
+    let geometry = body.face(face).ok()?;
+    let Surface::Plane(plane) = &geometry.surface else {
+        return None;
+    };
+    let origin = plane.origin();
+    let u = plane.u_dir();
+    let mut v = plane.v_dir();
+    if plane.normal().dot(&n_out) < 0.0 {
+        v = -v;
+    }
+    let loops = body.topo().face_loops(face)?;
+    if loops.is_empty() {
+        return None;
+    }
+    const ORDER: usize = 24;
+    let xs = ocad_math::gauss_points::gauss_points(ORDER);
+    let ws = ocad_math::gauss_points::gauss_weights(ORDER);
+    let mut area = 0.0;
+    let mut moment_x = 0.0;
+    let mut moment_y = 0.0;
+    for lp in loops {
+        for use_ in &lp.uses {
+            let edge = body.edge(use_.edge).ok()?;
+            let (start, end) = if use_.sense.is_forward() {
+                (edge.range.0, edge.range.1)
+            } else {
+                (edge.range.1, edge.range.0)
+            };
+            let lo = start.min(end);
+            let hi = start.max(end);
+            let orientation = if end >= start { 1.0 } else { -1.0 };
+            let mut breaks = vec![lo, hi];
+            if let Curve3::Spline(spline) = &edge.curve {
+                for &knot in spline.knots() {
+                    if knot > lo && knot < hi {
+                        breaks.push(knot);
+                    }
+                }
+            }
+            breaks.sort_by(|a, b| a.total_cmp(b));
+            breaks.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
+            for window in breaks.windows(2) {
+                let (a, b) = (window[0], window[1]);
+                if b <= a {
+                    continue;
+                }
+                let mid = 0.5 * (a + b);
+                let half = 0.5 * (b - a) * orientation;
+                for (&xi, &wi) in xs.iter().zip(&ws) {
+                    let t = mid + (b - a) * 0.5 * xi;
+                    let weight = half * wi;
+                    let (point, derivative) = edge.curve.point_and_derivative(t).ok()?;
+                    let p = point - origin;
+                    let x = p.dot(&u);
+                    let y = p.dot(&v);
+                    let dx = derivative.dot(&u);
+                    let dy = derivative.dot(&v);
+                    area += 0.5 * (x * dy - y * dx) * weight;
+                    moment_x += 0.5 * x * x * dy * weight;
+                    moment_y += -0.5 * y * y * dx * weight;
+                }
+            }
+        }
+    }
+    if area.abs() <= 1e-18 || !area.is_finite() {
+        return None;
+    }
+    let x = moment_x / area;
+    let y = moment_y / area;
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    Some((origin + u * x + v * y, area))
+}
+
+fn planar_solid_centroid(body: &Body) -> Option<Point3<f64>> {
+    let mut total_volume = 0.0;
+    let mut moment = Vector3::zeros();
+    let mut any = false;
+    for index in 0..body.topo().len_faces() {
+        let face = FaceId(index as u32);
+        let geometry = body.face(face).ok()?;
+        let Surface::Plane(plane) = &geometry.surface else {
+            return None;
+        };
+        let n_out = body.face_outward_normal(face, plane.normal());
+        let (centroid, area) = planar_face_moments(body, face, n_out)?;
+        let offset = n_out.dot(&plane.origin().coords);
+        let volume = offset * area / 3.0;
+        total_volume += volume;
+        moment += centroid.coords * (0.75 * volume);
+        any = true;
+    }
+    if !any || total_volume.abs() <= 1e-18 {
+        return None;
+    }
+    Some(Point3::from(moment / total_volume))
+}
+
+fn planar_sheet_centroid(body: &Body) -> Option<Point3<f64>> {
+    let mut total_area = 0.0;
+    let mut moment = Vector3::zeros();
+    let mut any = false;
+    for index in 0..body.topo().len_faces() {
+        let face = FaceId(index as u32);
+        let geometry = body.face(face).ok()?;
+        let Surface::Plane(plane) = &geometry.surface else {
+            return None;
+        };
+        let (centroid, area) = planar_face_moments(body, face, plane.normal())?;
+        let area = area.abs();
+        total_area += area;
+        moment += centroid.coords * area;
+        any = true;
+    }
+    if !any || total_area <= 1e-18 {
+        return None;
+    }
+    Some(Point3::from(moment / total_area))
 }
 
 fn mesh_centroid(body: &ocad_brep::Body, volume_weighted: bool) -> Option<Point3<f64>> {
@@ -863,6 +991,13 @@ mod tests {
 #24=REPRESENTATION('figures',(#21,#22,#23),#3);\n\
 #25=PROPERTY_DEFINITION_REPRESENTATION(#20,#24);\n\
 ENDSEC;\nEND-ISO-10303-21;\n";
+
+    #[test]
+    fn planar_solid_centroid_matches_box_center() {
+        let body = ocad_build::prim::box_solid([1.0, 2.0, 3.0], 2.0, 4.0, 6.0).unwrap();
+        let centroid = planar_solid_centroid(&body).expect("planar centroid");
+        assert!((centroid - Point3::new(2.0, 4.0, 6.0)).norm() < 1e-9);
+    }
 
     #[test]
     fn reads_validation_properties_in_millimetres() {

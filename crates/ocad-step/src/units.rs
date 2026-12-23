@@ -29,6 +29,14 @@ pub struct FileUnits {
     pub length_to_mm: f64,
     /// Radians per file plane angle unit.
     pub angle_to_rad: f64,
+    /// Steradians per file solid angle unit.
+    pub solid_angle_to_sr: f64,
+    /// Kilograms per file mass unit.
+    pub mass_to_kg: f64,
+    /// Kelvins per file thermodynamic temperature unit.
+    pub temperature_to_k: f64,
+    /// Seconds per file time unit.
+    pub time_to_s: f64,
 }
 
 impl Default for FileUnits {
@@ -36,6 +44,10 @@ impl Default for FileUnits {
         Self {
             length_to_mm: 1.0,
             angle_to_rad: 1.0,
+            solid_angle_to_sr: 1.0,
+            mass_to_kg: 1.0,
+            temperature_to_k: 1.0,
+            time_to_s: 1.0,
         }
     }
 }
@@ -54,6 +66,10 @@ pub(crate) enum Facet {
     Length,
     PlaneAngle,
     SolidAngle,
+    Mass,
+    Temperature,
+    Time,
+    Ratio,
     Other,
 }
 
@@ -64,6 +80,14 @@ fn facet_of(keyword: &str) -> Facet {
         Facet::PlaneAngle
     } else if keyword_has_group(keyword, "solid_angle_unit") {
         Facet::SolidAngle
+    } else if keyword_has_group(keyword, "mass_unit") {
+        Facet::Mass
+    } else if keyword_has_group(keyword, "thermodynamic_temperature_unit") {
+        Facet::Temperature
+    } else if keyword_has_group(keyword, "time_unit") {
+        Facet::Time
+    } else if keyword_has_group(keyword, "ratio_unit") {
+        Facet::Ratio
     } else {
         Facet::Other
     }
@@ -172,6 +196,11 @@ pub(crate) fn unit_factor(
             (Facet::Length, "metre") => prefix * 1000.0,
             (Facet::PlaneAngle, "radian") => prefix,
             (Facet::SolidAngle, "steradian") => prefix,
+            (Facet::Mass, "gram") => prefix * 0.001,
+            (Facet::Mass, "kilogram") => prefix,
+            (Facet::Temperature, "kelvin") => prefix,
+            (Facet::Time, "second") => prefix,
+            (Facet::Ratio, "one") => prefix,
             _ => return None,
         };
         return (factor.is_finite() && factor > 0.0).then_some((facet, factor));
@@ -276,18 +305,30 @@ pub(crate) fn extract(instances: &BTreeMap<u64, Entity>) -> ExtractedUnits {
     if let Some((_, context_units)) = selected {
         let mut length_to_mm = 1.0;
         let mut angle_to_rad = std::f64::consts::PI / 180.0;
+        let mut solid_angle_to_sr = 1.0;
+        let mut mass_to_kg = 1.0;
+        let mut temperature_to_k = 1.0;
+        let mut time_to_s = 1.0;
         for unit_id in context_units {
             if let Some((facet, factor)) = unit_factor(instances, *unit_id, 0) {
                 match facet {
                     Facet::Length => length_to_mm = factor,
                     Facet::PlaneAngle => angle_to_rad = factor,
-                    _ => {}
+                    Facet::SolidAngle => solid_angle_to_sr = factor,
+                    Facet::Mass => mass_to_kg = factor,
+                    Facet::Temperature => temperature_to_k = factor,
+                    Facet::Time => time_to_s = factor,
+                    Facet::Ratio | Facet::Other => {}
                 }
             }
         }
         units = FileUnits {
             length_to_mm,
             angle_to_rad,
+            solid_angle_to_sr,
+            mass_to_kg,
+            temperature_to_k,
+            time_to_s,
         };
     }
     let mut uncertainty_mm: Option<f64> = None;
@@ -395,6 +436,59 @@ mod tests {
             keyword,
             vec![Param::Derived, prefix, Param::Enumeration(name.into())],
         )
+    }
+
+    #[test]
+    fn non_geometric_units_extract_factors() {
+        let mut instances = BTreeMap::new();
+        let unit = |id: u64, keyword: &'static str, prefix: Option<&str>, name: &str| {
+            (
+                id,
+                Entity {
+                    id,
+                    keyword: keyword.into(),
+                    params: vec![
+                        Param::Derived,
+                        prefix.map_or(Param::Unset, |p| Param::Enumeration(p.into())),
+                        Param::Enumeration(name.into()),
+                    ],
+                },
+            )
+        };
+        for (id, entity) in [
+            unit(1, "mass_unit&named_unit&si_unit", Some("milli"), "gram"),
+            unit(
+                2,
+                "named_unit&si_unit&thermodynamic_temperature_unit",
+                None,
+                "kelvin",
+            ),
+            unit(3, "named_unit&si_unit&time_unit", Some("milli"), "second"),
+            unit(4, "length_unit&named_unit&si_unit", Some("milli"), "metre"),
+        ] {
+            instances.insert(id, entity);
+        }
+        let context = Entity {
+            id: 5,
+            keyword: "geometric_representation_context&global_unit_assigned_context&representation_context".into(),
+            params: vec![
+                Param::Int(3),
+                Param::List(vec![
+                    Param::Reference(1),
+                    Param::Reference(2),
+                    Param::Reference(3),
+                    Param::Reference(4),
+                ]),
+                Param::Str("".into()),
+                Param::Str("3D".into()),
+            ],
+        };
+        instances.insert(5, context);
+        let extracted = extract(&instances);
+        assert!((extracted.units.mass_to_kg - 1e-6).abs() < 1e-15);
+        assert!((extracted.units.temperature_to_k - 1.0).abs() < 1e-15);
+        assert!((extracted.units.time_to_s - 1e-3).abs() < 1e-15);
+        assert!((extracted.units.length_to_mm - 1.0).abs() < 1e-15);
     }
 
     #[test]
@@ -529,7 +623,8 @@ mod tests {
             extracted.units,
             FileUnits {
                 length_to_mm: 1.0,
-                angle_to_rad: 1.0
+                angle_to_rad: 1.0,
+                ..FileUnits::default()
             }
         );
         assert_eq!(extracted.uncertainty_mm, None);
