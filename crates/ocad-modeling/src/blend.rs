@@ -2886,6 +2886,9 @@ fn try_blend_revolved_rims(
         let transform = ocad_math::Rigid3::new(rotation, bottom_center.coords);
         let result = ocad_build::transformed_body(&canonical, &transform);
         validate_result_like(&result, body, t)?;
+        // Advisory until the direction-preserving rebuild lands (pipeline
+        // reference, S8): report known flips, keep the present behavior.
+        rebuilt_faces_preserve_orientation(body, &result, t, false);
         return Ok(Some(result));
     }
     // A selection this class cannot fully claim (a pick that is not a rim
@@ -3132,6 +3135,9 @@ fn try_blend_apex_cone_rim(
     let transform = ocad_math::Rigid3::new(rotation, apex.coords);
     let result = ocad_build::transformed_body(&canonical, &transform);
     validate_result_like(&result, body, t)?;
+    // Advisory until the direction-preserving rebuild lands (pipeline
+    // reference, S8): report known flips, keep the present behavior.
+    rebuilt_faces_preserve_orientation(body, &result, t, false);
     Ok(Some(result))
 }
 
@@ -4216,6 +4222,9 @@ fn try_blend_plane_revolved_rim(
     builder.add_solid(new_shell).map_err(map_build_error)?;
     let result = builder.build();
     validate_result_like(&result, body, t)?;
+    // Advisory until the direction-preserving rebuild lands (pipeline
+    // reference, S8): report known flips, keep the present behavior.
+    rebuilt_faces_preserve_orientation(body, &result, t, false);
     Ok(Some(result))
 }
 
@@ -5118,6 +5127,9 @@ fn try_blend_plane_sphere_rim(
     builder.add_solid(new_shell).map_err(map_build_error)?;
     let result = builder.build();
     validate_result_like(&result, body, t)?;
+    // Advisory until the direction-preserving rebuild lands (pipeline
+    // reference, S8): report known flips, keep the present behavior.
+    rebuilt_faces_preserve_orientation(body, &result, t, false);
     Ok(Some(result))
 }
 
@@ -6009,6 +6021,9 @@ fn try_blend_plane_torus_rim(
     builder.add_solid(new_shell).map_err(map_build_error)?;
     let result = builder.build();
     validate_result_like(&result, body, t)?;
+    // Advisory until the direction-preserving rebuild lands (pipeline
+    // reference, S8): report known flips, keep the present behavior.
+    rebuilt_faces_preserve_orientation(body, &result, t, false);
     Ok(Some(result))
 }
 
@@ -6731,6 +6746,9 @@ fn try_blend_revolved_pair_rim(
     builder.add_solid(new_shell).map_err(map_build_error)?;
     let result = builder.build();
     validate_result_like(&result, body, t)?;
+    // Advisory until the direction-preserving rebuild lands (pipeline
+    // reference, S8): report known flips, keep the present behavior.
+    rebuilt_faces_preserve_orientation(body, &result, t, false);
     Ok(Some(result))
 }
 
@@ -7671,6 +7689,9 @@ fn try_blend_sphere_revolved_rim(
     builder.add_solid(new_shell).map_err(map_build_error)?;
     let result = builder.build();
     validate_result_like(&result, body, t)?;
+    // Advisory until the direction-preserving rebuild lands (pipeline
+    // reference, S8): report known flips, keep the present behavior.
+    rebuilt_faces_preserve_orientation(body, &result, t, false);
     Ok(Some(result))
 }
 
@@ -8625,6 +8646,9 @@ fn try_blend_torus_revolved_rim(
     builder.add_solid(new_shell).map_err(map_build_error)?;
     let result = builder.build();
     validate_result_like(&result, body, t)?;
+    // Advisory until the direction-preserving rebuild lands (pipeline
+    // reference, S8): report known flips, keep the present behavior.
+    rebuilt_faces_preserve_orientation(body, &result, t, false);
     Ok(Some(result))
 }
 
@@ -9493,6 +9517,9 @@ fn try_blend_torus_sphere_rim(
     builder.add_solid(new_shell).map_err(map_build_error)?;
     let result = builder.build();
     validate_result_like(&result, body, t)?;
+    // Advisory until the direction-preserving rebuild lands (pipeline
+    // reference, S8): report known flips, keep the present behavior.
+    rebuilt_faces_preserve_orientation(body, &result, t, false);
     Ok(Some(result))
 }
 
@@ -10321,6 +10348,9 @@ fn try_blend_sphere_sphere_rim(
     builder.add_solid(new_shell).map_err(map_build_error)?;
     let result = builder.build();
     validate_result_like(&result, body, t)?;
+    // Advisory until the direction-preserving rebuild lands (pipeline
+    // reference, S8): report known flips, keep the present behavior.
+    rebuilt_faces_preserve_orientation(body, &result, t, false);
     Ok(Some(result))
 }
 
@@ -11343,6 +11373,9 @@ fn try_blend_revolved_sector_apex_rim(
     let canonical = build_revolved_sector_apex_rim_blend(wall, span, blend, t)?;
     let result = ocad_build::transformed_body(&canonical, &transform);
     validate_result_like(&result, body, t)?;
+    // Advisory until the direction-preserving rebuild lands (pipeline
+    // reference, S8): report known flips, keep the present behavior.
+    rebuilt_faces_preserve_orientation(body, &result, t, false);
     Ok(Some(result))
 }
 
@@ -11976,6 +12009,9 @@ fn try_blend_revolved_sector_profile_rims(
         build_revolved_sector_profile_blend(profile, vmin, vmax, span, bottom_blend, top_blend, t)?;
     let result = ocad_build::transformed_body(&canonical, &transform);
     validate_result_like(&result, body, t)?;
+    // Advisory until the direction-preserving rebuild lands (pipeline
+    // reference, S8): report known flips, keep the present behavior.
+    rebuilt_faces_preserve_orientation(body, &result, t, false);
     Ok(Some(result))
 }
 
@@ -20393,6 +20429,9 @@ fn try_blend_patch_network(
     builder.add_solid(new_shell).map_err(map_build_error)?;
     let result = builder.build();
     validate_result_like(&result, body, t)?;
+    // Advisory until the direction-preserving rebuild lands (pipeline
+    // reference, S8): report known flips, keep the present behavior.
+    rebuilt_faces_preserve_orientation(body, &result, t, false);
     Ok(Some(result))
 }
 
@@ -22698,6 +22737,9 @@ fn try_blend_patch_corner(
     builder.add_solid(new_shell).map_err(map_build_error)?;
     let result = builder.build();
     validate_result_like(&result, body, t)?;
+    // Advisory until the direction-preserving rebuild lands (pipeline
+    // reference, S8): report known flips, keep the present behavior.
+    rebuilt_faces_preserve_orientation(body, &result, t, false);
     Ok(Some(result))
 }
 
@@ -25357,6 +25399,9 @@ fn try_blend_trihedral_corner(
     builder.add_solid(new_shell).map_err(map_build_error)?;
     let result = builder.build();
     validate_result_like(&result, body, t)?;
+    // Advisory until the direction-preserving rebuild lands (pipeline
+    // reference, S8): report known flips, keep the present behavior.
+    rebuilt_faces_preserve_orientation(body, &result, t, false);
     Ok(Some(result))
 }
 
@@ -26114,7 +26159,7 @@ fn try_blend_open_circle_torus(
     builder.add_solid(new_shell).map_err(map_build_error)?;
     let result = builder.build();
     validate_result_like(&result, body, t)?;
-    if !rebuilt_faces_preserve_orientation(body, &result, tol) {
+    if !rebuilt_faces_preserve_orientation(body, &result, t, true) {
         chamfer_debug(|| {
             "SECTOR-RIM decline: a rebuilt face flipped its effective normal".to_string()
         });
@@ -26129,8 +26174,22 @@ fn try_blend_open_circle_torus(
 /// material side corrupts downstream boolean classification, so the rim
 /// handlers treat it as a decline - the reference's rebuild validates its
 /// output the same way before handing it to the boolean stages.
-fn rebuilt_faces_preserve_orientation(before: &Body, after: &Body, tol: f64) -> bool {
-    let _ = tol;
+///
+/// Only plane carriers are paired; a curved carrier (sphere, cone, torus)
+/// has no single loop-plane normal here, so its faces are skipped until an
+/// effective-normal comparison for that carrier kind is written.
+///
+/// `enforce = false` turns the check into a report: known flips whose
+/// direction-preserving rebuild is still pending only log (the flip list
+/// lives in the pipeline reference, S8) instead of declining, so the
+/// fail-safe lands without changing any handler's present behavior.
+fn rebuilt_faces_preserve_orientation(
+    before: &Body,
+    after: &Body,
+    t: &Tolerances,
+    enforce: bool,
+) -> bool {
+    let _ = t;
     let effective = |body: &Body, face: FaceId| -> Option<[f64; 3]> {
         let geometry = body.face(face).ok()?;
         let ocad_brep::Surface::Plane(plane) = &geometry.surface else {
@@ -26172,22 +26231,30 @@ fn rebuilt_faces_preserve_orientation(before: &Body, after: &Body, tol: f64) -> 
     };
     // Pair faces by plane identity (normal plus plane offset - the carrier
     // origin is arbitrary within the plane); a face with no before-side
-    // counterpart is a new band face and is skipped.
-    let planes: Vec<[f64; 4]> = (0..before.topo().len_faces() as u32)
+    // counterpart is a new band face and is skipped. Both sides are compared
+    // through their effective normals: an input face may legitimately carry
+    // the carrier's opposite sense (compensated at the shell), so measuring
+    // the rebuild against the bare carrier would decline faithful copies.
+    let planes: Vec<([f64; 4], FaceId)> = (0..before.topo().len_faces() as u32)
         .filter_map(|i| {
-            let geometry = before.face(FaceId(i)).ok()?;
+            let face = FaceId(i);
+            let geometry = before.face(face).ok()?;
             let ocad_brep::Surface::Plane(plane) = &geometry.surface else {
                 return None;
             };
             let normal = plane.normal();
-            Some([
-                normal.x,
-                normal.y,
-                normal.z,
-                (plane.origin().coords).dot(&normal),
-            ])
+            Some((
+                [
+                    normal.x,
+                    normal.y,
+                    normal.z,
+                    (plane.origin().coords).dot(&normal),
+                ],
+                face,
+            ))
         })
         .collect();
+    let mut flipped = false;
     for j in 0..after.topo().len_faces() as u32 {
         let face = FaceId(j);
         let Ok(after_geometry) = after.face(face) else {
@@ -26198,18 +26265,22 @@ fn rebuilt_faces_preserve_orientation(before: &Body, after: &Body, tol: f64) -> 
         };
         let after_key_normal = after_plane.normal();
         let after_key_offset = (after_plane.origin().coords).dot(&after_key_normal);
-        let Some(before_normal) = planes
+        let Some(before_face) = planes
             .iter()
             .find(|candidate| {
-                let same_plane = candidate[0] * after_key_normal.x
-                    + candidate[1] * after_key_normal.y
-                    + candidate[2] * after_key_normal.z
+                let key = candidate.0;
+                let same_plane = key[0] * after_key_normal.x
+                    + key[1] * after_key_normal.y
+                    + key[2] * after_key_normal.z
                     > 1.0 - 1.0e-6;
-                let same_offset = (candidate[3] - after_key_offset).abs() <= 1.0e-6;
+                let same_offset = (key[3] - after_key_offset).abs() <= 1.0e-6;
                 same_plane && same_offset
             })
-            .map(|candidate| [candidate[0], candidate[1], candidate[2]])
+            .map(|candidate| candidate.1)
         else {
+            continue;
+        };
+        let Some(before_normal) = effective(before, before_face) else {
             continue;
         };
         let Some(after_normal) = effective(after, face) else {
@@ -26219,10 +26290,25 @@ fn rebuilt_faces_preserve_orientation(before: &Body, after: &Body, tol: f64) -> 
             + after_normal[1] * before_normal[1]
             + after_normal[2] * before_normal[2];
         if dot < 0.0 {
+            chamfer_debug(|| {
+                format!(
+                    "ORIENT-PROBE face={face:?} before=({:.3},{:.3},{:.3}) after=({:.3},{:.3},{:.3})",
+                    before_normal[0],
+                    before_normal[1],
+                    before_normal[2],
+                    after_normal[0],
+                    after_normal[1],
+                    after_normal[2]
+                )
+            });
+            if !enforce {
+                flipped = true;
+                continue;
+            }
             return false;
         }
     }
-    true
+    !(enforce && flipped)
 }
 
 fn curve_eval_extended(
