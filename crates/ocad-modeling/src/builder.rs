@@ -406,6 +406,7 @@ fn push_section_candidate(candidates: &mut Vec<SectionEdge>, edge: SectionEdge, 
     if edge.range.1.partial_cmp(&edge.range.0) != Some(std::cmp::Ordering::Greater) {
         return;
     }
+    let tol = tol.max(edge.tolerance);
     if candidates
         .iter()
         .any(|existing| same_section_edge(existing, &edge, tol))
@@ -733,6 +734,9 @@ pub fn section_with_builder(a: &Body, b: &Body, t: &Tolerances) -> Result<Body, 
                     range,
                     tolerance: section.tolerance.max(t.linear).max(1.0e-9),
                 };
+                if covered_by_candidate(&edge, &candidates, dedup_tol.max(1.0e-4)) {
+                    continue;
+                }
                 push_section_candidate(&mut candidates, edge, dedup_tol);
             }
         }
@@ -2583,4 +2587,36 @@ fn assemble_shells(
         }
     }
     shells
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod section_candidate_tests {
+    use super::*;
+    use ocad_geom::Line3;
+
+    #[test]
+    fn section_candidates_dedup_within_their_tolerance() {
+        let edge = |y: f64, tolerance: f64| SectionEdge {
+            curve: Curve3::Line(Line3::try_new(Point3::new(0.0, y, 0.0), Vector3::x()).unwrap()),
+            range: (0.0, 1.0),
+            tolerance,
+        };
+        let mut candidates = Vec::new();
+        push_section_candidate(&mut candidates, edge(0.0, 0.003), 1.0e-7);
+        push_section_candidate(&mut candidates, edge(0.0005, 0.003), 1.0e-7);
+        assert_eq!(candidates.len(), 1);
+        push_section_candidate(
+            &mut candidates,
+            SectionEdge {
+                curve: Curve3::Line(
+                    Line3::try_new(Point3::new(0.0, 0.01, 0.0), Vector3::x()).unwrap(),
+                ),
+                range: (0.0, 1.0),
+                tolerance: 0.003,
+            },
+            1.0e-7,
+        );
+        assert_eq!(candidates.len(), 2);
+    }
 }

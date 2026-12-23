@@ -1405,10 +1405,15 @@ fn line_uv_span(
             _ => false,
         }
     };
-    if !near_pole(p0) && angle_diff(u0, um).abs() > t.angular {
-        return Err(DomainError::Unsupported);
-    }
-    if !near_pole(p1) && angle_diff(u1, um).abs() > t.angular {
+    let scale = match surface {
+        Surface::Cone(c) => (v0.abs().max(v1.abs()) * c.semi_angle().tan().abs()).max(1.0),
+        Surface::Sphere(s) => s.radius().max(1.0),
+        _ => 1.0,
+    };
+    let ang_tol = t.angular.max(t.linear / scale);
+    if (!near_pole(p0) && angle_diff(u0, um).abs() > ang_tol)
+        || (!near_pole(p1) && angle_diff(u1, um).abs() > ang_tol)
+    {
         return Err(DomainError::Unsupported);
     }
     Ok((um, (v0, v1)))
@@ -4609,6 +4614,25 @@ mod tests {
             v0.abs() < 1.0e-9 && (v1 - v).abs() < 1.0e-9,
             "v=({v0},{v1})"
         );
+    }
+
+    /// A cone seam ruling accepts endpoint longitude roundoff within the
+    /// linear tolerance.
+    #[test]
+    fn cone_ruling_tolerates_seam_longitude_roundoff() {
+        let cone = test_cone();
+        let surface = Surface::Cone(cone.clone());
+        let tan = cone.semi_angle().tan();
+        let p0 = cone.apex() + cone.axis() + cone.x_dir() * tan;
+        let eps: f64 = 5.0e-12;
+        let radial = cone.x_dir() * eps.cos() + cone.y_dir() * eps.sin();
+        let p1 = cone.apex() + cone.axis() * 2.0 + radial * (2.0 * tan);
+        let delta = p1 - p0;
+        let len = delta.norm();
+        let line = Line3::try_new(p0, delta / len).unwrap();
+        let curve = Curve3::Line(line);
+        let (u, _) = line_uv_span(&surface, &curve, (0.0, len), &tols()).unwrap();
+        assert!(angle_diff(u, 0.0).abs() < 1.0e-9, "u={u}");
     }
 
     /// A cone latitude arc's parameter origin is the circle frame's own
