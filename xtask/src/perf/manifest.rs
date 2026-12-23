@@ -29,6 +29,8 @@ pub struct KernelManifest {
     #[serde(default)]
     pub rustflags: Vec<String>,
     #[serde(default)]
+    pub unset_env: Vec<String>,
+    #[serde(default)]
     pub sparse: Vec<String>,
 }
 
@@ -216,6 +218,9 @@ pub fn build(kernel: &Kernel) -> Result<PathBuf, String> {
         .env_remove("RUSTFLAGS");
     if !kernel.manifest.rustflags.is_empty() {
         command.env("RUSTFLAGS", kernel.manifest.rustflags.join(" "));
+    }
+    for name in &kernel.manifest.unset_env {
+        command.env_remove(name);
     }
     let status = command
         .status()

@@ -1,7 +1,7 @@
 # 跨内核 CAD 操作与 STEP I/O 性能比较工具设计（暂名 cadperf）
 
 - 日期: 2026-12-24
-- 状态: P0 已完成；P1 进行中（2026-12-24：8 个内核适配器均已接入：`solidcore`、`springrep`、`scx`（工具链 1.100.0）与 `workpiece` 支持基元/布尔/圆角/倒角/STEP 读写并在 10 个闭式用例全部通过；`brepkit` 与 `cadrs` 缺圆角/倒角（8/10），`popkern` 缺 cone/圆角/倒角（7/10），`ocad` 仅基元/布尔/STEP 读写（6/10）；支持 `--memory` 独立进程峰值 RSS 轮；本机 macOS 全量 8 内核计时与 RSS 摘要已写入 `docs/perf-results/2026-12-24-macos-aarch64.md`。Linux 实测与 STEP 写出的独立/交叉读取器验证待续）。当前比较已调研的 Rust 内核加上受限 ocad 适配器（OCCT 参照列后续可能加入，目前不确定）
+- 状态: P0 已完成；P1 进行中（2026-12-24：8 个 Rust 内核适配器均已接入：`solidcore`、`springrep`、`scx`（工具链 1.100.0）与 `workpiece` 支持基元/布尔/圆角/倒角/STEP 读写并在 10 个闭式用例全部通过；`brepkit` 与 `cadrs` 缺圆角/倒角（8/10），`popkern` 缺 cone/圆角/倒角（7/10），`ocad` 仅基元/布尔/STEP 读写（6/10）；支持 `--memory` 独立进程峰值 RSS 轮；本机 macOS 全量 8 内核计时与 RSS 摘要已写入 `docs/perf-results/2026-12-24-macos-aarch64.md`；同日新增 OCCT 8.0.2 参考列 `occt`（cadrum 0.9.3 封装），10 个闭式用例全部通过。Linux 实测与 STEP 写出的独立/交叉读取器验证待续）。当前比较已调研的 Rust 内核（含受限 ocad 适配器）与 OCCT 8.0.2 参考列
 - 对应需求: `docs/requirements.md` §5.2（性能对标方法、计分规则、单线程基线）、§5.6（语料与基准）、§5.7（许可）；竞品调研见 `docs/competitor-survey.md`
 - 相关工具: `cargo xtask step-bench` / `assembly-bench` / `step-assembly-bench`（ocad 自身回归门，保留）；`xtask/src/conformance_adapter.rs` 与 `brep-conformance`（正确性口径）
 
@@ -76,6 +76,7 @@ ocad/
       popkern/
       springrep/
       workpiece/
+      occt/                     # OCCT 8.0.2 参考列：通过 cadrum 0.9.3 封装
       (geop/ ... 按需)
     cases/                      # 内核无关用例（JSON/TOML）+ 生成器
     corpus/manifest.toml        # 外部 STEP 语料 pin（URL/提交/SHA-256/许可/参考值）
@@ -214,6 +215,13 @@ cargo xtask perf ... (驱动，位于根 workspace)
 | `popkern` | `popkern-dev/popkern`，独立 pin | AGPL-3.0-only（以快照 Cargo.toml 为准，修正调研名录里的笼统“开源”） | `perf/adapters/popkern/` | 已接入：基元（box/cylinder/sphere/torus）/布尔/STEP 读写，cone/圆角/倒角暂 unsupported；独立构建、独立进程 |
 | `springrep` | `springcraft-ai/springrep`，独立 pin | MIT OR Apache-2.0 | `perf/adapters/springrep/` | 零外部依赖，适合作为协议验证的首个外部适配器 |
 | `workpiece` | `geop-cad/Workpiece`，独立 pin | MIT OR Apache-2.0 | `perf/adapters/workpiece/` | 已接入：基元/布尔/圆角/倒角/STEP 读写；只依赖 core/lib/ops 内核库，避开桌面与渲染宿主 |
+| `occt` | `lzpel/cadrum` 0.9.3（封装 OCCT 8.0.2），独立 pin | MIT（cadrum）+ LGPL-2.1-with-OCCT-exception（OCCT） | `perf/adapters/occt/` | 参考列（C++ OCCT 经 Rust 绑定驱动）：基元/布尔/圆角/倒角/STEP 读写；预编译 OCCT 8.0.2 静态链接、独立进程、不链接进 ocad |
+
+**OCCT 参考列构建说明（2026-12-24）**
+
+- `occt` 通过 `lzpel/cadrum` 0.9.3（pin `eec78062bae6`）封装 OCCT 8.0.2；cadrum 的 build script 在首次构建时从 GitHub Release `occt-8_0_2_rev0` 下载目标平台的预编译 OCCT 8.0.2 静态库 tar.xz（macOS aarch64 约 18 MB，已验证）。
+- 网络受限时可先把 `occt-8_0_2_rev0-<target>.tar.xz` 下载到本机，再用 `CADRUM_PREBUILT_URL=file:///abs/path/...tar.xz` 构建；`kernel.toml` 的 `unset_env = ["OCCT_ROOT"]` 会移除宿主机 OCCT 环境变量，避免 cadrum 误用其他版本（例如宿主机上的 OCCT 7.9）。
+- cadrum 0.9.3 未暴露 BRepCheck；适配器的 `verify` 通过体积/面积/包围盒有限且非零、拓扑计数非空以及用例声明的闭式真值判断有效性，`vertices` 记为缺省（报告留空）。这一点已写入 `hello.config` 与测量备注。
 
 **第二梯队与后续候选（同样只需加目录与注册，不改核心）**
 
@@ -288,13 +296,13 @@ temp/perf/results/<run>/
 | P0 契约 | 仓库内骨架：根 workspace `exclude = ["perf"]`；`xtask/src/perf/` 驱动骨架；`perf/crates/{cadperf-protocol,cadperf-adapter-sdk}`；`perf/adapters/` 独立包 + dev-dependencies + `[[example]] adapter` 构建流程；`temp/perf/` 目录约定与语料 manifest 格式 | 两个最小适配器（先 `springrep` 与 `solidcore`）能握手、准备、计时、验证、退出；`cargo xtask ci`、`cargo test --workspace`、`cargo deny` 不受影响 |
 | P1 核心矩阵 | 基元/构造/布尔/圆角/细分/测量 + STEP read/write/roundtrip 的声明式用例与真值（闭式/不变量/有效性）；macOS 与 Linux 运行；单线程、重复统计、超时、内存、报告；摘要写入 `docs/perf-results/` | 同一用例在至少 2 个内核上 `ok` 并产出可复现 TSV/MD/JSON；改 pin/用例后 manifest 可审计；失败类别完整；macOS/Linux 都能跑通 |
 | P2 首批内核 | 独立接入 `solidcore`、`scx`、`cadrs`、`brepkit`、`popkern`、`springrep`、`Workpiece`；每个内核声明支持能力并处理自身 API 特殊点；为 STEP 写出与复杂操作增加独立/交叉读取器验证 | 7 个外部内核同轮运行；solidcore/scx 独立列与独立 pin；任一内核构建失败不阻塞其他内核；交叉验证有明确结论 |
-| P3 扩展与趋势 | `geop` 第二梯队（`truck` 不纳入）；扩展 `ocad` 适配器到其余已稳定操作；SEQ 真实零件序列、大文件 50/500 MB、装配；`compare` 趋势比较；运行手册与周期跑法；OCCT 参照列按后续决定可选加入 | 新增/删除内核只改动 `perf/adapters/<id>/`；报告可对比两次运行的差异并明确环境差异；500 MB 与内存数据可复现 |
+| P3 扩展与趋势 | `geop` 第二梯队（`truck` 不纳入）；扩展 `ocad` 适配器到其余已稳定操作；SEQ 真实零件序列、大文件 50/500 MB、装配；`compare` 趋势比较；运行手册与周期跑法；OCCT 参照列已通过 cadrum 接入（`occt`） | 新增/删除内核只改动 `perf/adapters/<id>/`；报告可对比两次运行的差异并明确环境差异；500 MB 与内存数据可复现 |
 
-**已确认项（2026-12-23）**
+**已确认项（2026-12-23，2026-12-24 更新）**
 
 - 不新开仓库：工具放本仓库 `perf/`；外部内核通过适配器包的 dev-dependencies 引入，驱动为 `cargo xtask perf`。
 - `truck` 上游已停止更新，不比较性能、不建立适配器。
-- 后续可能加入 OCCT 参照列，目前不确定；当前不实现、不纳入首批，架构保留语言无关适配器接入方式。
+- OCCT 参照列（2026-12-24 按用户确认加入）：`occt` 通过 cadrum 0.9.3 封装 OCCT 8.0.2 作为独立参考列接入，不链接进 ocad；构建与隔离说明见 §5。
 - 结果保存：原始数据留本机 `temp/perf/results/`，摘要报告提交到 `docs/perf-results/`（含可复现命令与 manifest 哈希）。
 - 构建配置：默认各自最佳配置并完整记录；统一 stock release 仅作单独对照列。
 - 验证口径：P1 闭式真值 + 几何不变量 + 有效性/闭合性；P2 独立/交叉读取器验证 STEP 写出与复杂操作；拓扑计数只作参考。

@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "cadperf-adapter-occt"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[example]]
+name = "adapter"
+path = "examples/adapter.rs"
+
+[dev-dependencies]
+cadperf-adapter-sdk = { path = "../../crates/cadperf-adapter-sdk" }
+cadperf-protocol = { path = "../../crates/cadperf-protocol" }
+cadrum = { path = "../../../temp/perf/vendor/occt", default-features = false }
+serde_json = "1"

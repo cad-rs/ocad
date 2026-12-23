@@ -19,6 +19,12 @@ cargo xtask perf report --run temp/perf/results/run-<stamp> --format md
 Adapters with a non-empty `toolchain` in `kernel.toml` need that toolchain installed; for
 example `scx` builds with `cargo +1.100.0` (`rustup toolchain install 1.100.0`).
 
+`occt` uses `cadrum` 0.9.3 wrapping OCCT 8.0.2. The first build downloads the prebuilt OCCT
+archive from the cadrum GitHub release; if that host is unreachable, download
+`occt-8_0_2_rev0-<target>.tar.xz` and build with
+`CADRUM_PREBUILT_URL=file:///path/to/archive`. Its `kernel.toml` sets
+`unset_env = ["OCCT_ROOT"]` so a host OCCT installation cannot replace the pinned one.
+
 Layout:
 
 - `perf/crates/cadperf-protocol`: JSON-line wire types shared by driver and adapters.

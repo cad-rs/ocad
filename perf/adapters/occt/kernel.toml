@@ -1,0 +1,13 @@
+id = "occt"
+name = "OCCT 8 (cadrum)"
+upstream = "https://github.com/lzpel/cadrum"
+pin = "eec78062bae679cbf4b6645b507fda57005c6253"
+license = "MIT + LGPL-2.1-with-OCCT-exception"
+enabled = true
+workspace = "perf/adapters/occt"
+toolchain = ""
+profile = "release"
+features = []
+rustflags = []
+unset_env = ["OCCT_ROOT"]
+sparse = ["/Cargo.toml", "/build.rs", "/src/**", "/patches/**", "/LICENSE", "/README.md"]
