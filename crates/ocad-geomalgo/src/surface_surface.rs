@@ -1498,14 +1498,24 @@ fn meridian_crossings(
 /// eigenvalue closest to `target`, as (u, v) coefficients, with its
 /// perpendicular partner.
 fn eigen_directions(a: f64, b: f64, c: f64, target: f64) -> ((f64, f64), (f64, f64)) {
-    // The row (b, v - a) vanishes on the eigenvector for eigenvalue v;
-    // a diagonal form answers with the axis whose diagonal matches.
-    let (mut u, mut v) = if b.abs() > 1.0e-30 {
-        (b, target - a)
-    } else if (a - target).abs() <= (c - target).abs() {
-        (1.0, 0.0)
+    // The two rows (b, target - a) and (target - c, b) each vanish on an
+    // eigenvector for `target`; when one eigenvalue sits next to a diagonal
+    // entry one row is tiny and its direction is dominated by rounding, so
+    // take the row with the larger magnitude.
+    let row1 = (b, target - a);
+    let row2 = (target - c, b);
+    let n1 = row1.0 * row1.0 + row1.1 * row1.1;
+    let n2 = row2.0 * row2.0 + row2.1 * row2.1;
+    let (mut u, mut v) = if n1.max(n2) <= 1.0e-30 {
+        if (a - target).abs() <= (c - target).abs() {
+            (1.0, 0.0)
+        } else {
+            (0.0, 1.0)
+        }
+    } else if n1 >= n2 {
+        row1
     } else {
-        (0.0, 1.0)
+        row2
     };
     let norm = (u * u + v * v).sqrt();
     if norm <= 1.0e-30 {
@@ -4542,6 +4552,46 @@ mod plane_cone_cases {
                 "parabola point {parameter} leaves the cone: {point:?}"
             );
         }
+    }
+
+    #[test]
+    fn near_diagonal_parabola_frame_stays_on_the_cone() {
+        // A plane basis nearly aligned with an eigen axis carries a
+        // rounding-sized off-diagonal term; the eigenvector must still be
+        // read from the well-conditioned row, or the vertex and focal
+        // length drift off the cone.
+        let normal = Vector3::new(1.0, -0.5, 0.0).normalize();
+        let hint = Vector3::new(0.0, -3.0e-15, 1.0);
+        let u = (hint - normal * hint.dot(&normal)).normalize();
+        let v = normal.cross(&u);
+        let plane = Plane::try_new(Point3::new(0.9, 0.0, 0.0), u, v).unwrap();
+        let cone = Cone::try_new(
+            Point3::new(1.4, 0.0, 0.0),
+            Vector3::new(-1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            Vector3::new(0.0, 0.0, 1.0),
+            2.0_f64.atan(),
+        )
+        .unwrap();
+        let result = intersect_analytic(
+            &ocad_geom::AnalyticSurface::Plane(plane),
+            &ocad_geom::AnalyticSurface::Cone(cone),
+            &ocad_math::Tolerances::spike(),
+        )
+        .unwrap();
+        let SurfacePairResult::Curves(curves) = result else {
+            panic!("parabola section expected, got {result:?}");
+        };
+        let [SectionCurve::Parabola(parabola)] = curves.as_slice() else {
+            panic!("expected one parabola, got {curves:?}");
+        };
+        let vertex = parabola.vertex();
+        let expected = Point3::new(1.15, 0.5, 0.0);
+        assert!(
+            (vertex - expected).norm() < 1.0e-9,
+            "parabola vertex {vertex:?} drifted from {expected:?}"
+        );
+        assert!((parabola.focal() - 0.2_f64.sqrt()).abs() < 1.0e-9);
     }
 
     #[test]
