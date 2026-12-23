@@ -453,8 +453,53 @@ mod probe_tests {
                         .map(|use_| format!("{}{}", use_.edge.0, if use_.sense.is_forward() { "F" } else { "R" }))
                         .collect();
                     let flag = if raw_sense != after_sense { " SENSE-FLIP" } else { "" };
+                    // Effective geometric normal: carrier normal times the
+                    // signed loop area in the carrier's uv - representation
+                    // independent.
+                    let effective = |body: &Body, face: FaceId| -> Option<[f64; 3]> {
+                        let geometry = body.face(face).ok()?;
+                        let ocad_brep::Surface::Plane(plane) = &geometry.surface else {
+                            return None;
+                        };
+                        let (u, v, n) = (plane.u_dir(), plane.v_dir(), plane.normal());
+                        let mut area2 = 0.0;
+                        for loop_ in body.topo().face_loops(face).unwrap_or_default() {
+                            let mut ring: Vec<[f64; 2]> = Vec::new();
+                            for use_ in &loop_.uses {
+                                let Ok(eg) = body.edge(use_.edge) else {
+                                    continue;
+                                };
+                                let (Some(s), Some(e)) =
+                                    (body.topo().edge_start(use_.edge), body.topo().edge_end(use_.edge))
+                                else {
+                                    continue;
+                                };
+                                let (p0, p1) = (body.point(s).ok()?, body.point(e).ok()?);
+                                let (a, b) = if use_.sense.is_forward() { (p0, p1) } else { (p1, p0) };
+                                ring.push([(a - plane.origin()).dot(&u), (a - plane.origin()).dot(&v)]);
+                                ring.push([(b - plane.origin()).dot(&u), (b - plane.origin()).dot(&v)]);
+                            }
+                            for w in ring.chunks(2) {
+                                if w.len() == 2 {
+                                    area2 += w[0][0] * w[1][1] - w[1][0] * w[0][1];
+                                }
+                            }
+                        }
+                        let sign = if geometry.sense { 1.0 } else { -1.0 };
+                        let scaled = n * (sign * area2.signum());
+                        Some([scaled.x, scaled.y, scaled.z])
+                    };
+                    let raw_effective = effective(&raw, *raw_face);
+                    let after_effective = effective(&after, face);
+                    let same_normal = match (raw_effective, after_effective) {
+                        (Some(a), Some(b)) => {
+                            let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+                            if dot < 0.0 { " NORMAL-FLIP" } else { " normal-ok" }
+                        }
+                        _ => " ?",
+                    };
                     println!(
-                        "PAIR raw f{raw_face:?} -> after f{face:?} {kind} sense {raw_sense}->{after_sense}{flag} uses {:?}->{:?}",
+                        "PAIR raw f{raw_face:?} -> after f{face:?} {kind} sense {raw_sense}->{after_sense}{flag}{same_normal} raw_n={raw_effective:?} after_n={after_effective:?} uses {:?}->{:?}",
                         raw_uses, after_uses
                     );
                 }
