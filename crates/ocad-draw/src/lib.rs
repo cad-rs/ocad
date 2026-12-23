@@ -35,6 +35,7 @@ pub mod corpus;
 pub mod curves;
 pub mod expr;
 pub mod extrema;
+mod face_split_counts;
 pub mod fillet2d;
 pub mod harness;
 pub mod history;

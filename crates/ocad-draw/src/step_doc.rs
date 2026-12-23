@@ -3686,7 +3686,7 @@ pub fn read_step(session: &mut Session, args: &[String]) -> Result<String, Strin
     }
     file.uncertainty_mm = saved_uncertainty;
     if let Some(body) = shape.as_ref() {
-        let splits = ocad_step::face_loops::face_loop_splits(&file, body);
+        let splits = crate::face_split_counts::face_loop_splits(&file, body);
         if splits.first > 0 {
             let sheet_only = model.first_counts.unique[0] == 0
                 && model.first_counts.unique[1] == 0

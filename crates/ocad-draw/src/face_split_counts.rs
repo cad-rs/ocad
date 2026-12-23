@@ -1,19 +1,19 @@
-//! Face-loop repair analysis for the STEP reader bridge.
+//! DRAW test-host face-count compatibility for the reference reader.
 //!
-//! The reference reader runs a healing pass over imported faces: a wire whose
-//! boundary folds onto itself, touches a non-adjacent edge, or whose loops
-//! share vertices is split into separate loops and the face becomes several
-//! faces. This module reports how many extra faces that pass produces from a
-//! body's face loops, so document counts match the healed shape without
-//! rewriting the carried geometry.
+//! The reference STEP reader runs a healing pass over imported faces: a wire
+//! whose boundary folds onto itself, touches a non-adjacent edge, or whose
+//! loops share vertices is split into separate loops and the face becomes
+//! several faces. The DRAW document bridge reports how many extra faces that
+//! pass produces so test statistics match the reference output without
+//! rewriting the kernel body.
 
 use nalgebra::Point3;
 use ocad_brep::{Body, Surface};
 use ocad_topo::{EdgeId, FaceId, Loop, Sense, Topology};
 
-use crate::MappedFile;
+use ocad_step::MappedFile;
 
-/// Extra faces produced by healing the imported body, split by document pass.
+/// Extra faces observed by the DRAW document bridge, split by read pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FaceLoopSplits {
     /// Faces added by the first read.
@@ -23,7 +23,7 @@ pub struct FaceLoopSplits {
 }
 
 /// Counts the faces the reference face-loop healing pass would split off.
-pub fn face_loop_splits(file: &MappedFile, body: &Body) -> FaceLoopSplits {
+pub(crate) fn face_loop_splits(file: &MappedFile, body: &Body) -> FaceLoopSplits {
     let base_precision = file.uncertainty_mm.unwrap_or(1e-7).max(0.0);
     face_loop_splits_with_precision(body, base_precision)
 }
