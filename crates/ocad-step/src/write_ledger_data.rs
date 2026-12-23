@@ -205,6 +205,7 @@ pub const WRITE: &[&str] = &[
     "geometric_item_specific_usage",
     "geometric_node",
     "geometric_representation_context",
+    "geometric_set",
     "geometric_tolerance",
     "geometric_tolerance_relationship",
     "geometric_tolerance_with_datum_reference",

@@ -2401,6 +2401,9 @@ impl<'a> BodyWriter<'a> {
             };
             return self.write_loose_body(body, loose_name);
         }
+        if face_only && has_loose_face_edges(body) {
+            return self.write_loose_geometric_set_body(body, name, labels);
+        }
         self.vertex_ids = Vec::with_capacity(topo.len_vertices());
         self.vertex_points.clear();
         self.edge_curves.clear();
@@ -2659,6 +2662,81 @@ impl<'a> BodyWriter<'a> {
             edge_curves: self.edge_curves.clone(),
             source: source.cloned(),
         })
+    }
+
+    fn write_loose_geometric_set_body(
+        &mut self,
+        body: &Body,
+        name: &str,
+        labels: &crate::source::BodyLabels,
+    ) -> Result<Vec<(u64, bool)>, WriteError> {
+        let topo = body.topo();
+        let mut items = Vec::new();
+        let mut face_edges: BTreeSet<EdgeId> = BTreeSet::new();
+        for face_index in 0..topo.len_faces() {
+            let face_id = FaceId(face_index as u32);
+            let face = body
+                .face(face_id)
+                .map_err(|_| WriteError::Missing("face geometry"))?;
+            let (surface, _, _) = self.write_face_surface_with_flip(face, false)?;
+            items.push(surface);
+            if let Some(loops) = topo.face_loops(face_id) {
+                for lp in loops {
+                    for use_ in &lp.uses {
+                        face_edges.insert(use_.edge);
+                    }
+                }
+            }
+        }
+        let mut used_vertices: BTreeSet<VertexId> = BTreeSet::new();
+        for &edge_id in &face_edges {
+            if let (Some(start), Some(end)) = (topo.edge_start(edge_id), topo.edge_end(edge_id)) {
+                used_vertices.insert(start);
+                used_vertices.insert(end);
+            }
+        }
+        for edge_index in 0..topo.len_edges() {
+            let edge_id = EdgeId(edge_index as u32);
+            if face_edges.contains(&edge_id) {
+                continue;
+            }
+            let geometry = body
+                .edge(edge_id)
+                .map_err(|_| WriteError::Missing("edge geometry"))?;
+            if geometry.degenerated {
+                continue;
+            }
+            let curve = self.write_loose_curve_item(&geometry.curve, geometry.range)?;
+            items.push(curve);
+            if let (Some(start), Some(end)) = (topo.edge_start(edge_id), topo.edge_end(edge_id)) {
+                used_vertices.insert(start);
+                used_vertices.insert(end);
+            }
+        }
+        for vertex_index in 0..topo.len_vertices() {
+            let vertex = VertexId(vertex_index as u32);
+            if used_vertices.contains(&vertex) {
+                continue;
+            }
+            let point = body
+                .point(vertex)
+                .map_err(|_| WriteError::Missing("vertex point"))?;
+            items.push(self.builder.point(point)?);
+        }
+        if items.is_empty() {
+            return Err(WriteError::Invalid("body has no solid or shell"));
+        }
+        let loose_name = if name.is_empty() {
+            labels.body.as_deref().unwrap_or("")
+        } else {
+            name
+        };
+        let id = self.builder.add(format!(
+            "GEOMETRIC_SET('{}',({}))",
+            escape_text(loose_name),
+            refs(&items)
+        ));
+        Ok(vec![(id, false)])
     }
 
     fn write_loose_body(
@@ -3776,6 +3854,24 @@ fn logical(value: bool) -> &'static str {
     if value { ".T." } else { ".F." }
 }
 
+fn has_loose_face_edges(body: &Body) -> bool {
+    let topo = body.topo();
+    let mut face_edges = BTreeSet::new();
+    for face_index in 0..topo.len_faces() {
+        if let Some(loops) = topo.face_loops(FaceId(face_index as u32)) {
+            for lp in loops {
+                for use_ in &lp.uses {
+                    face_edges.insert(use_.edge);
+                }
+            }
+        }
+    }
+    (0..topo.len_edges()).any(|index| {
+        let edge = EdgeId(index as u32);
+        body.edge(edge).is_ok_and(|geometry| !geometry.degenerated) && !face_edges.contains(&edge)
+    })
+}
+
 fn validate_colour(colour: [f64; 3], field: &'static str) -> Result<(), WriteError> {
     if colour
         .iter()
@@ -4237,6 +4333,55 @@ mod tests {
             let b = back.face(FaceId(index as u32)).unwrap();
             assert_surfaces_close(&a.surface, &b.surface);
         }
+    }
+
+    #[test]
+    fn round_trips_mixed_loose_face_and_edge_body() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#3=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));\n\
+#4=(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.));\n\
+#5=(NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT());\n\
+#10=APPLICATION_CONTEXT('core data for automotive mechanical design processes');\n\
+#11=APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#10);\n\
+#20=PRODUCT('p','Mixed','',(#10));\n\
+#21=PRODUCT_DEFINITION_FORMATION('','',#20);\n\
+#22=PRODUCT_DEFINITION('design','',#21,#11);\n\
+#23=PRODUCT_DEFINITION_SHAPE('','',#22);\n\
+#30=SHAPE_REPRESENTATION('',(#50),#40);\n\
+#31=SHAPE_DEFINITION_REPRESENTATION(#23,#30);\n\
+#40=(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#3,#4,#5)) REPRESENTATION_CONTEXT('',''));\n\
+#50=GEOMETRIC_SET('mixed',(#60,#80));\n\
+#60=B_SPLINE_SURFACE_WITH_KNOTS('',1,1,((#61,#62),(#63,#64)),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.);\n\
+#61=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#62=CARTESIAN_POINT('',(0.,1.,0.));\n\
+#63=CARTESIAN_POINT('',(1.,0.,0.));\n\
+#64=CARTESIAN_POINT('',(1.,1.,0.));\n\
+#80=B_SPLINE_CURVE_WITH_KNOTS('',1,(#81,#82),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);\n\
+#81=CARTESIAN_POINT('',(2.,0.,0.));\n\
+#82=CARTESIAN_POINT('',(3.,0.,0.));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let bodies = read_bodies(text);
+        assert_eq!(bodies.len(), 1);
+        let body = &bodies[0];
+        assert_eq!(body.topo().len_faces(), 1);
+        assert!(body.topo().len_edges() > 0);
+        assert!(
+            (0..body.topo().len_edges()).any(|index| {
+                let edge = EdgeId(index as u32);
+                body.topo().face_loops(FaceId(0)).is_none_or(|loops| {
+                    loops
+                        .iter()
+                        .all(|lp| lp.uses.iter().all(|use_| use_.edge != edge))
+                })
+            }),
+            "fixture must carry a loose edge"
+        );
+        let out = write_step(&[body], &StepWriteOptions::default()).unwrap();
+        assert!(out.contains("GEOMETRIC_SET("));
+        assert!(!out.contains("SHELL_BASED_SURFACE_MODEL("));
+        let back = read_bodies(&out);
+        assert_eq!(back.len(), 1);
+        assert_bodies_close(body, &back[0]);
     }
 
     #[test]
