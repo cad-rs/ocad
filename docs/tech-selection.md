@@ -3097,3 +3097,28 @@ bool 12/12, 哨兵全绿. 测量层 ocad-topoalgo 零改动, 语料门与 pin �
 - 代码：`crates/ocad-topoalgo/src/{ff.rs, ef.rs, engine.rs, phases.rs}`。
 - 单测：`ef.rs` 新增 `line_lying_on_a_bilinear_spline_rides_through_coincidence`、`line_crossing_a_bilinear_spline_finds_the_root`、`spline_curve_lying_on_a_spline_face_rides_through_coincidence`；`ff.rs` 新增 `mutual_section_crossing_splits_both_curves`、`far_apart_section_curves_are_not_split`；`ocad-topoalgo --lib` **118 passed**。
 - 语料：`boolean/bcut_simple/G6` **1 passed / 0 failed**，测试内耗时 **4.87–5.23s**（修复前 debug 下数分钟未完成）；`boolean/boptuc_complex` 回归 **60 passed / 0 failed / 13 skipped(data)**（测试内 58.58s）；`ocad-topoalgo --test pf_staged` **2 passed / 0 failed**（`PF staged: 77 aligned, 0 diffing, 77 cases total`），测试内耗时 **306.04s**（交接记录修复前 debug 约 9 分钟；debug + 双测试并行，含 `sample` 显示的剩余行走/样条求值成本），EXIT=0。
+
+## 173. 按参考重写隐式-参数行走种子网格 (2026-12-24)
+
+### 173.1 参考 (规则 6, 只读)
+
+- 面域采样阶梯：`IntTools_TopolTool::ComputeSamplePoints`（`IntTools_TopolTool.cxx:78-390`）按曲面类型给出 `NbSamplesU/V`：平面 10×10；圆柱按半径偏转 `2*acos(1-1e-2/r)` 算 U、`span_v/10` 算 V（下限 2、上限 50）；圆锥取 v 两端环半径同式，下限 10；球/环面按环半径/管半径同式，下限 10；拉伸 15×max(15, span_v/10)、回转 15×15；默认 10×10；BSpline `NbUKnots*UDegree`（下限 4），任一方向 >10 时 `Analyse`（同文件 L454-570）按极点二阶差分向量符号变化数给 `nbch+5`，下限 10；再按 `UResolution(1)/VResolution(1)` 的跨度比 ≥10 或 ≤0.1 将对应方向加倍，整体上限 `aMaxNbSample=50`（L85）；`SamplePoint`（L431-452）给出 `(n+1)` 等分格点，`NbSamples`（L420）为两方向乘积。
+- 内部种子：`IntStart_SearchInside.gxx:42-245` 用上述 `NbSamplesU/V`，取 `du=span_u/(NbsampleU*0.5)`、`dv=span_v/(NbsampleV*0.5)`；以曲面分辨率 `UResolution(Confusion)`/`VResolution` 计算分类容差 `max*1000` 并钳到 `du*0.001/dv*0.001`；`umin/umax/vmin/vmax` 内缩 `du/dv*0.01`；遍历 `SamplePoint(1..NbSamples)` 及 12 个近角点（`du/dv*0.02` 与 `*0.005` 偏移），每个采样点构造 `±du/±dv` 局部盒并把采样点夹到内缩窗内；先做 `rvalf^2 > 3*DistPP` 预筛（`DistPP` 为局部盒对角的平方距离），再 `math_FunctionSetRoot` 求根；接收条件 `|Root| <= Tol`、`!Func.IsTangent()`、按面域分类器 `Classify(p2d, Maxtoler, false)==TopAbs_IN` 过滤，并按三维点/UV 容差去重。`IsTangent` 定义在 `IntImp_ZerImpFunc.gxx:121-150`；`Tol` 为 `IntSurf_QuadricTool::Tolerance`（球/柱 `2e-6*radius`，其余 `Confusion`，`IntSurf_QuadricTool.cxx:17-27`）。
+- 边界种子：`IntPatch_ImpPrmIntersection::Perform`（`IntPatch_ImpPrmIntersection.cxx:617-850`）分别调用 `IntPatch_TheSOnBounds`/`IntStart_SearchOnBoundaries`（`IntStart_SearchOnBoundaries.gxx:229-380`：沿真实边界弧至少 100 采样点 `math_FunctionAllRoots`，带值域拒绝、二次曲面走 `IntCurveSurface_HInter` 精确求交；`Perform` L1135+）和 `solins.Perform`（`IntStart_SearchInside`）；边界弧来自 `IntTools_TopolTool` 的面裁剪环。
+- `SplitEngine` 的本仓实现此前用固定 `nu=nv=33` 矩形窗格点、网格边变号与局部 |F| 极小作为种子，并在 F 全零的共面/相切面上把每个采样点当孤立切触，和参考的阶梯/裁剪边界/切触过滤不一致；§172 已将其记录为保留分歧。
+
+### 173.2 决策
+
+- `ocad-brep/src/lib.rs` 新增 `Surface::domain_sample_counts(window)`，按 `ComputeSamplePoints`/`Analyse` 的曲面类型阶梯、极点曲率二阶差分变化数、各向异性加倍与 [2/10,50] 钳制实现采样数；`ParamSurface` 新增 `seed_sample_counts(window)`（默认 10×10）、`boundary_arcs()`（默认空）与 `contains_domain_uv(u,v,tol)`（默认窗内判定），`FfPort`/`FacePort`/`SurfacePort` 委托 `domain_sample_counts`。
+- `ocad-topoalgo/src/domain.rs` 新增 `face_boundary_uv_arcs`：按面边界环遍历边，采样参数顺序（含反向 use）并沿周期轴连续展开，得到 UV 折线；`FfPort` 的 `Domain` 复用 `raw_face_domain` 已有的每边 32 段采样作为边界弧（不再额外做投影），`FacePort` 在 legacy 路径按面缓存边界弧（33 点/边）。
+- `param_surface.rs::march_imp_param_in` 重写种子阶段：
+  - 边界：优先使用 `ps.boundary_arcs()`（无弧时退回矩形窗四边），每条弧按 UV 弦长线性重采样到至少 100 点（参考 `SearchOnBoundaries` 的采样下限），仅做点求值 `F(S(u,v))` 与梯度范数；整条弧落在水平集内（|F|<=tol_root*|grad|）时按弧三维采样点生成边界曲线（有真实面弧时清掉 `coincident_border_curves` 对矩形窗边的重复输出，避免重复曲线在互交分割时爆炸）；孤立零点经 `level_correct` 校正后入种子，符号变化沿弧段二分+`level_correct` 求根。
+  - 内部：取未扩展的 `sample_win = ps.window_near(...)`，用 `seed_sample_counts` 得 `(nbsu,nbsv)`；按参考 `SamplePoint` 公式生成内部采样点并加入 12 个近角点；每个采样点构造 `±du/±dv` 局部盒（同时夹在内缩窗内），用 `level_correct_in_box`（最小范数 Newton，限制在局部盒内）求根；保留参考的 `F²>3*|P1-P2|²` 预筛、`level_ok` 残差门（`tol_root` 按 `IntSurf_QuadricTool` 口径：球/柱 `2e-6*r`，其余 `Confusion`）与 `contains_domain_uv` 面域判定；按参考 `IsTangent` 过滤切触根（`level_normal_sine < TANGENT_SIN` 不生成行走种子）。
+  - 删除固定 33×33 网格、旧网格边扫描、旧孤立切触网格循环与无用的 `bisect_uv`。
+- 保留的差异（记录）：①边界弧为 33 点 UV 折线再线性重采样到 ≥100 点后求 F 根，不是参考的精确边曲线 `math_FunctionAllRoots`；②面域内部判定沿用本仓既有 UV 窗口/矩形 Domain 语义（新增边界弧只在种子边界搜索使用），未改成 pcurve 驱动的 `Classify`；③Bezier 与 BSpline 统一走 BSpline 阶梯（本仓 `Surface` 无独立 Bezier 变体）；④局部求根用水平集最小范数 Newton 而非 `math_FunctionSetRoot` 的欠定求解器。这些均在本节明确记录，后续如继续对齐可按需替换。
+
+### 173.3 实现与验证
+
+- 代码：`crates/ocad-brep/src/lib.rs`、`crates/ocad-geomalgo/src/param_surface.rs`、`crates/ocad-topoalgo/src/{domain.rs,ff.rs}`、`crates/ocad-modeling/src/{port.rs,boolean.rs}`、`crates/ocad-draw/src/intersect.rs`。
+- 单测：`ocad-brep` 新增 `domain_sample_counts_follow_the_reference_ladder`（平面/圆柱/球/拉伸/回转/双线性样条计数）；`ocad-geomalgo --lib` **116 passed**、`ocad-topoalgo --lib` **118 passed**、`ocad-modeling --lib` **142 passed**；受影响 crate clippy `-D warnings -A missing_docs` 通过。
+- 语料：`boolean/bcut_simple/G6` **1 passed / 0 failed**（debug 测试内 4.85s）；`boolean/boptuc_complex` **60 passed / 0 failed / 13 skipped(data)**（测试内 54.83s）；`ocad-topoalgo --test pf_staged` **2 passed / 0 failed**（`PF staged: 77 aligned, 0 diffing, 77 cases total`，测试内 331.91s，EXIT=0；运行期间同机有外部 debug 进程占用 CPU，耗时按该负载记录）。本 slice 未重跑完整 `cargo xtask ci`（上一提交 `9f32182` 已通过完整 CI；按用户要求本轮只做上述针对性验证，避免再耗时长 CI）。

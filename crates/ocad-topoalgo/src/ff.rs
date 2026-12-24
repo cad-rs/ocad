@@ -38,6 +38,7 @@ struct Domain {
     v1: f64,
     u_periodic: bool,
     v_periodic: bool,
+    boundary_arcs: Vec<Vec<(f64, f64)>>,
 }
 
 impl Domain {
@@ -137,6 +138,7 @@ struct FfPort<'a> {
     win: ((f64, f64), (f64, f64)),
     caller_window: bool,
     eval_cache: Option<&'a SurfaceEvalCache>,
+    boundary_arcs: Vec<Vec<(f64, f64)>>,
 }
 
 impl<'a> FfPort<'a> {
@@ -150,6 +152,7 @@ impl<'a> FfPort<'a> {
             win: ((dom.u0, dom.u1), (dom.v0, dom.v1)),
             caller_window: true,
             eval_cache,
+            boundary_arcs: dom.boundary_arcs.clone(),
         }
     }
 }
@@ -256,6 +259,14 @@ impl ocad_geomalgo::ParamSurface for FfPort<'_> {
 
     fn mesh_counts(&self) -> Option<(usize, usize)> {
         Some((15, 15))
+    }
+
+    fn seed_sample_counts(&self, window: ((f64, f64), (f64, f64))) -> (usize, usize) {
+        self.surface.domain_sample_counts(window)
+    }
+
+    fn boundary_arcs(&self) -> Vec<Vec<(f64, f64)>> {
+        self.boundary_arcs.clone()
     }
 
     fn u_resolution(&self, r3d: f64) -> f64 {
@@ -419,6 +430,7 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
                 v1: bb.3,
                 u_periodic: false,
                 v_periodic: false,
+                boundary_arcs: Vec::new(),
             })
         }
         ocad_brep::Surface::Cylinder(_)
@@ -429,17 +441,23 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
         {
             let mut vmin = f64::INFINITY;
             let mut vmax = f64::NEG_INFINITY;
+            let mut boundary_arcs = Vec::new();
             for u in &uses {
                 let eg = body.edge(u.edge).ok()?;
                 let mut seed = None;
+                let mut arc = Vec::with_capacity(33);
                 for i in 0..=32 {
                     let t = eg.range.0 + (eg.range.1 - eg.range.0) * (i as f64) / 32.0;
                     let p = eg.curve.point(t).ok()?;
                     let uv = surface_to_uv_seeded(&geo.surface, p, seed).ok()?;
                     seed = Some(uv);
+                    arc.push(uv);
                     let (_, v) = uv;
                     vmin = vmin.min(v);
                     vmax = vmax.max(v);
+                }
+                if arc.len() >= 2 {
+                    boundary_arcs.push(arc);
                 }
             }
             if !vmin.is_finite() {
@@ -454,6 +472,7 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
                 v1: vmax,
                 u_periodic: true,
                 v_periodic: false,
+                boundary_arcs,
             })
         }
         ocad_brep::Surface::Torus(_) => {
@@ -468,6 +487,7 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
                 v1,
                 u_periodic,
                 v_periodic,
+                boundary_arcs: Vec::new(),
             })
         }
         _ => {
@@ -488,14 +508,17 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
                 f64::INFINITY,
                 f64::NEG_INFINITY,
             );
+            let mut boundary_arcs = Vec::new();
             for u in &uses {
                 let eg = body.edge(u.edge).ok()?;
                 let mut seed = None;
+                let mut arc = Vec::with_capacity(33);
                 for i in 0..=32 {
                     let t = eg.range.0 + (eg.range.1 - eg.range.0) * (i as f64) / 32.0;
                     let p = eg.curve.point(t).ok()?;
                     let (uu, vv) = surface_to_uv_seeded(&geo.surface, p, seed).ok()?;
                     seed = Some((uu, vv));
+                    arc.push((uu, vv));
                     if u_periodic_surface {
                         us.push(uu);
                         vmin = vmin.min(vv);
@@ -506,6 +529,9 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
                         bb.2 = bb.2.min(vv);
                         bb.3 = bb.3.max(vv);
                     }
+                }
+                if arc.len() >= 2 {
+                    boundary_arcs.push(arc);
                 }
             }
             let (u0, u1, v0, v1) = if u_periodic_surface {
@@ -557,6 +583,7 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
                 v1,
                 u_periodic: false,
                 v_periodic: false,
+                boundary_arcs,
             })
         }
     }

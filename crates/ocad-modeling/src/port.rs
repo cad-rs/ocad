@@ -16,6 +16,7 @@ pub(crate) struct FacePort<'a> {
     surface: &'a Surface,
     win: ((f64, f64), (f64, f64)),
     caller_window: bool,
+    boundary_arcs: Vec<Vec<(f64, f64)>>,
 }
 
 impl<'a> FacePort<'a> {
@@ -31,6 +32,7 @@ impl<'a> FacePort<'a> {
             surface,
             win,
             caller_window,
+            boundary_arcs: Vec::new(),
         }
     }
 
@@ -53,6 +55,12 @@ impl<'a> FacePort<'a> {
     pub(crate) fn with_uv_window(&mut self, win: ((f64, f64), (f64, f64))) {
         self.win = win;
         self.caller_window = true;
+    }
+
+    /// Attaches the face's boundary edges' UV polylines for the boundary
+    /// seed search.
+    pub(crate) fn with_boundary_arcs(&mut self, arcs: Vec<Vec<(f64, f64)>>) {
+        self.boundary_arcs = arcs;
     }
 }
 
@@ -162,5 +170,13 @@ impl ParamSurface for FacePort<'_> {
             Surface::Spline(_) => Some((15, 15)),
             _ => None,
         }
+    }
+
+    fn seed_sample_counts(&self, window: ((f64, f64), (f64, f64))) -> (usize, usize) {
+        self.surface.domain_sample_counts(window)
+    }
+
+    fn boundary_arcs(&self) -> Vec<Vec<(f64, f64)>> {
+        self.boundary_arcs.clone()
     }
 }

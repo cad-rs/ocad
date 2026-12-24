@@ -4317,6 +4317,90 @@ pub fn orient_face_loops(
     Ok(out)
 }
 
+/// Samples each face boundary edge into a UV polyline in loop traversal
+/// order, with periodic axes unwrapped continuously along the edge. The
+/// parametric intersection seed search walks these arcs for boundary roots.
+pub fn face_boundary_uv_arcs(
+    body: &Body,
+    face: FaceId,
+    samples_per_edge: usize,
+) -> Vec<Vec<(f64, f64)>> {
+    let Ok(geometry) = body.face(face) else {
+        return Vec::new();
+    };
+    let Some(loops) = body.topo().face_loops(face) else {
+        return Vec::new();
+    };
+    let period_u = match geometry.surface {
+        Surface::Cylinder(_)
+        | Surface::Cone(_)
+        | Surface::Sphere(_)
+        | Surface::Revolution(_)
+        | Surface::Torus(_) => Some(std::f64::consts::TAU),
+        _ => None,
+    };
+    let period_v = match geometry.surface {
+        Surface::Torus(_) => Some(std::f64::consts::TAU),
+        _ => None,
+    };
+    let unwrap = |value: f64, previous: Option<f64>, period: Option<f64>| -> f64 {
+        let (Some(p), Some(prev)) = (period, previous) else {
+            return value;
+        };
+        if p <= 0.0 {
+            return value;
+        }
+        let mut x = value;
+        while x - prev > 0.5 * p {
+            x -= p;
+        }
+        while prev - x > 0.5 * p {
+            x += p;
+        }
+        x
+    };
+    let count = samples_per_edge.max(16);
+    let mut arcs = Vec::new();
+    for bound in loops {
+        for use_ in &bound.uses {
+            let Ok(edge) = body.edge(use_.edge) else {
+                continue;
+            };
+            if edge.degenerated {
+                continue;
+            }
+            let (t0, t1) = edge.range;
+            let reversed = !use_.sense.is_forward();
+            let mut pts: Vec<(f64, f64)> = Vec::with_capacity(count + 1);
+            let mut seed: Option<(f64, f64)> = None;
+            let mut previous: Option<(f64, f64)> = None;
+            for k in 0..=count {
+                let frac = k as f64 / count as f64;
+                let t = if reversed {
+                    t1 + (t0 - t1) * frac
+                } else {
+                    t0 + (t1 - t0) * frac
+                };
+                let Ok(p) = edge.curve.point(t) else {
+                    continue;
+                };
+                let Ok((raw_u, raw_v)) = surface_to_uv_seeded(&geometry.surface, p, seed) else {
+                    continue;
+                };
+                let u = unwrap(raw_u, previous.map(|p| p.0), period_u);
+                let v = unwrap(raw_v, previous.map(|p| p.1), period_v);
+                seed = Some((raw_u, raw_v));
+                previous = Some((u, v));
+                pts.push((u, v));
+            }
+            if pts.len() >= 2 {
+                arcs.push(pts);
+            }
+        }
+    }
+    arcs
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {

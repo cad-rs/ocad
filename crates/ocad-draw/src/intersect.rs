@@ -100,6 +100,10 @@ impl<'a> ocad_geomalgo::ParamSurface for SurfacePort<'a> {
         }
     }
 
+    fn seed_sample_counts(&self, window: ((f64, f64), (f64, f64))) -> (usize, usize) {
+        self.surface.domain_sample_counts(window)
+    }
+
     fn mesh_counts(&self) -> Option<(usize, usize)> {
         match self.surface {
             ocad_brep::Surface::Revolution(_)

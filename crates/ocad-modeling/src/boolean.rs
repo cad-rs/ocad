@@ -1822,9 +1822,13 @@ fn extrusion_plane_curves(
     }
 }
 
+type BoundaryArcs = Vec<Vec<(f64, f64)>>;
+
 fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, BoolError> {
     let mut section_data: Vec<SectionData> = Vec::new();
     let mut edge_cuts: BTreeMap<(Side, ocad_topo::EdgeId), Vec<f64>> = BTreeMap::new();
+    let mut boundary_cache: [BTreeMap<FaceId, BoundaryArcs>; 2] =
+        [BTreeMap::new(), BTreeMap::new()];
 
     // Face pairs: bounding-box overlap, then the closed-form dispatch.
     for face_a in faces_of(a) {
@@ -1897,6 +1901,13 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                     if let Some(win) = window_b {
                         port.with_uv_window(((win.0, win.1), (win.2, win.3)));
                     }
+                    let arcs = boundary_cache[1]
+                        .entry(face_b)
+                        .or_insert_with(|| {
+                            ocad_topoalgo::domain::face_boundary_uv_arcs(b, face_b, 33)
+                        })
+                        .clone();
+                    port.with_boundary_arcs(arcs);
                     ocad_geomalgo::march_imp_param(&x, &port, t)
                         .map_err(|e| BoolError::UnsupportedGeometry(e.to_string()))?
                 }
@@ -1908,6 +1919,13 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                     if let Some(win) = window_a {
                         port.with_uv_window(((win.0, win.1), (win.2, win.3)));
                     }
+                    let arcs = boundary_cache[0]
+                        .entry(face_a)
+                        .or_insert_with(|| {
+                            ocad_topoalgo::domain::face_boundary_uv_arcs(a, face_a, 33)
+                        })
+                        .clone();
+                    port.with_boundary_arcs(arcs);
                     ocad_geomalgo::march_imp_param(&y, &port, t)
                         .map_err(|e| BoolError::UnsupportedGeometry(e.to_string()))?
                 }
@@ -1926,6 +1944,20 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                     if let Some(win) = window_b {
                         port_b.with_uv_window(((win.0, win.1), (win.2, win.3)));
                     }
+                    let arcs_a = boundary_cache[0]
+                        .entry(face_a)
+                        .or_insert_with(|| {
+                            ocad_topoalgo::domain::face_boundary_uv_arcs(a, face_a, 33)
+                        })
+                        .clone();
+                    let arcs_b = boundary_cache[1]
+                        .entry(face_b)
+                        .or_insert_with(|| {
+                            ocad_topoalgo::domain::face_boundary_uv_arcs(b, face_b, 33)
+                        })
+                        .clone();
+                    port_a.with_boundary_arcs(arcs_a);
+                    port_b.with_boundary_arcs(arcs_b);
                     ocad_geomalgo::march_param_pair(&port_a, &port_b, t)
                         .map_err(|e| BoolError::UnsupportedGeometry(e.to_string()))?
                 }
