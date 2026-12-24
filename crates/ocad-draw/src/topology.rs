@@ -1850,11 +1850,13 @@ pub fn halfspace(session: &mut Session, args: &[String]) -> Result<String, Strin
     }
     let mut normal = cross / len;
     let mut sense = geometry.sense;
+    let mut face_forward = true;
     for sid in 0..shape.topo().len_shells() as u32 {
         if let Some(uses) = shape.topo().shell_faces(ShellId(sid))
             && let Some(use_) = uses.iter().find(|use_| use_.face == fid)
         {
-            sense ^= !use_.sense.is_forward();
+            face_forward = use_.sense.is_forward();
+            sense ^= !face_forward;
             break;
         }
     }
@@ -1862,15 +1864,11 @@ pub fn halfspace(session: &mut Session, args: &[String]) -> Result<String, Strin
         normal = -normal;
     }
     let to_reverse = (ref_pnt - foot).dot(&normal) > 0.0;
-    let mut body = shape.clone();
+    let mut body = crate::shapes::face_body(&shape, fid)?;
     let shell = body.add_shell(
         vec![FaceUse {
-            face: fid,
-            sense: if to_reverse {
-                Sense::Reversed
-            } else {
-                Sense::Forward
-            },
+            face: FaceId(0),
+            sense: Sense::from_bool(face_forward ^ to_reverse),
         }],
         geometry.tolerance.max(t().linear),
     );

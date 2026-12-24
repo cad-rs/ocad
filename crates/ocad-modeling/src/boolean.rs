@@ -7539,6 +7539,55 @@ fn region_kept(
     // shared sphere) has no boundary-piece witness clear of that boundary.
     // A point inside the region answers the material-side question away
     // from those edges.
+    if matches!(op, BoolOp::Fuse) {
+        let interior_uv = region_interior_uv(group, pieces, &geometry.surface)
+            .or_else(|| sphere_loop_interior_uv(own, face, outer, pieces, &geometry.surface, t));
+        if let Some((u, v)) = interior_uv
+            && let Ok(witness) = ocad_topoalgo::uv_to_surface_point(&geometry.surface, u, v)
+        {
+            match state(false, other, witness)? {
+                PointClass::Inside => {
+                    crate::trace!(
+                        "kept",
+                        "drop {side:?} {face:?}: fuse region interior inside other"
+                    );
+                    return Ok(false);
+                }
+                PointClass::Outside => {
+                    crate::trace!(
+                        "kept",
+                        "keep {side:?} {face:?}: fuse region interior outside other"
+                    );
+                    return Ok(true);
+                }
+                PointClass::OnBoundary => {
+                    if body_has_same_carrier_at(other, &geometry.surface, witness, t)
+                        && let Ok(offset) = offset_for(&witness)
+                    {
+                        let inward = witness - eps * offset;
+                        let outward = witness + eps * offset;
+                        let other_in = state(false, other, inward)?;
+                        let other_out = state(false, other, outward)?;
+                        let own_in = state(true, own, inward)?;
+                        let (material_other, void_other) = if own_in == PointClass::Inside {
+                            (other_in, other_out)
+                        } else {
+                            (other_out, other_in)
+                        };
+                        if material_other == PointClass::Inside && void_other == PointClass::Outside
+                        {
+                            let keep = side == Side::A;
+                            crate::trace!(
+                                "kept",
+                                "same-surface overlap via interior {side:?} {face:?}: {keep}"
+                            );
+                            return Ok(keep);
+                        }
+                    }
+                }
+            }
+        }
+    }
     if !matches!(op, BoolOp::Fuse) {
         let interior_uv = region_interior_uv(group, pieces, &geometry.surface)
             .or_else(|| sphere_loop_interior_uv(own, face, outer, pieces, &geometry.surface, t));
@@ -7691,12 +7740,12 @@ fn region_kept(
             // midpoints the contact seam; try the next piece.
             continue;
         }
-        // A piece midpoint riding the other operand's boundary (a strip
-        // region whose every edge is a section curve on the other solid's
-        // wall) gives a location-dependent answer: the eps offset straddles
-        // that boundary, so one side classifies inside and the other
-        // outside regardless of the region's own nature. The piece is no
-        // witness; the interior fallback decides instead.
+        // A piece midpoint riding the other operand's boundary (a
+        // strip region whose every edge is a section curve on the other
+        // solid's wall) gives a location-dependent answer: the eps offset
+        // straddles that boundary, so one side classifies inside and the
+        // other outside regardless of the region's own nature. The piece is
+        // no witness; the interior fallback decides instead.
         if other_in != other_out {
             continue;
         }
@@ -9762,6 +9811,32 @@ mod table_split {
             }
             let p0 = point_of(&mut split, table, vs.0);
             let p1 = point_of(&mut split, table, vs.1);
+            // Section intervals inherit the domain expansion's tolerance
+            // overhang; trim them back to the endpoint vertices when both
+            // sit on the carrier so coincident section curves from adjacent
+            // face pairs normalize to the same range.
+            let vertex_tol = table
+                .tolerance_of(vs.0)
+                .max(table.tolerance_of(vs.1))
+                .max(1.0e-7);
+            let span = range.1 - range.0;
+            if span > 1.0e-12 && vs.0 != vs.1 {
+                let project = |p: Point3<f64>| {
+                    ocad_geom::project::curve_closest_point(&curve, range, p)
+                        .ok()
+                        .filter(|(_, distance)| *distance <= vertex_tol)
+                        .map(|(parameter, _)| parameter)
+                };
+                if let (Some(t0), Some(t1)) = (project(split.points[p0]), project(split.points[p1]))
+                    && t0 <= t1
+                    && t0 - range.0 > 1.0e-12
+                    && range.1 - t1 > 1.0e-12
+                    && (t0 - range.0).abs() <= 8.0 * vertex_tol
+                    && (t1 - range.1).abs() <= 8.0 * vertex_tol
+                {
+                    range = (t0, t1);
+                }
+            }
             let curve_idx = split.section_curves.len();
             split.section_curves.push(curve3_to_section(&curve)?);
             split.section_reached.push(table.tolerance_of(edge_row));

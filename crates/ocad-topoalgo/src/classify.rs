@@ -906,6 +906,45 @@ pub fn classify_point_in_body(
     })
 }
 
+/// Side classification for a one-face open solid (the halfspace form): the
+/// face's supporting surface divides space and the effective outward normal
+/// selects the material side. Closed one-face primitives (spheres, tori) are
+/// excluded by the caller and keep the ray rules.
+fn halfspace_side_class(
+    body: &Body,
+    use_: ocad_topo::FaceUse,
+    p: Point3<f64>,
+    t: &Tolerances,
+) -> Result<PointClass, ClassifyError> {
+    let geometry = body.face(use_.face).map_err(|_| ClassifyError::Missing)?;
+    let surface = &geometry.surface;
+    let Ok((u, v)) = surface_to_uv(surface, p) else {
+        return Ok(PointClass::Outside);
+    };
+    let foot = uv_to_surface_point(surface, u, v).map_err(domain_map)?;
+    let (du, dv) = surface
+        .derivatives(u, v)
+        .map_err(|_| ClassifyError::Unsupported)?;
+    let cross = du.cross(&dv);
+    let len = cross.norm();
+    if !(len.is_finite() && len > 1.0e-14) {
+        return Err(ClassifyError::Unsupported);
+    }
+    let mut normal = cross / len;
+    if geometry.sense != use_.sense.is_forward() {
+        normal = -normal;
+    }
+    let signed = (p - foot).dot(&normal);
+    let tol = t.linear.max(1.0e-12);
+    Ok(if signed < -tol {
+        PointClass::Inside
+    } else if signed > tol {
+        PointClass::Outside
+    } else {
+        PointClass::OnBoundary
+    })
+}
+
 /// [`classify_point`] backed by a per-body face-domain cache.
 pub fn classify_point_cached(
     body: &Body,
@@ -941,6 +980,17 @@ pub fn classify_point_cached(
                 return Ok(PointClass::OnBoundary);
             }
         }
+    }
+    let single_open_face = faces.len() == 1
+        && body.solid(solid).is_ok_and(|data| data.voids.is_empty())
+        && body.face(faces[0].face).is_ok_and(|geometry| {
+            !matches!(
+                geometry.surface,
+                ocad_brep::Surface::Sphere(_) | ocad_brep::Surface::Torus(_)
+            )
+        });
+    if single_open_face {
+        return halfspace_side_class(body, faces[0], p, t);
     }
     // Ray parity ladder: unit directions, deterministic order. The swept
     // faces' member tables build once per query (every direction reuses

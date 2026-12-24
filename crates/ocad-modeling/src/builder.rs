@@ -161,8 +161,10 @@ pub fn boolean_with_builder(
     if let Some(body) = crate::boolean::same_carrier_solid_containment(op, a, b, t) {
         return Ok(body);
     }
-    if crate::boolean::shares_sphere_carrier(a, b) {
-        return crate::boolean::boolean(op, a, b, t);
+    if crate::boolean::shares_sphere_carrier(a, b)
+        && let Ok(body) = crate::boolean::boolean(op, a, b, t)
+    {
+        return Ok(body);
     }
     let mut engine = SplitEngine::load(
         a,

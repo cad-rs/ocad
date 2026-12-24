@@ -3025,3 +3025,31 @@ bool 12/12, 哨兵全绿. 测量层 ocad-topoalgo 零改动, 语料门与 pin �
 - 新增 `crates/ocad-kernel/src/fast_path.rs`：进程级读取 `SKIP_FAST_PATH` 环境变量，默认关闭所有保留的几何化约快速路；`SKIP_FAST_PATH=0|false|off|none` 可临时重新启用全部快速路作对照。快速路实现代码全部保留，不删除。
 - 门控位置：快速实现函数保持纯粹、不感知开关；开关放在调用方的判定/选择函数前半部分（例如 `point_to_uv_seeded` 的 torus 分支、`surface_distance` 的闭式距离选择、`surface_to_uv_seeded` 的 Spline/Offset 分支、`intersect_segments` 的样条分派）。作为“是否可归约”判定函数的接口（`plane_view`/`geometric_plane`/`canonical_surface`/`is_bilinear_patch`/`spline_face_covers_domain` 等）把开关放在函数第一行，保持调用方流程不变。
 - 通用路径补全：`ff.rs::spline_section_curves` 的截面曲线容差按参考 lifts 到 `max(tol1,tol2,5e-6)`（与既有双平面样条路径一致）；`domain.rs::offset_analytic` 改用几何 crate 的解析偏置映射（含左手标架符号）；偏移面通用投影、`measure.rs` 偏移面积分、`phases.rs` 通用曲线-曲线公共段（沿用 `ocad-geomalgo::extrema`）、`builder.rs` 同域面内点判定均按参考形态落地。默认关闭开关下 `cargo xtask ci` 全量通过（含 `ocad-topoalgo` 的 15 相位 staged 表比对 77 案）。
+
+## 170. 复杂布尔清理：曲面半空间、截面区间修剪、面域内部见证与球载波回退 (2026-12-24)
+
+### 170.1 参考与根因
+
+- 半空间语义：`BRepPrimAPI_MakeHalfSpace.cxx:40-260`（`FindExtrema` 求面/边/顶点最近投影与 `getNormalOnFace` 法向，`isOutside` 为 `dot(normal, refPnt-minPnt) > 0`，参考点在外侧时反转整个壳）；`BRepPrimAPI_MakeHalfSpace.hxx:36-48` 明确半空间为以单面/单壳为界的无限实体。`TopOpeBRep_ShapeIntersector.cxx:1087-1236`（`OneShapeIsHalfSpace` 排除球/圆环等单面闭合体）与 `:1238-1360`（`GetNewSolid` 用面内四分点沿 UV 中点法向平移 1e10 构造 infinity 面，仅用于分类包围盒）。E3 的 `bsurf2` 为拉伸 B 样条曲面单面实体；原 `halfspace_plane` 只认平面载体，落回通用布尔后面域分类把单面实体的开放壳当成闭合体，导致同时保留切割两侧面片、结果双实体且多面（面积 1.0227 对参考 0.402138）。参考 `halfspace` 输出单壳单实体的拓扑（V4/E4/W1/F1/SHELL1/SOLID1）也说明 DRAW 命令不应复制输入壳。
+- 截面区间修剪：`ff.rs:744-775` 的 `expand_domains`/`expand_surface` 按`2*my_tol` 放大面参数域，`clip_curve` 直接以放大域边界作为截面段端点。P8/Q2/Q8 的 pro16389 中，柱面与平面相交生成的截面区间带 `6e-7` 端点悬垂（顶点在区间内 `0..100`，区间为 `-6e-7..100.0000006`）；与相邻面生成的精确区间因采样量化不同无法焊接，重复边破坏顶面 DCEL，使面域分组产生零面积环并丢面。
+- 融合面域分类：`region_kept` 的 Fuse 分支只从外环片中点偏移探测对侧实体；C1 的球楔面边界本身压在对方边界上，片中点落缝时两侧读数落在对方边界同侧，误判为埋在对方内部/外部，导致保留错误平面组合（B/E 而非 C/D）并使三面共边。参考行为对应按面域内部点做内外判定（BOPAlgo 的 face classification 语义）。
+- 球载波分派：`shares_sphere_carrier` 的旧布尔路径带同载体球面特殊处理，B7/B9、C9/D1/D4/D5 依赖它；D8/D9 的结果为双壳双实体（V6/E11/W8/F8/SHELL2/SOLID2 与 V6/E12/W8/F8/SHELL2/SOLID2），旧单壳重建的验证拒绝该形状，而 SplitEngine/Builder 的多 cell 路径能给出参考拓扑。
+- `prism` 基面：N6 的 `aface` 顶层为单面壳（SHELL1/FACE1/SOLID0）；参考 `prism` 接受单面或单面壳，旧实现只接受无壳单面（`single_face` 要求 `len_shells()==0`）。上游 469c759 的通用回退已把条件放宽为 `len_faces()==1 && len_solids()==0`，本提交 rebase 后无需保留独立改动。
+
+### 170.2 决策
+
+- `ocad-topoalgo/src/classify.rs` 新增 `halfspace_side_class`：对无空洞的单面 solid（排除 Sphere/Torus 全闭合面）用载体逆映射求足点与法向，按有效外法向（`geometry.sense` 与壳 face-use 组合）划分材料侧，边界容差内返回 `OnBoundary`；`classify_point_cached` 在射线阶梯前走该分支。`ocad-draw/src/topology.rs::halfspace` 改用 `face_body` 抽取输入面并保留原壳 face-use 朝向（翻转时整体取反），不再复制输入壳，输出与参考一致的单壳单实体。
+- `ocad-modeling/src/boolean.rs::table_split::split_from_engine` 在构造截面片前把区间端点投影回端点顶点：当两端投影距离在顶点容差内且两端都相对区间端点内收（`t0-range.0 > 0` 且 `range.1-t1 > 0`）时取投影参数；限制双侧内收避免误改单侧浮点微小偏差（H2 回归即由此产生）。仅此预处理，不改变 `drop_redundant_sections` 的几何去重规则。
+- `region_kept` 的 Fuse 路径先用 `region_interior_uv`/`sphere_loop_interior_uv` 取区域内部见证点，对另一实体分类：Inside 丢弃自然、Outside 保留；OnBoundary 时仅同载体（`body_has_same_carrier_at`）且两侧偏移探测确认同向外法向（`material_other == Inside` 且 `void_other == Outside`）才走“保留 A、丢弃 B”的同面去重；反向接触面（如并排盒共享面）继续原有片循环并按 void 侧被对方占据丢弃。原 Fuse 片循环前移 `other_in != other_out` 缝点跳过逻辑，避免边界片中点误判；原非 Fuse 的同判据去重保留在原位或合并，Cut/Common 语义不变。
+- `ocad-modeling/src/builder.rs::boolean_with_builder` 先尝试共享球载体旧布尔路径；仅在旧路径返回 `Err`（例如 D8/D9 的单壳验证拒绝多实体结果）时继续走 SplitEngine/Builder 多 cell 路径。
+
+### 170.3 实现与验证
+
+- 代码：`crates/ocad-draw/src/topology.rs`（半空间）、`crates/ocad-topoalgo/src/classify.rs`、`crates/ocad-modeling/src/{boolean.rs,builder.rs}`。
+- 语料（官方 profile，`--jobs 6`）：`boolean/bcut_complex` **96 ok / 11 failed / 46 skipped(data)**（基线 89/18/46 → 修复 E3、P8、Q2、Q8、D8、D9、N6 七个；H2 保持通过）；`boolean/bfuse_complex` **97 ok / 17 failed / 51 skipped(data)**（基线 95/19/51 → 修复 C1、E9）；两个网格其余原有测试无回归。
+- 单案验证：E3 拓扑 V4/E6/W4/F4/SHELL1/SOLID1、面积 0.402109（期望 0.402138）；P8/Q2/Q8 面积 312467 且拓扑 V16/E26/W10/F10/SHELL1/SOLID1；C1 拓扑 V6/E14/W8/F8/SHELL1/SOLID1、面积 445.059；D8 拓扑 V6/E11/W8/F8/SHELL2/SOLID2、面积 282.913；D9 面积 269.65 且有效；N6 面积 562034。
+
+### 170.4 剩余挂账
+
+- `bcut_complex` 剩 11 个：F1/F9/H3/H4/I4/I6/O2/O5（多为空结果或复杂曲面分类/相切边）、F2（缺一条内部切触边线框，26 边 25 边计数与参考一致但 wire 13 对 14）、I2（compound 边载体在布尔路径未实现）、Q9（复合形体切割结果测量不支持）。
+- `bfuse_complex` 剩 17 个：C4/C5（倾斜圆柱端面与平面近接触时的边界压印与 cell 划分）、C8/E7/F5/Q2/G2/G4/I9/K3/K5/L9/M4/N7/Q5/Q7/S2（面积偏差、重复面/线框或复杂曲面相交）。
