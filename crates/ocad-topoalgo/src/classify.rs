@@ -420,6 +420,9 @@ fn ray_face_hits_with_swept(
                     return Ok(out);
                 };
                 let distance = (q - origin).dot(&direction);
+                if distance <= t.linear {
+                    continue;
+                }
                 push_domain_uv_hit(&mut out, body, face, swept, (u, v), q, distance, t)?;
             }
         }
@@ -2104,6 +2107,20 @@ mod tests {
         assert!(
             outside.hits.is_empty() && !outside.grazing,
             "off-patch plane hit must be no carrier hit: {outside:?}"
+        );
+        let behind = ray_face_hits_prepared(
+            &body,
+            face,
+            Point3::new(0.5, 0.5, -1.0),
+            nalgebra::Vector3::new(0.0, 0.0, -1.0),
+            &t,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            behind.hits.is_empty() && !behind.grazing,
+            "a crossing behind the ray origin must be filtered: {behind:?}"
         );
     }
 }

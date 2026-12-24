@@ -545,7 +545,7 @@ fn analyze_shrunk_data(table: &mut SplitTable, sid: SegmentId, sr: &ShrunkRange)
 /// segment replaces itself with its full window's consecutive pieces, each
 /// piece gets its shrunk data, and pieces without a valid range fuse
 /// their endpoint vertices (which re-initializes their edges' pools).
-fn split_pave_blocks(
+pub(crate) fn split_pave_blocks(
     table: &mut SplitTable,
     edges: &BTreeSet<RowId>,
     add_interfs: bool,

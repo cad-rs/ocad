@@ -3053,3 +3053,22 @@ bool 12/12, 哨兵全绿. 测量层 ocad-topoalgo 零改动, 语料门与 pin �
 
 - `bcut_complex` 剩 11 个：F1/F9/H3/H4/I4/I6/O2/O5（多为空结果或复杂曲面分类/相切边）、F2（缺一条内部切触边线框，26 边 25 边计数与参考一致但 wire 13 对 14）、I2（compound 边载体在布尔路径未实现）、Q9（复合形体切割结果测量不支持）。
 - `bfuse_complex` 剩 17 个：C4/C5（倾斜圆柱端面与平面近接触时的边界压印与 cell 划分）、C8/E7/F5/Q2/G2/G4/I9/K3/K5/L9/M4/N7/Q5/Q7/S2（面积偏差、重复面/线框或复杂曲面相交）。
+## 171. 布尔测试网格通用路径修复：射线距离过滤、精确射线分类与既有 pave block 后处理 (2026-12-24)
+
+### 171.1 参考 (规则 6, 只读)
+
+- 实体分类的正向射线过滤：`BRepClass3d_SClassifier.cxx:375-450` 对每个面调用 `IntCurvesFace_Intersector::Perform(L, minW, maxW)` 并检查交点 `WParameter` 与 0 的关系；参考只统计射线原点正向区间内的交点（`IntCurvesFace_Intersector` 的范围求交天然裁掉原点后方交点）。本仓 `ocad-topoalgo/src/classify.rs` 的样条分支此前把 `spline_ray_hits` 返回的整条直线交点全部计入，包括 `distance <= 0` 的身后交点，凸体内部点的 +x 射线会把前、后两个交点都算成穿越，奇偶性反相。
+- 面域精确回退的探测射线：`BRepClass_FClassifier.cxx` 调 `TopClass_FaceClassifier.pxx:30-145`；射线由 `BRepClass_FaceExplorer.cxx:111-280` 的 `Segment`/`OtherSegment` 选定（`Probing_Start=0.123`、`Probing_Step=0.2111`、`Probing_End=0.7`，从查询点指向边曲线上的探测点，剔除过近点、近切方向、两端共线方向，并用 `IntRes2d` 精确求射线与边的交点）；`CSLib_Class2d::SiDans` 的多边形容差带判 Uncertain 时转回精确面分类器。本仓旧 `exact_loop_inside` 固定水平 +u 射线，射线恰好经过圆弧接缝采样点（`v=0`）时半开区间规则漏算/多算交点，C7 的近边缘点被误判 Outside。
+- 既有 pave block 的 MakeBlocks 后处理：`BOPAlgo_PaveFiller_6.cxx` `MakeBlocks` L649-1155 在构造每对截线块后调用两种 `ProcessExistingPaveBlocks`（L3087-3290：截面边/实体边包围盒相交时检查既有 ON/IN block 的边面距离；L3186-3290：`PutBoundPaveOnCurve` 生成的有界顶点与既有 block 的 `ComputeVE` 判定），把命中的既有 pave block 经 `PreparePostTreatFF`（L3624-3656）加入后处理；`PostTreatFF`（L1180-1688）在同批截面边与既有边上运行子 PaveFiller，把既有边的 pave block 在落点处切分并写回 `aDMExEdges`/顶点 SD，随后 `UpdateFaceInfo`（L1688-1790）与 `UpdatePaveBlocks`（L3694）更新面书与 pave block。本仓 `make_blocks.rs` 的 `process_existing_bound_vertices`/`process_existing_after_edge` 此前只登记面书，没有对既有 block 落 cut 或切分；B5 的 b60 样条边 `row 6` 因此保持单段，面环被切成少一块区域（结果 20 面/4 实体，参考 24 面/6 实体）。
+
+### 171.2 决策
+
+- `classify.rs` 样条射线命中在 `push_domain_uv_hit` 前过滤 `distance <= t.linear`，与其他面型（平面/圆锥/圆环/扫掠）的正向过滤口径一致；新增样条背后命中单测断言。
+- `domain.rs::SweptFaceDomain` 的精确回退改为参考式探测射线阶梯：先试 `(1,0)`、`(0,1)`，再按边界链内部采样点（0.123/0.3341/0.5452 分数位置）生成探测方向；每条射线沿边曲线 64 段采样求 2D 有向距离 `cross(dir, p - q)`，符号变化二分到根后按射线正向参数计数，采样点落在射线容差带内即判该方向歧义并换下一方向；所有方向歧义时再退回 `exact_periodic_inside`/`winding_side`。周期面仍走既有周期分类器。
+- `make_blocks.rs` 后处理：在 `post_treat_ff` 生成截面段并融合端点后，把截面段端点（以及 `PutBoundPaveOnCurve` 的 bound 顶点）对两接触面 ON/IN 既有 block 的端点投影按 `tol_v + tol_e + CONFUSION` 判定，命中则在既有 segment 上追加该顶点的 interior cut，复用既有 `split_pave_blocks` 切分池，并把面书 `blocks_on/in/sc` 与 `pb_faces_map` 由旧 segment 重映射到新段。**与参考的差异（已记录）**：参考把这些既有 block 交给 `PostTreatFF` 的子 PaveFiller 通过 VE/EE 自动切分；本仓暂不递归启动子 SplitEngine，而是直接按同一投影落点追加 cut 并切分，语义等价于参考子 PaveFiller 对该单顶点-单边命中的结果，后续接入通用子 PaveFiller 后再替换此局部路径。
+
+### 171.3 实现与验证
+
+- 代码：`crates/ocad-topoalgo/src/{classify.rs, domain.rs, make_blocks.rs, phases.rs}`（`split_pave_blocks` 改为 `pub(crate)` 供 MakeBlocks 后处理复用）。
+- 单测：`planar_spline_patch_ray_hits_respect_the_patch_bounds` 增加射线原点后方交点必须被过滤的断言；`domain.rs` 新增 `disc_rim_points_classify_through_the_exact_ray_fallback`（圆盘边缘内外 1e-6 处经精确探测射线判定）；`ocad-topoalgo --lib` 113/113 通过。
+- 语料（官方 profile，默认快速路关闭）：`boolean/boptuc_complex` **60 passed / 0 failed / 13 skipped(data)**（基线失败 B5/B7/C7/F8/F9 全部修复；B5 拓扑 14 顶点/36 边/24 面/6 壳/6 实体与参考一致，B7 面积 23235.6/体积 187500、C7 面积 12566.4/体积 9817.48 与参考一致）。回归抽检：`boolean/bfuse_simple` **102 passed / 0 failed**；`boolean/bfuse_complex` **95 passed / 19 failed / 51 skipped(data)**（§166 旧基线 94/20/51，未引入回归）；`bcut_simple` 的 G6 走通用 `split_mutual_section_crossings` 在 debug 下耗时数分钟，本轮未跑完该网格。

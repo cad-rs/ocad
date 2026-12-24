@@ -2511,8 +2511,21 @@ impl SweptFaceDomain {
         (query_u, query_v)
     }
 
-    fn exact_loop_inside(&self, loop_index: usize, qu: f64, qv: f64) -> Option<bool> {
-        if self.period_u.is_some() || self.period_v.is_some() {
+    /// Exact parity of one loop along a probing ray `(qu, qv) + s * dir`.
+    /// Returns `None` when the ray grazes a boundary sample or runs along
+    /// an edge (the direction is ambiguous and the caller retries), and
+    /// `Some(inside)` otherwise. Mirrors the reference face classifier's
+    /// line/edge intersection: the ray line's signed offset is sampled
+    /// along each curve and every sign change is bisected to the crossing.
+    fn exact_loop_inside_dir(
+        &self,
+        loop_index: usize,
+        qu: f64,
+        qv: f64,
+        dir: (f64, f64),
+    ) -> Option<bool> {
+        let dnorm = dir.0.hypot(dir.1);
+        if dnorm <= 1.0e-12 {
             return None;
         }
         let mut crossings = 0usize;
@@ -2532,6 +2545,11 @@ impl SweptFaceDomain {
             };
             let mut prev_t = t0;
             let mut prev_uv = point_at(prev_t, None)?;
+            let signed = |uv: (f64, f64)| -> f64 { dir.0 * (uv.1 - qv) - dir.1 * (uv.0 - qu) };
+            let ambiguous = |uv: (f64, f64)| -> bool {
+                let len = (uv.0 - qu).hypot(uv.1 - qv).max(1.0);
+                signed(uv).abs() <= 1.0e-11 * dnorm * len
+            };
             for k in 1..=STEPS {
                 let t = if k == STEPS {
                     t1
@@ -2539,14 +2557,20 @@ impl SweptFaceDomain {
                     t0 + (t1 - t0) * (k as f64) / (STEPS as f64)
                 };
                 let uv = point_at(t, Some(prev_uv))?;
-                if (prev_uv.1 < qv) != (uv.1 < qv) {
+                let s0 = signed(prev_uv);
+                let s1 = signed(uv);
+                if ambiguous(prev_uv) || ambiguous(uv) {
+                    return None;
+                }
+                if (s0 < 0.0) != (s1 < 0.0) {
                     let mut a = prev_t;
                     let mut b = t;
-                    let fa = prev_uv.1 - qv;
+                    let fa = s0;
                     for _ in 0..48 {
                         let m = 0.5 * (a + b);
                         let uvm = point_at(m, Some(prev_uv))?;
-                        if ((uvm.1 - qv) < 0.0) == (fa < 0.0) {
+                        let sm = signed(uvm);
+                        if (sm < 0.0) == (fa < 0.0) {
                             a = m;
                         } else {
                             b = m;
@@ -2557,7 +2581,8 @@ impl SweptFaceDomain {
                     }
                     let root = 0.5 * (a + b);
                     let root_uv = point_at(root, Some(prev_uv))?;
-                    if root_uv.0 > qu {
+                    let along = dir.0 * (root_uv.0 - qu) + dir.1 * (root_uv.1 - qv);
+                    if along > 0.0 {
                         crossings += 1;
                     }
                 }
@@ -2566,6 +2591,56 @@ impl SweptFaceDomain {
             }
         }
         Some(crossings % 2 == 1)
+    }
+
+    /// Exact face classification with the reference classifier's probing
+    /// ray ladder: the axis rays first, then rays aimed at interior points
+    /// of the boundary chain (the reference's boundary sampling points).
+    /// A direction that grazes a boundary sample or curve is skipped.
+    fn exact_ray_classify(&self, u: f64, v: f64) -> Option<bool> {
+        if self.period_u.is_some() || self.period_v.is_some() {
+            return None;
+        }
+        let mut directions: Vec<(f64, f64)> = vec![(1.0, 0.0), (0.0, 1.0)];
+        for chain in &self.chains {
+            if chain.len() < 3 {
+                continue;
+            }
+            let n = chain.len();
+            for fraction in [0.123f64, 0.3341, 0.5452] {
+                let position = ((n - 1) as f64) * fraction + 0.37;
+                let index = (position.floor() as usize).min(n - 2);
+                let local = (position - index as f64).clamp(0.05, 0.95);
+                let a = chain[index];
+                let b = chain[index + 1];
+                let point = (a.0 + (b.0 - a.0) * local, a.1 + (b.1 - a.1) * local);
+                directions.push((point.0 - u, point.1 - v));
+            }
+        }
+        for dir in directions {
+            let mut inside_count = 0usize;
+            let mut clean = true;
+            for loop_index in 0..self.chains.len() {
+                if self.chain_edges[loop_index].is_empty() {
+                    continue;
+                }
+                match self.exact_loop_inside_dir(loop_index, u, v, dir) {
+                    Some(inside) => {
+                        if inside {
+                            inside_count += 1;
+                        }
+                    }
+                    None => {
+                        clean = false;
+                        break;
+                    }
+                }
+            }
+            if clean {
+                return Some(inside_count % 2 == 1);
+            }
+        }
+        None
     }
 
     /// One probing ray from the query: parity of crossings with every
@@ -2656,22 +2731,6 @@ impl SweptFaceDomain {
             }
         }
         None
-    }
-
-    fn exact_face_inside(&self, u: f64, v: f64) -> Option<bool> {
-        if self.period_u.is_some() || self.period_v.is_some() {
-            return None;
-        }
-        let mut inside_count = 0usize;
-        for loop_index in 0..self.chains.len() {
-            if self.chain_edges[loop_index].is_empty() {
-                continue;
-            }
-            if self.exact_loop_inside(loop_index, u, v)? {
-                inside_count += 1;
-            }
-        }
-        Some(inside_count % 2 == 1)
     }
 
     fn winding_side(&self, u: f64, v: f64) -> DomainSide {
@@ -2775,7 +2834,7 @@ impl SweptFaceDomain {
             }
         }
         if uncertain {
-            if let Some(inside) = self.exact_face_inside(u, v) {
+            if let Some(inside) = self.exact_ray_classify(u, v) {
                 return Ok(if inside {
                     DomainSide::Inside
                 } else {
@@ -4447,6 +4506,31 @@ mod tests {
         );
         assert_eq!(
             point_in_domain(&body, face, 3.0, 0.0, &t).unwrap(),
+            DomainSide::Outside
+        );
+    }
+
+    #[test]
+    fn disc_rim_points_classify_through_the_exact_ray_fallback() {
+        // Just inside and outside the rim: the sampled polygon is
+        // ambiguous this close to the boundary, and the exact probing
+        // rays from the face classifier must settle both sides.
+        let (body, face) = two_arc_disc();
+        let t = tols();
+        assert_eq!(
+            point_in_domain(&body, face, 1.0 - 1.0e-6, 0.0, &t).unwrap(),
+            DomainSide::Inside
+        );
+        assert_eq!(
+            point_in_domain(&body, face, 1.0 + 1.0e-6, 0.0, &t).unwrap(),
+            DomainSide::Outside
+        );
+        assert_eq!(
+            point_in_domain(&body, face, -1.0 + 1.0e-6, 0.0, &t).unwrap(),
+            DomainSide::Inside
+        );
+        assert_eq!(
+            point_in_domain(&body, face, -1.0 - 1.0e-6, 0.0, &t).unwrap(),
             DomainSide::Outside
         );
     }
