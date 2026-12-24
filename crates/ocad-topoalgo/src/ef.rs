@@ -1550,6 +1550,8 @@ fn circle_quadric(
     let f = |t: f64| quadric.value(&circle.point(t));
     let mut out = Vec::new();
     let steps = 128;
+    let mut samples: Vec<(f64, f64)> = Vec::with_capacity(steps + 1);
+    samples.push((range.0, f(range.0)));
     let mut prev_t = range.0;
     let mut prev_v = f(prev_t);
     let mut in_band = false;
@@ -1596,8 +1598,69 @@ fn circle_quadric(
         } else {
             in_band = false;
         }
+        samples.push((t, v));
         prev_t = t;
         prev_v = v;
+    }
+    // Tangential contacts touch zero without a sign change: refine every
+    // local minimum of |f| and keep touches within the tolerance band
+    // (the reference's curve/face extremum sweep finds these contacts).
+    let refine_min = |a: f64, b: f64| -> (f64, f64) {
+        let phi = 0.618_033_988_749_894_9;
+        let mut lo = a;
+        let mut hi = b;
+        let mut m1 = hi - phi * (hi - lo);
+        let mut m2 = lo + phi * (hi - lo);
+        let mut f1 = f(m1).abs();
+        let mut f2 = f(m2).abs();
+        for _ in 0..80 {
+            if hi - lo <= 1.0e-14 * span.max(1.0) {
+                break;
+            }
+            if f1 < f2 {
+                hi = m2;
+                m2 = m1;
+                f2 = f1;
+                m1 = hi - phi * (hi - lo);
+                f1 = f(m1).abs();
+            } else {
+                lo = m1;
+                m1 = m2;
+                f1 = f2;
+                m2 = lo + phi * (hi - lo);
+                f2 = f(m2).abs();
+            }
+        }
+        let t = 0.5 * (lo + hi);
+        (t, f(t).abs())
+    };
+    for i in 1..samples.len().saturating_sub(1) {
+        let (_, vi) = samples[i];
+        let vi = vi.abs();
+        if vi > samples[i - 1].1.abs() || vi > samples[i + 1].1.abs() {
+            continue;
+        }
+        let (tm, fm) = refine_min(samples[i - 1].0, samples[i + 1].0);
+        if fm > tol {
+            continue;
+        }
+        if out
+            .iter()
+            .any(|part| matches!(part, EfPart::Point { t, .. } if (t - tm).abs() <= 1.0e-9 * span.max(1.0)))
+        {
+            continue;
+        }
+        let p = circle.point(tm);
+        if let Some((u, v2)) = quadric.uv(&p) {
+            if domain(u, v2) {
+                let tangent = circle.derivative(tm);
+                let slope = tangent.dot(&surface_gradient(quadric, &p)).abs();
+                out.push(EfPart::Point {
+                    t: tm,
+                    window: crossing_window(tm, slope, tol),
+                });
+            }
+        }
     }
     out
 }

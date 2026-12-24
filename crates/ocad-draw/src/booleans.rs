@@ -271,6 +271,16 @@ pub fn bsection(session: &mut Session, args: &[String]) -> Result<String, String
         session.set_shape(&args[0], result);
         return Ok(String::new());
     }
+    // The face-pair solver can also handle a single-face pair; prefer its
+    // trimmed result when the face/face stage produced section curves,
+    // otherwise keep the direct surface-pair solver below.
+    if let Ok((result, from_ff)) = ocad_modeling::section_with_builder_ff(&a_s1, &a_s2, &t())
+        && from_ff
+        && result.topo().len_edges() > 0
+    {
+        session.set_shape(&args[0], result);
+        return Ok(String::new());
+    }
     // The flag tail: every token is consumed silently (the approximation
     // and pcurve flags have no ocad carrier effect yet).
     let face_surface = |body: &ocad_brep::Body| -> crate::session::CarrierSurface {

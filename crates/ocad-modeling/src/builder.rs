@@ -568,6 +568,17 @@ fn same_surface_section_edges(a: &Body, b: &Body, t: &Tolerances) -> Vec<Section
 /// Runs the split engine over two solid bodies and returns the section
 /// curves as an edge-and-vertex body (the staged `bopsection` consumer).
 pub fn section_with_builder(a: &Body, b: &Body, t: &Tolerances) -> Result<Body, BoolError> {
+    section_with_builder_ff(a, b, t).map(|(body, _)| body)
+}
+
+/// [`section_with_builder`] that also reports whether any section curve
+/// came from the face/face intersection stage (rather than only boundary
+/// or shared-edge images).
+pub fn section_with_builder_ff(
+    a: &Body,
+    b: &Body,
+    t: &Tolerances,
+) -> Result<(Body, bool), BoolError> {
     let mut engine = SplitEngine::load(
         a,
         b,
@@ -687,9 +698,18 @@ pub fn section_with_builder(a: &Body, b: &Body, t: &Tolerances) -> Result<Body, 
         };
         push_section_candidate(&mut candidates, edge, dedup_tol);
     }
-    for edge in same_surface_section_edges(a, b, t) {
+    let same_surface = same_surface_section_edges(a, b, t);
+    for edge in same_surface {
         push_section_candidate(&mut candidates, edge, dedup_tol);
     }
+    let from_ff = table.contacts_ff().iter().any(|contact| {
+        contact.curves.iter().any(|&ci| {
+            table
+                .section_curves()
+                .get(ci)
+                .is_some_and(|sc| !sc.segments.is_empty())
+        })
+    });
     let mut builder = BodyBuilder::new();
     let weld_tol = t.linear.max(1.0e-6);
     let mut vertices: Vec<(Point3<f64>, VertexId)> = Vec::new();
@@ -723,7 +743,7 @@ pub fn section_with_builder(a: &Body, b: &Body, t: &Tolerances) -> Result<Body, 
             .add_edge_unchecked(edge.curve, edge.range, start, end, tolerance)
             .map_err(|e| BoolError::InvalidResult(format!("section edge: {e}")))?;
     }
-    Ok(builder.build())
+    Ok((builder.build(), from_ff))
 }
 
 /// The result's topology counts `(vertices, edges, faces, shells, solids)`.

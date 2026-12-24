@@ -36,6 +36,7 @@ struct Domain {
     v0: f64,
     v1: f64,
     u_periodic: bool,
+    v_periodic: bool,
 }
 
 impl Domain {
@@ -44,7 +45,26 @@ impl Domain {
     }
 
     fn uv_of_point_seeded(&self, p: Point3<f64>, seed: Option<(f64, f64)>) -> Option<(f64, f64)> {
-        let (mut u, v) = surface_to_uv_seeded(&self.surface, p, seed).ok()?;
+        let (mut u, mut v) = surface_to_uv_seeded(&self.surface, p, seed).ok()?;
+        let wrap = |mut x: f64, lo: f64, hi: f64| -> f64 {
+            if x < lo - 1.0e-9 || x > hi + 1.0e-9 {
+                let mid = 0.5 * (lo + hi);
+                let mut best: Option<f64> = None;
+                for turns in -2..=2 {
+                    let cand = x + f64::from(turns) * TAU;
+                    if cand >= lo - 1.0e-9
+                        && cand <= hi + 1.0e-9
+                        && best.is_none_or(|b| (cand - mid).abs() < (b - mid).abs())
+                    {
+                        best = Some(cand);
+                    }
+                }
+                if let Some(cand) = best {
+                    x = cand;
+                }
+            }
+            x
+        };
         if !self.u_periodic
             && matches!(
                 self.surface,
@@ -53,22 +73,11 @@ impl Domain {
                     | ocad_brep::Surface::Sphere(_)
                     | ocad_brep::Surface::Torus(_)
             )
-            && (u < self.u0 - 1.0e-9 || u > self.u1 + 1.0e-9)
         {
-            let mid = 0.5 * (self.u0 + self.u1);
-            let mut best: Option<f64> = None;
-            for turns in -2..=2 {
-                let cand = u + f64::from(turns) * TAU;
-                if cand >= self.u0 - 1.0e-9
-                    && cand <= self.u1 + 1.0e-9
-                    && best.is_none_or(|b| (cand - mid).abs() < (b - mid).abs())
-                {
-                    best = Some(cand);
-                }
-            }
-            if let Some(cand) = best {
-                u = cand;
-            }
+            u = wrap(u, self.u0, self.u1);
+        }
+        if !self.v_periodic && matches!(self.surface, ocad_brep::Surface::Torus(_)) {
+            v = wrap(v, self.v0, self.v1);
         }
         Some((u, v))
     }
@@ -400,6 +409,7 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
                 v0: bb.2,
                 v1: bb.3,
                 u_periodic: false,
+                v_periodic: false,
             })
         }
         ocad_brep::Surface::Cylinder(_)
@@ -434,6 +444,21 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
                 v0: vmin,
                 v1: vmax,
                 u_periodic: true,
+                v_periodic: false,
+            })
+        }
+        ocad_brep::Surface::Torus(_) => {
+            let (u0, u1, v0, v1, u_periodic, v_periodic) =
+                torus_face_window(body, loops, &geo.surface)?;
+            Some(Domain {
+                surface: geo.surface.clone(),
+                kind,
+                u0,
+                u1,
+                v0,
+                v1,
+                u_periodic,
+                v_periodic,
             })
         }
         _ => {
@@ -522,9 +547,180 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
                 v0,
                 v1,
                 u_periodic: false,
+                v_periodic: false,
             })
         }
     }
+}
+
+/// The UV window of a torus face: both torus axes are periodic, so the
+/// boundary samples of each loop are unwrapped continuously and the loop
+/// boxes merged in one periodic copy. A repeated seam edge or a closed
+/// sweep marks the full-turn axis periodic.
+fn torus_face_window(
+    body: &ocad_brep::Body,
+    loops: &[ocad_topo::Loop],
+    surface: &ocad_brep::Surface,
+) -> Option<(f64, f64, f64, f64, bool, bool)> {
+    let mut loop_boxes: Vec<((f64, f64), (f64, f64))> = Vec::new();
+    for bound in loops {
+        let mut u_lo = f64::INFINITY;
+        let mut u_hi = f64::NEG_INFINITY;
+        let mut v_lo = f64::INFINITY;
+        let mut v_hi = f64::NEG_INFINITY;
+        let mut prev: Option<(f64, f64)> = None;
+        let mut any = false;
+        let mut seen_edges = BTreeSet::new();
+        let mut full_u = false;
+        let mut full_v = false;
+        for item in &bound.uses {
+            let repeated = !seen_edges.insert(item.edge);
+            let Ok(geom) = body.edge(item.edge) else {
+                continue;
+            };
+            let mut samples: Vec<(f64, f64)> = Vec::new();
+            if geom.degenerated {
+                if let Some(vertex) = body.topo().edge_start(item.edge) {
+                    if let Ok(p) = body.point(vertex) {
+                        if let Ok(uv) = surface_to_uv(surface, p) {
+                            samples.push(uv);
+                        }
+                    }
+                }
+            } else {
+                let (t0, t1) = geom.range;
+                let reversed = !item.sense.is_forward();
+                for k in 0..=32 {
+                    let frac = k as f64 / 32.0;
+                    let t = if reversed {
+                        t1 + (t0 - t1) * frac
+                    } else {
+                        t0 + (t1 - t0) * frac
+                    };
+                    if let Ok(p) = geom.curve.point(t) {
+                        if let Ok((mut u, mut v)) = surface_to_uv(surface, p) {
+                            if TAU - u < 1.0e-9 {
+                                u = 0.0;
+                            }
+                            if TAU - v < 1.0e-9 {
+                                v = 0.0;
+                            }
+                            samples.push((u, v));
+                        }
+                    }
+                }
+            }
+            if samples.is_empty() {
+                continue;
+            }
+            let span = |values: &[f64]| -> f64 {
+                let lo = values.iter().copied().fold(f64::INFINITY, f64::min);
+                let hi = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                hi - lo
+            };
+            let raw_us: Vec<f64> = samples.iter().map(|s| s.0).collect();
+            let raw_vs: Vec<f64> = samples.iter().map(|s| s.1).collect();
+            if repeated {
+                let eps = 1.0e-7;
+                if span(&raw_us) <= eps {
+                    full_u = true;
+                }
+                if span(&raw_vs) <= eps {
+                    full_v = true;
+                }
+            }
+            let unwrap = |vals: &mut [f64], anchor: Option<f64>| {
+                if let Some(anchor) = anchor {
+                    vals[0] += ((anchor - vals[0]) / TAU).round() * TAU;
+                }
+                for k in 1..vals.len() {
+                    let prev = vals[k - 1];
+                    vals[k] += ((prev - vals[k]) / TAU).round() * TAU;
+                }
+            };
+            let (mut us, mut vs) = (raw_us, raw_vs);
+            unwrap(&mut us, prev.map(|q| q.0));
+            unwrap(&mut vs, prev.map(|q| q.1));
+            if span(&us) >= TAU - 1.0e-7 {
+                full_u = true;
+            }
+            if span(&vs) >= TAU - 1.0e-7 {
+                full_v = true;
+            }
+            for &u in &us {
+                u_lo = u_lo.min(u);
+                u_hi = u_hi.max(u);
+            }
+            for &v in &vs {
+                v_lo = v_lo.min(v);
+                v_hi = v_hi.max(v);
+            }
+            prev = Some((*us.last().unwrap_or(&us[0]), *vs.last().unwrap_or(&vs[0])));
+            any = true;
+        }
+        if any {
+            if full_u {
+                u_lo = 0.0;
+                u_hi = TAU;
+            }
+            if full_v {
+                v_lo = 0.0;
+                v_hi = TAU;
+            }
+            loop_boxes.push(((u_lo, u_hi), (v_lo, v_hi)));
+        }
+    }
+    if loop_boxes.is_empty() {
+        return None;
+    }
+    let outer = loop_boxes[0];
+    let align_loop = |range: (f64, f64), outer_range: (f64, f64)| -> (f64, f64) {
+        if range.1 > range.0 {
+            let local_center = 0.5 * (range.0 + range.1);
+            let outer_center = 0.5 * (outer_range.0 + outer_range.1);
+            let shift = ((outer_center - local_center) / TAU).round() * TAU;
+            (range.0 + shift, range.1 + shift)
+        } else {
+            range
+        }
+    };
+    let mut u_lo = f64::INFINITY;
+    let mut u_hi = f64::NEG_INFINITY;
+    let mut v_lo = f64::INFINITY;
+    let mut v_hi = f64::NEG_INFINITY;
+    for (k, &((lu0, lu1), (lv0, lv1))) in loop_boxes.iter().enumerate() {
+        let ((lu0, lu1), (lv0, lv1)) = if k == 0 {
+            ((lu0, lu1), (lv0, lv1))
+        } else {
+            (
+                align_loop((lu0, lu1), outer.0),
+                align_loop((lv0, lv1), outer.1),
+            )
+        };
+        u_lo = u_lo.min(lu0);
+        u_hi = u_hi.max(lu1);
+        v_lo = v_lo.min(lv0);
+        v_hi = v_hi.max(lv1);
+    }
+    let normalize = |lo: &mut f64, hi: &mut f64| -> bool {
+        let eps = 1.0e-9 * TAU;
+        if *hi - *lo >= TAU - eps {
+            *lo = 0.0;
+            *hi = TAU;
+            return true;
+        }
+        let mid = 0.5 * (*lo + *hi);
+        let shift = (mid / TAU).floor() * TAU;
+        *lo -= shift;
+        *hi -= shift;
+        false
+    };
+    let u_periodic = normalize(&mut u_lo, &mut u_hi);
+    let v_periodic = normalize(&mut v_lo, &mut v_hi);
+    if !(u_lo < u_hi && v_lo < v_hi) {
+        return None;
+    }
+    Some((u_lo, u_hi, v_lo, v_hi, u_periodic, v_periodic))
 }
 
 fn expand_plane(d: &mut Domain) {
@@ -814,21 +1010,24 @@ fn boundary_cuts(
             }
             uvs.push(uv);
         }
-        if dom.u_periodic {
+        for (axis, periodic) in [(0usize, dom.u_periodic), (1usize, dom.v_periodic)] {
+            if !periodic {
+                continue;
+            }
+            let seam_value = |uv: (f64, f64)| -> f64 {
+                let x = if axis == 0 { uv.0 } else { uv.1 };
+                if x > std::f64::consts::PI { x - TAU } else { x }
+            };
             let mut seam_seed = None;
             let mut seam = |t: f64| -> Option<f64> {
                 let uv = uv_of_seeded(curve, dom, t, seam_seed);
                 if uv.is_some() {
                     seam_seed = uv;
                 }
-                let (u, _) = uv?;
-                Some(if u > std::f64::consts::PI { u - TAU } else { u })
+                Some(seam_value(uv?))
             };
-            let svals: Vec<Option<f64>> = uvs
-                .iter()
-                .map(|o| o.map(|(u, _)| if u > std::f64::consts::PI { u - TAU } else { u }))
-                .collect();
-            // Seam samples: the seam point at 0 / 2π, including closed
+            let svals: Vec<Option<f64>> = uvs.iter().map(|o| o.map(seam_value)).collect();
+            // Seam samples: the seam point at 0 / 2pi, including closed
             // curve parameter endpoints when the seam lies there.
             for i in 0..=n {
                 let Some(si) = svals[i] else { continue };
@@ -846,35 +1045,45 @@ fn boundary_cuts(
                 }
             }
             for i in 0..n {
-                if let (Some((ua, _)), Some((ub, _))) = (uvs[i], uvs[i + 1])
-                    && (ub - ua).abs() > std::f64::consts::PI
-                    && let (Some(fa), Some(fb)) = (seam(ts[i]), seam(ts[i + 1]))
-                    && fa * fb < 0.0
-                {
-                    let mut a = ts[i];
-                    let mut b = ts[i + 1];
-                    let mut fa = fa;
-                    for _ in 0..70 {
-                        let m = 0.5 * (a + b);
-                        let Some(fm) = seam(m) else { break };
-                        if (fm <= 0.0) == (fa <= 0.0) {
-                            a = m;
-                            fa = fm;
-                        } else {
-                            b = m;
+                if let (Some(a_uv), Some(b_uv)) = (uvs[i], uvs[i + 1]) {
+                    let (va, vb) = if axis == 0 {
+                        (a_uv.0, b_uv.0)
+                    } else {
+                        (a_uv.1, b_uv.1)
+                    };
+                    if (vb - va).abs() > std::f64::consts::PI
+                        && let (Some(fa), Some(fb)) = (seam(ts[i]), seam(ts[i + 1]))
+                        && fa * fb < 0.0
+                    {
+                        let mut a = ts[i];
+                        let mut b = ts[i + 1];
+                        let mut fa = fa;
+                        for _ in 0..70 {
+                            let m = 0.5 * (a + b);
+                            let Some(fm) = seam(m) else { break };
+                            if (fm <= 0.0) == (fa <= 0.0) {
+                                a = m;
+                                fa = fm;
+                            } else {
+                                b = m;
+                            }
+                            if (b - a).abs() < 1.0e-14 * (1.0 + m.abs()) {
+                                break;
+                            }
                         }
-                        if (b - a).abs() < 1.0e-14 * (1.0 + m.abs()) {
-                            break;
-                        }
+                        cuts.push(0.5 * (a + b));
                     }
-                    cuts.push(0.5 * (a + b));
                 }
             }
         }
-        let mut lines: Vec<(usize, f64)> = vec![(1, dom.v0), (1, dom.v1)];
+        let mut lines: Vec<(usize, f64)> = Vec::new();
         if !dom.u_periodic {
             lines.push((0, dom.u0));
             lines.push((0, dom.u1));
+        }
+        if !dom.v_periodic {
+            lines.push((1, dom.v0));
+            lines.push((1, dom.v1));
         }
         for (axis, bound) in lines {
             let vals: Vec<Option<f64>> = uvs
@@ -1957,12 +2166,27 @@ pub(crate) fn run_ff(engine: &mut SplitEngine) {
                 0.0
             }
         };
+        let torus_walk = matches!(
+            (&a1, &a2),
+            (AnalyticSurface::Cylinder(_), AnalyticSurface::Torus(_))
+                | (AnalyticSurface::Torus(_), AnalyticSurface::Cylinder(_))
+                | (AnalyticSurface::Cone(_), AnalyticSurface::Torus(_))
+                | (AnalyticSurface::Torus(_), AnalyticSurface::Cone(_))
+        );
+        let (win1, win2) = if torus_walk {
+            (
+                Some((d1.u0, d1.u1, d1.v0, d1.v1)),
+                Some((d2.u0, d2.u1, d2.v0, d2.v1)),
+            )
+        } else {
+            (None, None)
+        };
         let result = ocad_geomalgo::intersect_analytic_in_with_heights(
             &a1,
             &a2,
             &tols,
-            None,
-            None,
+            win1,
+            win2,
             (height_of(&d1), height_of(&d2)),
         );
         let mut source_curves: Vec<ocad_geomalgo::SectionCurve> = Vec::new();

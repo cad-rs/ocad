@@ -743,7 +743,12 @@ impl SplitTable {
                         }
                     }
                 }
-                bounds = sampled;
+                if let Surface::Sphere(sphere) = &geo.surface {
+                    let r = sphere.radius();
+                    sampled.add_point(sphere.center() - nalgebra::Vector3::repeat(r));
+                    sampled.add_point(sphere.center() + nalgebra::Vector3::repeat(r));
+                }
+                bounds.union(&sampled);
             }
             bounds.set_gap(geo.tolerance + t);
             face_bounds.push(bounds);
@@ -908,7 +913,7 @@ impl SplitTable {
             operand,
             fi as u32,
             face_bounds[fi],
-            geo.tolerance,
+            geo.tolerance.max(crate::shrink::CONFUSION),
         );
         self.lookup[operand as usize].face[fi] = face_row;
         let mut flat: std::collections::BTreeSet<RowId> = std::collections::BTreeSet::new();

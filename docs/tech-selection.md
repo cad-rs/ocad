@@ -11556,3 +11556,33 @@ unknown panic 类失败清零）。
 - 代码：`crates/ocad-modeling/src/boolean.rs`（sheet-sheet Fuse 保留表、sheet 结果方向平衡校验）、`crates/ocad-topoalgo/src/domain.rs`（`swept_loop_density_integral` Gauss 分支与 `face_u_span` seam 检测）、`crates/ocad-topoalgo/src/measure.rs`（边界求积可见性）。
 - 语料（官方 profile，`--jobs 6`）：`boolean/bfuse_complex` **94 ok / 21 failed / 50 skipped**（基线 78/37/50，修复 16 个：A4–A7、B1–B4、O1–O4、P2/P3、S3/S4）；`boolean/bcut_complex` **89 ok / 18 failed / 46 skipped**（与基线一致，Q1 保持通过）；`boolean/bfuse_simple` **102/102**、`boolean/bcommon_simple` **83/83**、`boolean/bcut_simple` **110/110**、`boolean/bopsection` **35 ok / 0 failed / 13 skipped**。
 - 测试：`cargo xtask ci` 通过（含 `ocad-topoalgo`、`ocad-draw` 全部单测与 `ocad-draw geometry` 网格）；H2/H3 旋转椭圆圆角单测（`partial_revolution_circle_edge_fillet_matches_reference_area_h2`、`revolved_ellipse_three_edge_chain_matches_reference_area`）与封闭缝拉伸壁面积单测均通过。
+
+## 165.2 参数保持的平面样条化约与周期面参数域 (2026-12-24)
+
+- **选择点**：当 B-spline 曲面在几何上落在平面/圆/圆柱等解析面上时，内核是否把它化约为解析载体；化约时如何避免改变参数化与面域判定所用的 UV 坐标。
+- **当前选择与依据**：`ocad-topoalgo/src/domain.rs::plane_view` 只在调用 `BSplineSurface::planar_view` 后逐一核对定义域角点/中点与化约平面 `point(u,v)` 一致时才返回平面；轴长非单位、参数被缩放的平面样条保持 `Surface::Spline` 与原生 UV 参数（`B8` 的平面样条面因此恢复真实边界判定，`bsection` 长度 20→53.6115 与参考一致）。几何性判断继续走不保参的 `geometric_plane`（`plane_carrier`）。旋转面/圆环面的面参数域按参考 `BRepTools::UVBounds` 的 pcurve 语义从边界环连续展开：u/v 各自周期（圆环双周期）沿环采样展开、重复 seam 边判定整周期轴、部分区间中点归一到自然周期副本；`ocad-topoalgo/src/ff.rs` 的 `raw_face_domain` 与 `domain.rs::SweptFaceDomain` 同步采用。参考依据：`Geom_BSplineSurface`/`GeomAdaptor_Surface` 不把样条替换为平面载体；参考面域来自实际 pcurve/adaptor 边界而非重参数化近似。
+- **待调研**：SolidCore、springrep、brepkit、cadrs、Workpiece、popkern 等如何处理高阶/平面样条的化约、参数保持与周期面 UV 边界（尤其双周期 torus 与 seam 环）；有空补录到本清单。
+
+## 167. bsection/bopsection 对齐：面域、周期面、边绑定与容差 (2026-12-24)
+
+### 167.1 参考 (规则 6, 只读)
+
+- 面容差下限与分类容差：`BRep_Tool.cxx:171-184` 将面存储容差下限钳到 `Precision::Confusion()`（1e-7）；`IntTools_FaceFace.cxx:389-398` 定义 `myTol = myTolF1 + myTolF2`（含 fuzzy 分半），并作为 `TolArc`/`TolTang`；`:464-477` 以面 UV 边界加载 `GeomAdaptor_Surface` 并构造 `IntTools_TopolTool`；`:525-530` 调用 `IntPatch_Intersection`。块有效性/点域判定：`IntTools_Context.cxx:717-755` `IsValidBlockForFaces` 取曲线中点，对 2D pcurve 用 `IsPointInOnFace`/`FClass2d` 实际裁剪面域，无 pcurve 时用 `IsValidPointForFace`；`IntPatch_LineConstructor.cxx:1554-1568/1745-1753` 用参数化容差分类域内点。
+- 一般二次曲面回退：`IntPatch_ImpImpIntersection.cxx:2699-2706` 分派 Cylinder/Torus 到 `IntCyTo`（`:9564-9575` 调 `IntAna_QuadQuadGeo`），无几何解时 `IntPatch_Intersection.cxx:1789-1800` 的 `GeomGeomPerfom` 回退 `ParamParamPerfom`（`:1650-1710` 对无限域做包围盒裁剪后参数化 march）；本仓 `ocad-geomalgo/src/surface_surface.rs` 的 cylinder/cone × torus 补同形回退，非解析分支走 marching，闭式同轴分支保留。
+- 边/面与边界 paves：`BOPAlgo_PaveFiller_6.cxx:809-866` 在每对接触上调用 `PutPavesOnCurve`、`PutStickPavesOnCurve`、`PutEFPavesOnCurve`、`PutBoundPaveOnCurve` 与 `PutClosingPaveOnCurve`；`:929` 用 `IsValidBlockForFaces` 验证 pave block；`:2323+` 创建曲线端点 bound paves；`IntTools_Context.cxx:647-675` 用 `FClass2d` 判有效点。曲线-面切触无变号时参考按极值扫描发现接触点（对应本仓 `ocad-topoalgo/src/ef.rs` `generic_edge_face_parts` 的最小值精化；圆×二次曲面此前只查变号，`circle_quadric` 现补局部极小精化）。
+- 曲线读取与参数：`GeomTools_CurveSet.cxx:530-585/875-886/1014-1040` 定义 Trimmed/Offset 曲线表项及递归 basis；`Geom_TrimmedCurve.cxx:212-245` 的 `EvalD0` 直接委托 basis 曲线求值，不把 U 钳进 trim 区间；`BRepTools_ShapeSet.cxx:955-1000` 按文件原样保存边 curve range。B2/F6 的 wire 成员含 `i`（internal）边，参考 wire 保留内部成员但不作为外环边界链（本仓 `ShapeRef` 记录 internal 并在 wire 链组装时跳过）。
+- Section 结果装配：`BOPAlgo_Section.cxx:167-250` `BuildSection` 从各面的 `PaveBlocksSc`、边/面公共块与参数边界取 section edges；本仓 `ocad-modeling/src/builder.rs::section_with_builder` 的 candidates 来自 split table 的 FF section segments、公共组代表、共享边与 same-domain 边界，并新增 `section_with_builder_ff` 报告是否确有 FF 段生成。
+
+### 167.2 决策
+
+- 周期面域：`raw_face_domain` 对 torus 采用双轴连续展开（seam 重复边或整周期扫描判 full u/v，归一化到自然周期副本），并在 `uv_of_point_seeded`/`boundary_cuts` 支持 v 周期 seam；`face_u_span` 保留先前 seam-pair 与分支跳变修正。
+- 面域判定：`ledger::register_operand` 对 seam-split 全周 wall 的包围盒改为「边界边包围盒 ∪ 采样窗口 ∪ 球面包围盒」，不再用内缩的 8×8 采样盒替换精确边盒；面行容差钳到 `CONFUSION`（1e-7），`make_blocks` 的 `block_valid`/`put_bound_pave_on_curve` 用两面容差和 + fuzzy 的参考分类容差（而非仅曲线容差）。
+- 面域参数保持：`plane_view` 仅接受与样条定义域实际点吻合的平面化约；`Generic`/EF/块域判定始终用原曲面 UV。
+- 单面 section 路由：`bsection` 对单面-单面输入优先尝试统一 split engine（仅在 FF 段实际生成时采用其结果），否则回退原直接 surface-pair+窗口裁剪路径；参考本体只有一条 section 管线（`BOPAlgo_Section`），此处为兼容未收敛面型分支的临时双路径（继承 §166/§163.4 记录）。
+- BREP 读取：移除 edge range 向曲线域的硬钳制，Trimmed basis 与参考一致按原参数求值；仅对域端点的 1e-9 量级舍入越界做快照钳制；wire 的 internal/external 成员不进入外环链。
+
+### 167.3 实现与验证
+
+- 代码：`ocad-draw/src/{booleans.rs,brep_reader.rs,bin_reader.rs}`、`ocad-geomalgo/src/surface_surface.rs`、`ocad-modeling/src/{builder.rs,lib.rs}`、`ocad-topoalgo/src/{domain.rs,ef.rs,ff.rs,ledger.rs,make_blocks.rs}`。
+- 语料（官方 profile，`--jobs 6`）：`boolean/bsection` **128 ok / 5 failed / 31 skipped**（基线 116/17/31，固定 12 个：A7、B2、B8、D4、F6、F7、F8、K5、L7、M2、O1、R7），剩余 E4、G7、K4、M3、R9；`boolean/bopsection` **35 ok / 0 failed / 13 skipped**；`boolean/bfuse_simple` 102/102、`bcommon_simple` 83/83、`bcut_simple` 110/110；`bfuse_complex` **94 ok / 20 failed / 51 skipped**（F1 因源文件缺失由失败转 data skip）；`bcut_complex` **89 ok / 18 failed / 46 skipped**。
+- 测试：`cargo xtask ci` 通过（含全 workspace 单测与 `ocad-draw geometry` 36/36）；`ocad-topoalgo` 107/107；新增/调整的参考对齐点由现有单测与上表语料覆盖。§163.4 其余挂账（`same_surface_section_edges` 清理、周期 2D 分类器精确回退、`btolx` pcurve 偏差）仍在。

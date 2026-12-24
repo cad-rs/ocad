@@ -147,7 +147,26 @@ pub(crate) fn canonical_offset(surface: &Surface) -> Option<Surface> {
 pub(crate) fn plane_view(surface: &Surface) -> Option<Plane> {
     match surface {
         Surface::Plane(plane) => Some(plane.clone()),
-        Surface::Spline(spline) => spline.planar_view(),
+        Surface::Spline(spline) => spline.planar_view().filter(|plane| {
+            let ((u0, u1), (v0, v1)) = spline.domain();
+            let scale = spline
+                .point(u0, v0)
+                .map(|p| p.coords.norm())
+                .unwrap_or(1.0)
+                .max(spline.point(u1, v1).map(|p| p.coords.norm()).unwrap_or(1.0))
+                .max(1.0);
+            let tol = 1.0e-9 * scale;
+            [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.5, 0.5)]
+                .into_iter()
+                .all(|(fu, fv)| {
+                    let u = u0 + (u1 - u0) * fu;
+                    let v = v0 + (v1 - v0) * fv;
+                    match spline.point(u, v) {
+                        Ok(a) => (a - plane.point(u, v)).norm() <= tol,
+                        Err(_) => false,
+                    }
+                })
+        }),
         Surface::Extrusion(extrusion) => extrusion.as_plane(),
         Surface::Offset(_) => canonical_offset(surface).and_then(|canonical| match canonical {
             Surface::Plane(plane) => Some(plane),
@@ -3449,6 +3468,13 @@ fn closed_carrier_period(curve: &Curve3) -> Option<f64> {
     match curve {
         Curve3::Circle(_) | Curve3::Ellipse(_) => Some(std::f64::consts::TAU),
         Curve3::Trimmed(trimmed) => closed_carrier_period(&trimmed.basis),
+        Curve3::Spline(spline) => {
+            let (lo, hi) = spline.domain();
+            let p0 = spline.point(lo).ok()?;
+            let p1 = spline.point(hi).ok()?;
+            let scale = p0.coords.norm().max(p1.coords.norm()).max(1.0);
+            ((p1 - p0).norm() <= 1.0e-7 * scale && hi > lo).then_some(hi - lo)
+        }
         _ => None,
     }
 }

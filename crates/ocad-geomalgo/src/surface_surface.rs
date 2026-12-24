@@ -235,19 +235,17 @@ pub fn intersect_analytic_in_with_heights(
         | (AnalyticSurface::Torus(tor), AnalyticSurface::Cylinder(c)) => {
             match cylinder_torus(c, tor, t) {
                 Some(result) => Ok(result),
-                None => Err(IntersectError::UnsupportedPair {
-                    a: "cylinder",
-                    b: "torus",
-                }),
+                // Off-axis/misaligned pairs have no closed-form ring; the
+                // parametric walk owns the general quartic section, as the
+                // reference retries its parametric intersector when the
+                // analytic quadric solver reports no geometric solution.
+                None => march_pair_win(a, b, t, win_a, win_b),
             }
         }
         (AnalyticSurface::Cone(c), AnalyticSurface::Torus(tor))
         | (AnalyticSurface::Torus(tor), AnalyticSurface::Cone(c)) => match cone_torus(c, tor, t) {
             Some(result) => Ok(result),
-            None => Err(IntersectError::UnsupportedPair {
-                a: "cone",
-                b: "torus",
-            }),
+            None => march_pair_win(a, b, t, win_a, win_b),
         },
         (x, y) if carries_implicit(x) && carries_implicit(y) => {
             march_pair_win(a, b, t, win_a, win_b)
@@ -5065,16 +5063,17 @@ mod int_quad_quad_pins {
         }
         zs.sort_by(|a, b| a.partial_cmp(b).unwrap());
         assert!((zs[0] + dz).abs() < 1e-12 && (zs[1] - dz).abs() < 1e-12);
-        // Offset axes fall out of the analytic arm to the walking tier.
+        // Offset axes fall out of the analytic arm to the walking tier
+        // (the reference retries its parametric intersector when the
+        // quadric solver has no geometric solution).
         let off = Cylinder::try_new(Point3::new(1.0, 0.0, 0.0), z, x, y, 2.5).unwrap();
-        assert!(matches!(
-            intersect_analytic(
-                &AnalyticSurface::Cylinder(off),
-                &AnalyticSurface::Torus(torus),
-                &Tolerances::spike(),
-            ),
-            Err(crate::IntersectError::UnsupportedPair { .. })
-        ));
+        let off_result = intersect_analytic(
+            &AnalyticSurface::Cylinder(off),
+            &AnalyticSurface::Torus(torus),
+            &Tolerances::spike(),
+        )
+        .expect("offset axes must fall back to the walking tier");
+        assert!(!matches!(off_result, SurfacePairResult::Same));
     }
 
     /// Coaxial cone-torus: a 60-degree cone from the torus center cuts

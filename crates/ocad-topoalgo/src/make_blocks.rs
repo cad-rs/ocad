@@ -502,6 +502,9 @@ fn put_bound_pave_on_curve(
         return;
     };
     let p = [p0, p1];
+    let fuzzy = engine.table.tolerance().fuzzy.max(CONFUSION);
+    let classify_tol = (engine.table.tolerance_of(f1) + engine.table.tolerance_of(f2) + fuzzy)
+        .max(state.tol_r3d());
     let tol_r3d = state.tol_r3d();
     let bnd = get_bound_paves(engine, state);
     let is_closed = (p[1] - p[0]).norm() <= CONFUSION;
@@ -515,8 +518,8 @@ fn put_bound_pave_on_curve(
         if j == 1 && is_closed {
             continue;
         }
-        if !point_on_face(engine, domains, f1, p[j], tol_r3d)
-            || !point_on_face(engine, domains, f2, p[j], tol_r3d)
+        if !point_on_face(engine, domains, f1, p[j], classify_tol)
+            || !point_on_face(engine, domains, f2, p[j], classify_tol)
         {
             continue;
         }
@@ -1271,6 +1274,10 @@ fn process_contact(
                 continue;
             }
             let (v1, v2) = (a.vertex, b.vertex);
+            let classify_tol = (engine.table.tolerance_of(contact.f1)
+                + engine.table.tolerance_of(contact.f2)
+                + fuzzy)
+                .max(tol_r3d);
             if !block_valid(
                 engine,
                 domains,
@@ -1278,7 +1285,7 @@ fn process_contact(
                 &curve,
                 t1,
                 t2,
-                tol_r3d,
+                classify_tol,
             ) {
                 continue;
             }
