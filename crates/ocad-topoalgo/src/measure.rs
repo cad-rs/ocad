@@ -1414,7 +1414,7 @@ pub fn face_area(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, Me
     if loops.is_empty() {
         return natural_area(surface);
     }
-    if crate::domain::plane_view(surface).is_some() {
+    if fast_path_enabled() && crate::domain::plane_view(surface).is_some() {
         let mut area = 0.0;
         for loop_index in 0..loops.len() {
             area += signed_uv_area(body, use_.face, loop_index)?;

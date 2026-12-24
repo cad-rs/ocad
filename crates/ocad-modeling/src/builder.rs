@@ -1770,7 +1770,7 @@ fn same_domain_carrier(a: &Surface, b: &Surface, sample: Point3<f64>, t: &Tolera
         (Surface::Cone(ca), Surface::Cone(cb)) => {
             (ca.apex() - cb.apex()).norm() <= tol
                 && ca.axis().cross(&cb.axis()).norm() <= 1.0e-7
-                && ca.axis().dot(&cb.axis()) > 0.5
+                && ca.axis().dot(&cb.axis()) > 0.0
                 && (ca.semi_angle() - cb.semi_angle()).abs() <= 1.0e-9
         }
         (Surface::Torus(ta), Surface::Torus(tb)) => {
