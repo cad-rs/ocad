@@ -16,7 +16,7 @@ use ocad_math::Tolerances;
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, SolidId, VertexId};
 use ocad_topoalgo::{
     ClassifyCache, PointClass, SplitEngine, SplitTolerance, classify_point_cached,
-    classify_point_in_body, point_in_domain, surface_to_uv,
+    classify_point_in_body, surface_to_uv,
 };
 
 use crate::boolean::{BoolError, BoolOp, Side, all_regions, split_table_to_split};
@@ -419,152 +419,6 @@ fn push_section_candidate(candidates: &mut Vec<SectionEdge>, edge: SectionEdge, 
     candidates.push(edge);
 }
 
-/// Clips one edge of `source` against `target` face's domain and appends the
-/// inside portions as section candidates.
-fn clip_edge_to_face_domain(
-    source_body: &Body,
-    edge: ocad_topo::EdgeId,
-    target_body: &Body,
-    target_face: FaceId,
-    t: &Tolerances,
-    candidates: &mut Vec<SectionEdge>,
-) {
-    let Ok(geometry) = source_body.edge(edge) else {
-        return;
-    };
-    let Ok(face_geometry) = target_body.face(target_face) else {
-        return;
-    };
-    let surface = &face_geometry.surface;
-    let (mut lo, mut hi) = geometry.range;
-    if hi < lo {
-        std::mem::swap(&mut lo, &mut hi);
-    }
-    if hi.partial_cmp(&lo) != Some(std::cmp::Ordering::Greater) {
-        return;
-    }
-    let inside_at = |param: f64| -> bool {
-        let Ok(point) = geometry.curve.point(param) else {
-            return false;
-        };
-        let Ok((u, v)) = surface_to_uv(surface, point) else {
-            return false;
-        };
-        matches!(
-            point_in_domain(target_body, target_face, u, v, t),
-            Ok(ocad_topoalgo::DomainSide::Inside | ocad_topoalgo::DomainSide::OnBoundary)
-        )
-    };
-    let samples = 64usize;
-    let mut previous_t = lo;
-    let mut previous_in = inside_at(lo);
-    let mut start = previous_in.then_some(lo);
-    for i in 1..=samples {
-        let current_t = lo + (hi - lo) * (i as f64) / (samples as f64);
-        let current_in = inside_at(current_t);
-        if current_in != previous_in {
-            let mut a = previous_t;
-            let mut b = current_t;
-            for _ in 0..50 {
-                let mid = 0.5 * (a + b);
-                if inside_at(mid) == previous_in {
-                    a = mid;
-                } else {
-                    b = mid;
-                }
-            }
-            let crossing = 0.5 * (a + b);
-            if previous_in {
-                if let Some(begin) = start.take() {
-                    let edge_range = (begin.min(crossing), begin.max(crossing));
-                    push_section_candidate(
-                        candidates,
-                        SectionEdge {
-                            curve: geometry.curve.clone(),
-                            range: edge_range,
-                            tolerance: geometry.tolerance.max(t.linear),
-                            ends: None,
-                        },
-                        t.linear.max(1.0e-6),
-                    );
-                }
-            } else {
-                start = Some(crossing);
-            }
-        }
-        previous_t = current_t;
-        previous_in = current_in;
-    }
-    if let Some(begin) = start {
-        let edge_range = (begin.min(hi), begin.max(hi));
-        push_section_candidate(
-            candidates,
-            SectionEdge {
-                curve: geometry.curve.clone(),
-                range: edge_range,
-                tolerance: geometry.tolerance.max(t.linear),
-                ends: None,
-            },
-            t.linear.max(1.0e-6),
-        );
-    }
-}
-
-/// Boundary pieces of coincident face pairs: the section includes the
-/// boundary of the overlap region.
-fn same_surface_section_edges(a: &Body, b: &Body, t: &Tolerances) -> Vec<SectionEdge> {
-    let mut candidates = Vec::new();
-    let dedup_tol = t.linear.max(1.0e-6);
-    for face_a in 0..a.topo().len_faces() as u32 {
-        let face_a = FaceId(face_a);
-        let Ok(geometry_a) = a.face(face_a) else {
-            continue;
-        };
-        for face_b in 0..b.topo().len_faces() as u32 {
-            let face_b = FaceId(face_b);
-            let Ok(geometry_b) = b.face(face_b) else {
-                continue;
-            };
-            if !same_domain_carrier(&geometry_a.surface, &geometry_b.surface, t) {
-                continue;
-            }
-            for (source, edge_face, target, target_face) in
-                [(a, face_a, b, face_b), (b, face_b, a, face_a)]
-            {
-                let Some(loops) = source.topo().face_loops(edge_face) else {
-                    continue;
-                };
-                let mut seen = BTreeSet::new();
-                for loop_ in loops {
-                    for use_ in &loop_.uses {
-                        if !seen.insert(use_.edge) {
-                            continue;
-                        }
-                        clip_edge_to_face_domain(
-                            source,
-                            use_.edge,
-                            target,
-                            target_face,
-                            t,
-                            &mut candidates,
-                        );
-                    }
-                }
-            }
-        }
-    }
-    let mut unique = Vec::new();
-    for candidate in candidates {
-        if !unique
-            .iter()
-            .any(|existing| same_section_edge(existing, &candidate, dedup_tol))
-        {
-            unique.push(candidate);
-        }
-    }
-    unique
-}
-
 /// Runs the split engine over two solid bodies and returns the section
 /// curves as an edge-and-vertex body (the staged `bopsection` consumer).
 pub fn section_with_builder(a: &Body, b: &Body, t: &Tolerances) -> Result<Body, BoolError> {
@@ -696,10 +550,6 @@ pub fn section_with_builder_ff(
             tolerance: table.tolerance_of(row_id).max(t.linear).max(1.0e-9),
             ends: None,
         };
-        push_section_candidate(&mut candidates, edge, dedup_tol);
-    }
-    let same_surface = same_surface_section_edges(a, b, t);
-    for edge in same_surface {
         push_section_candidate(&mut candidates, edge, dedup_tol);
     }
     let from_ff = table.contacts_ff().iter().any(|contact| {

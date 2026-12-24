@@ -24,6 +24,7 @@ use crate::domain::{geometric_plane, line_view, plane_view, surface_to_uv, surfa
 use crate::engine::SplitEngine;
 use crate::ledger::{ContactFf, RowId, RowKind, SectionCurve, SegmentId};
 use crate::pairscan;
+use crate::resolution::surface_resolution;
 use crate::shrink::CONFUSION;
 
 /// The rectangular parameter domain of one face.
@@ -255,6 +256,14 @@ impl ocad_geomalgo::ParamSurface for FfPort<'_> {
 
     fn mesh_counts(&self) -> Option<(usize, usize)> {
         Some((15, 15))
+    }
+
+    fn u_resolution(&self, r3d: f64) -> f64 {
+        surface_resolution(self.surface, self.win, r3d).0
+    }
+
+    fn v_resolution(&self, r3d: f64) -> f64 {
+        surface_resolution(self.surface, self.win, r3d).1
     }
 }
 
@@ -1269,6 +1278,26 @@ fn clip_curve(
             }
         }
     }
+    if matches!(curve, FfCurve::Spline(_)) {
+        // A closed spline's domain ends at its seam; a piece crossing the
+        // seam wraps to the domain start (the carrier accepts no parameter
+        // outside its clamped domain).
+        let mut split = Vec::with_capacity(pieces.len());
+        for (a, b) in pieces {
+            if b > t1 + 1.0e-12 {
+                if t1 - a > 1.0e-12 {
+                    split.push((a, t1));
+                }
+                let wrapped_end = t0 + (b - t1);
+                if wrapped_end - t0 > 1.0e-12 {
+                    split.push((t0, wrapped_end));
+                }
+            } else {
+                split.push((a, b));
+            }
+        }
+        return split;
+    }
     pieces
 }
 
@@ -1590,6 +1619,12 @@ fn spline_section_curves(
         angular: 1.0e-12,
     };
     let primitive = |surface: &ocad_brep::Surface| {
+        // The reference's analytic-side marching arm covers the quadric
+        // family only (plane, cylinder, cone, sphere); a torus against a
+        // parametric partner walks in both parameter planes.
+        if matches!(surface, ocad_brep::Surface::Torus(_)) {
+            return None;
+        }
         surface
             .analytic_primitive()
             .or_else(|| geometric_plane(surface).map(AnalyticSurface::Plane))
@@ -1626,18 +1661,12 @@ fn spline_section_curves(
     };
     let world = pair_world_box(engine, f1, f2);
     let eps_uv = 1.0e-7f64.max(my_tol * 0.5);
-    let boundary_tol = (curve_tol * 10.0).max(1.0e-6);
     let mut curves = Vec::new();
     for sc in &source_curves {
         let Some(fc) = ff_curve_of(sc) else {
             continue;
         };
-        let Some(curve_range) = fc.param_range(world) else {
-            continue;
-        };
-        if curve_on_face_boundary(engine, f1, &fc, curve_range, boundary_tol)
-            || curve_on_face_boundary(engine, f2, &fc, curve_range, boundary_tol)
-        {
+        if fc.param_range(world).is_none() {
             continue;
         }
         let pieces = clip_curve(
@@ -1717,56 +1746,6 @@ fn curve_carries_single_edge_boundary(
         }
     }
     true
-}
-
-/// Whether the section curve sampling stays on the face's existing boundary
-/// edges (its intersection with the other face is then carried by those
-/// edges, not by a new section row).
-fn curve_on_face_boundary(
-    engine: &SplitEngine,
-    face_row: RowId,
-    curve: &FfCurve,
-    range: (f64, f64),
-    tol: f64,
-) -> bool {
-    let row = engine.table.row(face_row);
-    let Some(body) = engine.row_body(face_row) else {
-        return false;
-    };
-    let face = ocad_topo::FaceId(row.source);
-    let Some(loops) = body.topo().face_loops(face) else {
-        return false;
-    };
-    let edges: Vec<(Curve3, (f64, f64))> = loops
-        .iter()
-        .flat_map(|lp| lp.uses.iter())
-        .filter_map(|use_| {
-            let g = body.edge(use_.edge).ok()?;
-            (!g.degenerated).then_some((g.curve.clone(), g.range))
-        })
-        .collect();
-    if edges.is_empty() {
-        return false;
-    }
-    let mut checked = 0usize;
-    for k in 0..=16 {
-        let t = range.0 + (range.1 - range.0) * (k as f64) / 16.0;
-        let Some(p) = curve.point(t) else {
-            return false;
-        };
-        if !p.iter().all(|v| v.is_finite()) {
-            return false;
-        }
-        let near = edges.iter().any(|(edge_curve, edge_range)| {
-            ocad_geom::project::curve_closest_point(edge_curve, *edge_range, p)
-                .is_ok_and(|(_, dist)| dist <= tol)
-        });
-        if !near {
-            return false;
-        }
-        checked += 1;
-    }
-    checked > 0
 }
 
 /// Splits section curves of one face pair at their mutual 3D crossings.
@@ -2166,21 +2145,8 @@ pub(crate) fn run_ff(engine: &mut SplitEngine) {
                 0.0
             }
         };
-        let torus_walk = matches!(
-            (&a1, &a2),
-            (AnalyticSurface::Cylinder(_), AnalyticSurface::Torus(_))
-                | (AnalyticSurface::Torus(_), AnalyticSurface::Cylinder(_))
-                | (AnalyticSurface::Cone(_), AnalyticSurface::Torus(_))
-                | (AnalyticSurface::Torus(_), AnalyticSurface::Cone(_))
-        );
-        let (win1, win2) = if torus_walk {
-            (
-                Some((d1.u0, d1.u1, d1.v0, d1.v1)),
-                Some((d2.u0, d2.u1, d2.v0, d2.v1)),
-            )
-        } else {
-            (None, None)
-        };
+        let win1 = Some((d1.u0, d1.u1, d1.v0, d1.v1));
+        let win2 = Some((d2.u0, d2.u1, d2.v0, d2.v1));
         let result = ocad_geomalgo::intersect_analytic_in_with_heights(
             &a1,
             &a2,
@@ -2294,5 +2260,123 @@ pub(crate) fn run_ff(engine: &mut SplitEngine) {
         }
         record_ff_curves(engine, f1, f2, &mut contact, curves);
         engine.table.contacts_ff_mut().push(contact);
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::excessive_precision,
+    clippy::too_many_arguments
+)]
+mod tests {
+    use super::*;
+    use crate::resolution::curve_resolution_basis;
+    use nalgebra::{point, vector};
+    use ocad_brep::{Curve3, Surface};
+    use ocad_geom::{Circle3, Ellipse3, Line3, Plane};
+
+    const X: nalgebra::Vector3<f64> = vector![1.0, 0.0, 0.0];
+    const Y: nalgebra::Vector3<f64> = vector![0.0, 1.0, 0.0];
+    const Z: nalgebra::Vector3<f64> = vector![0.0, 0.0, 1.0];
+
+    fn close(actual: f64, expected: f64) {
+        assert!(
+            (actual - expected).abs() <= expected.abs() * 1.0e-12,
+            "resolution {actual:e} != reference {expected:e}"
+        );
+    }
+
+    #[test]
+    fn curve_basis_resolution_matches_reference_controls() {
+        let r3d = 1.0e-7;
+        let line = Curve3::Line(Line3::try_new(point![0.0, 0.0, 0.0], X).unwrap());
+        close(
+            curve_resolution_basis(&line, r3d),
+            9.999_999_999_999_999_5e-8,
+        );
+        let circle = Curve3::Circle(Circle3::try_new(point![0.0, 0.0, 0.0], X, Y, 2.0).unwrap());
+        close(
+            curve_resolution_basis(&circle, r3d),
+            5.000_000_000_000_000_4e-8,
+        );
+        let ellipse =
+            Curve3::Ellipse(Ellipse3::try_new(point![0.0, 0.0, 0.0], X, Y, 3.0, 1.0).unwrap());
+        close(
+            curve_resolution_basis(&ellipse, r3d),
+            3.333_333_333_333_333_4e-8,
+        );
+        let spline = ocad_geom::BSplineCurve::try_new(
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0],
+            vec![
+                nalgebra::Vector4::new(0.0, 0.0, 0.0, 1.0),
+                nalgebra::Vector4::new(1.0, 2.0, 0.0, 1.0),
+                nalgebra::Vector4::new(3.0, -1.0, 1.0, 1.0),
+                nalgebra::Vector4::new(4.0, 2.0, 0.0, 1.0),
+                nalgebra::Vector4::new(6.0, 0.0, 0.0, 1.0),
+            ],
+        )
+        .unwrap();
+        close(
+            curve_resolution_basis(&Curve3::Spline(spline), r3d),
+            4.166_666_666_666_665_9e-9,
+        );
+    }
+
+    #[test]
+    fn surface_resolution_matches_reference_controls() {
+        let r3d = 1.0e-7;
+        let window = ((0.0, std::f64::consts::TAU), (0.0, 1.0));
+        let plane = Surface::Plane(Plane::try_new(point![0.0, 0.0, 0.0], X, Y).unwrap());
+        let (u, v) = surface_resolution(&plane, window, r3d);
+        close(u, 9.999_999_999_999_999_5e-8);
+        close(v, 9.999_999_999_999_999_5e-8);
+
+        let cylinder = Surface::Cylinder(
+            ocad_geom::Cylinder::try_new(point![0.0, 0.0, 0.0], Z, X, Y, 2.0).unwrap(),
+        );
+        let (u, v) = surface_resolution(&cylinder, window, r3d);
+        close(u, 5.000_000_000_000_000_4e-8);
+        close(v, 9.999_999_999_999_999_5e-8);
+
+        let sphere = Surface::Sphere(
+            ocad_geom::Sphere::try_new(point![0.0, 0.0, 0.0], X, Y, Z, 3.0).unwrap(),
+        );
+        let (u, v) = surface_resolution(&sphere, window, r3d);
+        close(u, 3.333_333_333_333_333_4e-8);
+        close(v, 3.333_333_333_333_333_4e-8);
+
+        let torus = Surface::Torus(
+            ocad_geom::Torus::try_new(point![0.0, 0.0, 0.0], X, Y, Z, 5.0, 1.5).unwrap(),
+        );
+        let (u, v) = surface_resolution(&torus, window, r3d);
+        close(u, 1.538_461_538_461_538_5e-8);
+        close(v, 6.666_666_666_666_668_1e-8);
+
+        let semi = 0.5_f64;
+        let v_zero = 2.0 / semi.tan();
+        let v0 = v_zero + semi.cos() * 1.0;
+        let v1 = v_zero + semi.cos() * 5.0;
+        let cone =
+            Surface::Cone(ocad_geom::Cone::try_new(point![0.0, 0.0, 0.0], Z, X, Y, semi).unwrap());
+        let (u, v) = surface_resolution(&cone, ((0.0, std::f64::consts::TAU), (v0, v1)), r3d);
+        close(u, 2.274_211_871_506_867_9e-8);
+        close(v, 1.0e-7 * semi.cos().abs());
+
+        let circle_basis =
+            Curve3::Circle(Circle3::try_new(point![0.0, 0.0, 0.0], X, Y, 2.0).unwrap());
+        let extrusion = Surface::Extrusion(
+            ocad_brep::ExtrusionSurface::try_new(circle_basis.clone(), Z).unwrap(),
+        );
+        let (u, v) = surface_resolution(&extrusion, window, r3d);
+        close(u, 5.000_000_000_000_000_4e-8);
+        close(v, 9.999_999_999_999_999_5e-8);
+        let revolution = Surface::Revolution(
+            ocad_brep::RevolutionSurface::try_new(circle_basis, point![0.0, 0.0, 0.0], Z).unwrap(),
+        );
+        let (u, v) = surface_resolution(&revolution, window, r3d);
+        close(u, 1.0e-9);
+        close(v, 5.000_000_000_000_000_4e-8);
     }
 }

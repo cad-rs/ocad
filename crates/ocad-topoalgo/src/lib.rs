@@ -19,6 +19,7 @@ mod pcurves;
 mod phases;
 mod process_de;
 pub mod projection;
+pub mod resolution;
 pub mod shrink;
 
 pub use crate::domain::{

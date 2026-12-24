@@ -293,9 +293,25 @@ pub fn surface_to_uv_seeded(
             let x = d.dot(&s.x_dir());
             let y = d.dot(&s.y_dir());
             let z = d.dot(&s.z_dir());
-            let u = ocad_math::deterministic::atan2(y, x).rem_euclid(std::f64::consts::TAU);
-            let v = ocad_math::deterministic::atan2(z, x.hypot(y) - s.major_radius())
-                .rem_euclid(std::f64::consts::TAU);
+            let rho = x.hypot(y);
+            let r = s.minor_radius();
+            let major = s.major_radius();
+            let u0 = ocad_math::deterministic::atan2(y, x);
+            let sin_v = z / r;
+            // The tube angle's cosine follows the ring radius `major + r cos v`;
+            // a spindle torus's inner sheet has a negative ring radius, so the
+            // radial direction is reversed and u shifts by half a turn.
+            let c_outer = (rho - major) / r;
+            let c_inner = (-rho - major) / r;
+            let err_outer = (c_outer * c_outer + sin_v * sin_v - 1.0).abs();
+            let err_inner = (c_inner * c_inner + sin_v * sin_v - 1.0).abs();
+            let (u, c) = if err_inner < err_outer {
+                (u0 + std::f64::consts::PI, c_inner)
+            } else {
+                (u0, c_outer)
+            };
+            let u = u.rem_euclid(std::f64::consts::TAU);
+            let v = ocad_math::deterministic::atan2(sin_v, c).rem_euclid(std::f64::consts::TAU);
             Ok((u, v))
         }
         Surface::Extrusion(s) => {
@@ -1595,7 +1611,7 @@ pub fn edge_uv_distance(
             let (_, vc) = surface_to_uv(surface, c.point(0.5 * (range.0 + range.1)))?;
             let dv = v - vc;
             let scale = vc.abs() * s.semi_angle().tan().abs();
-            let (start_u, sweep) = arc_extent(surface, s.axis(), c, range);
+            let (start_u, sweep) = arc_extent(surface, c, range);
             let rel = (u - start_u).rem_euclid(tau);
             let dang = if sweep >= 0.0 {
                 if rel <= sweep {
@@ -1646,7 +1662,7 @@ pub fn edge_uv_distance(
             let (_, vc) = surface_to_uv(surface, c.point(0.5 * (range.0 + range.1)))?;
             let dv = v - vc;
             let scale = (s.radius() * vc.cos()).abs();
-            let (start_u, sweep) = arc_extent(surface, s.z_dir(), c, range);
+            let (start_u, sweep) = arc_extent(surface, c, range);
             let rel = (u - start_u).rem_euclid(tau);
             let dang = if sweep >= 0.0 {
                 if rel <= sweep {
@@ -2034,6 +2050,7 @@ pub struct SweptFaceDomain {
     chain_tol: Vec<(f64, f64)>,
     chain_bounds: Vec<((f64, f64), (f64, f64))>,
     boundaries: Vec<Vec<Point3<f64>>>,
+    boundary_deflection: f64,
     edges: Vec<(Curve3, (f64, f64))>,
     u_bounds: (f64, f64),
     v_bounds: (f64, f64),
@@ -2231,6 +2248,7 @@ impl SweptFaceDomain {
         let mut chain_tol = Vec::with_capacity(loops.len());
         let mut chain_bounds = Vec::with_capacity(loops.len());
         let mut boundaries = Vec::with_capacity(loops.len());
+        let mut boundary_deflection = 0.0f64;
         let mut edges: Vec<(Curve3, (f64, f64))> = Vec::new();
         for uses in loops {
             // The loop-order uv chain, walked in each use's traversal
@@ -2270,6 +2288,7 @@ impl SweptFaceDomain {
                     80usize
                 };
                 let mut seed_uv: Option<(f64, f64)> = None;
+                let mut prev_sample: Option<(f64, Point3<f64>)> = None;
                 for k in 0..=samples {
                     let step = k as f64 / samples as f64;
                     let step = if forward { step } else { 1.0 - step };
@@ -2279,6 +2298,21 @@ impl SweptFaceDomain {
                         continue;
                     };
                     if !is_seam_cut {
+                        if let Some((prev_t, prev_p)) = prev_sample {
+                            let mid_t = 0.5 * (prev_t + tt);
+                            if let Ok(mid_p) = edge_geometry.curve.point(mid_t) {
+                                let ab = sp - prev_p;
+                                let len2 = ab.norm_squared();
+                                let dev = if len2 <= 1.0e-30 {
+                                    (mid_p - prev_p).norm()
+                                } else {
+                                    let s = ((mid_p - prev_p).dot(&ab) / len2).clamp(0.0, 1.0);
+                                    (mid_p - (prev_p + ab * s)).norm()
+                                };
+                                boundary_deflection = boundary_deflection.max(dev);
+                            }
+                        }
+                        prev_sample = Some((tt, sp));
                         polyline.push(sp);
                     }
                     let (pu, pv) = surface_to_uv_seeded(&surface, sp, seed_uv)?;
@@ -2467,6 +2501,7 @@ impl SweptFaceDomain {
             chain_tol,
             chain_bounds,
             boundaries,
+            boundary_deflection,
             edges,
             u_bounds,
             v_bounds,
@@ -2484,7 +2519,7 @@ impl SweptFaceDomain {
         let ((umin, umax), (vmin, vmax)) = self.chain_bounds[chain_index];
         let mut query_u = u;
         if let Some(p) = self.period_u {
-            let turns = ((query_u - umin) / p).floor();
+            let turns = ((query_u - umin) / p + 1.0e-9).floor();
             query_u -= turns * p;
             if umax - umin >= p - 1.0e-6 {
                 let edge = 1.0e-9 * p;
@@ -2497,7 +2532,7 @@ impl SweptFaceDomain {
         }
         let mut query_v = v;
         if let Some(p) = self.period_v {
-            let turns = ((query_v - vmin) / p).floor();
+            let turns = ((query_v - vmin) / p + 1.0e-9).floor();
             query_v -= turns * p;
             if vmax - vmin >= p - 1.0e-6 {
                 let edge = 1.0e-9 * p;
@@ -2566,6 +2601,96 @@ impl SweptFaceDomain {
             }
         }
         Some(crossings % 2 == 1)
+    }
+
+    /// One probing ray from the query: parity of crossings with every
+    /// loop chain, or `None` when the ray is ambiguous (through a vertex or
+    /// collinear with a boundary segment). Mirrors the reference's periodic
+    /// classifier fallback (boundary probing directions + the 2D ray
+    /// intersection classifier).
+    fn ray_parity(&self, u: f64, v: f64, direction: (f64, f64)) -> Option<bool> {
+        let eps = 1.0e-11;
+        let mut inside_loops = 0usize;
+        for (chain_index, chain) in self.chains.iter().enumerate() {
+            if chain.len() < 3 {
+                continue;
+            }
+            let (qu, qv) = self.query_for_chain(chain_index, u, v);
+            let n = chain.len();
+            let closed = (chain[0].0 - chain[n - 1].0).abs() <= 1.0e-12
+                && (chain[0].1 - chain[n - 1].1).abs() <= 1.0e-12;
+            let segments = if closed { n - 1 } else { n };
+            let mut crossings = 0usize;
+            for i in 0..segments {
+                let p0 = chain[i];
+                let p1 = chain[(i + 1) % n];
+                let ax = p0.0 - qu;
+                let ay = p0.1 - qv;
+                let ex = p1.0 - p0.0;
+                let ey = p1.1 - p0.1;
+                let scale = (ex * ex + ey * ey)
+                    .sqrt()
+                    .max(direction.0.hypot(direction.1));
+                let edge_tol = eps * scale.max(1.0);
+                let cross_d_a = direction.0 * ay - direction.1 * ax;
+                let cross_de = direction.0 * ey - direction.1 * ex;
+                if cross_de.abs() <= edge_tol {
+                    if cross_d_a.abs() <= edge_tol {
+                        return None;
+                    }
+                    continue;
+                }
+                // q + s*d = p0 + t*(p1-p0)
+                let s = (ax * ey - ay * ex) / cross_de;
+                let t = (ax * direction.1 - ay * direction.0) / cross_de;
+                if t.abs() <= 1.0e-9 || (t - 1.0).abs() <= 1.0e-9 {
+                    return None;
+                }
+                if s > 0.0 && t > 0.0 && t < 1.0 {
+                    crossings += 1;
+                }
+            }
+            if crossings % 2 == 1 {
+                inside_loops += 1;
+            }
+        }
+        Some(inside_loops % 2 == 1)
+    }
+
+    fn exact_periodic_inside(&self, u: f64, v: f64) -> Option<bool> {
+        let mut directions: Vec<(f64, f64)> = Vec::new();
+        for (chain_index, chain) in self.chains.iter().enumerate() {
+            if chain.len() < 3 {
+                continue;
+            }
+            let (qu, qv) = self.query_for_chain(chain_index, u, v);
+            let n = chain.len();
+            for fraction in [0.123f64, 0.3341, 0.5452] {
+                // Probe an interior point of a chain segment (the
+                // reference probes an interior pcurve parameter), so the
+                // ray is not deliberately aimed at a sampled vertex.
+                let position = ((n - 1) as f64) * fraction + 0.37;
+                let index = (position.floor() as usize).min(n - 2);
+                let local = (position - index as f64).clamp(0.05, 0.95);
+                let a = chain[index];
+                let b = chain[index + 1];
+                let point = (a.0 + (b.0 - a.0) * local, a.1 + (b.1 - a.1) * local);
+                directions.push((point.0 - qu, point.1 - qv));
+            }
+        }
+        directions.push((1.0, 0.0));
+        directions.push((0.0, 1.0));
+        for direction in directions {
+            let norm = direction.0.hypot(direction.1);
+            if norm <= 1.0e-12 {
+                continue;
+            }
+            let unit = (direction.0 / norm, direction.1 / norm);
+            if let Some(inside) = self.ray_parity(u, v, unit) {
+                return Some(inside);
+            }
+        }
+        None
     }
 
     fn exact_face_inside(&self, u: f64, v: f64) -> Option<bool> {
@@ -2654,7 +2779,7 @@ impl SweptFaceDomain {
         // The sampled polylines carry chord sagitta on curved rims; when a
         // query lands within that coarse band, confirm the boundary
         // distance against the exact carrier curves.
-        if poly_min <= 1.0e-2 {
+        if poly_min <= t.linear + self.boundary_deflection {
             for (curve, range) in &self.edges {
                 if let Ok((_, dist)) = ocad_geom::project::curve_closest_point(curve, *range, world)
                     && dist <= t.linear
@@ -2686,6 +2811,13 @@ impl SweptFaceDomain {
         }
         if uncertain {
             if let Some(inside) = self.exact_face_inside(u, v) {
+                return Ok(if inside {
+                    DomainSide::Inside
+                } else {
+                    DomainSide::Outside
+                });
+            }
+            if let Some(inside) = self.exact_periodic_inside(u, v) {
                 return Ok(if inside {
                     DomainSide::Inside
                 } else {
@@ -2973,7 +3105,7 @@ pub fn count_ray_crossing(
                     return Ok(0);
                 }
                 let (_, vc) = surface_to_uv(surface, c.point(0.5 * (range.0 + range.1)))?;
-                let (start_u, sweep) = arc_extent(surface, axis, c, range);
+                let (start_u, sweep) = arc_extent(surface, c, range);
                 let tau = std::f64::consts::TAU;
                 let span = sweep.abs();
                 let mut along = if sweep >= 0.0 {
@@ -3086,13 +3218,11 @@ fn surface_param_normal(surface: &Surface) -> Vector3<f64> {
 /// The angular extent of a latitude arc on a revolution wall as
 /// `(start_u, signed_sweep)` (the wall-generic form of the cylinder
 /// helper).
-fn arc_extent(
-    surface: &Surface,
-    axis: Vector3<f64>,
-    c: &ocad_geom::Circle3,
-    range: (f64, f64),
-) -> (f64, f64) {
-    let winding = if c.normal().dot(&axis) >= 0.0 {
+fn arc_extent(surface: &Surface, c: &ocad_geom::Circle3, range: (f64, f64)) -> (f64, f64) {
+    // The parameter's u direction follows the surface frame's x/y pair,
+    // which need not agree with the axis vector (an indirect frame
+    // reverses it).
+    let winding = if c.normal().dot(&surface_param_normal(surface)) >= 0.0 {
         1.0
     } else {
         -1.0
@@ -4909,6 +5039,105 @@ mod tests {
         let oriented = orient_face_loops(&h_body, h_face, &[true]).unwrap();
         assert_eq!(oriented[0].uses[0].sense, Sense::Reversed);
     }
+    /// A torus patch point on its latitude boundary: the sampled boundary
+    /// polyline's chord deflection exceeds the default confirmation band, so
+    /// the exact Edge check must run, and the periodic parameter window must
+    /// not wrap a boundary value lying just below the chain minimum.
+    #[test]
+    fn torus_latitude_boundary_point_classifies_on_the_face() {
+        let big = 100.0;
+        let tube = 30.0;
+        let torus = ocad_geom::Torus::try_new(
+            Point3::origin(),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            Vector3::new(0.0, 0.0, 1.0),
+            big,
+            tube,
+        )
+        .unwrap();
+        let surface = Surface::Torus(torus.clone());
+        let (u0, u1) = (0.0f64, 1.0f64);
+        let (v0, v1) = (0.3f64, 0.5f64);
+        let point = |u: f64, v: f64| surface.point(u, v).unwrap();
+        let mut b = BodyBuilder::new();
+        let v00 = b.add_vertex(point(u0, v0));
+        let v10 = b.add_vertex(point(u1, v0));
+        let v11 = b.add_vertex(point(u1, v1));
+        let v01 = b.add_vertex(point(u0, v1));
+        let latitude = |v: f64| {
+            let ring = big + tube * v.cos();
+            Circle3::try_new(
+                Point3::new(0.0, 0.0, tube * v.sin()),
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+                ring,
+            )
+            .unwrap()
+        };
+        let meridian = |u: f64| {
+            let radial = Vector3::new(u.cos(), u.sin(), 0.0);
+            Circle3::try_new(
+                Point3::from(radial * big),
+                radial,
+                Vector3::new(0.0, 0.0, 1.0),
+                tube,
+            )
+            .unwrap()
+        };
+        let bottom = b
+            .add_edge(Curve3::Circle(latitude(v0)), (u0, u1), v00, v10, &tols())
+            .unwrap();
+        let right = b
+            .add_edge(Curve3::Circle(meridian(u1)), (v0, v1), v10, v11, &tols())
+            .unwrap();
+        let top = b
+            .add_edge(Curve3::Circle(latitude(v1)), (u0, u1), v01, v11, &tols())
+            .unwrap();
+        let left = b
+            .add_edge(Curve3::Circle(meridian(u0)), (v0, v1), v00, v01, &tols())
+            .unwrap();
+        let face = b
+            .add_face(
+                surface.clone(),
+                true,
+                vec![Loop {
+                    uses: vec![
+                        EdgeUse {
+                            edge: bottom,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: right,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: top,
+                            sense: Sense::Reversed,
+                        },
+                        EdgeUse {
+                            edge: left,
+                            sense: Sense::Reversed,
+                        },
+                    ],
+                }],
+                &tols(),
+            )
+            .unwrap();
+        let body = b.build();
+        let domain = SweptFaceDomain::new(&body, face).unwrap();
+        let (u, v) = surface_to_uv(&surface, point(0.5, v0)).unwrap();
+        let side = domain.classify(u, v - 1.0e-15, &tols()).unwrap();
+        assert!(
+            matches!(side, DomainSide::OnBoundary | DomainSide::Inside),
+            "boundary point classified {side:?}"
+        );
+        let side_inside = domain.classify(0.5, v0 + 0.05, &tols()).unwrap();
+        assert_eq!(side_inside, DomainSide::Inside);
+        assert_eq!(domain.exact_periodic_inside(0.5, 0.4), Some(true));
+        assert_eq!(domain.exact_periodic_inside(0.5, 0.6), Some(false));
+    }
+
     /// A non-canonical offset carrier (spline basis) projects through the
     /// generic Gauss-Newton foot on the carrier's own parameterization, and
     /// an analytic-basis offset still routes through its canonical form.
@@ -5045,6 +5274,46 @@ mod tests {
         )
         .unwrap();
         assert!(dist < 1.0e-9, "dist={dist}");
+    }
+
+    /// A latitude rim on a cone whose frame is indirect (x cross y
+    /// opposite the axis, as the file records may carry): the arc sweep
+    /// still follows the u parameter, so a ray through the rim counts.
+    #[test]
+    fn cone_latitude_arc_on_indirect_frame_counts_crossing() {
+        let cone = Cone::try_new(
+            Point3::origin(),
+            Vector3::y(),
+            Vector3::x(),
+            Vector3::z(),
+            0.5,
+        )
+        .unwrap();
+        let surface = Surface::Cone(cone.clone());
+        let v_rim = 10.0;
+        let radius = v_rim * cone.semi_angle().tan();
+        let center = cone.apex() + cone.axis() * v_rim;
+        let circle = Circle3::try_new(center, Vector3::x(), Vector3::z(), radius).unwrap();
+        let curve = Curve3::Circle(circle);
+        let (_, sweep) = arc_extent(
+            &surface,
+            match &curve {
+                Curve3::Circle(c) => c,
+                _ => unreachable!(),
+            },
+            (0.0, std::f64::consts::PI),
+        );
+        assert!(sweep > 0.0, "sweep={sweep}");
+        let count = count_ray_crossing(
+            &surface,
+            &curve,
+            (0.0, std::f64::consts::PI),
+            0.6 * std::f64::consts::PI,
+            0.5 * v_rim,
+            &tols(),
+        )
+        .unwrap();
+        assert_eq!(count, 1);
     }
 
     /// A rim ray through the shared vertex of two arcs counts once, and a

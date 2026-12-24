@@ -609,9 +609,11 @@ pub fn bcleartools(session: &mut Session, args: &[String]) -> Result<String, Str
 /// one window-clipped piece (docs/tech-selection.md §36). The stored names
 /// follow the reference (`c_<i>`), and the report lines are the reference's
 /// verbatim (`Tolerance Reached=`, `<n> curve(s) found.`, ` has no 3d
-/// curves`). Recorded divergence: the 2d pcurve mirrors are accepted as
-/// flags but not yet generated, so the per-curve `(...)` name groups stay
-/// empty.
+/// curves`). With `-2d` the parameter-space mirrors are projected from
+/// each stored 3D piece and reported in the per-curve `(...)` name groups;
+/// the reached tolerance stays the honest 3D carrier residual (the
+/// reference adds its own projection-approximation noise, see
+/// docs/tech-selection.md §44).
 pub fn bopcurves(session: &mut Session, args: &[String]) -> Result<String, String> {
     if args.len() < 2 {
         return Err(

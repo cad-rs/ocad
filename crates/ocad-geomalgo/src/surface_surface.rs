@@ -1610,6 +1610,19 @@ impl<'a> AnalyticPort<'a> {
     }
 }
 
+fn angular_resolution(r3d: f64, radius: f64) -> f64 {
+    if radius > ocad_kernel::precision::LINEAR {
+        let res = r3d / (2.0 * radius);
+        if res <= 1.0 {
+            2.0 * res.asin()
+        } else {
+            std::f64::consts::TAU
+        }
+    } else {
+        0.0
+    }
+}
+
 impl crate::param_surface::ParamSurface for AnalyticPort<'_> {
     fn point(&self, u: f64, v: f64) -> Result<Point3<f64>, ocad_geom::GeomError> {
         Ok(match self.surface {
@@ -1662,6 +1675,39 @@ impl crate::param_surface::ParamSurface for AnalyticPort<'_> {
                 (tangent * ring, radial * (-r * sv) + x.z_dir() * (r * cv))
             }
         })
+    }
+
+    fn u_resolution(&self, r3d: f64) -> f64 {
+        match self.surface {
+            AnalyticSurface::Plane(_) => r3d,
+            AnalyticSurface::Cylinder(x) => angular_resolution(r3d, x.radius()),
+            AnalyticSurface::Cone(x) => {
+                let ((_, _), (v0, v1)) = self.window();
+                if !v0.is_finite() || !v1.is_finite() || (v1 - v0).abs() > 1.0e10 {
+                    return r3d * 0.01;
+                }
+                let radius =
+                    v0.abs().max(v1.abs()) * ocad_math::deterministic::tan(x.semi_angle()).abs();
+                if radius > ocad_kernel::precision::LINEAR {
+                    r3d / radius
+                } else {
+                    0.0
+                }
+            }
+            AnalyticSurface::Sphere(x) => angular_resolution(r3d, x.radius()),
+            AnalyticSurface::Torus(x) => {
+                angular_resolution(r3d, x.major_radius() + x.minor_radius())
+            }
+        }
+    }
+
+    fn v_resolution(&self, r3d: f64) -> f64 {
+        match self.surface {
+            AnalyticSurface::Plane(_) | AnalyticSurface::Cylinder(_) => r3d,
+            AnalyticSurface::Cone(x) => r3d * ocad_math::deterministic::cos(x.semi_angle()).abs(),
+            AnalyticSurface::Sphere(x) => angular_resolution(r3d, x.radius()),
+            AnalyticSurface::Torus(x) => angular_resolution(r3d, x.minor_radius()),
+        }
     }
 
     fn window(&self) -> ((f64, f64), (f64, f64)) {
@@ -5115,5 +5161,72 @@ mod int_quad_quad_pins {
                 "missing circle radius {r} at z={z}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::excessive_precision,
+    clippy::too_many_arguments
+)]
+mod resolution_tests {
+    use super::*;
+    use crate::param_surface::ParamSurface;
+    use nalgebra::{point, vector};
+
+    const X: Vector3<f64> = vector![1.0, 0.0, 0.0];
+    const Y: Vector3<f64> = vector![0.0, 1.0, 0.0];
+    const Z: Vector3<f64> = vector![0.0, 0.0, 1.0];
+
+    fn close(actual: f64, expected: f64) {
+        assert!(
+            (actual - expected).abs() <= expected.abs() * 1.0e-12,
+            "resolution {actual:e} != reference {expected:e}"
+        );
+    }
+
+    #[test]
+    fn analytic_surface_resolution_matches_reference_controls() {
+        let r3d = 1.0e-7;
+        let plane_surface =
+            AnalyticSurface::Plane(Plane::try_new(point![0.0, 0.0, 0.0], X, Y).unwrap());
+        let plane = AnalyticPort::windowed(&plane_surface, None);
+        close(plane.u_resolution(r3d), 1.0e-7);
+        close(plane.v_resolution(r3d), 1.0e-7);
+
+        let cylinder_surface = AnalyticSurface::Cylinder(
+            Cylinder::try_new(point![0.0, 0.0, 0.0], Z, X, Y, 2.0).unwrap(),
+        );
+        let cylinder = AnalyticPort::windowed(&cylinder_surface, None);
+        close(cylinder.u_resolution(r3d), 5.000_000_000_000_000_4e-8);
+        close(cylinder.v_resolution(r3d), 1.0e-7);
+
+        let sphere_surface =
+            AnalyticSurface::Sphere(Sphere::try_new(point![0.0, 0.0, 0.0], X, Y, Z, 3.0).unwrap());
+        let sphere = AnalyticPort::windowed(&sphere_surface, None);
+        close(sphere.u_resolution(r3d), 3.333_333_333_333_333_4e-8);
+        close(sphere.v_resolution(r3d), 3.333_333_333_333_333_4e-8);
+
+        let torus_surface = AnalyticSurface::Torus(
+            ocad_geom::Torus::try_new(point![0.0, 0.0, 0.0], X, Y, Z, 5.0, 1.5).unwrap(),
+        );
+        let torus = AnalyticPort::windowed(&torus_surface, None);
+        close(torus.u_resolution(r3d), 1.538_461_538_461_538_5e-8);
+        close(torus.v_resolution(r3d), 6.666_666_666_666_668_1e-8);
+
+        // The reference probe's cone (semi-angle 0.5, zero-height radius 2,
+        // reference V in [1, 5]); this carrier's axial v is
+        // v_zero + cos(semi) * V, so the V resolution scales by cos(semi).
+        let semi = 0.5_f64;
+        let v_zero = 2.0 / semi.tan();
+        let v0 = v_zero + semi.cos() * 1.0;
+        let v1 = v_zero + semi.cos() * 5.0;
+        let cone_surface =
+            AnalyticSurface::Cone(Cone::try_new(point![0.0, 0.0, 0.0], Z, X, Y, semi).unwrap());
+        let cone =
+            AnalyticPort::windowed(&cone_surface, Some((0.0, std::f64::consts::TAU, v0, v1)));
+        close(cone.u_resolution(r3d), 2.274_211_871_506_867_9e-8);
+        close(cone.v_resolution(r3d), 1.0e-7 * semi.cos().abs());
     }
 }

@@ -420,9 +420,43 @@ pub fn btolx(session: &mut Session, args: &[String]) -> Result<String, String> {
         let Ok(geometry) = body.edge(edge) else {
             continue;
         };
-        if !geometry.degenerated && !faces.is_empty() {
-            let _ = body.set_edge_tolerance(edge, min_tol);
+        if geometry.degenerated || faces.is_empty() {
+            continue;
         }
+        // The reference's edge reduction measures the stored pcurves
+        // against the 3D curve at 24 samples; without stored pcurves the
+        // maintenance floor is the only bound available.
+        let mut max_deviation: Option<f64> = None;
+        for &face in faces {
+            let Ok(face_geometry) = body.face(face) else {
+                continue;
+            };
+            for pcurve in face_geometry
+                .pcurves
+                .iter()
+                .filter(|pcurve| pcurve.edge == edge)
+            {
+                let (t1, t2) = geometry.range;
+                if !t1.is_finite() || !t2.is_finite() {
+                    continue;
+                }
+                let mut sample_max = 0.0f64;
+                for k in 0..24 {
+                    let t = t1 + (t2 - t1) * k as f64 / 23.0;
+                    let Ok(p3) = geometry.curve.point(t) else {
+                        continue;
+                    };
+                    let uv = pcurve.curve.point(t);
+                    let Ok(p_surface) = face_geometry.surface.point(uv.x, uv.y) else {
+                        continue;
+                    };
+                    sample_max = sample_max.max((p3 - p_surface).norm());
+                }
+                max_deviation = Some(max_deviation.map_or(sample_max, |m| m.max(sample_max)));
+            }
+        }
+        let tolerance = max_deviation.map_or(min_tol, |d| d.max(min_tol));
+        let _ = body.set_edge_tolerance(edge, tolerance);
     }
     for f in 0..n_faces {
         let face = FaceId(f as u32);
@@ -2078,6 +2112,81 @@ mod tests {
         .unwrap();
         crate::shapes::mkedge(session, &["e".into(), "c".into()]).unwrap();
         crate::boptest::wire(session, &[wire.into(), "e".into()]).unwrap();
+    }
+
+    #[test]
+    fn btolx_measures_materialized_pcurve_deviation() {
+        use ocad_geom::{Curve2, Line2, Plane};
+        use ocad_math::Tolerances;
+        let mut b = BodyBuilder::new();
+        let p = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(1.0, 1.0, 0.0),
+            Point3::new(0.0, 1.0, 0.0),
+        ];
+        let v: Vec<_> = p.iter().map(|&point| b.add_vertex(point)).collect();
+        let edges_spec = [
+            (p[0], [1.0, 0.0, 0.0], 1.0),
+            (p[1], [0.0, 1.0, 0.0], 1.0),
+            (p[2], [-1.0, 0.0, 0.0], 1.0),
+            (p[3], [0.0, -1.0, 0.0], 1.0),
+        ];
+        let mut edges = Vec::new();
+        for (k, (origin, dir, len)) in edges_spec.into_iter().enumerate() {
+            let line =
+                ocad_geom::Line3::try_new(origin, Vector3::new(dir[0], dir[1], dir[2])).unwrap();
+            let tols = Tolerances {
+                linear: 0.1,
+                ..Tolerances::spike()
+            };
+            edges.push(
+                b.add_edge(Curve3::Line(line), (0.0, len), v[k], v[(k + 1) % 4], &tols)
+                    .unwrap(),
+            );
+        }
+        let plane = Plane::try_new(
+            p[0],
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+        )
+        .unwrap();
+        let face = b
+            .add_face(
+                Surface::Plane(plane),
+                true,
+                vec![ocad_topo::Loop {
+                    uses: edges
+                        .iter()
+                        .map(|&edge| ocad_topo::EdgeUse {
+                            edge,
+                            sense: Sense::Forward,
+                        })
+                        .collect(),
+                }],
+                &Tolerances::spike(),
+            )
+            .unwrap();
+        let pcurve_line = Line2::try_new(
+            nalgebra::Point2::new(0.0, 0.001),
+            nalgebra::Vector2::new(1.0, 0.0),
+        )
+        .unwrap();
+        b.add_face_pcurve(face, edges[0], Curve2::Line(pcurve_line), (0.0, 1.0))
+            .unwrap();
+        let mut session = Session::new();
+        session.set_shape("b", b.build());
+        btolx(&mut session, &["b".into(), "1e-7".into()]).unwrap();
+        let tolerance = session
+            .shape("b")
+            .unwrap()
+            .edge(edges[0])
+            .unwrap()
+            .tolerance;
+        assert!(
+            (tolerance - 0.001).abs() <= 1.0e-9,
+            "edge tolerance {tolerance}"
+        );
     }
 
     /// The corpus chain in miniature: circle wire -> reversed inner wire

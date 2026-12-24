@@ -35,6 +35,13 @@
 | 19 | **Geometric Tools** | https://github.com/davideberly/GeometricTools | C++ | BSL-1.0 | 通用计算几何库（图元求交为主，无自由曲面 SSI） |
 | 20 | **opencamlib** | https://github.com/aewallin/opencamlib | C++ | LGPL-2.1 | CAM 刀具路径库（仅 STL 三角网格，无 NURBS） |
 | 21 | **scx** | https://github.com/tangency-labs/scx (只读核对 2026-12-15) | Rust | Apache-2.0 | SolidCore 的结构重写版（同组织；从 solidcore pin `03e16c9` 重排为 37 crate / 11 层，真值优先、跨平台位一致；见 §4） |
+| 22 | **nacre** | https://github.com/elgar328/nacre (2026-12-24 增补) | Rust (WASM) | Apache-2.0 | 纯 Rust 精确 B-rep CAD 内核：有理数/精确定义驱动拓扑判定，无全局容差，失败具名拒绝 |
+| 23 | **3dcraft** | https://github.com/johancoppens/3dcraft (2026-12-24 增补) | Rust (WASM) | MIT | 面向 AI agent 的参数化 3D CAD 建模器 + 自研内核，动作即命令、结果逐项检查 |
+| 24 | **Roshera-CAD** | https://github.com/varun29ankuS/Roshera-CAD (2026-12-24 增补) | Rust | AGPL-3.0 | Agent 原生 Rust B-Rep 内核：每次操作返回合法性证书，超出可验证包线具名拒绝 |
+| 25 | **cadcore** | https://github.com/YATSKOVSKYI/cadcore (2026-12-24 增补) | Rust | MIT | 纯 Rust 解析 B-rep 几何内核（平面/圆柱/球/圆环），解析扫掠与 STEP AP203 导出 |
+| 26 | **cadio** | https://github.com/thinksmart-systems/cadio (2026-12-24 增补) | Rust | Apache-2.0 | 面向人与 agent 的 3D CAD 系统：纯 Rust B-rep + NURBS 内核、CLI 与桌面应用 |
+| 27 | **anvilcad** | https://github.com/swperb/anvilcad (2026-12-24 增补) | Rust | Apache-2.0 | SOLIDWORKS 风格参数化 3D CAD，自研精确 B-rep 内核，早期 0.2 |
+| 28 | **arris** | https://github.com/arris-labs/arris (2026-12-24 增补) | Rust | MIT / Apache-2.0 | 面向 code-CAD/agent/CAE 的纯 Rust B-Rep 内核，操作返回溯源记录（生成/修改/删除） |
 
 ---
 
@@ -1097,3 +1104,35 @@
 ### 路线结论
 
 `ocad-topoalgo::bounds` 新增 `body_bounds_tight`: 弧段解析极值、样条曲线结跨度采样+导数二分、球/柱/锥窗口解析边界弧与临界方向、平面/拉伸紧致分量、自由曲面确定性采样+模式搜索；`ocad-topoalgo` 导出 `body_bounds_tight`。`ocad-assembly` 增 `PartData.tight_bounds`、`part_tight_bounds` 与 `set_part_tight_bounds_from_bodies`（body 替换/清空失效）。详见 `docs/adr/0025-tight-body-bounds.md` 与 `docs/tech-selection.md` §146.
+
+
+## 36. 自由曲面求交与截面线路线增补调研 (2026-12-24)
+
+**调研问题**: 本仓 bsection/R9/K4/G7/E4 的自由曲面求交（torus × NURBS/Bézier、NURBS × NURBS）在初始网格漏种、面域边界曲线、近接触与周期面分类上反复出现缺口。除了继续以 OCCT `IntPatch`/`IntPolyh`/`IntWalk` 为几何引擎权威参考外，新增 8 个 Rust/OCC 参考项目（名录 #22–#28）分别如何处理自由曲面求交、种子搜索、曲面分类与结果共享边？哪些做法已被行业验证、可作为本仓选型或偏离依据？
+
+**核对范围**: `temp/section-survey/data/repos/` 下 8 个新参考项目（`arris`、`3dcraft`、`cadio`、`anvilcad`、`nacre`、`roshara`、`cadcore`、`vcad`）的求交/布尔/曲面源码与设计文档；既有已核查参考（cadrs、brepkit、geop、springrep、SolidCore、Workpiece）；本机 OCCT 只读源码（`IntTools_FaceFace.cxx`、`IntPatch_Intersection.cxx`、`IntPatch_PrmPrmIntersection.cxx`、`IntPolyh_*`、`BRepClass_FClassifier`）。
+
+| 参照 | 种子发现 | 追踪/求交策略 | 边界/面域处理 | 特殊几何 | 可借鉴 / 差异 |
+|---|---|---|---|---|---|
+| **OCCT** | `IntPolyh` 采样网格 + 偏置三角网格（`PerformAdv` 四组 ±1.5×deflection 位移） | `IntWalk_PWalking` 4D 参数域预测-校正，`IntPatch_PrmPrmIntersection` 对 torus/cone 等走 ParamParam；近切触有专门切点停止 | `IntTools_FaceFace` 仅用面 UV 矩形域，结果边界由 `BOPAlgo_PaveFiller_6` 的 `IsExistingPaveBlock` 复用已有边/公共块 | 解析-解析走 `IntAna_QuadQuadGeo`；`BRepClass_FClassifier` 周期面 2D 用精确射线 + `OtherSegment` 探测改向 | 本仓几何引擎权威基线；本轮已将 torus×spline 路由、`ComputePasInit` 分辨率、偏置网格高级种子与周期性边界分类按此对齐 |
+| **arris** | `docs/adr/0061-nurbs-section-is-traced-in-the-nurbs-surfaces-parameters.md`：在 NURBS 参数域直接追踪；`docs/adr/0019-torus-sections-are-traced-in-the-torus-parameter-plane.md`：torus 截面在 torus 参数平面追踪 | Bernstein/Krawczyk 认证的 NURBS 截面种子 + 转折点分割；参数平面 predictor-corrector | 显式处理面图表边界与已有直线截面的复用（`adr/0118`） | 顶点切触通过截面曲线解决（`adr/0016`）；布尔采用 general fuse over coedges | 印证“参数域追踪 + 认证种子 + 切触/复用已有边界”的路线；本仓无 Krawczyk 证书但沿用 OCCT 偏置网格种子与已有 pave block 复用，后续可评估认证种子增强 |
+| **3dcraft** | `crates/geom/src/intersect/march.rs`：四叉/Lipschitz 导数界定位候选 + 临界点 Hessian 分类；`docs/design/surfacing.md` | 网格/细分种子 + 预测-校正追踪，转折/临界点显式分类 | 文档 `docs/design/sections-and-levels.md` 描述截面与层级 | — | 与 OCCT `IntPolyh` 网格种子 + 偏置网格思路一致，Hessian 临界点分类可作为切触种子补充参考 |
+| **cadio** | `crates/cadio-kernel/src/nurbs_intersect.rs`、`intersect.rs`：网格细分种子 + Newton 追踪 | 纯 Rust NURBS 求交与测试 `tests/nurbs_intersect.rs`；布尔在 `boolean.rs`/`solid_boolean.rs` | 面域裁剪与结果合并走布尔层 | — | 印证 Rust 内核普遍采用“网格/细分种子 + predictor-corrector + 容差裁剪”；其实现深度低于 OCCT，仅作路线旁证 |
+| **anvilcad** | `crates/anvil-brep/src/intersect.rs`：基础解析/NURBS 求交 | `boolean.rs` 组合布尔 | `docs/re/measure-and-section.md` 记录截面/测量行为 | — | 早期实现，未提供超出 OCCT 的新机制 |
+| **nacre** | `crates/nacre-geom/src/intersect.rs`：以精确定义/有理数驱动的拓扑判定为特色，几何求交非主攻 | `crates/nacre-ops/src/boolean.rs` | 具名失败拒绝、全局容差模型（无统一容差） | 精确算术 | 与本仓混合容差/OCCT 容差传递路线不同；作为“失败具名与容差纪律”参考，不采用其精确代数路线 |
+| **cadcore** | `crates/cadcore-geom/src/intersect.rs`：解析几何（平面/柱/球/环）为主 | `crates/cadcore-ops/src/boolean.rs` | 解析曲面专用分支 | — | 仅验证解析分支常规做法，无可用于高阶自由曲面的机制 |
+| **vcad** | `crates/vcad-kernel-booleans/src/ssi.rs`：曲面求交；`classify.rs`：面分类；`trim.rs`/`split.rs`：裁剪/切分 | 网格/细分求交 + 分类裁剪 | 分类器独立模块 | — | 与 cadio 同型，说明“SSI + classify + trim”分层划分；本仓对应 `ocad-geomalgo`/`ocad-topoalgo`/`ocad-modeling` |
+| **Roshera-CAD** | 快照中主要以 `src/` 文档与操作层为主，未见独立 SSI 内核实现 | 每次操作返回合法性证书 | — | — | 其“操作返回合法性证书/具名拒绝”可作为后续内核错误模型参考，本轮未采入几何路径 |
+| **既有参考** (cadrs/geop/springrep/brepkit/SolidCore/Workpiece) | cadrs 法锥 Sederberg–Meyers 环路判定；geop 转折点 `(n_a×n_b)·d=0` 判据；springrep/brepkit/Workpiece 网格细分种子 + predictor-corrector；SolidCore `ssi` patches | 见本文件既有章节 §4/§18 等 | 多数以网格/面域矩形裁剪为主，缺少 OCCT 的完整 pave block/公共块复用 | — | 与新增 8 项结论一致：种子搜索与追踪是共性，边界/退化处理决定工程鲁棒性 |
+
+**行业收敛与关键观察**:
+
+1. **参数域追踪 + 网格种子是主流**: 除 nacre 精确代数路线外，OCCT、arris、3dcraft、cadio、vcad 均把自由曲面求交落在“先在参数域找种子，再 predictor-corrector 追踪”。种子质量（偏置网格、四叉/Lipschitz 界、临界点判定）决定近边界/切触分支是否漏掉；本轮 R9 正是 OCCT `IntPolyh` 的偏置三角网格高级种子补齐了 4 个漏掉的近边界面面对。
+2. **边界与共享边不能只靠“跳过”**: OCCT 在面面对阶段不按贴近边界丢曲线，而是在 `BOPAlgo_PaveFiller` 用 `IsExistingPaveBlock` 复用已有边并通过 `UpdateExistingPaveBlocks` 附着到公共块；本仓移除 `curve_on_face_boundary` 跳过逻辑后，R9 自动得到参考的共享边界段长度。arris 也专门记录“已有截面/边界复用”决策（`adr/0118`）。
+3. **周期面分类需要精确回退**: OCCT `BRepClass_FClassifier`/`TopClass_FaceClassifier` 在分类不确定时通过 `BRepClass_FaceExplorer::OtherSegment` 从边界探测点另取射线重试；本仓原先用角度卷绕回退，现补为参考式射线探测与精确多边形交点奇偶（`SweptFaceDomain::ray_parity`/`exact_periodic_inside`），并保留角度卷绕作为最后兜底。
+4. **低层工具先对齐收益最大**: 本轮先对齐 OCCT 曲面/曲线 resolution（`GeomAdaptor_Surface::U/VResolution`、`BSplSLib::Resolution`）、`IntWalk_PWalking::ComputePasInit` 步长分辨率与有限窗口工作盒大小，直接消除了 K4/G7/E4 以及 M3 长度类失真；这说明自由曲面失败常源于低层尺度/容差工具而非追踪主循环。
+5. **参考近似噪声不追**: M3 的 `Tolerance Reached` 是参考 `GeomInt_WLApprox`（degree 8/103 poles 同时近似 3D 与 pcurve）造成的 2.83e-7 近似残差；本仓曲线相对载体曲面的诚实 3D 残差约 3.86e-11（`-2d` pcurve 用 513 采样精确投影另行生成）。按 §44 先例不复制参考近似噪声，记录为参考噪声钉。
+
+### 路线结论
+
+继续以 OCCT 几何引擎（`IntPatch`/`IntTools_FaceFace`/`IntPolyh`/`IntWalk`）为引擎层权威参考，新增 8 个开源项目作为路线旁证而非实现来源；本轮落地低层 resolution/步长对齐、torus×spline 参数化分派、偏置网格近接触种子、边界曲线保留与已有 pave block 复用、周期面边界与射线分类回退，并记录 M3 参考近似噪声差异。后续可评估 arris 的认证种子与 3dcraft 的 Lipschitz/Hessian 临界点种子作为切触鲁棒性增强。

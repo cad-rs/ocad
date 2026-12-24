@@ -1562,6 +1562,94 @@ impl BSplineSurface {
         &self.controls
     }
 
+    /// The parameter increments that move the surface point by `tol` along
+    /// each axis, from the control-net derivative bound (the reference's
+    /// surface resolution): the largest derivative the net's differences
+    /// allow, weights included, inverted and scaled by `tol`.
+    pub fn resolution(&self, tol: f64) -> (f64, f64) {
+        let rational = self.controls.iter().any(|c| (c.w - 1.0).abs() > 1.0e-12);
+        let min_weight = self
+            .controls
+            .iter()
+            .map(|c| c.w)
+            .fold(f64::INFINITY, f64::min);
+        let inv_span = |knots: &[f64], i: usize, degree: usize| -> f64 {
+            let d = knots[i + degree] - knots[i];
+            if d.abs() > 0.0 { 1.0 / d } else { 0.0 }
+        };
+        let weighted_diff = |a: Vector4<f64>, b: Vector4<f64>, p: Vector4<f64>| -> f64 {
+            let dx = ((p.x - a.x) * a.w - (p.x - b.x) * b.w).abs();
+            let dy = ((p.y - a.y) * a.w - (p.y - b.y) * b.w).abs();
+            let dz = ((p.z - a.z) * a.w - (p.z - b.z) * b.w).abs();
+            dx + dy + dz
+        };
+        let mut max_du = 0.0f64;
+        for i in 1..self.n_u {
+            let inv = inv_span(&self.knots_u, i, self.degree_u);
+            if !rational {
+                for j in 0..self.n_v {
+                    let a = self.controls[j * self.n_u + i];
+                    let b = self.controls[j * self.n_u + i - 1];
+                    let v = (a.x - b.x).abs() + (a.y - b.y).abs() + (a.z - b.z).abs();
+                    max_du = max_du.max(v * inv);
+                }
+            } else {
+                let lo_u = i.saturating_sub(self.degree_u + 1);
+                let hi_u = (i + 2 * self.degree_u + 1).min(self.n_u - 1);
+                for j in 0..self.n_v {
+                    let lo_v = j.saturating_sub(self.degree_v + 1);
+                    let hi_v = (j + 2 * self.degree_v + 1).min(self.n_v - 1);
+                    let pi = self.controls[j * self.n_u + i];
+                    let pm = self.controls[j * self.n_u + i - 1];
+                    for pp in lo_u..=hi_u {
+                        for qq in lo_v..=hi_v {
+                            let p = self.controls[qq * self.n_u + pp];
+                            max_du = max_du.max(weighted_diff(pi, pm, p) * inv);
+                        }
+                    }
+                }
+            }
+        }
+        if rational && min_weight > 0.0 {
+            max_du /= min_weight;
+        }
+        max_du *= self.degree_u as f64 * std::f64::consts::SQRT_2;
+        let mut max_dv = 0.0f64;
+        for i in 1..self.n_v {
+            let inv = inv_span(&self.knots_v, i, self.degree_v);
+            if !rational {
+                for j in 0..self.n_u {
+                    let a = self.controls[i * self.n_u + j];
+                    let b = self.controls[(i - 1) * self.n_u + j];
+                    let v = (a.x - b.x).abs() + (a.y - b.y).abs() + (a.z - b.z).abs();
+                    max_dv = max_dv.max(v * inv);
+                }
+            } else {
+                let lo_v = i.saturating_sub(self.degree_v + 1);
+                let hi_v = (i + 2 * self.degree_v + 1).min(self.n_v - 1);
+                for j in 0..self.n_u {
+                    let lo_u = j.saturating_sub(self.degree_u + 1);
+                    let hi_u = (j + 2 * self.degree_u + 1).min(self.n_u - 1);
+                    let pi = self.controls[i * self.n_u + j];
+                    let pm = self.controls[(i - 1) * self.n_u + j];
+                    for pp in lo_u..=hi_u {
+                        for qq in lo_v..=hi_v {
+                            let p = self.controls[qq * self.n_u + pp];
+                            max_dv = max_dv.max(weighted_diff(pi, pm, p) * inv);
+                        }
+                    }
+                }
+            }
+        }
+        if rational && min_weight > 0.0 {
+            max_dv /= min_weight;
+        }
+        max_dv *= self.degree_v as f64 * std::f64::consts::SQRT_2;
+        let u = if max_du > 0.0 { tol / max_du } else { 0.0 };
+        let v = if max_dv > 0.0 { tol / max_dv } else { 0.0 };
+        (u, v)
+    }
+
     /// Degree of the polynomial pieces along U.
     pub fn degree_u(&self) -> usize {
         self.degree_u
@@ -1983,7 +2071,12 @@ impl BSplineSurface {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::excessive_precision
+)]
 mod tests {
     use super::*;
 
@@ -3082,5 +3175,70 @@ mod tests {
         assert!(curve.segment(2.0, 2.0).is_err());
         assert!(curve.segment(3.0, 1.0).is_err());
         assert!(curve.segment(-1.0, 2.0).is_err());
+    }
+
+    #[test]
+    fn surfaces_resolution_matches_the_reference_values() {
+        let tol = 1.0e-7;
+        let close = |actual: f64, expected: f64| {
+            assert!(
+                (actual - expected).abs() <= expected.abs() * 1.0e-12,
+                "resolution {actual:e} != reference {expected:e}"
+            );
+        };
+        let bilinear = BSplineSurface::try_new(
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+            controls_xyz(&[
+                (0.0, 0.0, 0.0),
+                (1.0, 0.0, 0.0),
+                (0.0, 1.0, 0.0),
+                (1.0, 1.0, 0.0),
+            ]),
+        )
+        .unwrap();
+        let (u, v) = bilinear.resolution(tol);
+        close(u, 7.071_067_811_865_474_5e-8);
+        close(v, 7.071_067_811_865_474_5e-8);
+
+        let rational = BSplineSurface::try_new(
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![
+                Vector4::new(0.0, 0.0, 0.0, 1.0),
+                Vector4::new(1.0, 0.0, 0.0, 2.0),
+                Vector4::new(0.0, 1.0, 0.0, 3.0),
+                Vector4::new(1.0, 1.0, 0.0, 4.0),
+            ],
+        )
+        .unwrap();
+        let (u, v) = rational.resolution(tol);
+        close(u, 1.414_213_562_373_095e-8);
+        close(v, 1.178_511_301_977_579e-8);
+
+        let mut controls = Vec::new();
+        for j in 1..=7 {
+            for i in 1..=7 {
+                controls.push(Vector4::new(
+                    (i - 1) as f64 * 2.5,
+                    (j - 1) as f64 * 1.5,
+                    ((i * j) % 5) as f64 * 0.75,
+                    1.0,
+                ));
+            }
+        }
+        let mut knots = vec![0.0; 4];
+        knots.push(0.25);
+        knots.push(0.5);
+        knots.push(0.75);
+        knots.extend([1.0; 4]);
+        let bicubic = BSplineSurface::try_new(3, 3, knots.clone(), knots, controls).unwrap();
+        let (u, v) = bicubic.resolution(tol);
+        close(u, 1.473_139_127_471_973_7e-9);
+        close(v, 1.964_185_503_295_965_1e-9);
     }
 }

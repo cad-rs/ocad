@@ -108,6 +108,17 @@ pub trait ParamSurface {
     fn mesh_counts(&self) -> Option<(usize, usize)> {
         None
     }
+    /// The parameter increment along `u` that moves the surface point by
+    /// `r3d` (the reference's surface resolution): the walker's stop and
+    /// deflection resolutions read it at the linear confusion.
+    fn u_resolution(&self, r3d: f64) -> f64 {
+        r3d * 0.01
+    }
+    /// The parameter increment along `v` that moves the surface point by
+    /// `r3d`.
+    fn v_resolution(&self, r3d: f64) -> f64 {
+        r3d * 0.01
+    }
     /// Sample counts of the offset-mesh pass used when the surface pair is
     /// in near contact without a transversal crossing: the reference's
     /// near-contact mesh refinement starts from the carrier's own sample
@@ -143,6 +154,32 @@ struct WorkBox {
 fn work_box(a: &dyn ParamSurface, b: &dyn ParamSurface, imp_extent: Option<f64>) -> WorkBox {
     let (anchor_a, anchor_b) = (a.anchor(), b.anchor());
     let center = Point3::from((anchor_a.coords + anchor_b.coords) * 0.5);
+    let finite = |ps: &dyn ParamSurface| {
+        let ((u0, u1), (v0, v1)) = ps.window();
+        u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite()
+    };
+    if finite(a) && finite(b) {
+        let mut extent = 0.0f64;
+        for ps in [a, b] {
+            let ((u0, u1), (v0, v1)) = ps.window();
+            for i in 0..=4 {
+                for j in 0..=4 {
+                    let u = u0 + (u1 - u0) * (i as f64) / 4.0;
+                    let v = v0 + (v1 - v0) * (j as f64) / 4.0;
+                    if let Ok(p) = ps.point(u, v) {
+                        extent = extent.max((p - center).norm());
+                    }
+                }
+            }
+        }
+        if let Some(e) = imp_extent {
+            extent = extent.max(e);
+        }
+        if extent < 1.0e-9 {
+            extent = 1.0;
+        }
+        return WorkBox { center, extent };
+    }
     let mut extent = a.extent_hint().max(b.extent_hint()).max(1.0);
     if let Some(e) = imp_extent {
         extent = extent.max(e);
@@ -2342,6 +2379,42 @@ fn pair_velocity(d: &[Vector3<f64>; 4], tangent: &Vector3<f64>) -> Option<[f64; 
     let v1 = solve2(d[0], d[1])?;
     let v2 = solve2(d[2], d[3])?;
     Some([v1[0], v1[1], v2[0], v2[1]])
+}
+
+/// The reference's per-parameter walking resolutions: the surface
+/// resolution at the linear confusion, scaled with the parameter bounds
+/// and floored at one hundred-thousandth of the walk's initial budget.
+const WALK_PAS_MAX: f64 = 0.2 * 1.0e-3;
+
+fn walk_resolutions(
+    a: &dyn ParamSurface,
+    b: &dyn ParamSurface,
+    win_a: &Window,
+    win_b: &Window,
+) -> [f64; 4] {
+    let r3d = precision::LINEAR;
+    let windows = [win_a.0, win_a.1, win_b.0, win_b.1];
+    let mut reso = [
+        a.u_resolution(r3d),
+        a.v_resolution(r3d),
+        b.u_resolution(r3d),
+        b.v_resolution(r3d),
+    ];
+    for k in 0..4 {
+        let (lo, hi) = windows[k];
+        let maxv = lo.abs().max(hi.abs());
+        if maxv.is_finite() && maxv > 0.0 {
+            let scaled = reso[k] * maxv;
+            if scaled > reso[k] && scaled < 10.0 {
+                reso[k] = scaled;
+            }
+        }
+        let host = WALK_PAS_MAX * (hi - lo).abs();
+        if host.is_finite() && host > 0.0 && reso[k] > 0.0001 * host {
+            reso[k] = 0.00001 * host;
+        }
+    }
+    reso
 }
 
 struct Joint<'a> {
@@ -4811,6 +4884,45 @@ fn walk_gap_bridge(
     None
 }
 
+/// Refines triangle-crossing seeds onto the surface pair: clamps into
+/// the carrier windows, gates out tangent touches, and solves the pair
+/// coincidence with the joint correction.
+fn refine_pair_crossings(joint: &Joint<'_>, raw: &[Crossing], tol: f64, seeds: &mut Vec<[f64; 4]>) {
+    for (_point, uva, uvb) in raw {
+        let mut x = [uva[0], uva[1], uvb[0], uvb[1]];
+        // Triangle-interpolated uvs at shared domain edges land
+        // sub-tolerance outside the carrier's natural domain (a
+        // ruling is both faces' bound): clamp onto the domain before
+        // evaluating - the reference's solver box tolerates domain
+        // +-1% instead of rejecting.
+        joint.clamp(&mut x);
+        // Refine the seed onto the pair (a few coincidence Newtons).
+        let Some((pa, _pb, d)) = joint.eval(&x) else {
+            continue;
+        };
+        let tangent = {
+            let n1 = d[0].cross(&d[1]);
+            let n2 = d[2].cross(&d[3]);
+            // The reference's tangency gate: parallel surface normals mean
+            // a tangent touch, not a transversal crossing — no walking
+            // seed there.
+            let (n1, n2) = (n1 / n1.norm().max(1.0e-30), n2 / n2.norm().max(1.0e-30));
+            if n1.dot(&n2).abs() > 1.0 - 1.0e-9 {
+                continue;
+            }
+            let c = n1.cross(&n2);
+            if c.norm_squared() <= 1.0e-30 {
+                continue;
+            }
+            c.normalize()
+        };
+        let pred = pa;
+        if joint.correct(&mut x, &tangent, &pred, tol, None) {
+            seeds.push(x);
+        }
+    }
+}
+
 fn march_param_pair_impl(
     a: &dyn ParamSurface,
     b: &dyn ParamSurface,
@@ -4960,38 +5072,29 @@ fn march_param_pair_impl(
         }
 
         seeds.clear();
-        for (_point, uva, uvb) in &raw {
-            let mut x = [uva[0], uva[1], uvb[0], uvb[1]];
-            // Triangle-interpolated uvs at shared domain edges land
-            // sub-tolerance outside the carrier's natural domain (a
-            // ruling is both faces' bound): clamp onto the domain before
-            // evaluating - the reference's solver box tolerates domain
-            // +-1% instead of rejecting.
-            joint.clamp(&mut x);
-            // Refine the seed onto the pair (a few coincidence Newtons).
-            let Some((pa, _pb, d)) = joint.eval(&x) else {
-                continue;
-            };
-            let tangent = {
-                let n1 = d[0].cross(&d[1]);
-                let n2 = d[2].cross(&d[3]);
-                // The reference's tangency gate: parallel surface normals mean
-                // a tangent touch, not a transversal crossing — no walking
-                // seed there.
-                let (n1, n2) = (n1 / n1.norm().max(1.0e-30), n2 / n2.norm().max(1.0e-30));
-                if n1.dot(&n2).abs() > 1.0 - 1.0e-9 {
-                    continue;
+        refine_pair_crossings(&joint, &raw, tol, &mut seeds);
+        if seeds.is_empty() {
+            // The reference's advanced shifted-mesh pass: when the
+            // standard mesh finds no crossing, the two carriers can still
+            // touch within one chord error of the sample mesh. Four shifted
+            // meshes, offset along the surface normals by 1.5 times the
+            // sampling deflection, expose the near-contact branch.
+            let oa = offset_grid(a, &mesh_a, nu_a, nv_a);
+            let ob = offset_grid(b, &mesh_b, nu_b, nv_b);
+            if let (Some(grid_a), Some(grid_b)) = (oa, ob)
+                && let (Some(defl_a), Some(defl_b)) = (
+                    offset_mesh_deflection(a, &grid_a),
+                    offset_mesh_deflection(b, &grid_b),
+                )
+            {
+                for sign_a in [1.0f64, -1.0] {
+                    let tris_a_shifted = offset_mesh_tris(&grid_a, defl_a, sign_a);
+                    for sign_b in [1.0f64, -1.0] {
+                        let tris_b_shifted = offset_mesh_tris(&grid_b, defl_b, sign_b);
+                        let shifted = interfere(&tris_a_shifted, &tris_b_shifted, None);
+                        refine_pair_crossings(&joint, &shifted, tol, &mut seeds);
+                    }
                 }
-                let c = n1.cross(&n2);
-                if c.norm_squared() <= 1.0e-30 {
-                    continue;
-                }
-                c.normalize()
-            };
-            let pred = pa;
-            let corrected = joint.correct(&mut x, &tangent, &pred, tol, None);
-            if corrected {
-                seeds.push(x);
             }
         }
         // Tangent contacts are seeded beside the crossing seeds, ahead of
@@ -5043,9 +5146,9 @@ fn march_param_pair_impl(
     const PAS_MAX: f64 = 0.2 * INCREMENT;
     // The deflection budget (the reference's fleche): the sagitta band
     // [fleche/2, fleche] is the accepted chord error; two spline patches
-    // halve it (the reference's own rule).
+    // shrink it tenfold (the reference's own rule).
     let fleche = if a.is_spline() && b.is_spline() {
-        0.05
+        0.01
     } else {
         0.1
     };
@@ -5056,6 +5159,7 @@ fn march_param_pair_impl(
     // segmentation.
     let untrimmed = !a.has_caller_window() && !b.has_caller_window();
     let pas_base = |k: usize| (PAS_MAX * (windows[k].1 - windows[k].0).abs()).min(10.0);
+    let param_reso = walk_resolutions(a, b, &win_a, &win_b);
     let mut lines: Vec<Vec<Point3<f64>>> = Vec::new();
     // Whether the walk hit a true tangent contact (the reference's
     // ArretSurPoint): such pairs split their walked lines at the tangent
@@ -5164,8 +5268,9 @@ fn march_param_pair_impl(
             // toward the walked line's own uv span as the line grows.
             let mut pas_init = pasuv;
             // The per-parameter resolutions (the reference's Reso: the
-            // parameter delta that moves the 3D point by the tolerance).
-            let mut step_reso = [tol * 1.0e4; 4];
+            // parameter delta that moves the 3D point by the linear
+            // confusion at the carrier's largest derivative).
+            let step_reso = param_reso;
             let mut prev_t3 = None::<Vector3<f64>>;
             // The state at the last committed point: the tangent (3D + the
             // per-surface uv velocity pairs) the deflection gates compare
@@ -5399,17 +5504,11 @@ fn march_param_pair_impl(
                     break; // no append for 60 iterations: stalled
                 }
 
-                // -- The deflection tests run on the accepted step before
+                // The deflection tests run on the accepted step before
                 // the point joins the line (the reference's
-                // TestDeflection). The per-parameter resolutions: the
-                // parameter delta that moves the 3D point by the walk
-                // tolerance.
-                for k in 0..4 {
-                    let speed = [d[0], d[1], d[2], d[3]][k].norm();
-                    step_reso[k] = tol / speed.max(1.0e-30);
-                }
-                // The tangence stop (the reference's IsTangent /
-                // ComputeTangence ahead of its TestDeflection): while the
+                // TestDeflection). The tangence stop (the reference's
+                // IsTangent / ComputeTangence ahead of its TestDeflection):
+                // while the
                 // carriers' tangent planes are separated past the walking
                 // resolutions the intersection is transversal; at a tangent
                 // contact the line ends on the contact point (the
@@ -6981,6 +7080,219 @@ mod tests {
             SectionCurve::Parabola(par) => (-8..=8).map(|k| par.point(k as f64)).collect(),
             SectionCurve::Hyperbola(hyp) => (-4..=4).map(|k| hyp.point(k as f64)).collect(),
             SectionCurve::Line(l) => (0..32).map(|k| l.point(k as f64 / 31.0)).collect(),
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::excessive_precision, clippy::panic)]
+mod resolution_tests {
+    use super::*;
+
+    #[derive(Clone, Copy)]
+    struct FixedSurface {
+        u_res: f64,
+        v_res: f64,
+        win: Window,
+    }
+
+    impl ParamSurface for FixedSurface {
+        fn point(&self, _u: f64, _v: f64) -> Result<Point3<f64>, GeomError> {
+            Ok(Point3::origin())
+        }
+        fn derivatives(&self, _u: f64, _v: f64) -> Result<(Vector3<f64>, Vector3<f64>), GeomError> {
+            Ok((Vector3::zeros(), Vector3::zeros()))
+        }
+        fn window(&self) -> Window {
+            self.win
+        }
+        fn anchor(&self) -> Point3<f64> {
+            Point3::origin()
+        }
+        fn extent_hint(&self) -> f64 {
+            1.0
+        }
+        fn u_resolution(&self, _r3d: f64) -> f64 {
+            self.u_res
+        }
+        fn v_resolution(&self, _r3d: f64) -> f64 {
+            self.v_res
+        }
+    }
+
+    #[test]
+    fn walk_resolutions_follow_the_reference_pas_init_rules() {
+        let small = FixedSurface {
+            u_res: 1.0e-10,
+            v_res: 1.0e-10,
+            win: ((0.0, 1.0), (0.0, 1.0)),
+        };
+        let reso = walk_resolutions(&small, &small, &small.win, &small.win);
+        for value in reso {
+            assert!((value - 1.0e-10).abs() <= 1.0e-22);
+        }
+        let wide = FixedSurface {
+            u_res: 1.0e-10,
+            v_res: 1.0e-10,
+            win: ((0.0, 100.0), (0.0, 100.0)),
+        };
+        let reso = walk_resolutions(&wide, &wide, &wide.win, &wide.win);
+        for value in reso {
+            assert!((value - 1.0e-8).abs() <= 1.0e-20, "{value:e}");
+        }
+        let coarse = FixedSurface {
+            u_res: 5.0e-7,
+            v_res: 5.0e-7,
+            win: ((0.0, 1.0), (0.0, 1.0)),
+        };
+        let reso = walk_resolutions(&coarse, &coarse, &coarse.win, &coarse.win);
+        let expected = 0.2 * 1.0e-3 * 1.0e-5;
+        for value in reso {
+            assert!((value - expected).abs() <= expected * 1.0e-12, "{value:e}");
+        }
+    }
+
+    #[test]
+    fn trait_default_resolution_is_the_reference_parametric_rule() {
+        let default_surface = DefaultSurface;
+        assert!((default_surface.u_resolution(1.0e-7) - 1.0e-9).abs() <= 1.0e-20);
+        assert!((default_surface.v_resolution(1.0e-7) - 1.0e-9).abs() <= 1.0e-20);
+    }
+
+    struct CrossSheetA;
+
+    impl ParamSurface for CrossSheetA {
+        fn point(&self, u: f64, v: f64) -> Result<Point3<f64>, GeomError> {
+            Ok(nalgebra::point![u, v, 0.0])
+        }
+        fn derivatives(&self, _u: f64, _v: f64) -> Result<(Vector3<f64>, Vector3<f64>), GeomError> {
+            Ok((
+                nalgebra::vector![1.0, 0.0, 0.0],
+                nalgebra::vector![0.0, 1.0, 0.0],
+            ))
+        }
+        fn window(&self) -> Window {
+            ((0.0, 1.0), (0.0, 1.0))
+        }
+        fn anchor(&self) -> Point3<f64> {
+            Point3::origin()
+        }
+        fn extent_hint(&self) -> f64 {
+            1.0
+        }
+        fn is_spline(&self) -> bool {
+            true
+        }
+        fn mesh_counts(&self) -> Option<(usize, usize)> {
+            Some((15, 15))
+        }
+        fn u_resolution(&self, _r3d: f64) -> f64 {
+            1.0e-9
+        }
+        fn v_resolution(&self, _r3d: f64) -> f64 {
+            1.0e-9
+        }
+    }
+
+    struct CrossSheetB;
+
+    impl ParamSurface for CrossSheetB {
+        fn point(&self, u: f64, v: f64) -> Result<Point3<f64>, GeomError> {
+            Ok(nalgebra::point![u, v, 2.0 * u - 1.0])
+        }
+        fn derivatives(&self, _u: f64, _v: f64) -> Result<(Vector3<f64>, Vector3<f64>), GeomError> {
+            Ok((
+                nalgebra::vector![1.0, 0.0, 2.0],
+                nalgebra::vector![0.0, 1.0, 0.0],
+            ))
+        }
+        fn window(&self) -> Window {
+            ((0.0, 1.0), (0.0, 1.0))
+        }
+        fn anchor(&self) -> Point3<f64> {
+            Point3::origin()
+        }
+        fn extent_hint(&self) -> f64 {
+            1.0
+        }
+        fn is_spline(&self) -> bool {
+            true
+        }
+        fn mesh_counts(&self) -> Option<(usize, usize)> {
+            Some((15, 15))
+        }
+        fn u_resolution(&self, _r3d: f64) -> f64 {
+            1.0e-9
+        }
+        fn v_resolution(&self, _r3d: f64) -> f64 {
+            1.0e-9
+        }
+    }
+
+    #[test]
+    fn high_tolerance_walk_uses_resolution_not_the_face_tolerance() {
+        let tol = Tolerances {
+            linear: 2.0e-3,
+            angular: 1.0e-12,
+        };
+        let result = march_param_pair(&CrossSheetA, &CrossSheetB, &tol).unwrap();
+        let SurfacePairResult::Curves(curves) = result else {
+            panic!("expected a walked curve, got {result:?}");
+        };
+        assert!(!curves.is_empty());
+    }
+
+    struct SmallSheet;
+
+    impl ParamSurface for SmallSheet {
+        fn point(&self, u: f64, v: f64) -> Result<Point3<f64>, GeomError> {
+            Ok(nalgebra::point![u, v, 0.0])
+        }
+        fn derivatives(&self, _u: f64, _v: f64) -> Result<(Vector3<f64>, Vector3<f64>), GeomError> {
+            Ok((
+                nalgebra::vector![1.0, 0.0, 0.0],
+                nalgebra::vector![0.0, 1.0, 0.0],
+            ))
+        }
+        fn window(&self) -> Window {
+            ((0.0, 0.001), (0.0, 0.001))
+        }
+        fn anchor(&self) -> Point3<f64> {
+            Point3::origin()
+        }
+        fn extent_hint(&self) -> f64 {
+            10.0
+        }
+    }
+
+    #[test]
+    fn finite_window_work_box_follows_the_sampled_geometry_scale() {
+        let sheet = SmallSheet;
+        let box_ = work_box(&sheet, &sheet, None);
+        assert!(
+            box_.extent > 0.0 && box_.extent < 0.01,
+            "extent={}",
+            box_.extent
+        );
+    }
+
+    struct DefaultSurface;
+
+    impl ParamSurface for DefaultSurface {
+        fn point(&self, _u: f64, _v: f64) -> Result<Point3<f64>, GeomError> {
+            Ok(Point3::origin())
+        }
+        fn derivatives(&self, _u: f64, _v: f64) -> Result<(Vector3<f64>, Vector3<f64>), GeomError> {
+            Ok((Vector3::zeros(), Vector3::zeros()))
+        }
+        fn window(&self) -> Window {
+            ((0.0, 1.0), (0.0, 1.0))
+        }
+        fn anchor(&self) -> Point3<f64> {
+            Point3::origin()
+        }
+        fn extent_hint(&self) -> f64 {
+            1.0
         }
     }
 }
