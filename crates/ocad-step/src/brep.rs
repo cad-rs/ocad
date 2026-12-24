@@ -65,11 +65,7 @@ pub enum BrepError {
 
 /// The world position of one STEP vertex (through its `VERTEX_POINT`).
 fn vertex_position(file: &MappedFile, vertex: u64) -> Result<Point3<f64>, BrepError> {
-    let vp = file
-        .vertex_points
-        .iter()
-        .find(|v| v.id == vertex)
-        .ok_or(BrepError::Missing("vertex"))?;
+    let vp = vertex_point_record(file, vertex).ok_or(BrepError::Missing("vertex"))?;
     match file.model.point(vp.point) {
         Some(MappedPoint::P3(p)) => Ok(*p),
         _ => Err(BrepError::Unmapped("vertex point")),
@@ -570,27 +566,21 @@ fn project_mapped_curve(curve: &MappedCurve, p: Point3<f64>) -> Option<f64> {
 /// edge curve's surface-curve association chain. Multiple pcurves on the same
 /// surface (seams) are returned in file order.
 fn pcurve_curve(file: &MappedFile, id: u64) -> Option<Curve2> {
-    let record = file.pcurves.iter().find(|p| p.id == id)?;
-    let rep = file
-        .definitional_representations
-        .iter()
-        .find(|r| r.id == record.representation)?;
+    let record = pcurve_record(file, id)?;
+    let rep = definitional_representation_record(file, record.representation)?;
     let item = rep.items.first()?;
     file.model.curve2d(*item).cloned()
 }
 
 fn pcurves_for_edge(file: &MappedFile, face_surface: u64, edge_curve_id: u64) -> Vec<Curve2> {
-    let Some(edge_curve) = file.edge_curves.iter().find(|e| e.id == edge_curve_id) else {
+    let Some(edge_curve) = edge_curve_record(file, edge_curve_id) else {
         return Vec::new();
     };
     let curve_entity = edge_curve.curve;
-    let matches = |id: u64| {
-        file.pcurves
-            .iter()
-            .any(|p| p.id == id && p.basis_surface == face_surface)
-    };
+    let matches =
+        |id: u64| pcurve_record(file, id).is_some_and(|p| p.basis_surface == face_surface);
     let mut out = Vec::new();
-    if let Some(surface_curve) = file.surface_curves.iter().find(|sc| sc.id == curve_entity) {
+    if let Some(surface_curve) = surface_curve_record(file, curve_entity) {
         for &associated in &surface_curve.associated {
             if matches(associated) {
                 if let Some(curve) = pcurve_curve(file, associated) {
@@ -1146,13 +1136,13 @@ fn resolve_shell(file: &MappedFile, id: u64) -> Result<ResolvedShell, BrepError>
             return Err(BrepError::Missing("shell"));
         }
         seen.push(current);
-        if file.shells.iter().any(|s| s.id == current) {
+        if shell_record(file, current).is_some() {
             return Ok(ResolvedShell {
                 id: current,
                 reversed,
             });
         }
-        let Some(oriented) = file.oriented_shells.iter().find(|s| s.id == current) else {
+        let Some(oriented) = oriented_shell_record(file, current) else {
             return Err(BrepError::Missing("shell"));
         };
         if !oriented.orientation {
@@ -1171,7 +1161,7 @@ pub(crate) fn shell_records_resolve(file: &MappedFile, boundary: u64) -> bool {
         return false;
     };
     let records = RecordIndex::new(file);
-    let Some(shell) = records.shells.get(&shell.id) else {
+    let Some(shell) = records.shell(shell.id) else {
         return false;
     };
     shell
@@ -1184,7 +1174,7 @@ pub(crate) fn shell_records_resolve(file: &MappedFile, boundary: u64) -> bool {
 /// Record-level bounds skip face models that body construction drops.
 pub(crate) fn face_set_records_resolve(file: &MappedFile, set_id: u64) -> bool {
     let records = RecordIndex::new(file);
-    let Some(set) = records.connected_face_sets.get(&set_id) else {
+    let Some(set) = records.connected_face_set(set_id) else {
         return false;
     };
     set.faces
@@ -1205,17 +1195,14 @@ fn resolve_oriented_edge<'a>(
         if !seen.insert(current) {
             return None;
         }
-        if let Some(oriented) = records.oriented_edges.get(&current) {
+        if let Some(oriented) = records.oriented_edge(current) {
             if !oriented.orientation {
                 forward = !forward;
             }
             current = oriented.element;
             continue;
         }
-        return records
-            .edge_curves
-            .get(&current)
-            .map(|edge| (*edge, forward));
+        return records.edge_curve(current).map(|edge| (edge, forward));
     }
 }
 
@@ -1228,14 +1215,12 @@ fn resolve_oriented_edge_id(file: &MappedFile, id: u64) -> Option<u64> {
         if !seen.insert(current) {
             return None;
         }
-        if let Some(oriented) = file.oriented_edges.iter().find(|edge| edge.id == current) {
+        if let Some(oriented) = oriented_edge_record(file, current) {
             current = oriented.element;
             continue;
         }
-        return file
-            .edge_curves
-            .iter()
-            .any(|edge| edge.id == current)
+        return edge_curve_record(file, current)
+            .is_some()
             .then_some(current);
     }
 }
@@ -1257,21 +1242,21 @@ fn face_records_resolve(file: &MappedFile, records: &RecordIndex<'_>, face_id: u
         }
     }
     for bound_id in &face.bounds {
-        let Some(bound) = records.bounds.get(bound_id) else {
+        let Some(bound) = records.bound(*bound_id) else {
             continue;
         };
-        if let Some(loop_record) = records.loops.get(&bound.bound) {
+        if let Some(loop_record) = records.edge_loop(bound.bound) {
             for oe in &loop_record.edges {
                 let Some((edge, _)) = resolve_oriented_edge(records, *oe) else {
                     return false;
                 };
                 for vertex in [edge.start, edge.end] {
-                    if !records.vertex_points.contains_key(&vertex) {
+                    if !records.vertex_point(vertex).is_some() {
                         return false;
                     }
                 }
             }
-        } else if let Some(poly_loop) = records.poly_loops.get(&bound.bound) {
+        } else if let Some(poly_loop) = records.poly_loop(bound.bound) {
             if poly_loop.points.len() < 3
                 || poly_loop
                     .points
@@ -1280,8 +1265,8 @@ fn face_records_resolve(file: &MappedFile, records: &RecordIndex<'_>, face_id: u
             {
                 return false;
             }
-        } else if let Some(vertex_loop) = records.vertex_loops.get(&bound.bound) {
-            if !records.vertex_points.contains_key(&vertex_loop.vertex) {
+        } else if let Some(vertex_loop) = records.vertex_loop(bound.bound) {
+            if !records.vertex_point(vertex_loop.vertex).is_some() {
                 return false;
             }
         } else {
@@ -1299,49 +1284,319 @@ fn resolve_face_use<'a>(records: &RecordIndex<'a>, id: u64) -> Option<(&'a FaceR
         if !seen.insert(current) {
             return None;
         }
-        if let Some(oriented) = records.oriented_faces.get(&current) {
+        if let Some(oriented) = records.oriented_face(current) {
             if !oriented.orientation {
                 flip = !flip;
             }
             current = oriented.element;
             continue;
         }
-        let face = records.faces.get(&current).copied()?;
+        let face = records.face(current)?;
         return Some((face, flip));
     }
 }
 
+/// Id lookup over one flat record list. Parsed records are normally in
+/// ascending id order, so binary search over the list suffices; out-of-order
+/// lists keep a sorted id-to-position map instead.
+#[derive(Debug, Default)]
+struct IdLookup {
+    sorted: bool,
+    positions: BTreeMap<u64, u32>,
+}
+
+impl IdLookup {
+    fn new<T>(records: &[T], key: impl Fn(&T) -> u64) -> Self {
+        if records.windows(2).all(|pair| key(&pair[0]) < key(&pair[1])) {
+            return Self {
+                sorted: true,
+                positions: BTreeMap::new(),
+            };
+        }
+        let mut positions = BTreeMap::new();
+        for (index, record) in records.iter().enumerate() {
+            positions.insert(key(record), index as u32);
+        }
+        Self {
+            sorted: false,
+            positions,
+        }
+    }
+}
+
+fn lookup_record<'a, T>(
+    records: &'a [T],
+    lookup: &IdLookup,
+    id: u64,
+    key: impl Fn(&T) -> u64,
+) -> Option<&'a T> {
+    let index = if lookup.sorted {
+        records.binary_search_by_key(&id, key).ok()?
+    } else {
+        *lookup.positions.get(&id)? as usize
+    };
+    records.get(index)
+}
+
+macro_rules! brep_record_kinds {
+    ($(($lookup_fn:ident, $field:ident, $ty:ty)),* $(,)?) => {
+        /// Cached record-id lookups shared by all body construction over the
+        /// same [`MappedFile`].
+        #[derive(Debug, Default)]
+        pub(crate) struct BrepIndex {
+            $( $field: IdLookup, )*
+        }
+
+        impl BrepIndex {
+            fn new(file: &MappedFile) -> Self {
+                Self {
+                    $( $field: IdLookup::new(&file.$field, |record: &$ty| record.id), )*
+                }
+            }
+        }
+
+        $( fn $lookup_fn(file: &MappedFile, id: u64) -> Option<&$ty> {
+            lookup_record(&file.$field, &file.brep_index().$field, id, |record: &$ty| record.id)
+        } )*
+    };
+}
+
+brep_record_kinds!(
+    (shell_record, shells, crate::geom::ShellRecord),
+    (
+        oriented_shell_record,
+        oriented_shells,
+        crate::geom::OrientedShellRecord
+    ),
+    (solid_record, solids, crate::geom::SolidRecord),
+    (
+        solid_replica_record,
+        solid_replicas,
+        crate::geom::SolidReplicaRecord
+    ),
+    (face_record, faces, crate::geom::FaceRecord),
+    (
+        oriented_face_record,
+        oriented_faces,
+        crate::geom::OrientedFaceRecord
+    ),
+    (bound_record, bounds, crate::geom::BoundRecord),
+    (loop_record, loops, crate::geom::LoopRecord),
+    (poly_loop_record, poly_loops, crate::geom::PolyLoopRecord),
+    (
+        vertex_loop_record,
+        vertex_loops,
+        crate::geom::VertexLoopRecord
+    ),
+    (
+        oriented_edge_record,
+        oriented_edges,
+        crate::geom::OrientedEdgeRecord
+    ),
+    (
+        vertex_point_record,
+        vertex_points,
+        crate::geom::VertexPointRecord
+    ),
+    (edge_curve_record, edge_curves, crate::geom::EdgeCurveRecord),
+    (
+        connected_face_set_record,
+        connected_face_sets,
+        crate::geom::ConnectedFaceSetRecord
+    ),
+    (pcurve_record, pcurves, crate::geom::PcurveRecord),
+    (
+        definitional_representation_record,
+        definitional_representations,
+        crate::geom::DefinitionalRepresentationRecord
+    ),
+    (
+        surface_curve_record,
+        surface_curves,
+        crate::geom::SurfaceCurveRecord
+    ),
+    (
+        composite_curve_record,
+        composite_curves,
+        crate::geom::CompositeCurveRecord
+    ),
+    (
+        composite_segment_record,
+        composite_segments,
+        crate::geom::CompositeSegmentRecord
+    ),
+    (polyline_record, polylines, crate::geom::PolylineRecord),
+    (wire_shell_record, wire_shells, crate::geom::WireShellRecord),
+    (
+        vertex_shell_record,
+        vertex_shells,
+        crate::geom::VertexShellRecord
+    ),
+    (
+        connected_edge_set_record,
+        connected_edge_sets,
+        crate::geom::ConnectedEdgeSetRecord
+    ),
+    (
+        curve_bounded_surface_record,
+        curve_bounded_surfaces,
+        crate::geom::CurveBoundedSurfaceRecord
+    ),
+    (
+        extruded_area_solid_record,
+        extruded_area_solids,
+        crate::geom::ExtrudedAreaSolidRecord
+    ),
+    (
+        extruded_face_solid_record,
+        extruded_face_solids,
+        crate::geom::ExtrudedFaceSolidRecord
+    ),
+    (
+        revolved_area_solid_record,
+        revolved_area_solids,
+        crate::geom::RevolvedAreaSolidRecord
+    ),
+    (
+        revolved_face_solid_record,
+        revolved_face_solids,
+        crate::geom::RevolvedFaceSolidRecord
+    ),
+    (
+        surface_curve_swept_area_solid_record,
+        surface_curve_swept_area_solids,
+        crate::geom::SurfaceCurveSweptAreaSolidRecord
+    ),
+    (
+        surface_curve_swept_face_solid_record,
+        surface_curve_swept_face_solids,
+        crate::geom::SurfaceCurveSweptFaceSolidRecord
+    ),
+    (
+        swept_disk_solid_record,
+        swept_disk_solids,
+        crate::geom::SweptDiskSolidRecord
+    ),
+    (
+        shell_model_record,
+        shell_models,
+        crate::geom::ShellModelRecord
+    ),
+    (
+        face_based_surface_model_record,
+        face_based_surface_models,
+        crate::geom::FaceBasedSurfaceModelRecord
+    ),
+    (
+        geometric_set_record,
+        geometric_sets,
+        crate::geom::GeometricSetRecord
+    ),
+    (
+        geometric_set_replica_record,
+        geometric_set_replicas,
+        crate::geom::GeometricSetReplicaRecord
+    ),
+    (
+        tessellated_shape_record,
+        tessellated_shapes,
+        crate::geom::TessellatedShapeRecord
+    ),
+    (
+        tessellated_face_record,
+        tessellated_faces,
+        crate::geom::TessellatedFaceRecord
+    ),
+    (
+        edge_based_wireframe_model_record,
+        edge_based_wireframe_models,
+        crate::geom::EdgeBasedWireframeModelRecord
+    ),
+    (
+        shell_based_wireframe_model_record,
+        shell_based_wireframe_models,
+        crate::geom::ShellBasedWireframeModelRecord
+    ),
+    (
+        csg_primitive_record,
+        csg_primitives,
+        crate::geom::CsgPrimitiveRecord
+    ),
+    (
+        boolean_result_record,
+        boolean_results,
+        crate::geom::BooleanResultRecord
+    ),
+    (
+        surface_patch_record,
+        surface_patches,
+        crate::geom::SurfacePatchRecord
+    ),
+    (
+        rectangular_composite_surface_record,
+        rectangular_composite_surfaces,
+        crate::geom::RectangularCompositeSurfaceRecord
+    ),
+    (
+        coordinates_list_record,
+        coordinates_lists,
+        crate::geom::CoordinatesListRecord
+    ),
+);
+
 /// Id-keyed views over the flat record lists, so shell assembly and body
 /// building stop rescanning them linearly per lookup.
 struct RecordIndex<'a> {
-    shells: BTreeMap<u64, &'a ShellRecord>,
-    faces: BTreeMap<u64, &'a FaceRecord>,
-    oriented_faces: BTreeMap<u64, &'a crate::geom::OrientedFaceRecord>,
-    bounds: BTreeMap<u64, &'a BoundRecord>,
-    loops: BTreeMap<u64, &'a LoopRecord>,
-    poly_loops: BTreeMap<u64, &'a crate::geom::PolyLoopRecord>,
-    vertex_loops: BTreeMap<u64, &'a VertexLoopRecord>,
-    oriented_edges: BTreeMap<u64, &'a OrientedEdgeRecord>,
-    vertex_points: BTreeMap<u64, &'a VertexPointRecord>,
-    edge_curves: BTreeMap<u64, &'a EdgeCurveRecord>,
-    connected_face_sets: BTreeMap<u64, &'a crate::geom::ConnectedFaceSetRecord>,
+    file: &'a MappedFile,
 }
 
 impl<'a> RecordIndex<'a> {
     fn new(file: &'a MappedFile) -> Self {
-        Self {
-            shells: file.shells.iter().map(|r| (r.id, r)).collect(),
-            faces: file.faces.iter().map(|r| (r.id, r)).collect(),
-            oriented_faces: file.oriented_faces.iter().map(|r| (r.id, r)).collect(),
-            bounds: file.bounds.iter().map(|r| (r.id, r)).collect(),
-            loops: file.loops.iter().map(|r| (r.id, r)).collect(),
-            poly_loops: file.poly_loops.iter().map(|r| (r.id, r)).collect(),
-            vertex_loops: file.vertex_loops.iter().map(|r| (r.id, r)).collect(),
-            oriented_edges: file.oriented_edges.iter().map(|r| (r.id, r)).collect(),
-            vertex_points: file.vertex_points.iter().map(|r| (r.id, r)).collect(),
-            edge_curves: file.edge_curves.iter().map(|r| (r.id, r)).collect(),
-            connected_face_sets: file.connected_face_sets.iter().map(|r| (r.id, r)).collect(),
-        }
+        Self { file }
+    }
+
+    fn shell(&self, id: u64) -> Option<&'a ShellRecord> {
+        shell_record(self.file, id)
+    }
+
+    fn face(&self, id: u64) -> Option<&'a FaceRecord> {
+        face_record(self.file, id)
+    }
+
+    fn oriented_face(&self, id: u64) -> Option<&'a crate::geom::OrientedFaceRecord> {
+        oriented_face_record(self.file, id)
+    }
+
+    fn bound(&self, id: u64) -> Option<&'a BoundRecord> {
+        bound_record(self.file, id)
+    }
+
+    fn edge_loop(&self, id: u64) -> Option<&'a LoopRecord> {
+        loop_record(self.file, id)
+    }
+
+    fn poly_loop(&self, id: u64) -> Option<&'a crate::geom::PolyLoopRecord> {
+        poly_loop_record(self.file, id)
+    }
+
+    fn vertex_loop(&self, id: u64) -> Option<&'a VertexLoopRecord> {
+        vertex_loop_record(self.file, id)
+    }
+
+    fn oriented_edge(&self, id: u64) -> Option<&'a OrientedEdgeRecord> {
+        oriented_edge_record(self.file, id)
+    }
+
+    fn vertex_point(&self, id: u64) -> Option<&'a VertexPointRecord> {
+        vertex_point_record(self.file, id)
+    }
+
+    fn edge_curve(&self, id: u64) -> Option<&'a EdgeCurveRecord> {
+        edge_curve_record(self.file, id)
+    }
+
+    fn connected_face_set(&self, id: u64) -> Option<&'a crate::geom::ConnectedFaceSetRecord> {
+        connected_face_set_record(self.file, id)
     }
 }
 
@@ -1540,10 +1795,7 @@ fn build_shells_body_with_source(
     let records = RecordIndex::new(file);
     let mut groups = Vec::with_capacity(shells.len());
     for spec in shells {
-        let shell = records
-            .shells
-            .get(&spec.id)
-            .ok_or(BrepError::Missing("shell"))?;
+        let shell = records.shell(spec.id).ok_or(BrepError::Missing("shell"))?;
         groups.push(FaceGroup {
             faces: shell.faces.clone(),
             reversed: spec.reversed,
@@ -1599,34 +1851,38 @@ fn build_face_groups_body_with_source(
         shell_face_ids.push(resolved_faces);
     }
     let mut edge_ids: Vec<u64> = Vec::new();
+    let mut edge_id_set: BTreeSet<u64> = BTreeSet::new();
     let mut vertex_ids: Vec<u64> = Vec::new();
+    let mut vertex_id_set: BTreeSet<u64> = BTreeSet::new();
     let mut vertex_loop_ids: Vec<u64> = Vec::new();
+    let mut vertex_loop_id_set: BTreeSet<u64> = BTreeSet::new();
     let mut poly_loop_ids: Vec<u64> = Vec::new();
+    let mut poly_loop_id_set: BTreeSet<u64> = BTreeSet::new();
     for entry in &faces {
         for bound_id in &entry.face.bounds {
             // A bound record missing from the file drops just that wire while
             // the face is kept and built from its remaining bounds.
-            let Some(bound) = records.bounds.get(bound_id) else {
+            let Some(bound) = records.bound(*bound_id) else {
                 continue;
             };
-            if let Some(loop_record) = records.loops.get(&bound.bound) {
+            if let Some(loop_record) = records.edge_loop(bound.bound) {
                 for oe in &loop_record.edges {
                     let Some((edge, _)) = resolve_oriented_edge(&records, *oe) else {
                         return Err(BrepError::Missing("oriented edge"));
                     };
-                    if !edge_ids.contains(&edge.id) {
+                    if edge_id_set.insert(edge.id) {
                         edge_ids.push(edge.id);
                     }
                 }
-            } else if let Some(poly_loop) = records.poly_loops.get(&bound.bound) {
-                if !poly_loop_ids.contains(&poly_loop.id) {
+            } else if let Some(poly_loop) = records.poly_loop(bound.bound) {
+                if poly_loop_id_set.insert(poly_loop.id) {
                     poly_loop_ids.push(poly_loop.id);
                 }
-            } else if let Some(vertex_loop) = records.vertex_loops.get(&bound.bound) {
-                if !vertex_loop_ids.contains(&vertex_loop.id) {
+            } else if let Some(vertex_loop) = records.vertex_loop(bound.bound) {
+                if vertex_loop_id_set.insert(vertex_loop.id) {
                     vertex_loop_ids.push(vertex_loop.id);
                 }
-                if !vertex_ids.contains(&vertex_loop.vertex) {
+                if vertex_id_set.insert(vertex_loop.vertex) {
                     vertex_ids.push(vertex_loop.vertex);
                 }
             } else {
@@ -1634,10 +1890,10 @@ fn build_face_groups_body_with_source(
             }
         }
     }
-    for ec in &file.edge_curves {
-        if edge_ids.contains(&ec.id) {
+    for &edge_id in &edge_ids {
+        if let Some(ec) = records.edge_curve(edge_id) {
             for v in [ec.start, ec.end] {
-                if !vertex_ids.contains(&v) {
+                if vertex_id_set.insert(v) {
                     vertex_ids.push(v);
                 }
             }
@@ -1650,8 +1906,7 @@ fn build_face_groups_body_with_source(
     let mut vertex_map: BTreeMap<u64, VertexId> = BTreeMap::new();
     for vid in &vertex_ids {
         let vp = records
-            .vertex_points
-            .get(vid)
+            .vertex_point(*vid)
             .ok_or(BrepError::Missing("vertex"))?;
         let Some(MappedPoint::P3(p)) = file.model.point(vp.point) else {
             return Err(BrepError::Unmapped("vertex point"));
@@ -1666,8 +1921,7 @@ fn build_face_groups_body_with_source(
     let mut poly_vertex_map: BTreeMap<u64, VertexId> = BTreeMap::new();
     for loop_id in &poly_loop_ids {
         let poly_loop = records
-            .poly_loops
-            .get(loop_id)
+            .poly_loop(*loop_id)
             .ok_or(BrepError::Missing("poly loop"))?;
         if poly_loop.points.len() < 3 {
             return Err(BrepError::Rejected {
@@ -1694,8 +1948,7 @@ fn build_face_groups_body_with_source(
     let mut poly_edges: BTreeMap<(u64, u64), EdgeId> = BTreeMap::new();
     for loop_id in &poly_loop_ids {
         let poly_loop = records
-            .poly_loops
-            .get(loop_id)
+            .poly_loop(*loop_id)
             .ok_or(BrepError::Missing("poly loop"))?;
         for index in 0..poly_loop.points.len() {
             let a = poly_loop.points[index];
@@ -1753,7 +2006,7 @@ fn build_face_groups_body_with_source(
     let mut edge_topo_agrees: BTreeMap<u64, bool> = BTreeMap::new();
     let edge_curves: Vec<&EdgeCurveRecord> = edge_ids
         .iter()
-        .filter_map(|id| records.edge_curves.get(id).copied())
+        .filter_map(|id| records.edge_curve(*id))
         .collect();
     for ec in &edge_curves {
         let assembled = assemble_edge(file, ec, t)?;
@@ -1781,8 +2034,7 @@ fn build_face_groups_body_with_source(
     let mut degenerate_edges: BTreeMap<u64, EdgeId> = BTreeMap::new();
     for loop_id in &vertex_loop_ids {
         let vertex_loop: &VertexLoopRecord = records
-            .vertex_loops
-            .get(loop_id)
+            .vertex_loop(*loop_id)
             .ok_or(BrepError::Missing("vertex loop"))?;
         let vertex = vertex_map
             .get(&vertex_loop.vertex)
@@ -1812,7 +2064,7 @@ fn build_face_groups_body_with_source(
         };
         let mut loops = Vec::new();
         for bound_id in &face.bounds {
-            let Some(bound) = records.bounds.get(bound_id) else {
+            let Some(bound) = records.bound(*bound_id) else {
                 continue;
             };
             let mut uses = Vec::new();
@@ -1821,7 +2073,7 @@ fn build_face_groups_body_with_source(
                     edge,
                     sense: Sense::Forward,
                 });
-            } else if let Some(poly_loop) = records.poly_loops.get(&bound.bound) {
+            } else if let Some(poly_loop) = records.poly_loop(bound.bound) {
                 for (index, &a) in poly_loop.points.iter().enumerate() {
                     let b = poly_loop.points[(index + 1) % poly_loop.points.len()];
                     if a == b {
@@ -1839,8 +2091,7 @@ fn build_face_groups_body_with_source(
                 }
             } else {
                 let loop_record = records
-                    .loops
-                    .get(&bound.bound)
+                    .edge_loop(bound.bound)
                     .ok_or(BrepError::Missing("loop"))?;
                 for oe in &loop_record.edges {
                     let (edge_record, chain_forward) = resolve_oriented_edge(&records, *oe)
@@ -1893,7 +2144,7 @@ fn build_face_groups_body_with_source(
         };
         let mut outer_flags = Vec::new();
         for bound_id in &face.bounds {
-            if let Some(bound) = records.bounds.get(bound_id) {
+            if let Some(bound) = records.bound(*bound_id) {
                 outer_flags.push(bound.outer);
             }
         }
@@ -2145,10 +2396,7 @@ fn edge_based_wireframe_body(
     model_id: u64,
     t: &Tolerances,
 ) -> Result<Option<Body>, BrepError> {
-    let model = file
-        .edge_based_wireframe_models
-        .iter()
-        .find(|model| model.id == model_id)
+    let model = edge_based_wireframe_model_record(file, model_id)
         .ok_or(BrepError::Missing("edge based wireframe model"))?;
     let precision = t.linear.max(file.uncertainty_mm.unwrap_or(0.0));
     let weld = t.linear.max(1e-6);
@@ -2156,7 +2404,7 @@ fn edge_based_wireframe_body(
     let mut vertices = LooseVertices::new(weld);
     let mut seen = BTreeSet::new();
     for &set_id in &model.boundaries {
-        let Some(set) = file.connected_edge_sets.iter().find(|set| set.id == set_id) else {
+        let Some(set) = connected_edge_set_record(file, set_id) else {
             continue;
         };
         for &edge_id in &set.edges {
@@ -2166,7 +2414,7 @@ fn edge_based_wireframe_body(
             if !seen.insert(record_id) {
                 continue;
             }
-            let Some(edge) = file.edge_curves.iter().find(|edge| edge.id == record_id) else {
+            let Some(edge) = edge_curve_record(file, record_id) else {
                 continue;
             };
             let assembly = match assemble_edge(file, edge, t) {
@@ -2217,7 +2465,7 @@ fn add_loose_polyline(
     vertices: &mut LooseVertices,
     precision: f64,
 ) -> Result<(), BrepError> {
-    let Some(polyline) = file.polylines.iter().find(|p| p.id == polyline_id) else {
+    let Some(polyline) = polyline_record(file, polyline_id) else {
         return Ok(());
     };
     for pair in polyline.points.windows(2) {
@@ -2254,10 +2502,7 @@ pub fn shell_based_wireframe_model_body(
     model_id: u64,
     t: &Tolerances,
 ) -> Result<Option<Body>, BrepError> {
-    let model = file
-        .shell_based_wireframe_models
-        .iter()
-        .find(|model| model.id == model_id)
+    let model = shell_based_wireframe_model_record(file, model_id)
         .ok_or(BrepError::Missing("shell based wireframe model"))?;
     let precision = t.linear.max(file.uncertainty_mm.unwrap_or(0.0));
     let weld = t.linear.max(1e-6);
@@ -2265,9 +2510,9 @@ pub fn shell_based_wireframe_model_body(
     let mut vertices = LooseVertices::new(weld);
     let mut seen = BTreeSet::new();
     for &boundary in &model.boundaries {
-        if let Some(shell) = file.wire_shells.iter().find(|shell| shell.id == boundary) {
+        if let Some(shell) = wire_shell_record(file, boundary) {
             for &loop_id in &shell.loops {
-                if let Some(loop_record) = file.loops.iter().find(|l| l.id == loop_id) {
+                if let Some(loop_record) = loop_record(file, loop_id) {
                     for &edge_id in &loop_record.edges {
                         let Some(record_id) = resolve_oriented_edge_id(file, edge_id) else {
                             continue;
@@ -2275,11 +2520,10 @@ pub fn shell_based_wireframe_model_body(
                         if !seen.insert(record_id) {
                             continue;
                         }
-                        let Some(edge) = file.edge_curves.iter().find(|edge| edge.id == record_id)
-                        else {
+                        let Some(edge) = edge_curve_record(file, record_id) else {
                             continue;
                         };
-                        if file.polylines.iter().any(|p| p.id == edge.curve) {
+                        if polyline_record(file, edge.curve).is_some() {
                             add_loose_polyline(
                                 file,
                                 edge.curve,
@@ -2302,13 +2546,12 @@ pub fn shell_based_wireframe_model_body(
                             precision,
                         )?;
                     }
-                } else if let Some(vertex_loop) = file.vertex_loops.iter().find(|l| l.id == loop_id)
-                {
+                } else if let Some(vertex_loop) = vertex_loop_record(file, loop_id) {
                     add_loose_vertex(file, vertex_loop.vertex, &mut builder, &mut vertices)?;
                 }
             }
-        } else if let Some(shell) = file.vertex_shells.iter().find(|shell| shell.id == boundary)
-            && let Some(vertex_loop) = file.vertex_loops.iter().find(|l| l.id == shell.vertex_loop)
+        } else if let Some(shell) = vertex_shell_record(file, boundary)
+            && let Some(vertex_loop) = vertex_loop_record(file, shell.vertex_loop)
         {
             add_loose_vertex(file, vertex_loop.vertex, &mut builder, &mut vertices)?;
         }
@@ -2327,9 +2570,9 @@ pub(crate) fn collect_loose_boundary_segments(
     boundary_id: u64,
     out: &mut Vec<(u64, bool)>,
 ) {
-    if let Some(composite) = file.composite_curves.iter().find(|c| c.id == boundary_id) {
+    if let Some(composite) = composite_curve_record(file, boundary_id) {
         for &segment_id in &composite.segments {
-            let Some(segment) = file.composite_segments.iter().find(|s| s.id == segment_id) else {
+            let Some(segment) = composite_segment_record(file, segment_id) else {
                 continue;
             };
             collect_loose_curve_segments(file, segment.parent_curve, segment.same_sense, 1, out);
@@ -2347,9 +2590,9 @@ fn collect_loose_curve_segments(
     if depth > 8 {
         return;
     }
-    if let Some(composite) = file.composite_curves.iter().find(|c| c.id == curve_id) {
+    if let Some(composite) = composite_curve_record(file, curve_id) {
         for &segment_id in &composite.segments {
-            let Some(segment) = file.composite_segments.iter().find(|s| s.id == segment_id) else {
+            let Some(segment) = composite_segment_record(file, segment_id) else {
                 continue;
             };
             let sense = if same_sense {
@@ -2368,22 +2611,16 @@ fn collect_loose_curve_segments(
 /// `surface_id`.
 fn loose_segment_pcurves(file: &MappedFile, parent: u64, surface_id: u64) -> Vec<(u64, Curve2)> {
     let mut ids = Vec::new();
-    if let Some(surface_curve) = file.surface_curves.iter().find(|sc| sc.id == parent) {
+    if let Some(surface_curve) = surface_curve_record(file, parent) {
         for &associated in &surface_curve.associated {
-            if file
-                .pcurves
-                .iter()
-                .any(|p| p.id == associated && p.basis_surface == surface_id)
+            if pcurve_record(file, associated).is_some_and(|p| p.basis_surface == surface_id)
                 && !ids.contains(&associated)
             {
                 ids.push(associated);
             }
         }
     }
-    if file
-        .pcurves
-        .iter()
-        .any(|p| p.id == parent && p.basis_surface == surface_id)
+    if pcurve_record(file, parent).is_some_and(|p| p.basis_surface == surface_id)
         && !ids.contains(&parent)
     {
         ids.push(parent);
@@ -3084,11 +3321,7 @@ fn add_composite_surface_faces(
 ) -> Result<(), BrepError> {
     for row in &record.segments {
         for &patch_id in row {
-            let Some(patch) = file
-                .surface_patches
-                .iter()
-                .find(|patch| patch.id == patch_id)
-            else {
+            let Some(patch) = surface_patch_record(file, patch_id) else {
                 continue;
             };
             add_bounded_surface_face(
@@ -3124,7 +3357,7 @@ fn add_curve_bounded_face(
     let mut outer_marks = Vec::new();
     let mut pcurves = Vec::new();
     for &boundary_id in &record.boundaries {
-        let Some(composite) = file.composite_curves.iter().find(|c| c.id == boundary_id) else {
+        let Some(composite) = composite_curve_record(file, boundary_id) else {
             continue;
         };
         let mut segments = Vec::new();
@@ -3233,7 +3466,7 @@ fn add_loose_element(
     if depth > 8 {
         return Ok(());
     }
-    if let Some(set) = file.geometric_sets.iter().find(|s| s.id == element) {
+    if let Some(set) = geometric_set_record(file, element) {
         for &item in &set.elements {
             add_loose_element(
                 file,
@@ -3248,23 +3481,19 @@ fn add_loose_element(
         }
         return Ok(());
     }
-    if file.polylines.iter().any(|p| p.id == element) {
+    if polyline_record(file, element).is_some() {
         add_loose_polyline(file, element, builder, vertices, precision)?;
         return Ok(());
     }
-    if let Some(record) = file.curve_bounded_surfaces.iter().find(|c| c.id == element) {
+    if let Some(record) = curve_bounded_surface_record(file, element) {
         add_curve_bounded_face(file, record, t, precision, builder, vertices, face_infos)?;
         return Ok(());
     }
-    if let Some(record) = file
-        .rectangular_composite_surfaces
-        .iter()
-        .find(|c| c.id == element)
-    {
+    if let Some(record) = rectangular_composite_surface_record(file, element) {
         add_composite_surface_faces(file, record, t, precision, builder, vertices, face_infos)?;
         return Ok(());
     }
-    if file.composite_curves.iter().any(|c| c.id == element) {
+    if composite_curve_record(file, element).is_some() {
         let mut segments = Vec::new();
         collect_loose_boundary_segments(file, element, &mut segments);
         for (parent, _) in segments {
@@ -3328,11 +3557,7 @@ fn geometric_set_model_body(
     if depth > 8 {
         return Ok(None);
     }
-    if let Some(replica) = file
-        .geometric_set_replicas
-        .iter()
-        .find(|replica| replica.id == set_id)
-    {
+    if let Some(replica) = geometric_set_replica_record(file, set_id) {
         let Some(parent) = geometric_set_model_body(file, replica.parent_set, t, depth + 1)? else {
             return Ok(None);
         };
@@ -3342,11 +3567,7 @@ fn geometric_set_model_body(
             replica.scale,
         )?));
     }
-    let set = file
-        .geometric_sets
-        .iter()
-        .find(|s| s.id == set_id)
-        .ok_or(BrepError::Missing("geometric set"))?;
+    let set = geometric_set_record(file, set_id).ok_or(BrepError::Missing("geometric set"))?;
     let precision = t.linear.max(file.uncertainty_mm.unwrap_or(0.0));
     let weld = t.linear.max(1e-6);
     let mut builder = BodyBuilder::new();
@@ -3499,14 +3720,10 @@ fn finalize_loose_face_body(
 /// out-of-range corners drop the triangle rather than the whole shape.
 /// Cubic Bezier triangles are sampled on a fixed barycentric lattice.
 fn collect_tessellated_face(file: &MappedFile, face_id: u64, out: &mut Vec<[Point3<f64>; 3]>) {
-    let Some(face) = file.tessellated_faces.iter().find(|f| f.id == face_id) else {
+    let Some(face) = tessellated_face_record(file, face_id) else {
         return;
     };
-    let Some(coords) = file
-        .coordinates_lists
-        .iter()
-        .find(|c| c.id == face.coordinates)
-    else {
+    let Some(coords) = coordinates_list_record(file, face.coordinates) else {
         return;
     };
     for triangle in &face.triangles {
@@ -3605,12 +3822,12 @@ fn tessellated_body(
     t: &Tolerances,
 ) -> Result<Option<Body>, BrepError> {
     let mut raw_triangles: Vec<[Point3<f64>; 3]> = Vec::new();
-    let solid = if let Some(shape) = file.tessellated_shapes.iter().find(|s| s.id == item_id) {
+    let solid = if let Some(shape) = tessellated_shape_record(file, item_id) {
         for &item in &shape.items {
             collect_tessellated_face(file, item, &mut raw_triangles);
         }
         shape.solid
-    } else if file.tessellated_faces.iter().any(|f| f.id == item_id) {
+    } else if tessellated_face_record(file, item_id).is_some() {
         collect_tessellated_face(file, item_id, &mut raw_triangles);
         false
     } else {
@@ -3803,11 +4020,7 @@ fn csg_item_value(
             reason: "CSG tree depth limit reached".into(),
         });
     }
-    if let Some(primitive) = file
-        .csg_primitives
-        .iter()
-        .find(|primitive| primitive.id == item_id)
-    {
+    if let Some(primitive) = csg_primitive_record(file, item_id) {
         if let CsgPrimitiveShape::HalfSpace {
             agreement_flag,
             enclosure: None,
@@ -3826,11 +4039,7 @@ fn csg_item_value(
         }
         return Ok(csg_primitive_body(file, primitive, t)?.map(CsgValue::Solid));
     }
-    let Some(result) = file
-        .boolean_results
-        .iter()
-        .find(|result| result.id == item_id)
-    else {
+    let Some(result) = boolean_result_record(file, item_id) else {
         return Ok(None);
     };
     if stack.contains(&item_id) {
@@ -4563,11 +4772,7 @@ pub fn solid_body_with_source(
     solid_id: u64,
     t: &Tolerances,
 ) -> Result<(Body, BodySource), BrepError> {
-    let solid = file
-        .solids
-        .iter()
-        .find(|s| s.id == solid_id)
-        .ok_or(BrepError::Missing("solid"))?;
+    let solid = solid_record(file, solid_id).ok_or(BrepError::Missing("solid"))?;
     let mut shells = vec![resolve_shell(file, solid.shell)?];
     for void_ref in &solid.voids {
         shells.push(resolve_shell(file, *void_ref)?);
@@ -4607,9 +4812,9 @@ fn solid_model_body(
         });
     }
     stack.push(id);
-    let result = if file.solids.iter().any(|s| s.id == id) {
+    let result = if solid_record(file, id).is_some() {
         solid_body(file, id, t)
-    } else if let Some(replica) = file.solid_replicas.iter().find(|r| r.id == id) {
+    } else if let Some(replica) = solid_replica_record(file, id) {
         let parent = solid_model_body(file, replica.parent_solid, t, stack)?;
         replica_body(&parent, &replica.transform, replica.scale)
     } else {
@@ -5097,15 +5302,9 @@ pub fn extruded_area_solid_body(
     solid_id: u64,
     t: &Tolerances,
 ) -> Result<Body, BrepError> {
-    let record = file
-        .extruded_area_solids
-        .iter()
-        .find(|record| record.id == solid_id)
+    let record = extruded_area_solid_record(file, solid_id)
         .ok_or(BrepError::Missing("extruded area solid"))?;
-    let profile = file
-        .curve_bounded_surfaces
-        .iter()
-        .find(|profile| profile.id == record.swept_area)
+    let profile = curve_bounded_surface_record(file, record.swept_area)
         .ok_or(BrepError::Missing("extrusion profile"))?;
     let body = curve_bounded_profile_body(file, profile, t)?;
     extruded_solid_from_profile(&body, record.direction * record.depth_mm, t)
@@ -5118,16 +5317,10 @@ pub fn extruded_face_solid_body(
     solid_id: u64,
     t: &Tolerances,
 ) -> Result<Body, BrepError> {
-    let record = file
-        .extruded_face_solids
-        .iter()
-        .find(|record| record.id == solid_id)
+    let record = extruded_face_solid_record(file, solid_id)
         .ok_or(BrepError::Missing("extruded face solid"))?;
-    if !file.faces.iter().any(|face| face.id == record.swept_face)
-        && !file
-            .oriented_faces
-            .iter()
-            .any(|face| face.id == record.swept_face)
+    if face_record(file, record.swept_face).is_none()
+        && !oriented_face_record(file, record.swept_face).is_some()
     {
         return Err(BrepError::Missing("extrusion profile"));
     }
@@ -6105,15 +6298,9 @@ pub fn revolved_area_solid_body(
     solid_id: u64,
     t: &Tolerances,
 ) -> Result<Body, BrepError> {
-    let record = file
-        .revolved_area_solids
-        .iter()
-        .find(|record| record.id == solid_id)
+    let record = revolved_area_solid_record(file, solid_id)
         .ok_or(BrepError::Missing("revolved area solid"))?;
-    let profile = file
-        .curve_bounded_surfaces
-        .iter()
-        .find(|profile| profile.id == record.swept_area)
+    let profile = curve_bounded_surface_record(file, record.swept_area)
         .ok_or(BrepError::Missing("revolution profile"))?;
     let body = curve_bounded_revolve_profile_body(file, profile, t)?;
     revolved_solid_from_profile(
@@ -6132,16 +6319,10 @@ pub fn revolved_face_solid_body(
     solid_id: u64,
     t: &Tolerances,
 ) -> Result<Body, BrepError> {
-    let record = file
-        .revolved_face_solids
-        .iter()
-        .find(|record| record.id == solid_id)
+    let record = revolved_face_solid_record(file, solid_id)
         .ok_or(BrepError::Missing("revolved face solid"))?;
-    if !file.faces.iter().any(|face| face.id == record.swept_face)
-        && !file
-            .oriented_faces
-            .iter()
-            .any(|face| face.id == record.swept_face)
+    if face_record(file, record.swept_face).is_none()
+        && !oriented_face_record(file, record.swept_face).is_some()
     {
         return Err(BrepError::Missing("revolution profile"));
     }
@@ -6327,15 +6508,9 @@ pub fn surface_curve_swept_area_solid_body(
     solid_id: u64,
     t: &Tolerances,
 ) -> Result<Body, BrepError> {
-    let record = file
-        .surface_curve_swept_area_solids
-        .iter()
-        .find(|record| record.id == solid_id)
+    let record = surface_curve_swept_area_solid_record(file, solid_id)
         .ok_or(BrepError::Missing("surface curve swept area solid"))?;
-    let profile = file
-        .curve_bounded_surfaces
-        .iter()
-        .find(|profile| profile.id == record.swept_area)
+    let profile = curve_bounded_surface_record(file, record.swept_area)
         .ok_or(BrepError::Missing("swept profile"))?;
     let body = curve_bounded_profile_body(file, profile, t)?;
     surface_curve_swept_solid_from_profile(
@@ -6356,16 +6531,10 @@ pub fn surface_curve_swept_face_solid_body(
     solid_id: u64,
     t: &Tolerances,
 ) -> Result<Body, BrepError> {
-    let record = file
-        .surface_curve_swept_face_solids
-        .iter()
-        .find(|record| record.id == solid_id)
+    let record = surface_curve_swept_face_solid_record(file, solid_id)
         .ok_or(BrepError::Missing("surface curve swept face solid"))?;
-    if !file.faces.iter().any(|face| face.id == record.swept_face)
-        && !file
-            .oriented_faces
-            .iter()
-            .any(|face| face.id == record.swept_face)
+    if face_record(file, record.swept_face).is_none()
+        && !oriented_face_record(file, record.swept_face).is_some()
     {
         return Err(BrepError::Missing("swept profile"));
     }
@@ -6526,11 +6695,8 @@ pub fn swept_disk_solid_body(
     solid_id: u64,
     t: &Tolerances,
 ) -> Result<Body, BrepError> {
-    let record = file
-        .swept_disk_solids
-        .iter()
-        .find(|record| record.id == solid_id)
-        .ok_or(BrepError::Missing("swept disk solid"))?;
+    let record =
+        swept_disk_solid_record(file, solid_id).ok_or(BrepError::Missing("swept disk solid"))?;
     let mapped = file
         .model
         .curve(record.directrix)
@@ -6580,11 +6746,7 @@ pub fn shell_model_body_with_source(
     model_id: u64,
     t: &Tolerances,
 ) -> Result<(Body, BodySource), BrepError> {
-    let model = file
-        .shell_models
-        .iter()
-        .find(|m| m.id == model_id)
-        .ok_or(BrepError::Missing("shell model"))?;
+    let model = shell_model_record(file, model_id).ok_or(BrepError::Missing("shell model"))?;
     let mut shells = Vec::with_capacity(model.boundaries.len());
     for boundary in &model.boundaries {
         shells.push(resolve_shell(file, *boundary)?);
@@ -6610,17 +6772,13 @@ pub fn face_based_surface_model_body_with_source(
     model_id: u64,
     t: &Tolerances,
 ) -> Result<(Body, BodySource), BrepError> {
-    let model = file
-        .face_based_surface_models
-        .iter()
-        .find(|m| m.id == model_id)
-        .ok_or(BrepError::Missing("face model"))?;
+    let model =
+        face_based_surface_model_record(file, model_id).ok_or(BrepError::Missing("face model"))?;
     let records = RecordIndex::new(file);
     let mut groups = Vec::with_capacity(model.face_sets.len());
     for &set_id in &model.face_sets {
         let set = records
-            .connected_face_sets
-            .get(&set_id)
+            .connected_face_set(set_id)
             .ok_or(BrepError::Missing("face set"))?;
         if set.faces.is_empty() {
             continue;
@@ -6638,6 +6796,10 @@ pub fn face_based_surface_model_body_with_source(
 }
 
 impl MappedFile {
+    pub(crate) fn brep_index(&self) -> &BrepIndex {
+        self.brep_cache.get_or_init(|| BrepIndex::new(self))
+    }
+
     /// Builds the local-coordinate bodies carried by one product
     /// definition's shape representation: every solid, shell-model,
     /// geometric-set, tessellated, CSG, edge-based-wireframe or mapped item in
@@ -6717,13 +6879,8 @@ impl MappedFile {
     }
 
     fn is_wireframe_model(&self, item: u64) -> bool {
-        self.edge_based_wireframe_models
-            .iter()
-            .any(|model| model.id == item)
-            || self
-                .shell_based_wireframe_models
-                .iter()
-                .any(|model| model.id == item)
+        edge_based_wireframe_model_record(self, item).is_some()
+            || shell_based_wireframe_model_record(self, item).is_some()
     }
 
     fn append_item_bodies_with_sources(
@@ -6741,17 +6898,13 @@ impl MappedFile {
         {
             return self.append_mapped_bodies_with_sources(mapped, t, stack, bodies);
         }
-        if self.solids.iter().any(|solid| solid.id == item) {
+        if solid_record(self, item).is_some() {
             return push_sourced_body(solid_body_with_source(self, item, t), bodies);
         }
-        if self.shell_models.iter().any(|model| model.id == item) {
+        if shell_model_record(self, item).is_some() {
             return push_sourced_body(shell_model_body_with_source(self, item, t), bodies);
         }
-        if self
-            .face_based_surface_models
-            .iter()
-            .any(|model| model.id == item)
-        {
+        if face_based_surface_model_record(self, item).is_some() {
             return push_sourced_body(
                 face_based_surface_model_body_with_source(self, item, t),
                 bodies,
@@ -6844,58 +6997,42 @@ impl MappedFile {
         {
             return self.append_mapped_bodies(mapped, t, stack, bodies);
         }
-        let built: Result<Option<Body>, BrepError> = if self.solids.iter().any(|s| s.id == item) {
+        let built: Result<Option<Body>, BrepError> = if solid_record(self, item).is_some() {
             solid_body(self, item, t).map(Some)
-        } else if self.solid_replicas.iter().any(|r| r.id == item) {
+        } else if solid_replica_record(self, item).is_some() {
             solid_replica_body(self, item, t).map(Some)
-        } else if self.extruded_area_solids.iter().any(|r| r.id == item) {
+        } else if extruded_area_solid_record(self, item).is_some() {
             extruded_area_solid_body(self, item, t).map(Some)
-        } else if self.extruded_face_solids.iter().any(|r| r.id == item) {
+        } else if extruded_face_solid_record(self, item).is_some() {
             extruded_face_solid_body(self, item, t).map(Some)
-        } else if self.revolved_area_solids.iter().any(|r| r.id == item) {
+        } else if revolved_area_solid_record(self, item).is_some() {
             revolved_area_solid_body(self, item, t).map(Some)
-        } else if self.revolved_face_solids.iter().any(|r| r.id == item) {
+        } else if revolved_face_solid_record(self, item).is_some() {
             revolved_face_solid_body(self, item, t).map(Some)
-        } else if self
-            .surface_curve_swept_area_solids
-            .iter()
-            .any(|r| r.id == item)
-        {
+        } else if surface_curve_swept_area_solid_record(self, item).is_some() {
             surface_curve_swept_area_solid_body(self, item, t).map(Some)
-        } else if self
-            .surface_curve_swept_face_solids
-            .iter()
-            .any(|r| r.id == item)
-        {
+        } else if surface_curve_swept_face_solid_record(self, item).is_some() {
             surface_curve_swept_face_solid_body(self, item, t).map(Some)
-        } else if self.swept_disk_solids.iter().any(|r| r.id == item) {
+        } else if swept_disk_solid_record(self, item).is_some() {
             swept_disk_solid_body(self, item, t).map(Some)
-        } else if self.shell_models.iter().any(|m| m.id == item) {
+        } else if shell_model_record(self, item).is_some() {
             shell_model_body(self, item, t).map(Some)
-        } else if self.face_based_surface_models.iter().any(|m| m.id == item) {
+        } else if face_based_surface_model_record(self, item).is_some() {
             face_based_surface_model_body(self, item, t).map(Some)
-        } else if self.geometric_sets.iter().any(|s| s.id == item) {
+        } else if geometric_set_record(self, item).is_some() {
             geometric_set_body(self, item, t)
-        } else if self.geometric_set_replicas.iter().any(|r| r.id == item) {
+        } else if geometric_set_replica_record(self, item).is_some() {
             geometric_set_model_body(self, item, t, 0)
-        } else if self.tessellated_shapes.iter().any(|s| s.id == item)
-            || self.tessellated_faces.iter().any(|f| f.id == item)
+        } else if tessellated_shape_record(self, item).is_some()
+            || tessellated_face_record(self, item).is_some()
         {
             tessellated_body(self, item, t)
-        } else if self
-            .edge_based_wireframe_models
-            .iter()
-            .any(|m| m.id == item)
-        {
+        } else if edge_based_wireframe_model_record(self, item).is_some() {
             edge_based_wireframe_body(self, item, t)
-        } else if self
-            .shell_based_wireframe_models
-            .iter()
-            .any(|m| m.id == item)
-        {
+        } else if shell_based_wireframe_model_record(self, item).is_some() {
             shell_based_wireframe_model_body(self, item, t)
-        } else if self.csg_primitives.iter().any(|p| p.id == item)
-            || self.boolean_results.iter().any(|r| r.id == item)
+        } else if csg_primitive_record(self, item).is_some()
+            || boolean_result_record(self, item).is_some()
         {
             csg_body(self, item, t)
         } else {
@@ -7265,6 +7402,41 @@ pub(crate) mod tests {
             .expect("instantiate loose body");
         assert_eq!(bodies.len(), 1, "one loose body after re-read");
         bodies.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn cached_record_lookups_handle_unsorted_topology_lists() {
+        let body = ocad_build::prim::box_solid([0.0, 0.0, 0.0], 10.0, 20.0, 30.0).unwrap();
+        let text = crate::write::write_step(&[&body], &crate::write::StepWriteOptions::default())
+            .expect("write box");
+        let t = Tolerances::spike();
+        let ordered = parse_text(&text);
+        let solid_id = ordered.solids[0].id;
+        let reference = solid_body(&ordered, solid_id, &t).unwrap();
+        let reference_volume =
+            ocad_topoalgo::solid_volume(&reference, ocad_topo::SolidId(0), &t).unwrap();
+
+        let mut reversed = parse_text(&text);
+        reversed.faces.reverse();
+        reversed.oriented_faces.reverse();
+        reversed.bounds.reverse();
+        reversed.loops.reverse();
+        reversed.poly_loops.reverse();
+        reversed.vertex_loops.reverse();
+        reversed.edge_curves.reverse();
+        reversed.oriented_edges.reverse();
+        reversed.vertex_points.reverse();
+        reversed.shells.reverse();
+        reversed.oriented_shells.reverse();
+        reversed.solids.reverse();
+        reversed.connected_face_sets.reverse();
+        let body = solid_body(&reversed, solid_id, &t).unwrap();
+        let volume = ocad_topoalgo::solid_volume(&body, ocad_topo::SolidId(0), &t).unwrap();
+        assert!(
+            (volume - reference_volume).abs() <= 1e-9,
+            "volume {volume} vs {reference_volume}"
+        );
+        assert_eq!(body.topo().len_faces(), reference.topo().len_faces());
     }
 
     #[test]

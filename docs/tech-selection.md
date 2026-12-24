@@ -11496,3 +11496,30 @@ unknown panic 类失败清零）。
 - 2D 面分类的周期面精确回退仍走角度卷绕；参考 `BRepClass_FClassifier` 的周期回退可后续补齐。多边形自交密化（参考 `IntTools_FClass2d.cxx` L490-560）尚未移植，当前由精确边界回退覆盖近边界误判。
 - 截面构建器仍保留 coincident-face 边界裁剪辅助 `same_surface_section_edges` 与其结果去重；它不属于参考 `BuildSection` 的四个数据源，后续需收敛到参考共享边/顶点与公共块路径后删除。
 - `bopsection` 测试中 `btolx` 对未物化 pcurve 的偏差按零处理，见 161.2 差异记录。
+
+## 164. 重型 STEP 实体体构建索引缓存 (0.414, 2026-12-24)
+
+### 164.1 参考 (规则 6, 只读)
+
+无外部参考：以本仓 50 MB / 500 MB 重型基准的 `step-bench --bodies` 与 `sample` 采样定位 `solid_body` 路径，沿用本仓已有的 `RecordIndex`（flat 记录列表的 id 视图）做缓存化；行为以 `ocad-step` 单测、`conformance step`、`fixture-corpus step` 和语义 roundtrip 门为契约。
+
+### 164.2 决策
+
+- **惰性 `BrepIndex` 缓存** (`geom.rs`, `brep.rs`)：`MappedFile` 增加 `Arc<OnceLock<BrepIndex>>` 字段，首次实体体构建时按记录列表构造 id 索引，后续 `solid_body` / `definition_bodies` / `instantiated_bodies` 共享同一索引；解析/写出路径不触发索引构建，不增加常规 parse 的内存峰值。
+- **零额外内存的有序快路径**：每个记录向量用 `IdLookup` 判定 id 是否严格递增；有序时直接在原切片上二分查找（不保存额外逐条目映射），仅在乱序文件回退到 `BTreeMap<u64, u32>` id→下标表，保持与原先线性查找一致的语义（重复 id 以兼容方式保留）。
+- **替换逐实体线性扫描**：`RecordIndex` 改为 `&BrepIndex` 的零成本视图；`brep.rs` 中实体体、松散几何、线框、tessellated、CSG 等构建路径对 `solids/shells/faces/bounds/loops/oriented_*/vertex_points/edge_curves/pcurves/surface_curves/composite_*/...` 的 `.iter().find/any` 全部改为缓存查询；`build_face_groups_body_with_source` 去掉每个实体体遍历整个 `file.edge_curves` 的循环，改为用 `BTreeSet` 收集所需 edge/vertex id 后按 id 精确查询。
+- **保持行为**：`step-bench --bodies` 仍逐件调用公开 `solid_body(file, solid_id, t)`，统计 `built/failed`；不改变实体体拓扑、容差、来源映射或错误语义。
+
+### 164.3 实现与验证
+
+- 代码: `crates/ocad-step/src/{geom.rs, brep.rs}`。
+- 新增测试：`cached_record_lookups_handle_unsorted_topology_lists`（反转全部拓扑记录顺序后构建盒子实体体，体积与面数一致，覆盖乱序回退索引）。
+- 性能（release, arm64 macOS）：
+  - **50 MB 重型文件**（1,178,374 实体 / 68,064 面 / 11,344 实体体）：`step-bench --bodies` 实体体构建 217.326 s（19.2 ms/体）→ **0.489 s**（43 µs/体，约 444×），11,344/11,344 成功、0 failed；该次 parse 1.473 s、write 0.245 s、peak RSS 280.0 MB（此前同项 452.4 MB）。
+  - **500 MB 重型文件**（499.1 MB / 652,128 面 / 108,688 实体体）：实体体构建 **4.684 s**，108,688/108,688 成功、0 failed；parse 13.907 s（35.9 MB/s）、write 2.435 s、peak RSS 2,371.1 MB。对比 §162 同文件 OCCT 8.0.2 完整加载 283.98 s，以及优化前按 50 MB 线性外推的数分钟级构建时间，实体体构建已不再是重型导入瓶颈。
+- 门禁（本轮复跑）：`ocad-step` 465 passed、`cargo xtask ci` 通过；`fixture-corpus step` 21/21、`conformance step` 18/18、`step-corpus semantic-roundtrip` 主库 27/27 与 NIST 33/33 通过。
+
+### 164.4 限制与后续
+
+- `BrepIndex` 依赖 `MappedFile` 拓扑记录列表在 finalize 后不再修改的约定；内部映射流程与公开读取路径满足该约定，外部若直接改写公开记录字段后重建实体体需要重新构造 `MappedFile`。
+- 实体体构建已快于解析；下一步重点是重型 500 MB 的 `instantiated_bodies` 装配树路径与 raw 参数表的进一步内存压缩。

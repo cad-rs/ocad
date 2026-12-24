@@ -3,7 +3,7 @@
 > 依据: requirements §7 (STEP 读写全自研, 功能对标 OCCT 8.x, 测试对标 OCCT DRAW 测试网格) + 2026-12-17 决定 (STEP 目标定为 OCCT 同等成熟度: 含 tessellated / PMI / annotation / kinematics / FEA 全 schema 域, 不再以"超范围"排除).
 > 更新: 每片落库时改下表数字并在底部"更新记录"加一行; 覆盖报告由 `cargo xtask step-corpus coverage` 随时重生成, 台账中的实体清单以工具报告为准、本文只摘要.
 
-## 0. 当前状态 (0.413, 2026-12-24)
+## 0. 当前状态 (0.414, 2026-12-24)
 
 - **读写门**: 主库 `write-roundtrip` 27/27 clean; NIST 33/33 clean; OCCT flat/assembly 均 325 clean + 11 no_brep + 0 failed (336 件, 2026-12-23 复跑); `document-roundtrip` 主库 27/27、NIST 33/33、OCCT 336/336 clean (1,526,446 实体 / 109,704,604 bytes); OCCT `step-heal` 661 例 647 clean / 14 failed (已知 heal 幅值保真余量, 见 §2.2)。
 - **外部新语料门**: springrep 21 个对抗 STEP 的导入/写回 (`cargo xtask fixture-corpus step`) **21/21 clean**; brep-conformance 手写 STEP 夹具 (`cargo xtask conformance step`, 最小 JSON-line adapter `cargo xtask conformance serve`) **18/18 通过** (含 4 个 sew 夹具; 2026-12-24 接入 `sew`、修正 runner `hello.supports` 解析、STEP 不确定度容差、整域样条面积/体积测量与零长度边 coincident 检查)。本轮新语料门暴露并修复 5 项真实内核缺陷: 零长度 `LINE` 边映射与范围保持、隐式 B 样条面别名关键字、非双线性平面样条面的几何平面度量、无界二次曲线线性拉伸面的投影/体积与扫掠面积积分精度、void 壳越出外壳与非正体积检查。
@@ -18,6 +18,7 @@
 - **重型基准** (2026-12-24): 新增 `step-bench --profile heavy`（B-rep 箱体实体体 + 装配 occurrence + PMI 尺寸/公差）；500 MB 基线 499.1 MB / 11,289,982 实体 / 652,128 面 / 108,688 实体体 / 6,794 产品 / 13,586 occurrence / 6,793 尺寸 / 6,793 公差；parse 156.850s (3.2 MB/s)、write 1.988s、peak RSS 4,559.4 MB；采样定位 PMI 附件锚点二次查找热点。
 - **重型基准优化** (2026-12-24): PMI 附件拓扑预索引、分辨率位集、有序块原始实体表/映射模型表、拓扑向量预分配、`Param` 24 字节 / `Entity` 40 字节、无样式文件跳过样式上下文映射；100 MB 重型 parse 37.520s/2.6MB/s/923.3MB → **2.183s/45.5MB/s/506.8MB**；500 MB 重型 parse **156.850s/3.2MB/s/4,559.4MB → 12.676s/39.4MB/s/2,379.4MB**（write 2.062s，峰值 −47.8%）；500 MB 点文件 **5.955s/84.0MB/s/1,550.8MB**（已达 2 GB 内存目标）。
 - **重型基准 OCCT 标定** (2026-12-24): 同一 500 MB 重型文件 (sha256 `7bd7ab48…`, 652,128 面 / 108,688 体) 上 OCCT 8.0.2 DRAWEXE 完整加载 peak RSS **5,930.7 MiB**、real 283.98 s / user 244.78 s（50 MB 重型为 800.5 MiB / 22.41 s）；本仓 ocad peak RSS **2,379.4 MiB**（OCCT 的 40.1%）、parse+write 14.738 s。**2 GB 不是从 OCCT 实测推导出来的，而是更严格的 wasm 绝对预算**，详见 `docs/tech-selection.md` §162 与 `docs/requirements.md` §5.2 注记。
+- **重型实体体构建** (2026-12-24): `MappedFile` 惰性 `BrepIndex`（有序记录直接二分、乱序回退映射）+ `brep.rs` 缓存查询并移除每体全量 `edge_curves` 扫描；50 MB 重型 11,344 实体的 `--bodies` 构建 217.326 s → **0.489 s**（11,344/11,344 成功，peak 452.4→280.0 MB）；500 MB 重型 108,688 实体构建 **4.684 s**（108,688/108,688 成功，0 failed；parse 13.907 s/write 2.435 s/peak 2,371.1 MB）。
 - **网格一致性** (`step-corpus mesh`): 主库 27×4 档 **108/108 pass** (`report/mesh_4tol_20261223.tsv`); NIST 33×4 档 **132/132 pass** (`report/mesh_nist_4tol_20261218.tsv`, 44 file_check pass + 88 skip)。
 - **校验器层**: 0.357 已按用户指示移除 (`document-validation`/`schema-validation`/`gen-step-schema` 不再存在; 0.313-0.356 的校验/WHERE 计数作废)。
 - **大文件基准** (`step-bench`, 2026-12-23 复跑, release arm64 macOS): 500 MB 合成 AP214 文件 8,905,312 实体, `21a3826` 基线 parse 32.871s/15.2 MB/s、write 7.726s/64.7 MB/s、peak RSS 6,540.0 MB；`903021d` parse **12.350s/40.5 MB/s**、write **2.343s/213.4 MB/s**、peak RSS **3,357.1 MB**（parse 2.66×，write 3.30×，峰值 −48.7%）；50 MB 五次中位 parse 1.261s/39.6 MB/s、write 0.197s/253.5 MB/s、peak 462.8 MB。旧 127.251s/26.179s/6,734.9 MB 记录为更早基线，已由本轮同机复测取代。
@@ -448,4 +449,6 @@ assembly 0.87 起无额外失败 (原 `trj4_s1-ai-214` 共享 formation 双定�
 
 | 2026-12-24 | `16c2060` | 0.412: `conformance serve` 接入 `sew` (`ocad_healing::sew`) + 修正 runner `hello.supports` 解析/STEP 不确定度容差/整域样条面面积与体积回退/零长度边 coincident 检查；`conformance step` **18/18 pass** (4 sew 夹具通过)；`ocad-topoalgo` 103/`ocad-healing` 58/`ocad-step` 464/`xtask` 50 passed，CI/夹具/语义门复跑 |
 
-| 2026-12-24 | pending | 0.413: 500 MB 重型文件 OCCT 8.0.2 DRAWEXE 标定 (peak RSS 5,930.7 MiB, real 283.98 s / user 244.78 s; 50 MB 重型 800.5 MiB / 22.41 s) vs ocad 2,379.4 MiB / 14.738 s；2 GB 预算仍为更严格 wasm 绝对目标并已写入 requirements §5.2 注记与 tech-selection §162 |
+| 2026-12-24 | `430ba5f` | 0.413: 500 MB 重型文件 OCCT 8.0.2 DRAWEXE 标定 (peak RSS 5,930.7 MiB, real 283.98 s / user 244.78 s; 50 MB 重型 800.5 MiB / 22.41 s) vs ocad 2,379.4 MiB / 14.738 s；2 GB 预算仍为更严格 wasm 绝对目标并已写入 requirements §5.2 注记与 tech-selection §162 |
+
+| 2026-12-24 | pending | 0.414: 重型实体体构建索引缓存 (`BrepIndex` 惰性缓存，有序二分/乱序映射，`brep.rs` 移除逐体线性扫描与全量 edge_curves 扫描)；50 MB 重型 11,344 体 217.326 s → 0.489 s，500 MB 重型 108,688 体 4.684 s 全部成功；ocad-step 465 passed、ci/夹具/conformance/语义门复跑 |

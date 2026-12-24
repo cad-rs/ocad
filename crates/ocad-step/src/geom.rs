@@ -1952,6 +1952,9 @@ pub struct MappedFile {
     /// Geometric validation properties, extracted at finalize; see
     /// [`crate::validation`].
     pub validation: crate::validation::ValidationModel,
+    /// Lazily built id indexes for repeated body construction over the
+    /// same mapped file.
+    pub(crate) brep_cache: std::sync::Arc<std::sync::OnceLock<crate::brep::BrepIndex>>,
     /// Every raw DATA-section entity by id, including unnamed/unmapped
     /// records and complex instances (flattened parameters; group slices
     /// stay in the complex-groups table).
