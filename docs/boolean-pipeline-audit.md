@@ -1,11 +1,13 @@
 # 布尔管线参考实现核对（2026-12-24）
 
+> **参考源变更 (2026-12-24 用户指令)**: rocct/rcad 移植线未完成且错误较多，不再作为参考来源；本文中 rocct 仅保留为当时的核对记录，结论与后续对齐以 OCCT 源码和 OCCT DRAW 语料为准（见 AGENTS.md 规则 6 与 docs/tech-selection.md 顶部说明）。
+
 ## 1. 核对范围与参考材料
 
 本次核对覆盖仓库内整条布尔管线（DRAW 命令层 → ocad-modeling 入口 → topoalgo/geomalgo 求交与拆分 → 结果重建/校验），用作对照的开源实现包括：
 
 - OCCT 8.x：`BOPAlgo_PaveFiller_*`、`BOPAlgo_Builder_*`、`BOPAlgo_BOP.cxx`、`BOPAlgo_BuilderSolid.cxx`、`BOPAlgo_Section.cxx`、`BOPAlgo_MakerVolume.cxx`、`BRepTools.cxx`（`UVBounds`/`AddUVBounds`）、`BRepAlgoAPI_*`。
-- rocct / rcad 的 Rust 1:1 移植（本机 `temp/rocct/libs/rocct-algo/src/bop/**`、`rocct-draw/src/booleans.rs`、`bop_consumer.rs`、`history.rs`）：`pave_filler.rs`、`builder.rs`、`builder_face.rs`、`builder_solid.rs`、`section.rs`、`brep_algo_api/mod.rs`。
+- ~~rocct / rcad 的 Rust 1:1 移植~~（已停止参考，以下仅保留历史记录：本机 `temp/rocct/libs/rocct-algo/src/bop/**`、`rocct-draw/src/booleans.rs`、`bop_consumer.rs`、`history.rs`）：`pave_filler.rs`、`builder.rs`、`builder_face.rs`、`builder_solid.rs`、`section.rs`、`brep_algo_api/mod.rs`。
 - springrep `src/boolean/`（分阶段 `csi`/`ssi`/`march`/`arrange`/`classify`/`sew`/`simplify` 的管线说明）与 brepkit `crates/algo/src/bop.rs`（同一体素分类真值表与 same-domain 选择）。
 - 本仓库对应代码：`crates/ocad-draw/src/{booleans,boptest,history,intersect}.rs`、`crates/ocad-modeling/src/{boolean,builder,lower_dim}.rs`、`crates/ocad-topoalgo/src/{engine,phases,ff,make_blocks,pcurves,ledger}.rs`、`crates/ocad-draw/src/boptest.rs::face_uv_window`。
 
@@ -31,7 +33,7 @@
 ## 3. 核对发现（按影响排序）
 
 ### P0-1 存在两条实现不同的布尔管线（高）
-- **参考**：OCCT/rocct/springrep/brepkit 都是单一 PaveFiller→Builder（或等价的预处理→求交→分割→分类→装配）入口；混合维度/特殊形状在同一 DS 中处理。
+- **参考**：OCCT/springrep/brepkit 都是单一 PaveFiller→Builder（或等价的预处理→求交→分割→分类→装配）入口；混合维度/特殊形状在同一 DS 中处理。
 - **本地**：`boolean_with_builder` 对非 solid 或共享球面形状直接调到 `boolean`，而 `boolean` 走 `lower_dim → rebase_sphere → canonicalize_planar_splines → sheet_same_carrier → relation_dispatch → intersect_and_split → classify_regions → rebuild → validate` 的独立管线；两者在容差、分类、same-domain、multi-solid、方向与错误处理上不一致。直接 `bfuse/bcut/bcommon` 与 `bbop/buildbop/bapibop` 又都落在 `boolean_with_builder`，导致同类操作在不同命令家族表现不同。
 - **影响**：复杂 case 的 面积/体/拓扑分歧与验证失败无法用单一根因解释；同一几何在不同命令下结果不同。
 - **建议**：以 `SplitEngine + Builder` 为主管线，将 `boolean` 中的特殊前置/后置规则（lower_dim、sphere frame、planar spline canonicalization、relation fast path、sheet/mixed-dim 规则）收敛为共享阶段；或至少在 `boolean_with_builder` 中调用与 `boolean` 相同的预处理/分类，再统一结果重建。
@@ -46,7 +48,7 @@
 - **参考**：`Builder::build_with_history_stage_by_stage` 实际按 VERTEX/EDGE/WIRE/FACE/SHELL/SOLID/COMPSOLID/COMPOUND 顺序执行 `FillImages* + BuildResult`，每阶段有对应的 BRep 结果；BOP 阶段再 `BuildShape`。
 - **本地**：`Builder::build_with_history_stage_by_stage` 直接一次性运行 `build_general_fuse` + `build_boolean_result`，然后伪造 10 个 `StageSnapshot`（前 5 阶段全 0，后 3 阶段填 general_counts，最后填 final_counts），没有真实的按维构建，也没有失败时保留中间结果。
 - **影响**：阶段级一致性/调试与错误定位失真；部分拓扑/定向/重复面问题在 `BuilderSolid` 对应阶段缺失。
-- **建议**：按 rocct builder `.rs` 的阶段顺序改造 `Builder`：先确保 `FillImagesVertices/Edges` 与 `BuildResult` 的真实分阶段装配（即便内部复用现有函数，也应真实产生每阶段 Body 快照），再把 `BuildShape/BuildSolid`、`PrepareHistory`、`PostTreat` 分出来。
+- **建议**：按 OCCT `BOPAlgo_Builder`/`BOPAlgo_BOP` 的阶段顺序改造 `Builder`：先确保 `FillImagesVertices/Edges` 与 `BuildResult` 的真实分阶段装配（即便内部复用现有函数，也应真实产生每阶段 Body 快照），再把 `BuildShape/BuildSolid`、`PrepareHistory`、`PostTreat` 分出来。
 
 ### P0-4 多实体（multi-solid/multi-shell）假设仍大量存在（高）
 - **参考**：DS 对整个参数体内所有 solids/shells/faces 统一注册与分类；不存在 `SolidId(0)` 特判。

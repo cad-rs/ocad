@@ -1148,6 +1148,8 @@ AI 生成不了、仍然要靠外部语料的: 各家商业 CAD 导出的真实 
 
 ### 5.7 许可证
 
+> **参考源变更 (2026-12-24 用户指令)**: 本地 `rcad-pro/rocct`（含 `rocct-algo`/`rocct-draw`/`rocct-step`/`rocct-kernel`/`rocct-brep`/`rocct-tess`，以及历史别名 `rcad-draw`/`rcad-step` 移植线）未完成且存在较多错误，不再作为参考来源；历史条目中有关其“只读参照/移植底稿”的表述不再生效。参考以 OCCT 源码、OCCT DRAW 测试语料及其他已核实的开源实现为准。
+
 已确认: 项目采用 MIT.
 
 - 依赖只接受 MIT、BSD、Apache-2.0 等宽松许可; 不接受 GPL、LGPL、AGPL.

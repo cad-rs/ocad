@@ -2,6 +2,7 @@
 
 > 依据: requirements §7 (STEP 读写全自研, 功能对标 OCCT 8.x, 测试对标 OCCT DRAW 测试网格) + 2026-12-17 决定 (STEP 目标定为 OCCT 同等成熟度: 含 tessellated / PMI / annotation / kinematics / FEA 全 schema 域, 不再以"超范围"排除).
 > 更新: 每片落库时改下表数字并在底部"更新记录"加一行; 覆盖报告由 `cargo xtask step-corpus coverage` 随时重生成, 台账中的实体清单以工具报告为准、本文只摘要.
+> **参考源变更 (2026-12-24 用户指令)**: 历史记录中的 rocct/rcad 移植对比仅保留为工作记录；rocct 未完成且错误较多，不再作为参考来源（见 `AGENTS.md` 规则 6 与 `docs/tech-selection.md` 顶部说明）。
 
 ## 0. 当前状态 (0.414, 2026-12-24)
 

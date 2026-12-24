@@ -2,6 +2,8 @@
 
 **调研日期**: 2026-12-21。**性质**: 只读源码调研，为 `docs/offset-shell-design.md` 与 ADR 0006 提供依据。本文为独立调研文档；结论稳定后可并入共享台账 `docs/competitor-survey.md` 与 `docs/tech-selection.md`。
 
+> **参考源变更 (2026-12-24 用户指令)**: rocct/rcad-pro（含 rocct-algo 等）未完成且错误较多，不再作为参考来源；下方名录中的 rcad-pro 行仅保留为历史调研记录。
+
 ## 0. 范围、基线与核对方式
 
 **目标操作**（`docs/requirements.md` 4.2）:
@@ -17,7 +19,7 @@
 | 代号 | 路径 | 说明 |
 |---|---|---|
 | OCCT | `~/works/OCCT` (`src/ModelingAlgorithms/TKOffset`, `TKGeomAlgo`, `TKBO`, `TKFeat`, `Draw`) | 8.0.2，HEAD `83f9abe947` |
-| rcad-pro | `~/works/rcad-pro` (`rocct/libs/rocct-algo/src/offset`, `rocct/libs/rocct-kernel/src/g3d/geom`) | OCCT 1:1 Rust 移植，只用于核对缺口，不作为算法真值 |
+| rcad-pro | `~/works/rcad-pro` (`rocct/libs/rocct-algo/src/offset`, `rocct/libs/rocct-kernel/src/g3d/geom`) | **已停止参考（2026-12-24 用户指令：rocct 未完成且错误较多，不再查阅/引用）**；仅历史记录 |
 | SC | `temp/face-window-survey/repos/solidcore` | SolidCore 源码与 `docs/offset-and-shell.md`；其上游为 SMLib |
 | Brepkit | `temp/face-window-survey/repos/brepkit` | `crates/offset`, `crates/operations` |
 | Cadrs | `temp/face-window-survey/repos/cadrs` | `crates/cadrs_kernel/src/native/offset`, `surfacing.rs` |

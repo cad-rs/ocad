@@ -1,5 +1,7 @@
 # ADR 0026: 布尔管线参考实现核对与对齐计划
 
+> **参考源变更 (2026-12-24 用户指令)**: rocct/rcad Rust 移植未完成且错误较多，不再作为参考来源；本文中的 rocct 记录仅作历史背景，实际对齐以 OCCT 源码与 OCCT DRAW 语料为准（见 AGENTS.md 规则 6）。
+
 - 日期: 2026-12-24
 - 状态: 调研完成，分阶段实现
 - 相关需求: O-301, O-302, O-303, O-304
@@ -19,7 +21,7 @@ DRAW 布尔语料仍有约 230 个失败，集中在复杂布尔面积/拓扑、
 - OCCT `BOPAlgo_PaveFiller_*`、`BOPAlgo_Builder_*`、`BOPAlgo_BOP.cxx`、
   `BOPAlgo_BuilderSolid.cxx`、`BOPAlgo_Section.cxx`、`BOPAlgo_MakerVolume.cxx`、
   `BRepAlgoAPI_*`、`BRepTools::UVBounds/AddUVBounds`；
-- rocct/rcad Rust 移植 `rocct-algo/src/bop/{pave_filler,builder,builder_face,builder_solid,section}.rs`
+- ~~rocct/rcad Rust 移植~~（已停止参考，仅历史记录）：`rocct-algo/src/bop/{pave_filler,builder,builder_face,builder_solid,section}.rs`
   与 `brep_algo_api/mod.rs`；`rocct-draw/src/{booleans,bop_consumer,history}.rs`；
 - springrep `src/boolean/{csi,ssi,march,arrange,classify,sew,simplify}.rs` 的分层；
 - brepkit `crates/algo/src/bop.rs` 的布尔面选择真值表与 same-domain 规则。
