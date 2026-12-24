@@ -3507,6 +3507,24 @@ pub(crate) fn face_u_span(body: &Body, face: FaceId) -> Result<f64, DomainError>
     };
     let loops = body.topo().face_loops(face).ok_or(DomainError::Missing)?;
     let tau = std::f64::consts::TAU;
+    // A wire that traverses the same non-degenerate edge twice is the
+    // periodic seam pair: the face wraps the full revolution, so its
+    // angular span is the whole period regardless of where its other
+    // boundary curves sample.
+    for loop_ in loops {
+        let mut counts: std::collections::BTreeMap<ocad_topo::EdgeId, usize> =
+            std::collections::BTreeMap::new();
+        for use_ in &loop_.uses {
+            let edge = body.edge(use_.edge).map_err(|_| DomainError::Missing)?;
+            if edge.degenerated {
+                continue;
+            }
+            *counts.entry(use_.edge).or_default() += 1;
+        }
+        if counts.values().any(|&count| count > 1) {
+            return Ok(tau);
+        }
+    }
     let mut angles = Vec::new();
     for loop_ in loops {
         for use_ in &loop_.uses {
@@ -3744,40 +3762,84 @@ pub fn swept_loop_density_integral(
                 table.at(va) * (ub - ua)
             }
             _ => {
-                const SAMPLES: usize = 32;
+                // Gauss along the edge parameter spans, mirroring the
+                // boundary-integral quadrature used for non-swept carriers:
+                // the area density is constant along the swept direction, so
+                // the line integral carries its antiderivative in the swept
+                // parameter times the other parameter's differential.
+                let (lo, hi) = if edge_geometry.range.0 <= edge_geometry.range.1 {
+                    (edge_geometry.range.0, edge_geometry.range.1)
+                } else {
+                    (edge_geometry.range.1, edge_geometry.range.0)
+                };
+                let mut nodes =
+                    crate::measure::boundary_edge_quadrature(&edge_geometry.curve, lo, hi);
+                nodes.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let direction = if forward {
+                    (edge_geometry.range.1 - edge_geometry.range.0).signum()
+                } else {
+                    (edge_geometry.range.0 - edge_geometry.range.1).signum()
+                };
+                if direction < 0.0 {
+                    nodes.reverse();
+                }
                 let mut acc = 0.0;
-                let mut prev: Option<(f64, f64)> = None;
-                for k in 0..=SAMPLES {
-                    let step = k as f64 / SAMPLES as f64;
-                    let tt = if forward {
-                        edge_geometry.range.0
-                            + (edge_geometry.range.1 - edge_geometry.range.0) * step
-                    } else {
-                        edge_geometry.range.1
-                            - (edge_geometry.range.1 - edge_geometry.range.0) * step
-                    };
+                let mut prev_u = ua;
+                let mut first_off_axis = true;
+                for (tt, weight) in nodes {
                     let Ok(p) = edge_geometry.curve.point(tt) else {
                         continue;
                     };
-                    let (raw_u, v) = surface_to_uv(&surface, p)?;
-                    let near_axis = revolution && on_revolution_axis(&surface, p);
-                    let u = match prev {
-                        Some((pu, _)) if near_axis => pu,
-                        Some((pu, _)) => nearest_uv_branch(raw_u, pu, u_period),
-                        None => ua,
+                    let Ok(dp) = edge_geometry.curve.derivative(tt) else {
+                        continue;
                     };
-                    if let Some((pu, pv)) = prev {
-                        acc += if density_rides_u {
-                            table.at(pu) * (v - pv)
-                        } else {
-                            table.at(pv) * (u - pu)
-                        };
+                    let (raw_u, v) = surface_to_uv(&surface, p)?;
+                    let on_axis = revolution && on_revolution_axis(&surface, p);
+                    let u = if on_axis {
+                        prev_u
+                    } else {
+                        nearest_uv_branch(raw_u, prev_u, u_period)
+                    };
+                    if first_off_axis && !on_axis {
+                        first_off_axis = false;
+                        // An edge leaving a revolution pole inherits the
+                        // previous edge's unwrapped angle through the axis
+                        // point, whose own azimuth is undefined; the branch
+                        // jump to the curve's interior angle is part of the
+                        // boundary integral.
+                        if revolution && near_a && cursor.is_some() {
+                            acc += table.at(va) * (u - ua);
+                        }
                     }
-                    prev = Some((u, v));
+                    let (_, su, sv) = surface
+                        .point_and_derivatives(raw_u, v)
+                        .map_err(|_| DomainError::Missing)?;
+                    let (g00, g01, g11) = (su.dot(&su), su.dot(&sv), sv.dot(&sv));
+                    let det = g00 * g11 - g01 * g01;
+                    let (a, b) = (su.dot(&dp), sv.dot(&dp));
+                    let (du_dt, dv_dt) = if det.is_finite() && det > 1.0e-30 {
+                        ((g11 * a - g01 * b) / det, (g00 * b - g01 * a) / det)
+                    } else if on_axis {
+                        (0.0, if g11 > 1.0e-30 { b / g11 } else { 0.0 })
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    let integrand = if density_rides_u {
+                        table.at(u) * dv_dt
+                    } else {
+                        table.at(v) * du_dt
+                    };
+                    acc += weight * direction * integrand;
+                    prev_u = u;
                 }
-                if let Some((last_u, _)) = prev {
-                    cursor_end = last_u;
-                }
+                // At a revolution pole the endpoint azimuth is undefined;
+                // inherit the interior limit instead of snapping to the
+                // pole's arbitrary raw angle.
+                cursor_end = if near_b {
+                    prev_u
+                } else {
+                    nearest_uv_branch(urb, prev_u, u_period)
+                };
                 acc
             }
         };

@@ -1608,7 +1608,7 @@ fn edge_quadrature(curve: &Curve3, start: f64, end: f64) -> Vec<(f64, f64)> {
 /// Boundary quadrature for volume/area loop integrals; a spline edge with
 /// many knot spans (a converted boolean curve) uses one Gauss rule over the
 /// whole window rather than a rule per span.
-fn boundary_edge_quadrature(curve: &Curve3, start: f64, end: f64) -> Vec<(f64, f64)> {
+pub(crate) fn boundary_edge_quadrature(curve: &Curve3, start: f64, end: f64) -> Vec<(f64, f64)> {
     if let Curve3::Spline(spline) = curve {
         let (lo, hi) = if start <= end {
             (start, end)

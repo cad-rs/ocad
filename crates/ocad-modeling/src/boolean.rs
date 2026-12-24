@@ -7323,10 +7323,14 @@ fn region_kept(
             ocad_topoalgo::uv_to_surface_point(&geometry.surface, witness_uv.0, witness_uv.1)
                 .map_err(|_| BoolError::UnsupportedGeometry("sheet witness uv".into()))?;
         let inside_other = sheet_contains_point(other, witness, t)?;
+        // The reference's general-fuse rule keeps every split piece of the
+        // first operand plus the second operand's outside pieces; the
+        // overlap is represented by the first operand's piece, as the
+        // same-domain representative choice does for split sheets.
         let keep = match op {
             BoolOp::Common => side == Side::A && inside_other,
             BoolOp::Cut => side == Side::A && !inside_other,
-            BoolOp::Fuse => !inside_other,
+            BoolOp::Fuse => side == Side::A || !inside_other,
         };
         crate::trace!(
             "kept",
@@ -8139,7 +8143,12 @@ fn validate(body: &Body, _t: &Tolerances, sheet_result: bool) -> Result<(), Bool
         let forward = entries.iter().filter(|(_, f)| *f).count();
         let backward = entries.len() - forward;
         let degenerate = body.edge(*edge).is_ok_and(|g| g.degenerated);
-        let ok = if sheet_result || degenerate {
+        let ok = if sheet_result {
+            // A sheet result is a compound of faces: the reference accepts
+            // any number of faces sharing a boundary edge as long as the
+            // traversal directions balance; a single use is a free rim.
+            (entries.len() == 1) || forward == backward
+        } else if degenerate {
             (entries.len() == 1) || (entries.len() == 2 && forward == 1 && backward == 1)
         } else {
             entries.len() == 2 && forward == 1 && backward == 1
@@ -8147,7 +8156,7 @@ fn validate(body: &Body, _t: &Tolerances, sheet_result: bool) -> Result<(), Bool
         if !ok {
             return Err(BoolError::InvalidResult(format!(
                 "edge {edge:?} used {forward}+{backward} times, expected {} uses: {entries:?}",
-                if sheet_result { "1 or 1+1" } else { "1+1" }
+                if sheet_result { "1 or balanced" } else { "1+1" }
             )));
         }
     }

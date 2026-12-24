@@ -11525,3 +11525,34 @@ unknown panic 类失败清零）。
 
 - `BrepIndex` 依赖 `MappedFile` 拓扑记录列表在 finalize 后不再修改的约定；内部映射流程与公开读取路径满足该约定，外部若直接改写公开记录字段后重建实体体需要重新构造 `MappedFile`。
 - 实体体构建已快于解析；下一步重点是重型 500 MB 的 `instantiated_bodies` 装配树路径与 raw 参数表的进一步内存压缩。
+
+## 165. 技术选择点记录（持续追加）
+
+> 记录实现过程中遇到的、其他开源内核也会面对的可比技术选择点，供空闲时逐项调研对比；每项记录当前选择、参考、动机/坑点与待比较对象。
+
+### 165.1 扫掠面（拉伸/旋转）面积与体积的求积载体 (2026-12-24)
+
+- **选择点**：对线性拉伸/旋转这类曲率密度只依赖单一参数的扫掠面，面积/体积积分采用哪种路线：2D UV 参数域 Gauss/自适应积分（OCCT `BRepGProp_Gauss::Compute` + `BRepGProp_Face` 的边界加载与求积阶数形态），还是 Green 定理边界线积分 + 累计反导表（本仓现有路线）。
+- **当前选择与依据**：保留边界线积分 + `DensityTable` 累计反导（Green 定理）；边界曲线的非解析分支原先用 32 点左矩形采样，现改为按边参数（样条节点分段）做 Gauss 求积，形态对齐现有 `spline_boundary_integral` 以及 OCCT `BRepGProp_Face::Load`/`LIntOrder` 对边界分段 Gauss 的组织方式。动机：与现有解析/参数曲面面积路径共用同一套边界积分基础设施；扫掠面密度只依赖单一参数，累计反导可显式建表。
+- **坑点**：左矩形采样使同一面片正反遍历积分不相等、面积随边方向漂移（`bfuse_complex/O2` 量得 587.643 而期望 570.047；`O1` 因两面误差抵消碰巧总量对上）；改为分段 Gauss 后 O1/O2 总量 570.047、各面 124.433/160.591 均与 OCCT 一致。
+- **待调研**：SolidCore、springrep、brepkit、cadrs、Workpiece、popkern 等开源内核在面积/体积积分上如何选型（2D UV Gauss vs 边界 Green 定理 vs 三角化/解析特案），以及扫掠面是否存在更直接的解析降维公式；有空逐项核对并补录到本清单。
+
+## 166. 布尔片体同面融合、片体验证与扫掠面积积分修正 (2026-12-24)
+
+### 166.1 参考 (规则 6, 只读)
+
+- 片体同面融合：`BOPAlgo_BOP.cxx` `BuildRC` L583-614（FUSE 分支把结果面去重后整体加入 compound）、`BOPAlgo_Builder_1.cxx` `BuildResult` L130-168（按形状 identity 去重）、`BOPAlgo_Builder_2.cxx` `FillSameDomainFaces` L580-929（同域切分面按边集合并选代表面，原面/镜像面映射到同一代表）。参考行为：`bfuse_complex` 同球面片 `A4` 结果 3 面、面积 190.027，重叠区域只保留一次；`pro15203` 两张同域/相交片 `bfuse` 结果 4 面、6 顶点、9 边、面积 570.047。
+- 片体验证：OCCT `BRepCheck_Analyzer`/`BRepCheck_Shell` 对 face compound 不限制自由面共享边的使用次数；DRAWEXE `checkshape` 在 `pro15203` 结果（边由 4 个面共享、2+2 方向平衡）判 valid（实测参考结果与 `checkprops` 均接受）。
+- 扫掠面面积积分：`BRepGProp_Gauss.cxx` `Compute` L534-1103（边界曲线参数化与 Gauss 求积阶数）、`BRepGProp_Face.cxx` L164-470（`SIntOrder`/`LIntOrder`/边界加载）与 L650-760（按基曲线节点取积分节点）；本仓沿用 `spline_boundary_integral` 的边界 Green 积分形态，将扫掠面边界分支改为按边参数分段的 Gauss 求积；周期缝配对（同一非退化边在 wire 中正反各用一次）使退化极点边角跨度取整周期，与参考周期面 seam/pole 行为一致（DRAWEXE `sprops` 对 `buc60290a/b` 单面闭体测 1.0638e6，修正后本仓 1.06375e6）。
+
+### 166.2 决策
+
+- 片体-片体 `Fuse` 的保留表：保留 A 侧全部切分区域 + B 侧不在 A 内的区域（重叠区由 A 侧代表，等价于参考同域代表面去重）；`Common`/`Cut` 保留表不变。
+- 片体结果校验：允许任意数量面共享同一条边，只要各边使用方向平衡（`forward == backward`）或为单次自由边；不再按 `<=2` 次使用拒绝。
+- `swept_loop_density_integral`：保留 Green 定理 + `DensityTable` 累计反导；非解析/非精确分支按边参数节点分段做 Gauss 线积分（`boundary_edge_quadrature` + 参数导数解 `dp = Su du + Sv dv`），移除原 32 点左矩形采样；另显式计入边界连接处的方位分支跳变：从旋转极点出发的边以上一段展开角为基准、按曲线内部极限方位角乘 `F(v_start)` 计入跳变（原左矩形采样靠首段采样隐式包含），终点落在极点时继承内部展开角而非采用极点未定义的原始角；`face_u_span` 对含 seam 复用的周期 wire 直接返回 `TAU`，供极点退化边跳转使用。该条与 §165.1 的技术选择登记互指（其他开源内核的扫掠面积求积选型待补比较）。
+
+### 166.3 实现与验证
+
+- 代码：`crates/ocad-modeling/src/boolean.rs`（sheet-sheet Fuse 保留表、sheet 结果方向平衡校验）、`crates/ocad-topoalgo/src/domain.rs`（`swept_loop_density_integral` Gauss 分支与 `face_u_span` seam 检测）、`crates/ocad-topoalgo/src/measure.rs`（边界求积可见性）。
+- 语料（官方 profile，`--jobs 6`）：`boolean/bfuse_complex` **94 ok / 21 failed / 50 skipped**（基线 78/37/50，修复 16 个：A4–A7、B1–B4、O1–O4、P2/P3、S3/S4）；`boolean/bcut_complex` **89 ok / 18 failed / 46 skipped**（与基线一致，Q1 保持通过）；`boolean/bfuse_simple` **102/102**、`boolean/bcommon_simple` **83/83**、`boolean/bcut_simple` **110/110**、`boolean/bopsection` **35 ok / 0 failed / 13 skipped**。
+- 测试：`cargo xtask ci` 通过（含 `ocad-topoalgo`、`ocad-draw` 全部单测与 `ocad-draw geometry` 网格）；H2/H3 旋转椭圆圆角单测（`partial_revolution_circle_edge_fillet_matches_reference_area_h2`、`revolved_ellipse_three_edge_chain_matches_reference_area`）与封闭缝拉伸壁面积单测均通过。
