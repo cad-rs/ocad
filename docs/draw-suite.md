@@ -33,9 +33,9 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
 - `list` 按 `grids.list` 风格的目录结构枚举 `group/grid/case`；`--stats` 输出网格
   计数，`--json` 输出机器可读列表。
 - `run` 默认 official；`--profile corrected` 加载 `crates/ocad-draw/mitcad_overrides.json`
-  或 `--manifest`。同网格用例按批（每批最多 32 例）在单个 `tclsh` 中顺序执行，
-  `--jobs` 并行的是批次而非单案，结果顺序固定（每批内逐案复用解释器并重置会话，
-  输出/退出码按案隔离；批脚本异常时缺失结果回退到原有单案路径）。
+  或 `--manifest`。同网格所选用例在单个 `tclsh` 中顺序执行，
+  `--jobs` 并行的是网格段而非单案，结果顺序固定（段内逐案复用解释器并重置会话，
+  输出/退出码按案隔离；脚本异常时缺失结果回退到原有单案路径）。
 - 报告是 JSON：每个用例含 `raw`（原始日志判定）、`outcome`（套件结果）、
   `skip_kind`、`blocking_command`、`override_mode`、`reference`、`checks`；
   `diff` 按 case id 比较 outcome 与 raw。

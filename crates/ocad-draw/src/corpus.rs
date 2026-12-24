@@ -11,7 +11,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::runner::{RunOptions, RunReport, run_captured};
 use crate::server::RESET_SESSION_COMMAND;
 
-const BATCH_CASES: usize = 32;
 static BATCH_SERIAL: AtomicU64 = AtomicU64::new(0);
 
 /// Locates the OCCT test-corpus root (`<root>/tests`).
@@ -207,35 +206,21 @@ pub fn run_corpus_cases_epilogued(
         epilogues.len(),
         "cases and epilogues must have the same length"
     );
+    let batch = run_corpus_batch(root, group, grid, cases, epilogues);
     let mut reports = Vec::with_capacity(cases.len());
-    for start in (0..cases.len()).step_by(BATCH_CASES) {
-        let end = (start + BATCH_CASES).min(cases.len());
-        let chunk = run_corpus_batch_chunk(
-            root,
-            group,
-            grid,
-            &cases[start..end],
-            &epilogues[start..end],
-        );
-        for ((case, epilogue), report) in cases[start..end]
-            .iter()
-            .zip(&epilogues[start..end])
-            .zip(chunk)
-        {
-            if let Some(report) = report {
-                reports.push(report);
-            } else {
-                let (wrapper, report) =
-                    run_corpus_case_impl(root, group, grid, case, epilogue, false);
-                let _ = std::fs::remove_file(wrapper);
-                reports.push(report);
-            }
+    for ((case, epilogue), report) in cases.iter().zip(epilogues).zip(batch) {
+        if let Some(report) = report {
+            reports.push(report);
+        } else {
+            let (wrapper, report) = run_corpus_case_impl(root, group, grid, case, epilogue, false);
+            let _ = std::fs::remove_file(wrapper);
+            reports.push(report);
         }
     }
     reports
 }
 
-fn run_corpus_batch_chunk(
+fn run_corpus_batch(
     root: &Path,
     group: &str,
     grid: &str,

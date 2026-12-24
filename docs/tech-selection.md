@@ -3136,7 +3136,7 @@ bool 12/12, 哨兵全绿. 测量层 ocad-topoalgo 零改动, 语料门与 pin �
 - `crates/ocad-draw/src/server.rs`：新增内部帧命令 `__ocad_reset_session`，在 `serve` 循环收到该单参数帧时重建 `Session::new()` 并正常应答，不进入公开命令注册表。
 - `crates/ocad-draw/src/corpus.rs`：
   - 抽出 `case_body`，保持单案包装器与批处理使用完全相同的变量设置、group/grid begin/end 与 epilogue 顺序。
-  - 新增 `run_corpus_cases_epilogued`：每 32 案一批，生成一个批脚本与临时 case 脚本目录；批脚本将 Tcl 内建 `puts` 重命名为 `__ocad_puts_builtin` 并安装捕获版 `puts`，仅捕获 `stdout`/`stderr`（socket 帧与其他通道仍转发内建），每案前调用 reset 帧、清空捕获缓冲、设置 `casename/groupname/gridname/dirname/imagedir/test_image` 并 `source` 该案脚本（保留 epilogue 原样语义），案后把 out/err/code 写入独立临时结果文件并 `unset` case 变量；Rust 侧读完每案结果后清理批目录。批内某案缺失结果（例如脚本提前 `exit` 或批进程失败）时回退到原有单案 `run_corpus_case_impl`，保证结果不丢。
+  - 新增 `run_corpus_cases_epilogued`：将所选同网格用例全部放入一个批脚本与临时 case 脚本目录（批次大小不是自定常量；一次调用对应调用方选定的完整用例集合，与参考 `_run_test` 在同一解释器内连续执行一组 case 的方式一致）；批脚本将 Tcl 内建 `puts` 重命名为 `__ocad_puts_builtin` 并安装捕获版 `puts`，仅捕获 `stdout`/`stderr`（socket 帧与其他通道仍转发内建），每案前调用 reset 帧、清空捕获缓冲、设置 `casename/groupname/gridname/dirname/imagedir/test_image` 并 `source` 该案脚本（保留 epilogue 原样语义），案后把 out/err/code 写入独立临时结果文件并 `unset` case 变量；Rust 侧读完每案结果后清理批目录。批内某案缺失结果（例如脚本提前 `exit` 或批进程失败）时回退到原有单案 `run_corpus_case_impl`，保证结果不丢。
 - `crates/ocad-draw/src/suite.rs`：新增 `run_suite_cases`，批内构造与 `run_suite_case` 相同的 override/epilogue/checks 并复用抽出的 `build_case_record` 分类，保持逐案结果顺序与错误语义。
 - 调用方 `crates/ocad-draw/tests/corpus_case.rs` 与 `xtask/src/draw_corpus.rs` 改为按网格/连续网格段调用批接口；`draw-corpus --jobs` 并行的单位变成网格连续段（每段内部再分批），不再每案起进程。单案 API（`run_corpus_case*`、`run_suite_case`）保留不变。
 
