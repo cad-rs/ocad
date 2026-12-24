@@ -3072,3 +3072,28 @@ bool 12/12, 哨兵全绿. 测量层 ocad-topoalgo 零改动, 语料门与 pin �
 - 代码：`crates/ocad-topoalgo/src/{classify.rs, domain.rs, make_blocks.rs, phases.rs}`（`split_pave_blocks` 改为 `pub(crate)` 供 MakeBlocks 后处理复用）。
 - 单测：`planar_spline_patch_ray_hits_respect_the_patch_bounds` 增加射线原点后方交点必须被过滤的断言；`domain.rs` 新增 `disc_rim_points_classify_through_the_exact_ray_fallback`（圆盘边缘内外 1e-6 处经精确探测射线判定）；`ocad-topoalgo --lib` 113/113 通过。
 - 语料（官方 profile，默认快速路关闭）：`boolean/boptuc_complex` **60 passed / 0 failed / 13 skipped(data)**（基线失败 B5/B7/C7/F8/F9 全部修复；B5 拓扑 14 顶点/36 边/24 面/6 壳/6 实体与参考一致，B7 面积 23235.6/体积 187500、C7 面积 12566.4/体积 9817.48 与参考一致）。回归抽检：`boolean/bfuse_simple` **102 passed / 0 failed**；`boolean/bfuse_complex` **95 passed / 19 failed / 51 skipped(data)**（§166 旧基线 94/20/51，未引入回归）；`bcut_simple` 的 G6 走通用 `split_mutual_section_crossings` 在 debug 下耗时数分钟，本轮未跑完该网格。
+
+## 172. 布尔通用路径极慢点审计：周期缝裁剪、互交分割与边面重合判定参考化 (2026-12-24)
+
+### 172.1 参考与审计结论
+
+- G6（`bcut_simple`）极慢根因（自写实现偏差）：`ff.rs::boundary_cuts` 是自写参数域裁剪。Revolution 面的子午截面曲线贴在周期缝 `u≈0/2π` 上时，投影噪声使原始 `u` 在 0/2π 间跳变且缝值符号翻转；旧逻辑对每对相邻样本用原始 `u` 差值 `>π` 加缝值异号判根，产出 237 个伪缝切分（236 段子曲线），随后 `split_mutual_section_crossings` 的自写 O(n²·96²) 最近样本扫描在 debug 下耗时数分钟。参考的截面域裁剪以面参数域边界/裁剪环为准，周期缝本身不是域边界；贴合缝的曲线不应因采样噪声产生缝根。
+- `split_mutual_section_crossings` 的角色：参考 `BOPAlgo_PaveFiller_6.cxx:1180-1688`（`PostTreatFF`，段首 "Intersection of section edges" L1402）把截面边加入子 `BOPAlgo_PaveFiller`（`aPF.SetArguments(aLS)` L1406）做截面边之间的 EE 求交，得到切触节点的共享顶点/切分；本仓 §171 已记录不递归启动子 PFF，此函数是局部替代。旧实现对每对曲线 96×96 全对全采样扫描，是自写复杂度，不是参考算法；空间哈希只改变候选邻域搜索方式，保留相同采样数、距离门与 Newton 精化。
+- pf_staged 极慢根因（自写实现偏差）：`ef.rs::line_surface_parts` 的 `grid_counts` 在移植参考 `Adaptor3d_HSurfaceTool.cxx:27-120` 的 `NbSamples`（`NbUKnots*UDegree`、>10 才按窗口缩放、5..50）后加了无依据的 `.max(20)` 下限；参考 `IntCurveSurface_ThePolyhedronOfHInter.cxx:46-55` 把有效剖分下限钳到 3、`IntCurveSurface_Inter.pxx:206-215/604-613` 上限钳到 40，双线性样条 twin 只需 3×3 剖分而非 20×20。另一个自写热点是 `line_rides_surface` 用 17 个采样点 × 全部网格三角形的最近点扫描，再加 5 个网格点投影；参考 `IntTools_BeanFaceIntersector::Perform`（L288-350）先做 `TestComputeCoinside`（L2129-2200）：23 段采样（首尾 + 21 个内点，`Distance` 走面参数界限内的投影）在 `criteria` 内即判整段重合；只有非重合才走求交臂。
+- `generic_edge_face_parts` 的投影热点（自写实现偏差）：旧实现对 96 个曲线采样点逐个调用无种子的全局 `surface_to_uv`（样条每点 8×8 网格 + 多起点 Newton，离面点也会跑满多起点），且不经参考的 `TestComputeCoinside` 23 点快速出口；对 NURBS twin 的边面配对（大量远离面的边面组合）代价极高。参考对任意曲线类型同样先做 23 点重合判定、失败即进入求交/极值臂；本仓给通用极值采样加逐点参数种子延续，且把重合判定应用到通用曲线臂。
+- 参考的面分类器缓存（pf_staged 采样热点）：用 macOS `sample` 采样 pf_staged 发现 `phase_ef -> compute_vf -> point_in_domain -> SweptFaceDomain::new` 反复重建整张面的 UV 链/边界折线（`local_step` 外每个顶点-面分类都重建一次，SweptFaceDomain::new 内对每条边做 `surface_to_uv_seeded` 样条投影）。参考 `IntTools_Context::FClass2d`（`IntTools_Context.cxx:225-242`）按面缓存 `IntTools_FClass2d`，所有分类经 `IsValidPointForFace`（同文件 L597）复用该面分类器，不按查询重建。本仓 `SweptFaceDomain::new` 是查询无关的面域表，却只在 make_blocks 通过 `FaceDomainCache` 复用，phases 里的 `compute_vf`/`compute_vf_over_band`/`in_domain_tol`/force-EF 检查仍走无缓存 `point_in_domain`。
+- 参考的求交臂：`IntTools_BeanFaceIntersector.cxx` `bLocalize` 仅对 Bezier/Other 或 BSpline（次数>2 且双向 knot 数>2）启用局部网格；线/一般曲线与非二次曲面的 `IntCurveSurface_HInter` 在 `IntCurveSurface_Inter.pxx:532-700` 使用按 `NbSamplesU/V` 采样的多面体相交。本仓 `ParamMesh` 的采样规模、`3..40` 剖分钳制、UV 重心偏差 ×1.2 的 deflection 已按参考公式对齐（deflection 公式见 §168 记录），Newton 精化沿用既有通用求交阶梯。
+- 采样还显示 pf_staged 剩余时间集中在 `ff::spline_section_curves -> param_surface::march_imp_param`（NURBS twin 的解析-参数化面面向行走）与样条 `point_and_derivatives` 基础求值；`march_imp_param` 是 §168 已记录的参考 `IntPatch_ImpPrmIntersection` 行走移植，不是自写算法，本轮未改其语义。但注意其内部种子网格 `nu=nv=33` 固定密度未按参考 `IntTools_TopolTool::ComputeSamplePoints`（`IntTools_TopolTool.cxx:320-390`：BSpline `NbKnots*Degree` 下限 10、`Analyse` 极点分析、各向异性加倍）和 `IntStart_SearchInside.gxx:62-170`（用 `T->SamplePoint(i)` + 局部 ±du 窗）推导，属 §168 已记录的矩形窗口形态简化延续，列为后续性能项（本轮只修明显自写错误/遗漏，不冒然改变种子语义）。
+
+### 172.2 决策
+
+- `ff.rs::boundary_cuts`：周期轴缝检测以 `SEAM_FLAT=1e-8` 的四样本窗口识别平缝段，平缝段的孤立缝样本与原始 `u` 跳变均不产出切分；`split_mutual_section_crossings` 保留 96 采样、最近样本距离门和 2D Newton 精化，改用空间哈希（单元边长 1.5×最大采样弦长，3×3×3 邻域）找候选样本对，去掉全对全 O(n²·96²) 扫描。
+- `ef.rs::edge_face_parts_in`：删除 `grid_counts` 的 20 下限，改为参考 `NbSamples` 公式（Spline `distinct_knots*degree`，Extrusion/Revolution (10,15)，其余 (10,10)）+ 窗口缩放 + `clamp(3,40)`；`line_surface_parts` 先调用 `curve_rides_surface`（参考 23 段重合判定，含 `finite_window` 有界投影与区间中点面域检查），未重合才构建 `ParamMesh`；通用臂在 `generic_edge_face_parts` 前同样先做 `curve_rides_surface`，未重合时采样投影改为有界窗口 + 逐点种子延续（`project_window_point` 有界窗：种子 Newton 命中容差带即返回，否则 8×8 窗扫描 + 最多 3 个分散种子精化）。
+- `engine.rs` 增加每操作数 `FaceDomainCache`（`RefCell` 包装进 `SplitEngine::face_domains`），提供 `point_in_domain_cached`；`phases.rs` 的 `compute_vf`/`compute_vf_over_band`/`in_domain_tol`/force-EF 检查改用该缓存，面域表在引擎生命周期内只构建一次（参考每个引擎上下文按面缓存 2D 分类器）。
+- 保留的差异（记录）：参考 `bLocalize` 按面类型/次数分派局部网格臂与精确求交/极值臂；本仓对未重合的线面/一般曲线面仍统一走参考采样规模的多面体网格三角扫 + Newton 精化，未拆分 `IntCurveSurface_HInter` / `Extrema_ExtCS` 的独立实现；`split_mutual_section_crossings` 仍是 §171 所记子 PFF 的局部替代而非递归子 PaveFiller。
+
+### 172.3 实现与验证
+
+- 代码：`crates/ocad-topoalgo/src/{ff.rs, ef.rs, engine.rs, phases.rs}`。
+- 单测：`ef.rs` 新增 `line_lying_on_a_bilinear_spline_rides_through_coincidence`、`line_crossing_a_bilinear_spline_finds_the_root`、`spline_curve_lying_on_a_spline_face_rides_through_coincidence`；`ff.rs` 新增 `mutual_section_crossing_splits_both_curves`、`far_apart_section_curves_are_not_split`；`ocad-topoalgo --lib` **118 passed**。
+- 语料：`boolean/bcut_simple/G6` **1 passed / 0 failed**，测试内耗时 **4.87–5.23s**（修复前 debug 下数分钟未完成）；`boolean/boptuc_complex` 回归 **60 passed / 0 failed / 13 skipped(data)**（测试内 58.58s）；`ocad-topoalgo --test pf_staged` **2 passed / 0 failed**（`PF staged: 77 aligned, 0 diffing, 77 cases total`），测试内耗时 **306.04s**（交接记录修复前 debug 约 9 分钟；debug + 双测试并行，含 `sample` 显示的剩余行走/样条求值成本），EXIT=0。

@@ -1046,14 +1046,9 @@ fn compute_vf(
     if dist > tol_v + tol_f + fuzzy.max(CONFUSION) {
         return None;
     }
-    let inside = crate::domain::point_in_domain(
-        &engine.bodies[row.operand as usize],
-        ocad_topo::FaceId(row.source),
-        u,
-        v,
-        &ocad_math::Tolerances::spike(),
-    )
-    .ok()?;
+    let inside = engine
+        .point_in_domain_cached(face, u, v, &ocad_math::Tolerances::spike())
+        .ok()?;
     if inside != crate::domain::DomainSide::Inside {
         return None;
     }
@@ -2235,14 +2230,9 @@ fn compute_vf_over_band(
         .surface
         .clone();
     let (u, v) = crate::domain::surface_to_uv(&surface, point).ok()?;
-    let inside = crate::domain::point_in_domain(
-        &engine.bodies[row.operand as usize],
-        ocad_topo::FaceId(row.source),
-        u,
-        v,
-        &ocad_math::Tolerances::spike(),
-    )
-    .ok()?;
+    let inside = engine
+        .point_in_domain_cached(face, u, v, &ocad_math::Tolerances::spike())
+        .ok()?;
     if inside != crate::domain::DomainSide::Inside {
         return None;
     }
@@ -2567,9 +2557,8 @@ fn in_domain_tol(
     let Ok((u, v)) = crate::domain::surface_to_uv(&geo.surface, point) else {
         return false;
     };
-    crate::domain::point_in_domain(
-        body,
-        ocad_topo::FaceId(row.source),
+    engine.point_in_domain_cached(
+        face,
         u,
         v,
         &ocad_math::Tolerances {
@@ -2904,10 +2893,6 @@ fn phase_force_ef(engine: &mut crate::engine::SplitEngine) {
                 continue;
             };
             let row_f = table.row(f);
-            let Some(body) = engine_ref.bodies.get(row_f.operand as usize) else {
-                continue;
-            };
-            let face_id = ocad_topo::FaceId(row_f.source);
             let face_bounds = table.bounds_of(f);
             let tol_f = table.tolerance_of(f);
             for &(pb, pb_box) in &kept {
@@ -2948,9 +2933,8 @@ fn phase_force_ef(engine: &mut crate::engine::SplitEngine) {
                 if dist > tol_check + fuzzy {
                     continue;
                 }
-                let inside = crate::domain::point_in_domain(
-                    body,
-                    face_id,
+                let inside = engine_ref.point_in_domain_cached(
+                    f,
                     u,
                     v,
                     &ocad_math::Tolerances {

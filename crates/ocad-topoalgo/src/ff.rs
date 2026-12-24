@@ -12,7 +12,7 @@
 //! classified against both domains. This module reproduces that counting
 //! and records one [`ContactFf`] per face pair with its section curves.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::f64::consts::TAU;
 
 use nalgebra::Point3;
@@ -1036,6 +1036,14 @@ fn boundary_cuts(
                 Some(seam_value(uv?))
             };
             let svals: Vec<Option<f64>> = uvs.iter().map(|o| o.map(seam_value)).collect();
+            // A curve lying along the seam keeps its samples within
+            // numerical noise; wrapping samples must not turn into cuts.
+            const SEAM_FLAT: f64 = 1.0e-8;
+            let flat_at = |i: usize| -> bool {
+                let lo = i.saturating_sub(1);
+                let hi = (i + 2).min(n);
+                (lo..=hi).all(|j| svals[j].is_some_and(|v| v.abs() <= SEAM_FLAT))
+            };
             // Seam samples: the seam point at 0 / 2pi, including closed
             // curve parameter endpoints when the seam lies there.
             for i in 0..=n {
@@ -1045,11 +1053,9 @@ fn boundary_cuts(
                 }
                 let left = i.checked_sub(1).and_then(|j| svals[j]);
                 let right = if i < n { svals[i + 1] } else { None };
-                let has_other =
-                    left.is_some_and(|v| v.abs() > ZERO) || right.is_some_and(|v| v.abs() > ZERO);
-                let on_flat =
-                    left.is_some_and(|v| v.abs() <= ZERO) && right.is_some_and(|v| v.abs() <= ZERO);
-                if has_other && !on_flat {
+                let has_other = left.is_some_and(|v| v.abs() > SEAM_FLAT)
+                    || right.is_some_and(|v| v.abs() > SEAM_FLAT);
+                if has_other && !flat_at(i) {
                     cuts.push(ts[i]);
                 }
             }
@@ -1060,7 +1066,9 @@ fn boundary_cuts(
                     } else {
                         (a_uv.1, b_uv.1)
                     };
+                    let flat_run = flat_at(i) && flat_at(i + 1);
                     if (vb - va).abs() > std::f64::consts::PI
+                        && !flat_run
                         && let (Some(fa), Some(fb)) = (seam(ts[i]), seam(ts[i + 1]))
                         && fa * fb < 0.0
                     {
@@ -1842,35 +1850,72 @@ fn split_mutual_section_crossings(
         }
         (best.2 <= accept).then_some(best)
     };
-    for i in 0..n {
-        for j in (i + 1)..n {
-            let radius = 1.5 * (pitches[i].max(pitches[j]));
-            let mut found: Vec<(f64, f64, f64)> = Vec::new();
-            let (ra, rb) = (curves[i].t_range, curves[j].t_range);
-            let tol_s = (ra.1 - ra.0).abs() * 1.0e-6;
-            let tol_t = (rb.1 - rb.0).abs() * 1.0e-6;
-            for &(sa, pa) in &samples[i] {
-                let Some(&(tb, pb)) = samples[j]
-                    .iter()
-                    .min_by(|x, y| (x.1 - pa).norm().total_cmp(&(y.1 - pa).norm()))
-                else {
-                    continue;
-                };
-                if (pa - pb).norm() > radius {
-                    continue;
-                }
-                let Some((s, t, d, _p)) =
-                    refine(&curves[i].curve, ra, &curves[j].curve, rb, sa, tb)
-                else {
-                    continue;
-                };
-                if !found
-                    .iter()
-                    .any(|&(s0, t0, _)| (s - s0).abs() <= tol_s && (t - t0).abs() <= tol_t)
-                {
-                    found.push((s, t, d));
+    let max_pitch = pitches.iter().copied().fold(0.0f64, f64::max);
+    let cell = 1.5 * max_pitch;
+    if cell.is_finite() && cell > 1.0e-12 {
+        let cell_key = |p: &Point3<f64>| -> (i64, i64, i64) {
+            (
+                (p.x / cell).floor() as i64,
+                (p.y / cell).floor() as i64,
+                (p.z / cell).floor() as i64,
+            )
+        };
+        let mut grid: HashMap<(i64, i64, i64), Vec<(usize, usize)>> = HashMap::new();
+        for (ci, pts) in samples.iter().enumerate() {
+            for (si, &(_, p)) in pts.iter().enumerate() {
+                grid.entry(cell_key(&p)).or_default().push((ci, si));
+            }
+        }
+        type PairFound = std::collections::BTreeMap<(usize, usize), Vec<(f64, f64, f64)>>;
+        let mut pair_found: PairFound = std::collections::BTreeMap::new();
+        for (ci, pts) in samples.iter().enumerate() {
+            let (ra, rb_len) = (
+                curves[ci].t_range,
+                (curves[ci].t_range.1 - curves[ci].t_range.0).abs() * 1.0e-6,
+            );
+            for &(sa, pa) in pts {
+                let (kx, ky, kz) = cell_key(&pa);
+                for dx in -1..=1 {
+                    for dy in -1..=1 {
+                        for dz in -1..=1 {
+                            let Some(list) = grid.get(&(kx + dx, ky + dy, kz + dz)) else {
+                                continue;
+                            };
+                            for &(cj, sj) in list {
+                                if cj <= ci {
+                                    continue;
+                                }
+                                let (tb, pb) = samples[cj][sj];
+                                let radius = 1.5 * pitches[ci].max(pitches[cj]);
+                                if (pa - pb).norm() > radius {
+                                    continue;
+                                }
+                                let Some((s, t, d, _p)) = refine(
+                                    &curves[ci].curve,
+                                    ra,
+                                    &curves[cj].curve,
+                                    curves[cj].t_range,
+                                    sa,
+                                    tb,
+                                ) else {
+                                    continue;
+                                };
+                                let tol_t =
+                                    (curves[cj].t_range.1 - curves[cj].t_range.0).abs() * 1.0e-6;
+                                let found = pair_found.entry((ci, cj)).or_default();
+                                if !found.iter().any(|&(s0, t0, _)| {
+                                    (s - s0).abs() <= rb_len && (t - t0).abs() <= tol_t
+                                }) {
+                                    found.push((s, t, d));
+                                }
+                            }
+                        }
+                    }
                 }
             }
+        }
+        for ((i, j), found) in pair_found {
+            let (ra, rb) = (curves[i].t_range, curves[j].t_range);
             let (loa, hia) = (ra.0.min(ra.1), ra.0.max(ra.1));
             let (lob, hib) = (rb.0.min(rb.1), rb.0.max(rb.1));
             let margin_a = (hia - loa) * 1.0e-9;
@@ -2379,5 +2424,56 @@ mod tests {
         let (u, v) = surface_resolution(&revolution, window, r3d);
         close(u, 1.0e-9);
         close(v, 5.000_000_000_000_000_4e-8);
+    }
+
+    fn section_line(
+        origin: nalgebra::Point3<f64>,
+        dir: nalgebra::Vector3<f64>,
+        range: (f64, f64),
+    ) -> SectionCurve {
+        SectionCurve {
+            curve: Curve3::Line(Line3::try_new(origin, dir).unwrap()),
+            t_range: range,
+            tolerance: 1.0e-7,
+            tang_tolerance: 1.0e-7,
+            segments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn mutual_section_crossing_splits_both_curves() {
+        let horizontal = section_line(point![0.0, 0.0, 0.0], X, (0.0, 1.0));
+        let vertical = section_line(point![0.5, -1.0, 0.0], Y, (0.0, 2.0));
+        let out = split_mutual_section_crossings(vec![horizontal, vertical], 1.0e-7, 1.0e-7);
+        assert_eq!(out.len(), 4);
+        let mut intervals: Vec<(f64, f64)> = out
+            .iter()
+            .map(|sc| {
+                let lo = sc.t_range.0.min(sc.t_range.1);
+                let hi = sc.t_range.0.max(sc.t_range.1);
+                (lo, hi)
+            })
+            .collect();
+        intervals.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let expected = [(0.0, 0.5), (0.0, 1.0), (0.5, 1.0), (1.0, 2.0)];
+        for (lo, hi) in expected {
+            assert!(
+                intervals
+                    .iter()
+                    .any(|&(a, b)| { (a - lo).abs() < 1.0e-7 && (b - hi).abs() < 1.0e-7 }),
+                "missing interval ({lo}, {hi}) in {intervals:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn far_apart_section_curves_are_not_split() {
+        let mut curves = Vec::new();
+        for k in 0..24 {
+            let origin = point![0.0, f64::from(k) * 10.0, 0.0];
+            curves.push(section_line(origin, X, (0.0, 1.0)));
+        }
+        let out = split_mutual_section_crossings(curves, 1.0e-7, 1.0e-7);
+        assert_eq!(out.len(), 24);
     }
 }
