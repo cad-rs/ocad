@@ -3122,3 +3122,25 @@ bool 12/12, 哨兵全绿. 测量层 ocad-topoalgo 零改动, 语料门与 pin �
 - 代码：`crates/ocad-brep/src/lib.rs`、`crates/ocad-geomalgo/src/param_surface.rs`、`crates/ocad-topoalgo/src/{domain.rs,ff.rs}`、`crates/ocad-modeling/src/{port.rs,boolean.rs}`、`crates/ocad-draw/src/intersect.rs`。
 - 单测：`ocad-brep` 新增 `domain_sample_counts_follow_the_reference_ladder`（平面/圆柱/球/拉伸/回转/双线性样条计数）；`ocad-geomalgo --lib` **116 passed**、`ocad-topoalgo --lib` **118 passed**、`ocad-modeling --lib` **142 passed**；受影响 crate clippy `-D warnings -A missing_docs` 通过。
 - 语料：`boolean/bcut_simple/G6` **1 passed / 0 failed**（debug 测试内 4.85s）；`boolean/boptuc_complex` **60 passed / 0 failed / 13 skipped(data)**（测试内 54.83s）；`ocad-topoalgo --test pf_staged` **2 passed / 0 failed**（`PF staged: 77 aligned, 0 diffing, 77 cases total`，测试内 331.91s，EXIT=0；运行期间同机有外部 debug 进程占用 CPU，耗时按该负载记录）。本 slice 未重跑完整 `cargo xtask ci`（上一提交 `9f32182` 已通过完整 CI；按用户要求本轮只做上述针对性验证，避免再耗时长 CI）。
+
+## 174. DRAW 语料批处理：单解释器逐案执行与会话重置 (2026-12-24)
+
+### 174.1 参考与问题
+
+- 旧路径每跑一个语料用例就 `spawn` 一个 `tclsh`，每次重新解析约 157KB 的 `CheckCommands.tcl`/`TestCommands.tcl`/`StandardViews.tcl` 并重建整个 Tcl 运行时；网格 sweep 的进程启动与资源解析成本远高于多数用例本身。
+- 参考 OCCT `resources/DrawResources/TestCommands.tcl` 的 `test`（L50）调用 `_run_test`（L1301-1431），在当前 Tcl 解释器内逐案 `source` group/grid begin、case、end，并在每案后 `unset` case 变量，不逐案启动解释器；`testgrid`（L153）只有在外层 grid 驱动时才为每个 case 起 `DRAWEXE -f`。`rocct-draw` 的批量测试（如 `libs/rocct-draw/tests/batch3_booleans.rs`）同样把多条命令与断言合并到一次 `run_captured` 的 Tcl 脚本里，验证了同进程连续执行的可行性。
+- 本仓需要保持每案独立的 Rust `Session`（形状表、别名、计时/状态）、独立的 stdout/stderr 与退出码分类，不能简单把多案拼成裸脚本。
+
+### 174.2 实现
+
+- `crates/ocad-draw/src/server.rs`：新增内部帧命令 `__ocad_reset_session`，在 `serve` 循环收到该单参数帧时重建 `Session::new()` 并正常应答，不进入公开命令注册表。
+- `crates/ocad-draw/src/corpus.rs`：
+  - 抽出 `case_body`，保持单案包装器与批处理使用完全相同的变量设置、group/grid begin/end 与 epilogue 顺序。
+  - 新增 `run_corpus_cases_epilogued`：每 32 案一批，生成一个批脚本与临时 case 脚本目录；批脚本将 Tcl 内建 `puts` 重命名为 `__ocad_puts_builtin` 并安装捕获版 `puts`，仅捕获 `stdout`/`stderr`（socket 帧与其他通道仍转发内建），每案前调用 reset 帧、清空捕获缓冲、设置 `casename/groupname/gridname/dirname/imagedir/test_image` 并 `source` 该案脚本（保留 epilogue 原样语义），案后把 out/err/code 写入独立临时结果文件并 `unset` case 变量；Rust 侧读完每案结果后清理批目录。批内某案缺失结果（例如脚本提前 `exit` 或批进程失败）时回退到原有单案 `run_corpus_case_impl`，保证结果不丢。
+- `crates/ocad-draw/src/suite.rs`：新增 `run_suite_cases`，批内构造与 `run_suite_case` 相同的 override/epilogue/checks 并复用抽出的 `build_case_record` 分类，保持逐案结果顺序与错误语义。
+- 调用方 `crates/ocad-draw/tests/corpus_case.rs` 与 `xtask/src/draw_corpus.rs` 改为按网格/连续网格段调用批接口；`draw-corpus --jobs` 并行的单位变成网格连续段（每段内部再分批），不再每案起进程。单案 API（`run_corpus_case*`、`run_suite_case`）保留不变。
+
+### 174.3 验证
+
+- `cargo check -p ocad-draw --tests`、`cargo check -p xtask` 通过。
+- 语料批处理验证：`OCAD_CORPUS_FILTER=boolean/bcut_simple/G` **9 passed / 0 failed**，日志中仅出现 **1 个 tclsh**（测试内 13.64s，含 G6 的 4.85s），证明 9 案合并为一个解释器且逐案检查通过；`OCAD_CORPUS_FILTER=boolean/bopcommon_complex/E` 仅 **1 个 tclsh**，正确得到 **0 passed / 2 failed / 7 skipped(data)**，失败详情为 E3/E4 的相切退化错误，说明逐案 stdout/stderr、错误码与 skip 分类在批内相互隔离。两批测试均只启动一次解释器；不再逐案启动 `tclsh`。本 slice 未重跑完整 `cargo xtask ci`（按用户要求避免重复长 CI）。

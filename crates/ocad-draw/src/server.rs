@@ -8,6 +8,8 @@ use crate::protocol::{escape, unescape};
 use crate::registry::Registry;
 use crate::session::Session;
 
+pub(crate) const RESET_SESSION_COMMAND: &str = "__ocad_reset_session";
+
 pub struct Server {
     registry: Registry,
 }
@@ -82,6 +84,11 @@ impl Server {
 
             if std::env::var_os("OCAD_DRAW_TRACE").is_some() {
                 eprintln!("ocad-draw: frame argv={argv:?}");
+            }
+            if argv.len() == 1 && argv[0] == RESET_SESSION_COMMAND {
+                session = Session::new();
+                reply(&mut writer, "ok", "", "")?;
+                continue;
             }
             let (status, result) = dispatch(&self.registry, &mut session, &argv);
             // The handler's cout channel rides the reply's output line,
