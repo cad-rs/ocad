@@ -6,4 +6,5 @@
 //! constants (docs/tech-selection.md §32 records the provenance of the
 //! values).
 
+pub mod fast_path;
 pub mod precision;

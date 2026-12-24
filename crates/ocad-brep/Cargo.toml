@@ -9,6 +9,7 @@ description = "B-rep model: topology bound to geometry."
 [dependencies]
 ocad-topo = { path = "../ocad-topo" }
 ocad-geom = { path = "../ocad-geom" }
+ocad-kernel = { path = "../ocad-kernel" }
 ocad-math = { path = "../ocad-math" }
 nalgebra.workspace = true
 thiserror.workspace = true

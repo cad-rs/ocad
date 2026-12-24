@@ -5340,6 +5340,13 @@ pub fn extruded_face_solid_body(
 /// Straight carrier of a basis curve, unwrapping trimmed and line-view spline
 /// wrappers so a trimmed profile edge still canonicalizes to a quadric.
 fn straight_revolution_line(curve: &Curve3) -> Option<Line3> {
+    if !ocad_kernel::fast_path::fast_path_enabled() {
+        return match curve {
+            Curve3::Line(line) => Some(line.clone()),
+            Curve3::Trimmed(trimmed) => straight_revolution_line(&trimmed.basis),
+            _ => None,
+        };
+    }
     match curve {
         Curve3::Line(line) => Some(line.clone()),
         Curve3::Spline(spline) => spline.line_view(),

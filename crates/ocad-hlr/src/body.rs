@@ -123,6 +123,11 @@ pub(crate) fn silhouette_view(view: &HlrView, placement: &Rigid3) -> Option<Silh
     }
 }
 
+fn skip_planar_silhouette(surface: &ocad_brep::Surface) -> bool {
+    ocad_kernel::fast_path::fast_path_enabled()
+        && ocad_topoalgo::domain::geometric_plane(surface).is_some()
+}
+
 fn build_strokes(
     body: &Body,
     placement: &Rigid3,
@@ -185,7 +190,7 @@ fn build_strokes(
             return Err(HlrLinesError::Tess(TessError::Canceled));
         }
         let geometry = body.face(curve.face).map_err(|_| TessError::Missing)?;
-        if ocad_topoalgo::domain::geometric_plane(&geometry.surface).is_some() {
+        if skip_planar_silhouette(&geometry.surface) {
             continue;
         }
         if curve.points.len() < 2 {

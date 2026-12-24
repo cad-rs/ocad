@@ -8,6 +8,7 @@ description = "Hidden-line removal: exact view-dependent visible and hidden outl
 
 [dependencies]
 ocad-brep = { path = "../ocad-brep" }
+ocad-kernel = { path = "../ocad-kernel" }
 ocad-math = { path = "../ocad-math" }
 ocad-tess = { path = "../ocad-tess" }
 ocad-topo = { path = "../ocad-topo" }

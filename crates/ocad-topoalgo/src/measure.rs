@@ -11,12 +11,13 @@
 //! checkable to machine precision.
 
 use ocad_brep::{Body, Curve3, Surface};
+use ocad_kernel::fast_path::fast_path_enabled;
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeUse, FaceUse, SolidId};
 
 use crate::domain::{
     DomainError, loop_uv_signed_area, loop_uv_signed_area_sampled, planar_loop_area_along,
-    project_surface_uv, surface_to_uv, surface_to_uv_seeded,
+    surface_to_uv, surface_to_uv_seeded,
 };
 
 impl From<DomainError> for MeasureError {
@@ -773,6 +774,9 @@ fn spline_face_covers_domain(
     face: ocad_topo::FaceId,
     spline: &ocad_geom::BSplineSurface,
 ) -> Result<bool, MeasureError> {
+    if !fast_path_enabled() {
+        return Ok(false);
+    }
     let ((u0, u1), (v0, v1)) = spline.domain();
     if !(u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite() && u1 > u0 && v1 > v0)
     {
@@ -1070,6 +1074,9 @@ fn spline_boundary_integral(
 /// both directions over four unit-weight poles, where the point and the
 /// first partials are polynomial in the parameters.
 fn is_bilinear_patch(spline: &ocad_geom::BSplineSurface) -> bool {
+    if !fast_path_enabled() {
+        return false;
+    }
     spline.degree_u() == 1
         && spline.degree_v() == 1
         && spline.n_u() == 2
@@ -1446,6 +1453,9 @@ pub fn face_area(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, Me
     }
     if let Surface::Spline(s) = surface {
         if spline_face_covers_domain(body, use_.face, s)? {
+            return spline_full_face_area(s);
+        }
+        if s.u_period().is_some() && cancelled_loops_ignoring_degenerate(body, loops)? {
             return spline_full_face_area(s);
         }
         return spline_face_area(body, use_.face, s);
@@ -1834,7 +1844,51 @@ where
             if [a, b, c, d].iter().all(|value| value.is_finite()) && b > a && d > c {
                 (a, b, c, d)
             } else {
-                return Err(MeasureError::Unsupported);
+                let (pu, pv) = crate::projection::surface_periods(surface);
+                let unwrap = |raw: f64, previous: Option<f64>, period: f64| -> f64 {
+                    match previous {
+                        Some(prev) if period > 0.0 => {
+                            raw + ((prev - raw) / period).round() * period
+                        }
+                        _ => raw,
+                    }
+                };
+                let mut lo_u = f64::INFINITY;
+                let mut hi_u = f64::NEG_INFINITY;
+                let mut lo_v = f64::INFINITY;
+                let mut hi_v = f64::NEG_INFINITY;
+                for loop_ in loops {
+                    let mut prev_uv: Option<(f64, f64)> = None;
+                    for use_ in &loop_.uses {
+                        let edge = body.edge(use_.edge).map_err(|_| MeasureError::Missing)?;
+                        if edge.degenerated {
+                            continue;
+                        }
+                        let (t0, t1) = edge.range;
+                        let (start, end) = if use_.sense.is_forward() {
+                            (t0, t1)
+                        } else {
+                            (t1, t0)
+                        };
+                        for k in 0..=32 {
+                            let t = start + (end - start) * k as f64 / 32.0;
+                            let p = edge.curve.point(t).map_err(|_| MeasureError::Missing)?;
+                            let (raw_u, raw_v) =
+                                crate::domain::surface_to_uv(surface, p).map_err(domain_map)?;
+                            let u = unwrap(raw_u, prev_uv.map(|q| q.0), pu);
+                            let v = unwrap(raw_v, prev_uv.map(|q| q.1), pv);
+                            prev_uv = Some((u, v));
+                            lo_u = lo_u.min(u);
+                            hi_u = hi_u.max(u);
+                            lo_v = lo_v.min(v);
+                            hi_v = hi_v.max(v);
+                        }
+                    }
+                }
+                if !(lo_u.is_finite() && lo_v.is_finite() && hi_u > lo_u && hi_v > lo_v) {
+                    return Err(MeasureError::Unsupported);
+                }
+                (lo_u, hi_u, lo_v, hi_v)
             }
         }
     };
@@ -1844,13 +1898,11 @@ where
     let value = |u: f64, v: f64| -> Result<f64, MeasureError> {
         integrand(u.clamp(u0, u1), v.clamp(v0, v1))
     };
-    let order = 8usize;
+    let order = 24usize;
     let xs = ocad_math::gauss_points::gauss_points(order);
     let ws = ocad_math::gauss_points::gauss_weights(order);
-    let seg_order = 3usize;
-    let seg_xs = ocad_math::gauss_points::gauss_points(seg_order);
-    let seg_ws = ocad_math::gauss_points::gauss_weights(seg_order);
-    if loops.is_empty() {
+    let full_domain = loops.is_empty() || cancelled_loops_ignoring_degenerate(body, loops)?;
+    if full_domain {
         let half_u = 0.5 * (u1 - u0);
         let half_v = 0.5 * (v1 - v0);
         let mut total = 0.0;
@@ -1876,10 +1928,15 @@ where
         }
         Ok(half * total)
     };
-    let bounds = (u0, u1, v0, v1);
+    let (period_u, period_v) = crate::projection::surface_periods(surface);
+    let unwrap_near = |raw: f64, prev: Option<f64>, period: f64| -> f64 {
+        match prev {
+            Some(value) if period > 0.0 => raw + ((value - raw) / period).round() * period,
+            _ => raw,
+        }
+    };
     let mut integral = 0.0;
     for loop_ in loops {
-        let mut first: Option<(f64, f64)> = None;
         let mut prev: Option<(f64, f64)> = None;
         for use_ in &loop_.uses {
             let edge = body.edge(use_.edge).map_err(|_| MeasureError::Missing)?;
@@ -1895,44 +1952,34 @@ where
             if (end - start).abs() <= 1.0e-15 {
                 continue;
             }
-            let samples = match &edge.curve {
-                Curve3::Line(_) => 8usize,
-                Curve3::Circle(_) => 16usize,
-                _ => 16usize,
-            };
-            for k in 0..=samples {
-                let t = start + (end - start) * (k as f64) / (samples as f64);
-                let p = edge.curve.point(t).map_err(|_| MeasureError::Missing)?;
-                let q = project_surface_uv(surface, p, bounds, prev)?;
-                if let Some(p0) = prev {
-                    let (du, dv) = (q.0 - p0.0, q.1 - p0.1);
-                    if du.abs() + dv.abs() > 1.0e-14 {
-                        let mut seg = 0.0;
-                        for (&x, &w) in seg_xs.iter().zip(seg_ws.iter()) {
-                            let s = 0.5 * (x + 1.0);
-                            let u = p0.0 + s * du;
-                            let v = p0.1 + s * dv;
-                            seg += w * potential(u, v)?;
-                        }
-                        integral += 0.5 * dv * seg;
-                    }
-                } else {
-                    first = Some(q);
-                }
-                prev = Some(q);
+            let mut nodes = boundary_edge_quadrature(&edge.curve, start, end);
+            if end >= start {
+                nodes.sort_by(|a, b| a.0.total_cmp(&b.0));
+            } else {
+                nodes.sort_by(|a, b| b.0.total_cmp(&a.0));
             }
-        }
-        if let (Some(p0), Some(p1)) = (prev, first) {
-            let (du, dv) = (p1.0 - p0.0, p1.1 - p0.1);
-            if du.abs() + dv.abs() > 1.0e-14 {
-                let mut seg = 0.0;
-                for (&x, &w) in seg_xs.iter().zip(seg_ws.iter()) {
-                    let s = 0.5 * (x + 1.0);
-                    let u = p0.0 + s * du;
-                    let v = p0.1 + s * dv;
-                    seg += w * potential(u, v)?;
+            for (t, weight) in nodes {
+                let p = edge.curve.point(t).map_err(|_| MeasureError::Missing)?;
+                let dp = edge
+                    .curve
+                    .derivative(t)
+                    .map_err(|_| MeasureError::Missing)?;
+                let (raw_u, raw_v) =
+                    crate::domain::surface_to_uv_seeded(surface, p, prev).map_err(domain_map)?;
+                let u = unwrap_near(raw_u, prev.map(|q| q.0), period_u);
+                let v = unwrap_near(raw_v, prev.map(|q| q.1), period_v);
+                prev = Some((u, v));
+                let (_, su, sv) = surface
+                    .point_and_derivatives(u, v)
+                    .map_err(|_| MeasureError::Unsupported)?;
+                let (g00, g01, g11) = (su.dot(&su), su.dot(&sv), sv.dot(&sv));
+                let det = g00 * g11 - g01 * g01;
+                if !det.is_finite() || det <= 1.0e-30 {
+                    return Err(MeasureError::Unsupported);
                 }
-                integral += 0.5 * dv * seg;
+                let (a, b) = (su.dot(&dp), sv.dot(&dp));
+                let dv_dt = (g00 * b - g01 * a) / det;
+                integral += potential(u, v)? * dv_dt * weight;
             }
         }
     }
@@ -2774,15 +2821,17 @@ mod tests {
                     }
                     Surface::Cone(cone) => {
                         let distance = 0.5;
-                        let shift = distance / ocad_math::deterministic::sin(cone.semi_angle());
-                        let base = ocad_geom::Cone::try_new(
-                            cone.apex() + cone.axis() * shift,
-                            cone.axis(),
-                            cone.x_dir(),
-                            cone.y_dir(),
-                            cone.semi_angle(),
+                        let base = match ocad_geom::offset_analytic(
+                            &ocad_geom::AnalyticSurface::Cone(cone),
+                            -distance,
                         )
-                        .unwrap();
+                        .unwrap()
+                        .into_surface()
+                        .unwrap()
+                        {
+                            ocad_geom::AnalyticSurface::Cone(base) => base,
+                            _ => unreachable!(),
+                        };
                         Surface::Offset(Box::new(OffsetSurface {
                             basis: Surface::Cone(base),
                             distance,

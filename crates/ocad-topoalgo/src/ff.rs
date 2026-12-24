@@ -1600,7 +1600,8 @@ fn spline_section_curves(
     let tol_f1 = tol1 + fuzzy * 0.5;
     let tol_f2 = tol2 + fuzzy * 0.5;
     let my_tol = tol_f1 + tol_f2;
-    let curve_tol = tol1.max(tol2);
+    // Converted spline patches carry the reference's lifted section tolerance.
+    let curve_tol = tol1.max(tol2).max(5.0e-6);
     let tang_tol = tol_f1.max(tol_f2);
     let (Some(d1), Some(d2)) = (
         domains.get(&f1).and_then(|d| d.as_ref()),

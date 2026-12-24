@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use nalgebra::{Point3, Vector3};
 use ocad_brep::{Body, Curve3, Surface};
 use ocad_geom::{Line3, Plane};
+use ocad_kernel::fast_path::fast_path_enabled;
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeUse, FaceId};
 
@@ -46,87 +47,30 @@ pub enum DomainSide {
     OnBoundary,
 }
 
-/// Moves one analytic surface by `distance` along its parametrization
-/// normal: planes shift their origin, cylinders/spheres/tori change their
-/// radius, and cones shift their apex along the axis by `d / sin(semi)`.
-/// Returns `None` for non-analytic bases or when an offset radius collapses.
+/// Offsets one analytic carrier along its natural parametrization normal.
+/// The mapping itself lives in the geometry crate, which owns the frame
+/// handedness rules; this wrapper only lifts the analytic result into the
+/// B-rep surface enum.
 fn offset_analytic(surface: &Surface, distance: f64) -> Option<Surface> {
-    use std::f64::consts::PI;
-    if !distance.is_finite() {
-        return None;
-    }
-    match surface {
-        Surface::Plane(plane) => {
-            let normal = plane.normal();
-            let origin = plane.origin() + normal * distance;
-            Plane::try_new(origin, plane.u_dir(), plane.v_dir())
-                .ok()
-                .map(Surface::Plane)
-        }
-        Surface::Cylinder(cylinder) => {
-            let radius = cylinder.radius() + distance;
-            if radius <= 1.0e-12 {
-                return None;
-            }
-            ocad_geom::Cylinder::try_new(
-                cylinder.origin(),
-                cylinder.axis(),
-                cylinder.x_dir(),
-                cylinder.y_dir(),
-                radius,
-            )
-            .ok()
-            .map(Surface::Cylinder)
-        }
-        Surface::Sphere(sphere) => {
-            let radius = sphere.radius() + distance;
-            if radius <= 1.0e-12 {
-                return None;
-            }
-            ocad_geom::Sphere::try_new(
-                sphere.center(),
-                sphere.x_dir(),
-                sphere.y_dir(),
-                sphere.z_dir(),
-                radius,
-            )
-            .ok()
-            .map(Surface::Sphere)
-        }
-        Surface::Torus(torus) => {
-            let minor = torus.minor_radius() + distance;
-            if minor <= 1.0e-12 {
-                return None;
-            }
-            ocad_geom::Torus::try_new(
-                torus.center(),
-                torus.x_dir(),
-                torus.y_dir(),
-                torus.z_dir(),
-                torus.major_radius(),
-                minor,
-            )
-            .ok()
-            .map(Surface::Torus)
-        }
-        Surface::Cone(cone) => {
-            let semi = cone.semi_angle();
-            let sine = ocad_math::deterministic::sin(semi);
-            if semi.abs() >= PI / 2.0 - 1e-9 || sine.abs() <= 1e-12 {
-                return None;
-            }
-            let apex = cone.apex() - cone.axis() * (distance / sine);
-            ocad_geom::Cone::try_new(apex, cone.axis(), cone.x_dir(), cone.y_dir(), semi)
-                .ok()
-                .map(Surface::Cone)
-        }
-        _ => None,
-    }
+    let analytic = surface.analytic()?;
+    let mapped = ocad_geom::offset_analytic(&analytic, distance)
+        .ok()?
+        .into_surface()?;
+    Some(match mapped {
+        ocad_geom::AnalyticSurface::Plane(surface) => Surface::Plane(surface),
+        ocad_geom::AnalyticSurface::Cylinder(surface) => Surface::Cylinder(surface),
+        ocad_geom::AnalyticSurface::Cone(surface) => Surface::Cone(surface),
+        ocad_geom::AnalyticSurface::Sphere(surface) => Surface::Sphere(surface),
+        ocad_geom::AnalyticSurface::Torus(surface) => Surface::Torus(surface),
+    })
 }
 
 /// Reduces one `OFFSET_SURFACE` over analytic or reducible bases to the
 /// equivalent analytic carrier; the offset keeps the basis parameters.
 pub(crate) fn canonical_offset(surface: &Surface) -> Option<Surface> {
+    if !fast_path_enabled() {
+        return None;
+    }
     let Surface::Offset(offset) = surface else {
         return None;
     };
@@ -145,6 +89,12 @@ pub(crate) fn canonical_offset(surface: &Surface) -> Option<Surface> {
 
 /// The plane of an analytic plane or affine planar spline patch.
 pub(crate) fn plane_view(surface: &Surface) -> Option<Plane> {
+    if !fast_path_enabled() {
+        return match surface {
+            Surface::Plane(plane) => Some(plane.clone()),
+            _ => None,
+        };
+    }
     match surface {
         Surface::Plane(plane) => Some(plane.clone()),
         Surface::Spline(spline) => spline.planar_view().filter(|plane| {
@@ -181,6 +131,9 @@ pub(crate) fn plane_view(surface: &Surface) -> Option<Plane> {
 /// of a straight-basis extrusion. The normal agrees with the carrier's
 /// own cross product of partials; the parameters are not preserved.
 pub fn geometric_plane(surface: &Surface) -> Option<Plane> {
+    if !fast_path_enabled() {
+        return plane_view(surface);
+    }
     plane_view(surface).or_else(|| match surface {
         Surface::Spline(spline) => spline.plane_carrier(),
         Surface::Extrusion(extrusion) => extrusion.as_plane_geometric(),
@@ -190,6 +143,12 @@ pub fn geometric_plane(surface: &Surface) -> Option<Plane> {
 
 /// The line of a straight edge or degree-one spline edge.
 pub(crate) fn line_view(curve: &Curve3) -> Option<Line3> {
+    if !fast_path_enabled() {
+        return match curve {
+            Curve3::Line(line) => Some(line.clone()),
+            _ => None,
+        };
+    }
     match curve {
         Curve3::Line(line) => Some(line.clone()),
         Curve3::Spline(spline) => spline.line_view(),
@@ -197,9 +156,33 @@ pub(crate) fn line_view(curve: &Curve3) -> Option<Line3> {
     }
 }
 
+/// The closed-form spline patch inverse retained as a fast path: bilinear
+/// patches and affine planar views clamp to the patch domain.
+fn spline_uv_closed_form(spline: &ocad_geom::BSplineSurface, p: Point3<f64>) -> Option<(f64, f64)> {
+    let ((u0, u1), (v0, v1)) = spline.domain();
+    let clamp = |u: f64, v: f64| -> (f64, f64) {
+        if u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite() {
+            (u.clamp(u0, u1), v.clamp(v0, v1))
+        } else {
+            (u, v)
+        }
+    };
+    if let Some(uv) = spline.bilinear_uv(p) {
+        return Some(clamp(uv.0, uv.1));
+    }
+    if let Some(pl) = spline.planar_view() {
+        let d = p - pl.origin();
+        return Some(clamp(d.dot(&pl.u_dir()), d.dot(&pl.v_dir())));
+    }
+    None
+}
+
 /// The planar surface reduced from a planar spline patch (analytic
 /// surfaces stay borrowed by the caller).
 pub(crate) fn canonical_surface(surface: &Surface) -> Option<Surface> {
+    if !fast_path_enabled() {
+        return None;
+    }
     match surface {
         Surface::Spline(_) => plane_view(surface).map(Surface::Plane),
         Surface::Extrusion(s) => plane_view(surface)
@@ -212,6 +195,9 @@ pub(crate) fn canonical_surface(surface: &Surface) -> Option<Surface> {
 
 /// The straight curve reduced from a degree-one spline edge.
 pub(crate) fn canonical_curve(curve: &Curve3) -> Option<Curve3> {
+    if !fast_path_enabled() {
+        return None;
+    }
     match curve {
         Curve3::Spline(_) => line_view(curve).map(Curve3::Line),
         _ => None,
@@ -441,137 +427,31 @@ pub fn surface_to_uv_seeded(
             if let Some(canonical) = canonical_offset(surface) {
                 return surface_to_uv_seeded(&canonical, p, seed);
             }
-            // A non-canonical basis (a spline or a swept carrier, for
-            // example) keeps the offset as a composition carrier; the
-            // projection runs the generic Gauss-Newton foot over the
-            // carrier's own parameterization. An unbounded direction
-            // (an extrusion wall's ruling axis) projects through a local
-            // window around the seed instead of a global scan.
-            // An offset over an extrusion reduces exactly to a 1D profile
-            // projection: the offset displacement is the surface normal,
-            // which is perpendicular to the ruling direction, so the query
-            // point's perpendicular component matches the offset profile
-            // curve and the ruling parameter rides along unchanged.
-            if let Surface::Offset(offset) = surface
-                && let Surface::Extrusion(swept) = &offset.basis
+            if fast_path_enabled()
+                && let Some(uv) = offset_extrusion_profile_uv(surface, p)?
             {
-                let dir = swept.dir;
-                if dir.norm() > 1.0e-12 {
-                    let perp = |vector: nalgebra::Vector3<f64>| vector - dir * vector.dot(&dir);
-                    let (u0, u1) = swept.u_domain();
-                    if u0.is_finite() && u1.is_finite() && u1 > u0 {
-                        let offset_profile = |u: f64| -> Option<nalgebra::Vector3<f64>> {
-                            let basis_point = swept.basis.point(u).ok()?;
-                            let derivative = swept.basis.derivative(u).ok()?;
-                            let normal = derivative.cross(&dir).try_normalize(1.0e-12)?;
-                            Some(perp(basis_point.coords + offset.distance * normal))
-                        };
-                        let target = perp(p.coords);
-                        let samples = 65usize;
-                        let mut best_u = u0;
-                        let mut best_distance = f64::INFINITY;
-                        for index in 0..samples {
-                            let u = u0 + (u1 - u0) * (index as f64 / (samples - 1) as f64);
-                            if let Some(profile_point) = offset_profile(u) {
-                                let distance = (target - profile_point).norm_squared();
-                                if distance < best_distance {
-                                    best_distance = distance;
-                                    best_u = u;
-                                }
-                            }
-                        }
-                        // Local refinement of the profile parameter.
-                        let mut window = (u1 - u0) / (samples - 1) as f64;
-                        for _ in 0..32 {
-                            let step = window / 8.0;
-                            let mut candidate_u = best_u;
-                            let mut candidate_distance = best_distance;
-                            for sign in [-1.0, 1.0] {
-                                let u = (best_u + sign * step).clamp(u0, u1);
-                                if let Some(profile_point) = offset_profile(u) {
-                                    let distance = (target - profile_point).norm_squared();
-                                    if distance < candidate_distance {
-                                        candidate_distance = distance;
-                                        candidate_u = u;
-                                    }
-                                }
-                            }
-                            window *= 0.5;
-                            if (candidate_u - best_u).abs() <= 1.0e-12 {
-                                best_u = candidate_u;
-                                break;
-                            }
-                            best_u = candidate_u;
-                            best_distance = candidate_distance;
-                        }
-                        let normal_at = |u: f64| -> Option<nalgebra::Vector3<f64>> {
-                            let derivative = swept.basis.derivative(u).ok()?;
-                            derivative.cross(&dir).try_normalize(1.0e-12)
-                        };
-                        if let (Some(profile_point), Some(normal)) =
-                            (offset_profile(best_u), normal_at(best_u))
-                        {
-                            let residual = target - profile_point;
-                            if residual.norm() <= 1.0e-5 * (1.0 + p.coords.norm()) {
-                                let basis_point = swept
-                                    .basis
-                                    .point(best_u)
-                                    .map_err(|_| DomainError::Missing)?;
-                                let surface_point = basis_point.coords + offset.distance * normal;
-                                let v = (p.coords - surface_point).dot(&dir);
-                                return Ok((best_u, v));
-                            }
-                        }
-                    }
-                }
+                return Ok(uv);
             }
-            let bounds = surface.uv_bounds();
-            let (bounds, scan) = if [bounds.0, bounds.1, bounds.2, bounds.3]
-                .iter()
-                .all(|value| value.is_finite())
-                && bounds.1 > bounds.0
-                && bounds.3 > bounds.2
-            {
-                (bounds, true)
-            } else {
-                // An unbounded ruling axis needs a seed. An explicit seed
-                // window comes from the caller; otherwise derive one
-                // deterministically from the extrusion's own geometry
-                // (mid-profile ruling through the query point's height).
-                let (seed_u, seed_v) = match seed {
-                    Some(seed) => seed,
-                    None => {
-                        let Surface::Offset(offset) = surface else {
-                            return Err(DomainError::Unsupported);
-                        };
-                        let Surface::Extrusion(swept) = &offset.basis else {
-                            return Err(DomainError::Unsupported);
-                        };
-                        let (u0, u1) = swept.u_domain();
-                        if !(u0.is_finite() && u1.is_finite() && u1 > u0) {
-                            return Err(DomainError::Unsupported);
-                        }
-                        let u_seed = 0.5 * (u0 + u1);
-                        let Ok(basis_point) = swept.basis.point(u_seed) else {
-                            return Err(DomainError::Unsupported);
-                        };
-                        (u_seed, (p - basis_point).dot(&swept.dir))
-                    }
-                };
-                let span = 1.0f64.max(seed_u.abs()).max(seed_v.abs());
-                (
-                    (seed_u - span, seed_u + span, seed_v - span, seed_v + span),
-                    false,
-                )
+            // Any remaining offset carrier keeps its basis parameterization;
+            // seed from the basis inverse and refine on the offset carrier
+            // over a finite window when the natural domain is unbounded.
+            let Surface::Offset(offset) = surface else {
+                return Err(DomainError::Unsupported);
             };
-            if scan {
-                let result = project_surface_uv(surface, p, bounds, seed);
-                return result;
+            let mut base = &offset.basis;
+            while let Surface::Offset(inner) = base {
+                base = &inner.basis;
             }
-            // Seeded Newton only: refine from the seed inside the local
-            // window (the same refine `project_surface_uv` runs, without
-            // the coarse basin scan that needs finite bounds).
-            project_surface_uv(surface, p, bounds, seed)
+            let basis_seed = seed.or_else(|| surface_to_uv_seeded(base, p, None).ok());
+            let (u0, u1, v0, v1) = surface.uv_bounds();
+            let bounds = if [u0, u1, v0, v1].iter().all(|x| x.is_finite()) && u1 > u0 && v1 > v0 {
+                (u0, u1, v0, v1)
+            } else {
+                let (su, sv) = basis_seed.ok_or(DomainError::Unsupported)?;
+                let span = 1.0 + su.abs().max(sv.abs());
+                (su - span, su + span, sv - span, sv + span)
+            };
+            project_surface_uv(surface, p, bounds, basis_seed)
         }
         Surface::Revolution(s) => {
             // The meridian foot: the basis point carrying the point's
@@ -638,19 +518,10 @@ pub fn surface_to_uv_seeded(
         }
         Surface::Spline(s) => {
             let ((u0, u1), (v0, v1)) = s.domain();
-            let clamp = |u: f64, v: f64| -> (f64, f64) {
-                if u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite() {
-                    (u.clamp(u0, u1), v.clamp(v0, v1))
-                } else {
-                    (u, v)
-                }
-            };
-            if let Some(uv) = s.bilinear_uv(p) {
-                return Ok(clamp(uv.0, uv.1));
-            }
-            if let Some(pl) = s.planar_view() {
-                let d = p - pl.origin();
-                return Ok(clamp(d.dot(&pl.u_dir()), d.dot(&pl.v_dir())));
+            if fast_path_enabled()
+                && let Some(uv) = spline_uv_closed_form(s, p)
+            {
+                return Ok(uv);
             }
             if !(u0.is_finite()
                 && u1.is_finite()
@@ -990,6 +861,91 @@ pub(crate) fn project_surface_uv(
     } else {
         Err(DomainError::Unsupported)
     }
+}
+
+/// Offset over an extrusion reduces exactly to a 1D profile projection:
+/// the offset displacement is the surface normal, perpendicular to the
+/// ruling direction, so the query point's perpendicular component matches
+/// the offset profile curve and the ruling parameter rides along unchanged.
+fn offset_extrusion_profile_uv(
+    surface: &Surface,
+    p: Point3<f64>,
+) -> Result<Option<(f64, f64)>, DomainError> {
+    let Surface::Offset(offset) = surface else {
+        return Ok(None);
+    };
+    let Surface::Extrusion(swept) = &offset.basis else {
+        return Ok(None);
+    };
+    let dir = swept.dir;
+    if dir.norm() <= 1.0e-12 {
+        return Ok(None);
+    }
+    let perp = |vector: nalgebra::Vector3<f64>| vector - dir * vector.dot(&dir);
+    let (u0, u1) = swept.u_domain();
+    if !(u0.is_finite() && u1.is_finite() && u1 > u0) {
+        return Ok(None);
+    }
+    let offset_profile = |u: f64| -> Option<nalgebra::Vector3<f64>> {
+        let basis_point = swept.basis.point(u).ok()?;
+        let derivative = swept.basis.derivative(u).ok()?;
+        let normal = derivative.cross(&dir).try_normalize(1.0e-12)?;
+        Some(perp(basis_point.coords + offset.distance * normal))
+    };
+    let target = perp(p.coords);
+    let samples = 65usize;
+    let mut best_u = u0;
+    let mut best_distance = f64::INFINITY;
+    for index in 0..samples {
+        let u = u0 + (u1 - u0) * (index as f64 / (samples - 1) as f64);
+        if let Some(profile_point) = offset_profile(u) {
+            let distance = (target - profile_point).norm_squared();
+            if distance < best_distance {
+                best_distance = distance;
+                best_u = u;
+            }
+        }
+    }
+    let mut window = (u1 - u0) / (samples - 1) as f64;
+    for _ in 0..32 {
+        let step = window / 8.0;
+        let mut candidate_u = best_u;
+        let mut candidate_distance = best_distance;
+        for sign in [-1.0, 1.0] {
+            let u = (best_u + sign * step).clamp(u0, u1);
+            if let Some(profile_point) = offset_profile(u) {
+                let distance = (target - profile_point).norm_squared();
+                if distance < candidate_distance {
+                    candidate_distance = distance;
+                    candidate_u = u;
+                }
+            }
+        }
+        window *= 0.5;
+        if (candidate_u - best_u).abs() <= 1.0e-12 {
+            best_u = candidate_u;
+            break;
+        }
+        best_u = candidate_u;
+        best_distance = candidate_distance;
+    }
+    let normal_at = |u: f64| -> Option<nalgebra::Vector3<f64>> {
+        let derivative = swept.basis.derivative(u).ok()?;
+        derivative.cross(&dir).try_normalize(1.0e-12)
+    };
+    if let (Some(profile_point), Some(normal)) = (offset_profile(best_u), normal_at(best_u)) {
+        let residual = target - profile_point;
+        if residual.norm() <= 1.0e-5 * (1.0 + p.coords.norm()) {
+            let basis_point = swept
+                .basis
+                .point(best_u)
+                .map_err(|_| DomainError::Missing)?;
+            let surface_point = basis_point.coords + offset.distance * normal;
+            let v = (p.coords - surface_point).dot(&dir);
+            return Ok(Some((best_u, v)));
+        }
+    }
+    Ok(None)
 }
 
 /// Maps a (u, v) back to a world point for the supported surfaces.
@@ -1812,6 +1768,9 @@ fn wall_v_window(
     surface: &Surface,
     t: &Tolerances,
 ) -> Option<(f64, f64)> {
+    if !fast_path_enabled() {
+        return None;
+    }
     let axis = match surface {
         Surface::Cylinder(s) => s.axis(),
         Surface::Cone(s) => s.axis(),
@@ -1879,6 +1838,9 @@ fn wall_v_window(
 /// Whether the face's single wire is the untrimmed torus seam wire (two
 /// closed seam circles traversed once each way).
 fn full_torus_wire(body: &Body, face: FaceId) -> bool {
+    if !fast_path_enabled() {
+        return false;
+    }
     let Some(loops) = body.topo().face_loops(face) else {
         return false;
     };
@@ -2183,6 +2145,9 @@ impl SweptFaceDomain {
     /// rings through sampled uv polylines too, while the analytic
     /// Line/Circle arms keep their exact paths).
     fn carries(surface: &Surface, body: &Body, face: FaceId) -> bool {
+        if !fast_path_enabled() {
+            return true;
+        }
         match surface {
             Surface::Extrusion(_) if plane_view(surface).is_some() => false,
             Surface::Extrusion(_) | Surface::Revolution(_) => true,
@@ -3036,13 +3001,17 @@ pub fn count_ray_crossing(
             }
             // Line piece: half-open straddle rule with the tolerance band
             // absorbing endpoint roundoff at a ray lying on a vertex level.
-            let h = v + t.linear.max(1.0e-12);
-            if (a.1 > h) != (b.1 > h) {
-                let s = (v - a.1) / (b.1 - a.1);
-                let u_hit = a.0 + s * (b.0 - a.0);
-                if u_hit > u { Ok(1) } else { Ok(0) }
+            if matches!(curve, Curve3::Line(_)) {
+                let h = v + t.linear.max(1.0e-12);
+                if (a.1 > h) != (b.1 > h) {
+                    let s = (v - a.1) / (b.1 - a.1);
+                    let u_hit = a.0 + s * (b.0 - a.0);
+                    if u_hit > u { Ok(1) } else { Ok(0) }
+                } else {
+                    Ok(0)
+                }
             } else {
-                Ok(0)
+                count_ray_crossing_sampled(surface, curve, range, u, v)
             }
         }
         Surface::Cylinder(s) => {
@@ -3072,7 +3041,7 @@ pub fn count_ray_crossing(
                 } else {
                     Ok(0)
                 }
-            } else {
+            } else if matches!(curve, Curve3::Line(_)) {
                 // Iso-u ruling: a vertical ray crosses only through grazing.
                 let ue = a.0;
                 let du = angle_diff(u, ue).abs();
@@ -3080,6 +3049,8 @@ pub fn count_ray_crossing(
                     return Err(DomainError::Unsupported); // ray along the ruling
                 }
                 Ok(0)
+            } else {
+                count_ray_crossing_sampled(surface, curve, range, u, v)
             }
         }
         Surface::Cone(_) | Surface::Sphere(_) => {
@@ -3123,84 +3094,85 @@ pub fn count_ray_crossing(
                 } else {
                     Ok(0)
                 }
-            } else {
+            } else if matches!(curve, Curve3::Line(_)) {
                 let _ = line_uv_span(surface, curve, range, t)?;
                 Ok(0)
+            } else {
+                count_ray_crossing_sampled(surface, curve, range, u, v)
             }
         }
-        // The swept faces (extrusion, revolution; any later kind): the
-        // generic arm — the edge's uv polyline sampled through
-        // `surface_to_uv`, half-open straddle of the +v ray. The
-        // boundary-proximity gate ran before the crosser (metric-honest
-        // 3D distance), so grazing samples here are genuine geometry.
-        // A periodic u axis wraps the raw samples at the seam; the chain
-        // unwraps whole periods sample-to-sample, anchored at the sample
-        // nearest the query so the +u comparison runs on the query's own
-        // branch (the draw-side window scanner's rule).
-        Surface::Extrusion(_) | Surface::Revolution(_) => {
-            const SAMPLES: usize = 32;
-            let period = match surface {
-                Surface::Revolution(_) => Some(std::f64::consts::TAU),
-                Surface::Extrusion(s) => match &s.basis {
-                    Curve3::Circle(_) => Some(std::f64::consts::TAU),
-                    _ => None,
-                },
-                _ => None,
-            };
-            // Raw samples first, then rotate to the query-nearest anchor
-            // and unwrap the chain.
-            let mut raw: Vec<(f64, f64)> = Vec::with_capacity(SAMPLES + 1);
-            for k in 0..=SAMPLES {
-                let tt = range.0 + (range.1 - range.0) * k as f64 / SAMPLES as f64;
-                let Ok(sp) = curve.point(tt) else {
-                    continue;
-                };
-                raw.push(surface_to_uv(surface, sp)?);
-            }
-            if raw.is_empty() {
-                return Ok(0);
-            }
-            let anchor = raw
-                .iter()
-                .enumerate()
-                .min_by(|(_, a), (_, b)| {
-                    let da = (a.0 - u).abs();
-                    let db = (b.0 - u).abs();
-                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .map(|(i, _)| i)
-                .unwrap_or(0);
-            let mut chain: Vec<(f64, f64)> = Vec::with_capacity(raw.len());
-            for k in 0..raw.len() {
-                let (mut pu, pv) = raw[(anchor + k) % raw.len()];
-                if let Some(p) = period {
-                    if let Some(last) = chain.last() {
-                        while pu - last.0 > std::f64::consts::PI {
-                            pu -= p;
-                        }
-                        while last.0 - pu > std::f64::consts::PI {
-                            pu += p;
-                        }
-                    }
-                }
-                chain.push((pu, pv));
-            }
-            let mut count = 0usize;
-            for pair in chain.windows(2) {
-                let (qu, qv) = pair[0];
-                let (pu, pv) = pair[1];
-                if (qv > v) != (pv > v) {
-                    let s = (v - qv) / (pv - qv);
-                    let u_hit = qu + s * (pu - qu);
-                    if u_hit > u {
-                        count += 1;
-                    }
-                }
-            }
-            Ok(count)
-        }
-        _ => Err(DomainError::Unsupported),
+        _ => count_ray_crossing_sampled(surface, curve, range, u, v),
     }
+}
+
+/// The generic ray-crossing arm: the edge's uv polyline sampled through
+/// `surface_to_uv`, half-open straddle of the +v ray. The boundary gate
+/// ran before the crosser (metric-honest 3D distance), so grazing samples
+/// here are genuine geometry. A periodic u axis wraps the raw samples at
+/// the seam; the chain unwraps whole periods sample-to-sample, anchored at
+/// the sample nearest the query so the +v comparison runs on the query's
+/// own branch.
+fn count_ray_crossing_sampled(
+    surface: &Surface,
+    curve: &Curve3,
+    range: (f64, f64),
+    u: f64,
+    v: f64,
+) -> Result<usize, DomainError> {
+    const SAMPLES: usize = 32;
+    let (u_period, _) = crate::projection::surface_periods(surface);
+    let period = (u_period > 0.0).then_some(u_period);
+    // Raw samples first, then rotate to the query-nearest anchor
+    // and unwrap the chain.
+    let mut raw: Vec<(f64, f64)> = Vec::with_capacity(SAMPLES + 1);
+    for k in 0..=SAMPLES {
+        let tt = range.0 + (range.1 - range.0) * k as f64 / SAMPLES as f64;
+        let Ok(sp) = curve.point(tt) else {
+            continue;
+        };
+        raw.push(surface_to_uv(surface, sp)?);
+    }
+    if raw.is_empty() {
+        return Ok(0);
+    }
+    let anchor = raw
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            let da = (a.0 - u).abs();
+            let db = (b.0 - u).abs();
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let mut chain: Vec<(f64, f64)> = Vec::with_capacity(raw.len());
+    for k in 0..raw.len() {
+        let (mut pu, pv) = raw[(anchor + k) % raw.len()];
+        if let Some(p) = period {
+            if let Some(last) = chain.last() {
+                while pu - last.0 > std::f64::consts::PI {
+                    pu -= p;
+                }
+                while last.0 - pu > std::f64::consts::PI {
+                    pu += p;
+                }
+            }
+        }
+        chain.push((pu, pv));
+    }
+    let mut count = 0usize;
+    for pair in chain.windows(2) {
+        let (qu, qv) = pair[0];
+        let (pu, pv) = pair[1];
+        if (qv > v) != (pv > v) {
+            let s = (v - qv) / (pv - qv);
+            let u_hit = qu + s * (pu - qu);
+            if u_hit > u {
+                count += 1;
+            }
+        }
+    }
+    Ok(count)
 }
 
 /// The `du x dv` direction of a supported surface's parametrization.
@@ -3389,14 +3361,9 @@ pub(crate) fn loop_uv_signed_area_sampled(
         .ok_or(DomainError::Missing)?;
     let canonical = canonical_surface(&geometry.surface);
     let surface = canonical.as_ref().unwrap_or(&geometry.surface);
-    let (u_period, v_period) = match surface {
-        Surface::Plane(_) => (None, None),
-        Surface::Cylinder(_) | Surface::Cone(_) | Surface::Sphere(_) => {
-            (Some(std::f64::consts::TAU), None)
-        }
-        Surface::Torus(_) => (Some(std::f64::consts::TAU), Some(std::f64::consts::TAU)),
-        _ => return Err(DomainError::Unsupported),
-    };
+    let (raw_u_period, raw_v_period) = crate::projection::surface_periods(surface);
+    let u_period = (raw_u_period > 0.0).then_some(raw_u_period);
+    let v_period = (raw_v_period > 0.0).then_some(raw_v_period);
     let unwrap = |raw: f64, previous: f64, period: Option<f64>| -> f64 {
         match period {
             Some(p) => raw + ((previous - raw) / p).round() * p,

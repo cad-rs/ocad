@@ -19,7 +19,7 @@ pub fn curve_closest_point(
     domain: (f64, f64),
     point: Point3<f64>,
 ) -> Result<(f64, f64), GeomError> {
-    if curve.kind() == CurveKind::Line {
+    if ocad_kernel::fast_path::fast_path_enabled() && curve.kind() == CurveKind::Line {
         let p0 = curve.value(domain.0)?;
         let d = curve.d1(domain.0)?;
         let dd = d.dot(&d);

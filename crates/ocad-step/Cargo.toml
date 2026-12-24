@@ -12,6 +12,7 @@ ocad-assembly = { path = "../ocad-assembly" }
 ocad-build = { path = "../ocad-build" }
 ocad-brep = { path = "../ocad-brep" }
 ocad-geom = { path = "../ocad-geom" }
+ocad-kernel = { path = "../ocad-kernel" }
 ocad-math = { path = "../ocad-math" }
 ocad-modeling = { path = "../ocad-modeling" }
 ocad-tess = { path = "../ocad-tess" }

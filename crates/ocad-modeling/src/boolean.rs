@@ -25,6 +25,7 @@ use ocad_brep::{Body, Curve3, EdgeGeometry, Surface};
 use ocad_build::BodyBuilder;
 use ocad_geom::{Curve2, ParamCurve2};
 use ocad_geomalgo::SectionCurve;
+use ocad_kernel::fast_path::fast_path_enabled;
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeUse, FaceId, Loop, Sense, SolidId, VertexId};
 use ocad_topoalgo::{ClassifyCache, PointClass, classify_point_in_body};
@@ -1268,8 +1269,16 @@ pub fn boolean(op: BoolOp, a: &Body, b: &Body, t: &Tolerances) -> Result<Body, B
         Some((ra, rb)) => (ra, rb),
         None => (a, b),
     };
-    let canonical_a = canonicalize_planar_splines(a_ref);
-    let canonical_b = canonicalize_planar_splines(b_ref);
+    let canonical_a = if fast_path_enabled() {
+        canonicalize_planar_splines(a_ref)
+    } else {
+        None
+    };
+    let canonical_b = if fast_path_enabled() {
+        canonicalize_planar_splines(b_ref)
+    } else {
+        None
+    };
     let (a, b) = (
         canonical_a.as_ref().unwrap_or(a_ref),
         canonical_b.as_ref().unwrap_or(b_ref),
@@ -2687,10 +2696,11 @@ fn edge_lc(curve: &Curve3) -> Result<ocad_geomalgo::LineOrCircle<'_>, BoolError>
         Curve3::Ellipse(_) | Curve3::Parabola(_) | Curve3::Hyperbola(_) | Curve3::Spline(_) => Err(
             BoolError::UnsupportedGeometry("spline edges in the boolean path".into()),
         ),
-        // Compound carriers live in the DRAW runtime only; B-rep edges
-        // carry plain curves with ranges (STEP trimmed curves map to
-        // edge ranges, never to a TrimmedCurve payload).
-        Curve3::Trimmed(_) | Curve3::Offset(_) => Err(BoolError::UnsupportedGeometry(
+        // A trimmed carrier keeps its basis parameterization; the edge
+        // carries the effective range, so the closed-form tier reads the
+        // basis directly.
+        Curve3::Trimmed(trimmed) => edge_lc(&trimmed.basis),
+        Curve3::Offset(_) => Err(BoolError::UnsupportedGeometry(
             "compound edge carriers in the boolean path".into(),
         )),
     }

@@ -44,6 +44,16 @@ const DEVIATION_MARGIN: f64 = 1.0 + 1.0e-5;
 const FIT_START_SAMPLES: usize = 16;
 const FIT_MAX_SAMPLES: usize = 512;
 
+/// The period of a closed basis curve; zero for open carriers.
+fn curve_period(curve: &Curve3) -> f64 {
+    match curve {
+        Curve3::Circle(_) | Curve3::Ellipse(_) => TAU,
+        Curve3::Trimmed(trimmed) => curve_period(&trimmed.basis),
+        Curve3::Offset(offset) => curve_period(&offset.basis),
+        _ => 0.0,
+    }
+}
+
 /// The periods of the carrier's two parameter axes; `0.0` on an axis
 /// that does not wrap.
 pub fn surface_periods(surface: &Surface) -> (f64, f64) {
@@ -52,17 +62,30 @@ pub fn surface_periods(surface: &Surface) -> (f64, f64) {
             (TAU, 0.0)
         }
         Surface::Torus(_) => (TAU, TAU),
-        Surface::Extrusion(s) => match s.basis {
-            Curve3::Circle(_) => (TAU, 0.0),
-            _ => (0.0, 0.0),
-        },
+        Surface::Extrusion(s) => (curve_period(&s.basis), 0.0),
+        Surface::Spline(s) => (s.u_period().unwrap_or(0.0), s.v_period().unwrap_or(0.0)),
+        Surface::Offset(offset) => surface_periods(&offset.basis),
         _ => (0.0, 0.0),
     }
 }
 
+/// The torus closed-form inverse retained as a fast path.
+fn torus_uv(surface: &Surface, p: Point3<f64>) -> Option<(f64, f64)> {
+    let Surface::Torus(t) = surface else {
+        return None;
+    };
+    let d = p - t.center();
+    let x = d.dot(&t.x_dir());
+    let y = d.dot(&t.y_dir());
+    let u = ocad_math::deterministic::atan2(y, x).rem_euclid(TAU);
+    let v = ocad_math::deterministic::atan2(d.dot(&t.z_dir()), x.hypot(y) - t.major_radius())
+        .rem_euclid(TAU);
+    Some((u, v))
+}
+
 /// The parameters of a point on (or near) the carrier: the analytic
-/// table plus the torus closed form, both over the canonical period
-/// window; `None` on carriers without an inverse evaluation.
+/// table plus the retained torus closed form, both over the canonical
+/// period window; `None` on carriers without an inverse evaluation.
 pub fn point_to_uv(surface: &Surface, p: Point3<f64>) -> Option<(f64, f64)> {
     point_to_uv_seeded(surface, p, None)
 }
@@ -74,14 +97,10 @@ pub fn point_to_uv_seeded(
     p: Point3<f64>,
     seed: Option<(f64, f64)>,
 ) -> Option<(f64, f64)> {
-    if let Surface::Torus(t) = surface {
-        let d = p - t.center();
-        let x = d.dot(&t.x_dir());
-        let y = d.dot(&t.y_dir());
-        let u = ocad_math::deterministic::atan2(y, x).rem_euclid(TAU);
-        let v = ocad_math::deterministic::atan2(d.dot(&t.z_dir()), x.hypot(y) - t.major_radius())
-            .rem_euclid(TAU);
-        return Some((u, v));
+    if ocad_kernel::fast_path::fast_path_enabled()
+        && let Some(uv) = torus_uv(surface, p)
+    {
+        return Some(uv);
     }
     surface_to_uv_seeded(surface, p, seed).ok()
 }

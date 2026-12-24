@@ -469,7 +469,9 @@ impl Surface {
     /// this closed form; the DRAW intersection probe keeps [`Self::analytic`]
     /// so an extrusion stays in its swept parameterization there.
     pub fn analytic_primitive(&self) -> Option<ocad_geom::AnalyticSurface> {
-        if let Surface::Extrusion(s) = self {
+        if ocad_kernel::fast_path::fast_path_enabled()
+            && let Surface::Extrusion(s) = self
+        {
             return s
                 .as_plane()
                 .or_else(|| s.as_plane_geometric())
@@ -1093,6 +1095,9 @@ impl ExtrusionSurface {
     /// directions are perpendicular). A degree-one two-pole spline basis
     /// is a straight line too.
     pub fn as_plane_geometric(&self) -> Option<ocad_geom::Plane> {
+        if !ocad_kernel::fast_path::fast_path_enabled() {
+            return None;
+        }
         let line = straight_basis_line(&self.basis).or_else(|| match &self.basis {
             Curve3::Spline(spline) => spline.straight().map(|(line, _)| line),
             _ => None,
@@ -1117,6 +1122,9 @@ impl ExtrusionSurface {
     /// extrusion direction is perpendicular to it (the parameterization
     /// matches exactly).
     pub fn as_plane(&self) -> Option<ocad_geom::Plane> {
+        if !ocad_kernel::fast_path::fast_path_enabled() {
+            return None;
+        }
         let line = straight_basis_line(&self.basis)?;
         let direction = line.derivative();
         let len = direction.norm();
@@ -1133,6 +1141,9 @@ impl ExtrusionSurface {
     /// The equivalent right circular cylinder when the basis is a circle
     /// and the extrusion direction is parallel to its plane normal.
     pub fn as_cylinder(&self) -> Option<ocad_geom::Cylinder> {
+        if !ocad_kernel::fast_path::fast_path_enabled() {
+            return None;
+        }
         let circle = circle_basis(&self.basis)?;
         if circle.normal().cross(&self.dir).norm() > 1.0e-9 {
             return None;

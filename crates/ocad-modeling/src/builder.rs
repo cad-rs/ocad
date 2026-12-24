@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use nalgebra::{Point3, Vector3};
 use ocad_brep::{Body, Curve3, Surface};
 use ocad_build::BodyBuilder;
+use ocad_kernel::fast_path::fast_path_enabled;
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, SolidId, VertexId};
 use ocad_topoalgo::{
@@ -209,8 +210,8 @@ fn halfspace_plane(body: &Body) -> Option<(Point3<f64>, Vector3<f64>)> {
     let geometry = body.face(use_.face).ok()?;
     let plane = match &geometry.surface {
         Surface::Plane(plane) => plane.clone(),
-        Surface::Spline(spline) => spline.plane_carrier()?,
-        Surface::Extrusion(extrusion) => extrusion
+        Surface::Spline(spline) if fast_path_enabled() => spline.plane_carrier()?,
+        Surface::Extrusion(extrusion) if fast_path_enabled() => extrusion
             .as_plane()
             .or_else(|| extrusion.as_plane_geometric())?,
         _ => return None,
@@ -1041,7 +1042,12 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
             // faces (a disk and its spherical cap share a rim).
             let existing = local_reps.iter().copied().find(|&r| {
                 images[r].side != images[i].side
-                    && same_domain_carrier(&images[r].surface, &images[i].surface, t)
+                    && same_domain_carrier(
+                        &images[r].surface,
+                        &images[i].surface,
+                        images[r].sample,
+                        t,
+                    )
             });
             match existing {
                 Some(r) => {
@@ -1717,8 +1723,17 @@ fn build_boolean_result(fuse: &FuseBuild, op: BoolOp, t: &Tolerances) -> Result<
 
 /// Whether two carriers define the same geometric surface for the
 /// purpose of same-domain face welding.
-fn same_domain_carrier(a: &Surface, b: &Surface, t: &Tolerances) -> bool {
+fn same_domain_carrier(a: &Surface, b: &Surface, sample: Point3<f64>, t: &Tolerances) -> bool {
     let tol = t.linear.max(1.0e-7);
+    if !fast_path_enabled() {
+        let Ok((u, v)) = surface_to_uv(b, sample) else {
+            return false;
+        };
+        let Ok(foot) = b.point(u, v) else {
+            return false;
+        };
+        return (foot - sample).norm() <= tol;
+    }
     let plane_of = |s: &Surface| -> Option<ocad_geom::Plane> {
         match s {
             Surface::Plane(p) => Some(p.clone()),
@@ -1755,7 +1770,7 @@ fn same_domain_carrier(a: &Surface, b: &Surface, t: &Tolerances) -> bool {
         (Surface::Cone(ca), Surface::Cone(cb)) => {
             (ca.apex() - cb.apex()).norm() <= tol
                 && ca.axis().cross(&cb.axis()).norm() <= 1.0e-7
-                && ca.axis().dot(&cb.axis()) > 0.0
+                && ca.axis().dot(&cb.axis()) > 0.5
                 && (ca.semi_angle() - cb.semi_angle()).abs() <= 1.0e-9
         }
         (Surface::Torus(ta), Surface::Torus(tb)) => {

@@ -1212,7 +1212,7 @@ pub fn prism(session: &mut Session, args: &[String]) -> Result<String, String> {
     {
         return prism_wire_base(session, &args[0], &base, direction);
     }
-    if !single_face(&base) {
+    if base.topo().len_faces() != 1 || base.topo().len_solids() != 0 {
         return Err("Syntax error".to_string());
     }
     let shift = Rigid3::new(Matrix3::identity(), direction);

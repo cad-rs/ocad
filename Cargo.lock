@@ -350,6 +350,7 @@ version = "0.1.0"
 dependencies = [
  "nalgebra",
  "ocad-geom",
+ "ocad-kernel",
  "ocad-math",
  "ocad-topo",
  "thiserror",
@@ -393,6 +394,7 @@ name = "ocad-geom"
 version = "0.1.0"
 dependencies = [
  "nalgebra",
+ "ocad-kernel",
  "ocad-math",
  "thiserror",
 ]
@@ -429,6 +431,7 @@ dependencies = [
  "ocad-brep",
  "ocad-build",
  "ocad-geom",
+ "ocad-kernel",
  "ocad-math",
  "ocad-tess",
  "ocad-topo",
@@ -461,6 +464,7 @@ dependencies = [
  "ocad-build",
  "ocad-geom",
  "ocad-geomalgo",
+ "ocad-kernel",
  "ocad-math",
  "ocad-step",
  "ocad-topo",
@@ -481,6 +485,7 @@ dependencies = [
  "ocad-brep",
  "ocad-build",
  "ocad-geom",
+ "ocad-kernel",
  "ocad-math",
  "ocad-modeling",
  "ocad-tess",
@@ -515,6 +520,7 @@ dependencies = [
  "ocad-build",
  "ocad-geom",
  "ocad-geomalgo",
+ "ocad-kernel",
  "ocad-math",
  "ocad-topo",
  "serde_json",

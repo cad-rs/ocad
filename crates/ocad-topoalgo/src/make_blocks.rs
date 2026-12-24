@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use nalgebra::{Point3, Vector3};
 use ocad_brep::{Curve3, Surface};
 use ocad_geom::AnalyticSurface;
+use ocad_kernel::fast_path::fast_path_enabled;
 use ocad_math::Tolerances;
 
 use crate::domain::{DomainSide, FaceDomainCache, surface_to_uv, uv_to_surface_point};
@@ -206,8 +207,16 @@ fn point_on_face(
 /// The surface normal at the projection of `p`.
 fn surface_normal_at(surface: &Surface, p: Point3<f64>) -> Option<Vector3<f64>> {
     let (u, v) = surface_to_uv(surface, p).ok()?;
-    let analytic: AnalyticSurface = surface.analytic_primitive()?;
-    Some(analytic.evaluate(u, v).normal)
+    if fast_path_enabled()
+        && let Some(analytic) = surface.analytic_primitive()
+    {
+        let normal: AnalyticSurface = analytic;
+        return Some(normal.evaluate(u, v).normal);
+    }
+    let (du, dv) = surface.derivatives(u, v).ok()?;
+    let n = du.cross(&dv);
+    let len = n.norm();
+    (len > 1.0e-300).then(|| n / len)
 }
 
 /// Bounded closest-point projection on a curve window.
