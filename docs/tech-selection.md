@@ -11407,10 +11407,36 @@ unknown panic 类失败清零）。
   - 500 MB（499.1 MB，11,289,982 实体，652,128 面，108,688 实体体，6,794 产品，13,586 occurrence，6,793 尺寸 + 6,793 公差）：基线 parse **156.850 s / 3.2 MB/s**、write **1.988 s / 251.1 MB/s**、peak RSS **4,559.4 MB**；本轮最终 parse **12.676 s / 39.4 MB/s**、write **2.062 s / 242.1 MB/s**、peak RSS **2,379.4 MB**（parse 吞吐约 12.4×，峰值 −47.8%）。
   - 500 MB 合成点文件回归：parse **5.955 s / 84.0 MB/s**、write **1.959 s / 255.3 MB/s**、peak RSS **1,550.8 MB**（0.408 对应 7.999 s / 62.5 MB/s / 2,389.2 MB；吞吐约 +34%，峰值 −35.1%，已低于需求 §5.2 的 2 GB 目标）。
 - 热点定位记录：100 MB 重型文件 `sample` 显示 PMI 预索引前绝大多数采样落在 `pmi::build_pmi → attachment_anchor`；分阶段 RSS 显示原始实体表占解析期约 539.5 MB（BTreeMap 节点约 283 MB、参数堆约 243 MB）、`finalize` 增加的映射/拓扑模型约 321 MB。macOS `heap` 观测用于确认 `BTreeMap` 固定容量节点与参数小块分配是主要结构性开销。
-- 门禁：`ocad-step` 464 passed、`cargo xtask ci` 通过；`fixture-corpus step` **21/21 clean**、`conformance step` **14 passed / 0 failed / 4 unsupported**；`step-corpus semantic-roundtrip` 主库 **27/27 clean**、`--nist` **33/33 clean**（本轮复跑）。
+- 门禁：`ocad-step` 464 passed、`cargo xtask ci` 通过；`fixture-corpus step` **21/21 clean**、`conformance step` **18 passed / 0 failed / 0 unsupported**；`step-corpus semantic-roundtrip` 主库 **27/27 clean**、`--nist` **33/33 clean**（本轮复跑）。
 
 ### 160.4 限制与后续
 
 - 500 MB 重型峰值 2,379.4 MB 仍高于需求 §5.2 的 2 GB 目标；剩余主要来自逐实体参数堆（平均约 3.4 个 24 字节参数及 allocator 开销）、`Entity` 表（40 字节/实体）、`MappedCurve`/`MappedSurface` 大枚举（112/136 字节）与拓扑记录。500 MB 点文件峰值 1,550.8 MB 已达标。
 - 后续可评估参数值更紧凑表示（或按实体类型复用参数布局）、装箱大几何枚举变体、以及 `MetadataModel`/`AssemblyModel` 的紧凑表；真实重型基准的全量 108,688 实体体构建（`--bodies`）仍待限量或加速体构建路径。
+
+## 161. 一致性 sew 协议与样条/零长度边检查修复 (0.412, 2026-12-24)
+
+### 161.1 参考 (规则 6, 只读)
+
+参考本机只读的 brep-conformance 协议与夹具定义：`protocol/src/lib.rs` 的 `sew(text, tolerance) -> Solid` 契约（`text` 为仅含 loose faces 的 STEP 文件，按 tolerance 缝合并要求闭合成 solid）、`suite/src/run.rs` 的 `ReadAs::Sewn/Unsewn` 判定、`suite/src/generate/files.rs` 的夹具真值（球体积 `500π/3` / 面积 `100π`、锥体积 `250π/3` / 面积 `25π + 5π√125`、透镜棱柱体积 `4` / 面积 `8 + 2(3√10 + asinh 3)/3`、两个分离正方形必须拒绝），以及 `doc/contract.md` B36/B22 与 `doc/api.md` 的 sew 语义。内核实现沿用本仓 `ocad-healing::sew`，未复制上游脚本。
+
+### 161.2 决策
+
+- **适配器接入 `sew`** (`xtask/src/conformance_adapter.rs`)：`SUPPORTED_FUNCTIONS` 与 `COMMANDS.sew` 改为 offered；`cmd_sew` 解析 text，按 STEP 文件不确定度与调用容差构造 `HealingOptions`，调用 `ocad_healing::sew`，要求结果至少含一个 solid；不闭合时以非 `unsupported` 的拒绝返回（对应 Unsewn 夹具）。
+- **STEP 不确定度参与构造容差**：`read_step_body` / `cmd_sew` 将 `file.uncertainty_mm` 并入 `Tolerances.linear` 后再构造 body，使 slab 夹具声明的 `1e-5` 文件不确定度在面/边界容差与检查判定中生效。
+- **全参数域样条面的测量回退** (`ocad-topoalgo/src/measure.rs`)：新增 `spline_face_covers_domain` 检查面环边界是否都落在样条自然参数域边界上（允许极点退化边界缺失）；整域样条面面积用张量 Gauss（61 阶，按节点跨段）积分 `|Su×Sv|`；周期样条的整域体积在边界积分返回 `Unsupported` 时回退到 `spline_full_face_volume`，原有可精确积分的有界周期带仍优先走边界积分路径。修复球/锥 B 样条面在极点处的 `det=0` 不支持，以及透镜棱柱样条侧面面积精度。
+- **零长度边不报 coincident 顶点** (`ocad-healing/src/lib.rs`)：顶点重合检查跳过由零长度边直接相连的两个顶点（STEP 中零长度边可携带两个同坐标的 `VERTEX_POINT`）；其他重合顶点仍照常报告。
+- **conformance STEP runner 修正** (`xtask/src/conformance_step.rs`)：`hello` 应答需先解包 `ok` 读取 `supports`（此前误在顶层读取，导致所有能力判定及 `check` 调用被跳过）；`Mode::Sew/Unsewn` 改调 `sew` 命令并携带 `2e-3` 容差（上游 `SEW_TOLERANCE = 20 × 1e-4`）；补充四个 sew 夹具的闭式体积/面积真值；`Unsewn` 以非 unsupported 拒绝判定通过。
+
+### 161.3 实现与验证
+
+- 代码: `xtask/src/{conformance_adapter.rs, conformance_step.rs}`, `crates/ocad-topoalgo/src/measure.rs`, `crates/ocad-healing/src/lib.rs`。
+- 新增测试：`ocad-topoalgo` 整球 B 样条面面积/体积（`whole_spline_sphere_measures_area_and_volume`）；`ocad-healing` 零长度边端点不报 coincident（`zero_length_edge_endpoints_are_not_coincident_defects`）；adapter supports 列表单测同步 `sew`。
+- 门禁（本轮复跑）：`conformance step` **total=18 passed=18 failed=0 unsupported=0**（含 4 个 sew 夹具全部通过；此前 runner 能力解析缺陷修好后补出 slab-with-spline-top 与 box-zero-length-edge 的检查项并一并修复）；`ocad-topoalgo` 103 passed、`ocad-healing` 58 passed、`ocad-step` 464 passed、`xtask` 50 passed；`cargo xtask ci`、`fixture-corpus step` 21/21 与语义 roundtrip 门禁复跑通过。
+- 验证口径：sew 夹具按上游闭式真值与 B22/B36 检查（`check` 问题为空、体积/面积差在 tier 内、Unsewn 拒绝非 unsupported）；不执行上游 suite 二进制或评分器。
+
+### 161.4 限制与后续
+
+- `conformance_step` 仍是最小夹具 runner：未接入上游 sample points、Betti 等全部检查；后续可在不复制上游代码的前提下补协议剩余函数。
+- 整域样条面积使用 61 阶张量 Gauss（仅对满足整域边界判定的面使用），对一般修剪样条仍走原边界积分；若有性能或精度回归需按实际 CAD 大面评估。
 

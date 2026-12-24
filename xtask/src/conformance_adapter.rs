@@ -106,6 +106,7 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "intersection",
     "difference",
     "write_step",
+    "sew",
     "read_step",
     "volume",
     "area",
@@ -527,6 +528,44 @@ fn cmd_write_step(adapter: &mut Adapter, request: &Value) -> Reply {
     }
 }
 
+fn cmd_sew(adapter: &mut Adapter, request: &Value) -> Reply {
+    let Some(text) = request.get("text").and_then(Value::as_str) else {
+        return Reply::err(Refusal::invalid("`text` is not a string"));
+    };
+    let Some(tolerance) = request.get("tolerance").and_then(Value::as_f64) else {
+        return Reply::err(Refusal::invalid("`tolerance` is not a number"));
+    };
+    if !tolerance.is_finite() || tolerance <= 0.0 {
+        return Reply::err(Refusal::invalid("`tolerance` must be positive"));
+    }
+    let file = match crate::step_parse::parse_mapped(text.as_bytes()) {
+        Ok(file) => file,
+        Err(error) => return Reply::err(Refusal::invalid(error)),
+    };
+    let mut effective = adapter.tolerances;
+    if let Some(uncertainty) = file.uncertainty_mm {
+        effective.linear = effective.linear.max(uncertainty);
+    }
+    let bodies = match file.instantiated_bodies(&effective) {
+        Ok(bodies) => bodies,
+        Err(error) => return Reply::err(Refusal::invalid(format!("instantiate: {error}"))),
+    };
+    if bodies.is_empty() {
+        return Reply::err(Refusal::failed("no faces to sew"));
+    }
+    let refs: Vec<&Body> = bodies.iter().collect();
+    let mut options = ocad_healing::HealingOptions::new(effective);
+    options.sew_tolerance = tolerance;
+    let sewn = match ocad_healing::sew(&refs, &options) {
+        Ok(result) => result,
+        Err(error) => return Reply::err(Refusal::failed(format!("sew: {error}"))),
+    };
+    if sewn.body.topo().len_solids() == 0 {
+        return Reply::err(Refusal::failed("sewn faces do not close into a solid"));
+    }
+    Reply::ok(adapter.store(sewn.body))
+}
+
 fn cmd_read_step(adapter: &mut Adapter, request: &Value) -> Reply {
     let Some(text) = request.get("text").and_then(Value::as_str) else {
         return Reply::err(Refusal::invalid("`text` is not a string"));
@@ -741,8 +780,8 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "sew",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_sew,
     },
     Command {
         name: "read_step",
@@ -1111,8 +1150,12 @@ fn check_body(body: &Body, t: &Tolerances) -> Vec<String> {
 
 fn read_step_body(text: &str, t: Tolerances) -> Result<Body, Refusal> {
     let file = crate::step_parse::parse_mapped(text.as_bytes()).map_err(Refusal::invalid)?;
+    let mut effective = t;
+    if let Some(uncertainty) = file.uncertainty_mm {
+        effective.linear = effective.linear.max(uncertainty);
+    }
     let bodies = file
-        .instantiated_bodies(&t)
+        .instantiated_bodies(&effective)
         .map_err(|error| Refusal::invalid(format!("instantiate: {error}")))?;
     let mut iter = bodies.into_iter();
     let Some(first) = iter.next() else {
@@ -1289,6 +1332,7 @@ mod tests {
                 "intersection",
                 "difference",
                 "write_step",
+                "sew",
                 "read_step",
                 "volume",
                 "area",

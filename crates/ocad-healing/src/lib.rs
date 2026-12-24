@@ -688,6 +688,27 @@ fn coincident_vertices(body: &Body, tolerance: f64) -> Vec<Defect> {
     if !(tolerance.is_finite() && tolerance > 0.0) {
         return Vec::new();
     }
+    let mut zero_edge_pairs: BTreeSet<(u32, u32)> = BTreeSet::new();
+    for index in 0..body.topo().len_edges() {
+        let edge = EdgeId(index as u32);
+        let (Some(start), Some(end)) = (body.topo().edge_start(edge), body.topo().edge_end(edge))
+        else {
+            continue;
+        };
+        if start == end {
+            continue;
+        }
+        if let (Ok(a), Ok(b)) = (body.point(start), body.point(end))
+            && (a - b).norm() <= tolerance
+        {
+            let pair = if start.0 < end.0 {
+                (start.0, end.0)
+            } else {
+                (end.0, start.0)
+            };
+            zero_edge_pairs.insert(pair);
+        }
+    }
     let mut grid: BTreeMap<(i64, i64, i64), Vec<usize>> = BTreeMap::new();
     let mut defects = Vec::new();
     for index in 0..body.topo().len_vertices() {
@@ -705,7 +726,12 @@ fn coincident_vertices(body: &Body, tolerance: f64) -> Vec<Defect> {
                                 continue;
                             };
                             let distance = (other_point - point).norm();
-                            if distance <= tolerance {
+                            let pair = if (other as u32) < (index as u32) {
+                                (other as u32, index as u32)
+                            } else {
+                                (index as u32, other as u32)
+                            };
+                            if distance <= tolerance && !zero_edge_pairs.contains(&pair) {
                                 defects.push(Defect::CoincidentVertices {
                                     first: VertexId(other as u32),
                                     second: VertexId(index as u32),
@@ -3525,6 +3551,30 @@ mod tests {
             // x = 2, outward +x
             [p(2., 0., 0.), p(2., 2., 0.), p(2., 2., 2.), p(2., 0., 2.)],
         ]
+    }
+
+    #[test]
+    fn zero_length_edge_endpoints_are_not_coincident_defects() {
+        let t = Tolerances::spike();
+        let mut body = Body::new();
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let v0 = body.add_vertex(origin);
+        let v1 = body.add_vertex(origin);
+        let v2 = body.add_vertex(origin);
+        let line = Line3::try_new(origin, Vector3::new(1.0, 0.0, 0.0)).unwrap();
+        body.add_edge(v0, v1, Curve3::Line(line), (0.0, 0.0), t.linear)
+            .unwrap();
+        let defects = coincident_vertices(&body, t.linear);
+        assert!(!defects.iter().any(|defect| matches!(
+            defect,
+            Defect::CoincidentVertices { first, second, .. }
+                if (*first == v0 && *second == v1) || (*first == v1 && *second == v0)
+        )));
+        assert!(defects.iter().any(|defect| matches!(
+            defect,
+            Defect::CoincidentVertices { first, second, .. }
+                if *first == v2 || *second == v2
+        )));
     }
 
     #[test]

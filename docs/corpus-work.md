@@ -343,13 +343,13 @@ cargo xtask bool-corpus diff   --old DIR --new DIR [--out FILE]
 - 结果:
   - 协议: 线协议版本 1.1.0 (`protocol/src/lib.rs` `PROTOCOL_VERSION` 与 `doc/api.md`; crate 版本 2.0.1 不是线版本). 回复 `{"ok":value}` / `{"err":reason,"kind":...}` / `{"crash":message}`; `hello`/`reset` 会话命令; solid 句柄为 worker 内正整数.
   - Adapter API 冻结 (`xtask/src/conformance_adapter.rs`): `FUNCTIONS` 列协议 1.1.0 全部 60 个函数名; `COMMANDS` 为静态 dispatch 表 (`name`/`offered`/`handler`), 未提供函数占表并返回统一 `unsupported`; `RefusalKind`/`Refusal`/`Reply`/`Hello`/`Adapter` 类型; 坏 JSON 回复 `failed`, panic 捕获为 `crash` 后 worker 继续; 句柄跨 `reset` 单调递增. 当前支持 12 个函数: `box`/`cylinder`/`sphere`/`union`/`intersection`/`difference`/`volume`/`area`/`classify`/`check`/`write_step`/`read_step`; 原 `conformance_step::serve` 已合并到此 adapter (`serve`/`adapter` 同一入口), STEP 解析复用 `xtask/src/step_parse.rs`, `read_step` 走 `MappedFile::instantiated_bodies` 合并多个 body, `check` 沿用 `ocad_healing::analyze` 合法性判定.
-  - 原 STEP 夹具门回归: `cargo xtask conformance step` 仍 **total=18 passed=14 failed=0 unsupported=4** (4 个 sew 夹具 unsupported), 无回归.
+  - 原 STEP 夹具门回归: `cargo xtask conformance step` **total=18 passed=18 failed=0 unsupported=0** (2026-12-24 复跑; 4 个 sew 夹具接入 `sew` 后全部通过; 同时修复 runner `hello` 解包与 STEP 不确定度/样条测量/零长度边检查).
   - 最小 family (`box-box`, 本地生成 60 案, seed 1; 盒 lo 0..10 step 0.5 / size 1..10 step 0.5): **60 pass / 0 fail / 0 refused / 0 unsupported / 0 crash**, 其中 40 案交集为空 (覆盖分离/相切与多 solid 并集 STEP 读回). 每案 27 项多面检查 (contract 子集): B0 操作数闭式体积/面积 (4), B1 7 个对象 check 空 issues (7), B2 交集体积+面积闭式 (2), B3 inclusion–exclusion (1), B4 两向差集恒等式 (2), B5 `a∩b`/`b∩a` 体积一致 (1), B6 刚体旋转+平移后重造操作数求交体积不变 (1), B7 布尔不改操作数 (位一致, 2), B9 96 个 Halton 点 classify 对照解析内外 (3, 0 错), B17 并集 STEP round-trip 有效+体积+面积 (3), B20 同输入求交两次位一致 (1). 实测 B3/B4/B5 残差 ~1e-13, B6 ~1e-12; 60 案 debug 二进制约 7.3 s.
 - 产物: `xtask/src/conformance_adapter.rs` (新增), `xtask/src/conformance.rs` (增 `adapter`/`serve`/`run` 子命令与 box-box 本地 runner + 单测), `xtask/src/conformance_step.rs` (移除重复 serve, 保留手写夹具 runner), `xtask/src/main.rs` (注册 `conformance_adapter` module); 报告 `temp/corpus/conformance/report/box-box-local.json` (git 忽略).
 - 决定/偏差:
   - Adapter/runner 全部放 `xtask` 并与既有 `conformance step` 合并为同一 adapter (复用 `step_parse`), 不在 `ocad-draw` 增加任何东西.
   - 本地 runner 自生成种子 + contract 子集多面检查, 不执行上游 suite 二进制/评分器, 不复制 suite 代码/数据; 上游 results format 1 全字段导出与 `--family` 全量驱动留待后续切片.
-  - 已知缺口: 单调用超时控制未接 (上游默认 120s), `distance`/`betti`/`centroid`/`inertia`/`transform`/`sew` 等函数未实现 (返回 `unsupported`), 圆角/倒角/偏移/壳/放样/扫掠等未接线.
+  - 已知缺口: 单调用超时控制未接 (上游默认 120s), `distance`/`betti`/`centroid`/`inertia`/`transform` 等函数未实现 (返回 `unsupported`), 圆角/倒角/偏移/壳/放样/扫掠等未接线; `sew` 已于 2026-12-24 接入 (`ocad_healing::sew`).
 
 ## 10. 开放问题
 
@@ -537,7 +537,7 @@ cargo test --release -p solidcore-ops --test kernel_cases -- --ignored
 | `bool-corpus` | 完成 (fetch/report/diff) | rig 394 tracked 布尔调用 + 116 boolean_tagged; pin_tests 1,327; brep-bench 布尔元数据 | `cargo xtask bool-corpus ...` |
 | `ssi-corpus` | 初版 (fetch/list/run/score; 生产代码稳定后重跑) | 119 案 | `cargo xtask ssi-corpus ...` |
 | `step-corpus` | 完成 (fetch/report/diff/import 诊断/mesh 评分) | 27 STEP 部件 (20 truth) + NIST 33; import: 27/27 解析映射, 30/30 solid 建体成功 + 1/1 壳模型片体 (`bowl_01` 5 面); `--nist`: 33/33 解析映射, 32/32 solid 成功 + 31/31 壳模型片体 (一文件纯三角化无 B-rep); mesh: 27×4 档 **108/108 通过** (生成 76/76 + freeform 4/4 + shop 28/28, 见 §13.1), `--nist` 参考网格评分 33/33 可评分 (11/33 全过, 余为结构性缺口, 见 §13.1), `.bin` 可导出 | `cargo xtask step-corpus ...` |
-| `conformance` | 完成跟踪 (fetch/report/diff) + JSON-line adapter (STEP/构造/布尔/查询) + STEP 手写夹具门 + 本地 box-box runner (`step`/`serve`/`adapter`/`run`) | suite 3.0.2, 5,169 cases, 9 内核; STEP 手写夹具 14/14 可执行通过 (4 个 sew unsupported); box-box 60/60 pass (27 检查/案, 见 §9 2026-12-23) | `cargo xtask conformance ...` |
+| `conformance` | 完成跟踪 (fetch/report/diff) + JSON-line adapter (STEP/构造/布尔/查询) + STEP 手写夹具门 + 本地 box-box runner (`step`/`serve`/`adapter`/`run`) | suite 3.0.2, 5,169 cases, 9 内核; STEP 手写夹具 **18/18 通过** (含 4 个 sew 夹具; 2026-12-24); box-box 60/60 pass (27 检查/案, 见 §9 2026-12-23) | `cargo xtask conformance ...` |
 | `bench-corpus` | 完成 (fetch/report/diff) | 612 案 / 23 类; 595 settled | `cargo xtask bench-corpus ...` |
 | `bool-bench` | 完成 (fetch/report/diff/fetch-data) | 690 数据集条目, 1,902 baseline 案 | `cargo xtask bool-bench ...` |
 | `fixture-corpus` | 完成 (fetch/report/diff/step) | usd-brep 31 brep + 29 期望; springrep 26 文件 (21 STEP 导入/写回门 21/21 clean); cadrs 810 夹具 | `cargo xtask fixture-corpus ...` |

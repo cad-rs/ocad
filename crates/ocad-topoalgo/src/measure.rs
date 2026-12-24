@@ -209,7 +209,16 @@ pub fn face_volume(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, 
             if spline.u_period().is_some() && cancelled_loops_ignoring_degenerate(body, loops)? {
                 return spline_full_face_volume(spline, geometry.sense);
             }
-            spline_trimmed_face_volume(body, use_, spline)
+            match spline_trimmed_face_volume(body, use_, spline) {
+                Ok(volume) => Ok(volume),
+                Err(MeasureError::Unsupported)
+                    if spline.u_period().is_some()
+                        && spline_face_covers_domain(body, use_.face, spline)? =>
+                {
+                    spline_full_face_volume(spline, geometry.sense)
+                }
+                Err(error) => Err(error),
+            }
         }
         Surface::Revolution(surface) => revolution_face_volume(body, use_.face, surface),
         Surface::Extrusion(surface) => extrusion_face_volume(body, use_.face, surface),
@@ -760,6 +769,112 @@ fn spline_full_face_volume(
     }
     let sign = if sense { 1.0 } else { -1.0 };
     Ok(sign * total / 3.0)
+}
+
+/// Whether every boundary edge of a spline face runs along the natural
+/// parameter domain border, so the face spans the whole surface domain with
+/// only collapsed-pole borders omitted from the topological loops.
+fn spline_face_covers_domain(
+    body: &Body,
+    face: ocad_topo::FaceId,
+    spline: &ocad_geom::BSplineSurface,
+) -> Result<bool, MeasureError> {
+    let ((u0, u1), (v0, v1)) = spline.domain();
+    if !(u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite() && u1 > u0 && v1 > v0)
+    {
+        return Ok(false);
+    }
+    let loops = body.topo().face_loops(face).ok_or(MeasureError::Missing)?;
+    let surface = Surface::Spline(spline.clone());
+    let tol_u = 1.0e-5 * (u1 - u0).max(1.0);
+    let tol_v = 1.0e-5 * (v1 - v0).max(1.0);
+    let u_period = spline.u_period();
+    let v_period = spline.v_period();
+    let on_border = |x: f64, lo: f64, hi: f64, period: Option<f64>, tol: f64| -> bool {
+        match period {
+            Some(p) if p > 0.0 => {
+                let r = (x - lo).rem_euclid(p);
+                r <= tol || p - r <= tol
+            }
+            _ => (x - lo).abs() <= tol || (hi - x).abs() <= tol,
+        }
+    };
+    let mut any_edge = false;
+    for loop_ in loops {
+        for use_ in &loop_.uses {
+            let edge = body.edge(use_.edge).map_err(|_| MeasureError::Missing)?;
+            if edge.degenerated {
+                continue;
+            }
+            any_edge = true;
+            let (lo, hi) = if edge.range.0 <= edge.range.1 {
+                (edge.range.0, edge.range.1)
+            } else {
+                (edge.range.1, edge.range.0)
+            };
+            for fraction in [0.2, 0.5, 0.8] {
+                let t = lo + (hi - lo) * fraction;
+                let point = edge.curve.point(t).map_err(|_| MeasureError::Missing)?;
+                let Ok((u, v)) = surface_to_uv_seeded(&surface, point, None) else {
+                    return Ok(false);
+                };
+                if !on_border(u, u0, u1, u_period, tol_u) && !on_border(v, v0, v1, v_period, tol_v)
+                {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(any_edge)
+}
+
+/// Full-domain area of a spline face spanning the natural domain:
+/// tensor-product Gauss quadrature over the knot spans of `|Su x Sv|`.
+fn spline_full_face_area(spline: &ocad_geom::BSplineSurface) -> Result<f64, MeasureError> {
+    let ((u0, u1), (v0, v1)) = spline.domain();
+    if !(u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite() && u1 > u0 && v1 > v0)
+    {
+        return Err(MeasureError::Unsupported);
+    }
+    let order = ocad_math::gauss_points::GAUSS_POINTS_MAX;
+    let xs = ocad_math::gauss_points::gauss_points(order);
+    let ws = ocad_math::gauss_points::gauss_weights(order);
+    let spans = |knots: &[f64], lo: f64, hi: f64| -> Vec<(f64, f64)> {
+        let mut out = Vec::new();
+        for pair in knots.windows(2) {
+            if pair[1] > pair[0] && pair[0] >= lo && pair[1] <= hi {
+                out.push((pair[0], pair[1]));
+            }
+        }
+        if out.is_empty() {
+            out.push((lo, hi));
+        }
+        out
+    };
+    let u_spans = spans(spline.knots_u(), u0, u1);
+    let v_spans = spans(spline.knots_v(), v0, v1);
+    let mut total = 0.0;
+    for &(ua, ub) in &u_spans {
+        let half_u = 0.5 * (ub - ua);
+        let mut inner = 0.0;
+        for &(va, vb) in &v_spans {
+            let half_v = 0.5 * (vb - va);
+            let mut span_sum = 0.0;
+            for (iu, &xu) in xs.iter().enumerate() {
+                let u = ua + half_u * (xu + 1.0);
+                for (iv, &xv) in xs.iter().enumerate() {
+                    let v = va + half_v * (xv + 1.0);
+                    let (_, du, dv) = spline
+                        .point_and_derivatives(u, v)
+                        .map_err(|_| MeasureError::Unsupported)?;
+                    span_sum += ws[iu] * ws[iv] * du.cross(&dv).norm();
+                }
+            }
+            inner += span_sum * half_v;
+        }
+        total += inner * half_u;
+    }
+    Ok(total.abs())
 }
 
 /// Divergence volume of a trimmed non-planar B-spline face: the boundary
@@ -1336,6 +1451,9 @@ pub fn face_area(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, Me
         return Ok(s.radius() * uv_area.abs());
     }
     if let Surface::Spline(s) = surface {
+        if spline_face_covers_domain(body, use_.face, s)? {
+            return spline_full_face_area(s);
+        }
         return spline_face_area(body, use_.face, s);
     }
     if let Surface::Offset(_) = surface {
@@ -3115,6 +3233,41 @@ mod tests {
         assert!(
             (area - expected).abs() < 1e-7,
             "spline cylinder wall area {area}"
+        );
+    }
+
+    #[test]
+    fn whole_spline_sphere_measures_area_and_volume() {
+        use ocad_geom::convert_surface::sphere_to_bspline;
+        let radius = 5.0;
+        let mut body = ocad_build::prim::sphere_solid(radius).unwrap();
+        let face = FaceId(0);
+        let Surface::Sphere(sphere) = body.face(face).unwrap().surface.clone() else {
+            panic!("sphere face");
+        };
+        let spline = sphere_to_bspline(&sphere).unwrap();
+        body.set_face_surface(face, Surface::Spline(spline))
+            .unwrap();
+        let pi = std::f64::consts::PI;
+        let volume = solid_volume(&body, SolidId(0), &tols()).unwrap();
+        let expected_volume = 500.0 * pi / 3.0;
+        assert!(
+            (volume - expected_volume).abs() < 1e-6,
+            "spline sphere volume {volume}"
+        );
+        let area = face_area(
+            &body,
+            &FaceUse {
+                face,
+                sense: Sense::Forward,
+            },
+            &tols(),
+        )
+        .unwrap();
+        let expected_area = 100.0 * pi;
+        assert!(
+            (area - expected_area).abs() < 1e-6,
+            "spline sphere area {area}"
         );
     }
 

@@ -20,6 +20,7 @@ use crate::corpus_common::{read_repo_snapshot, repo_root, take_value, verify_hea
 const DEFAULT_DIR: &str = "temp/corpus/conformance";
 const TIERS: [f64; 4] = [1e-7, 1e-6, 1e-5, 1e-3];
 const TIER_LABELS: [&str; 4] = ["1e-7", "1e-6", "1e-5", "1e-3"];
+const SEW_TOLERANCE: f64 = 2.0e-3;
 
 #[derive(Clone, Copy)]
 enum Mode {
@@ -49,6 +50,7 @@ fn fixtures() -> Vec<Fixture> {
     let hyperbola_section = 2.0 * (t.sinh() * t.cosh() - t);
     let hyperbola_volume = 2.0 * hyperbola_section;
     let hyperbola_area = hyperbola_volume + 2.0 * (2.0 * t.sinh() + 7.066562900591665);
+    let lens_arc = (3.0 * 10f64.sqrt() + 3f64.asinh()) / 3.0;
     vec![
         Fixture {
             family: "fixture-slab-read",
@@ -103,22 +105,22 @@ fn fixtures() -> Vec<Fixture> {
             family: "fixture-sew-ball",
             file: "ball-as-one-face.stp",
             mode: Mode::Sew,
-            volume: 0.0,
-            area: 0.0,
+            volume: 500.0 * pi / 3.0,
+            area: 100.0 * pi,
         },
         Fixture {
             family: "fixture-sew-cone",
             file: "cone-as-one-face-and-its-base.stp",
             mode: Mode::Sew,
-            volume: 0.0,
-            area: 0.0,
+            volume: 250.0 * pi / 3.0,
+            area: 25.0 * pi + 5.0 * pi * 125f64.sqrt(),
         },
         Fixture {
             family: "fixture-sew-lens",
             file: "lens-prism-faces.stp",
             mode: Mode::Sew,
-            volume: 0.0,
-            area: 0.0,
+            volume: 4.0,
+            area: 8.0 + 2.0 * lens_arc,
         },
         Fixture {
             family: "fixture-sew-two-squares",
@@ -205,7 +207,7 @@ pub fn cmd_step(args: &[String]) -> Result<(), String> {
     let out_path = out.unwrap_or_else(|| dir.join("report").join("step_fixtures.tsv"));
     let exe = std::env::current_exe().map_err(|e| format!("current executable: {e}"))?;
     let mut adapter = Adapter::spawn(&exe)?;
-    let hello = adapter.call(&json!({"cmd": "hello"}))?;
+    let hello = reply_ok(&adapter.call(&json!({"cmd": "hello"}))?)?;
     let supported: Vec<String> = hello
         .get("supports")
         .and_then(Value::as_array)
@@ -324,14 +326,22 @@ fn run_fixture(
         row.detail = "sew is not offered".to_string();
         return Ok(row);
     }
-    let reply = adapter.call(&json!({"cmd": "read_step", "text": text}))?;
+    let reply = if seeks_sew {
+        adapter.call(&json!({
+            "cmd": "sew",
+            "text": text,
+            "tolerance": SEW_TOLERANCE,
+        }))?
+    } else {
+        adapter.call(&json!({"cmd": "read_step", "text": text}))?
+    };
     if let Some((kind, reason)) = reply_error(&reply) {
-        if seeks_sew {
-            row.outcome = if kind == "unsupported" {
-                "unsupported".to_string()
+        if matches!(fixture.mode, Mode::Unsewn) {
+            if kind == "unsupported" {
+                row.outcome = "unsupported".to_string();
             } else {
-                "refused".to_string()
-            };
+                row.outcome = "refused".to_string();
+            }
             row.detail = format!("{kind}: {reason}");
             return Ok(row);
         }
@@ -340,6 +350,9 @@ fn run_fixture(
         } else if matches!(fixture.mode, Mode::Flagged | Mode::HeldOrRefused) {
             row.outcome = "pass".to_string();
             row.detail = format!("refused: {kind}: {reason}");
+        } else if matches!(fixture.mode, Mode::Sew) {
+            row.outcome = "fail".to_string();
+            row.detail = format!("sew failed: {kind}: {reason}");
         } else {
             row.outcome = "fail".to_string();
             row.detail = format!("read failed: {kind}: {reason}");
