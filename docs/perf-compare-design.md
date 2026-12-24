@@ -77,6 +77,7 @@ ocad/
       springrep/
       workpiece/
       occt/                     # OCCT 8.0.2 参考列：通过 cadrum 0.9.3 封装
+      occtrust/                 # OCCT-Rust（occt-rs）纯 Rust 内核列：独立 pin 与适配器
       (geop/ ... 按需)
     cases/                      # 内核无关用例（JSON/TOML）+ 生成器
     corpus/manifest.toml        # 外部 STEP 语料 pin（URL/提交/SHA-256/许可/参考值）
@@ -216,12 +217,20 @@ cargo xtask perf ... (驱动，位于根 workspace)
 | `springrep` | `springcraft-ai/springrep`，独立 pin | MIT OR Apache-2.0 | `perf/adapters/springrep/` | 零外部依赖，适合作为协议验证的首个外部适配器 |
 | `workpiece` | `geop-cad/Workpiece`，独立 pin | MIT OR Apache-2.0 | `perf/adapters/workpiece/` | 已接入：基元/布尔/圆角/倒角/STEP 读写；只依赖 core/lib/ops 内核库，避开桌面与渲染宿主 |
 | `occt` | `lzpel/cadrum` 0.9.3（封装 OCCT 8.0.2），独立 pin | MIT（cadrum）+ LGPL-2.1-with-OCCT-exception（OCCT） | `perf/adapters/occt/` | 参考列（C++ OCCT 经 Rust 绑定驱动）：基元/布尔/圆角/倒角/STEP 读写；预编译 OCCT 8.0.2 静态链接、独立进程、不链接进 ocad |
+| `occtrust` | `Thrivima-Labs/OCCT-Rust`（`occt-rs`，纯 Rust 移植 OCCT 8.0.2），独立 pin | LGPL-2.1-only WITH OCCT-exception-1.0 | `perf/adapters/occtrust/` | 已接入：基元/布尔/圆角/倒角/STEP 读写；直接依赖上游 9 个内核 crates（prim/bop/fillet/io/topo/gprop/check/gp/brepadaptor），独立构建、独立进程，不链接进 ocad |
 
 **OCCT 参考列构建说明（2026-12-24）**
 
 - `occt` 通过 `lzpel/cadrum` 0.9.3（pin `eec78062bae6`）封装 OCCT 8.0.2；cadrum 的 build script 在首次构建时从 GitHub Release `occt-8_0_2_rev0` 下载目标平台的预编译 OCCT 8.0.2 静态库 tar.xz（macOS aarch64 约 18 MB，已验证）。
 - 网络受限时可先把 `occt-8_0_2_rev0-<target>.tar.xz` 下载到本机，再用 `CADRUM_PREBUILT_URL=file:///abs/path/...tar.xz` 构建；`kernel.toml` 的 `unset_env = ["OCCT_ROOT"]` 会移除宿主机 OCCT 环境变量，避免 cadrum 误用其他版本（例如宿主机上的 OCCT 7.9）。
 - cadrum 0.9.3 未暴露 BRepCheck；适配器的 `verify` 通过体积/面积/包围盒有限且非零、拓扑计数非空以及用例声明的闭式真值判断有效性，`vertices` 记为缺省（报告留空）。这一点已写入 `hello.config` 与测量备注。
+
+**OCCT-Rust 列构建说明（2026-12-24）**
+
+- `occtrust` 通过 `Thrivima-Labs/OCCT-Rust` 工作区（pin `0225436fec7d`，纯 Rust，上游 crates 仅使用路径依赖与标准库）接入；适配器 `perf/adapters/occtrust/` 在独立包与锁文件中以 `[dev-dependencies]` 路径引用上游 prim/bop/fillet/io/topo/gprop/check crates，不依赖宿主机 OCCT 或预编译库。
+- 上游源码由 `cargo xtask perf fetch --id occtrust` 以 sparse checkout 拉取到 `temp/perf/vendor/occtrust/`；`kernel.toml` 固定 commit、许可证与 sparse 模式（根 `Cargo.toml`/`Cargo.lock`、许可证文件与 `crates/**`）。
+- 构建差异（macOS 链接 shim）：上游几何 crate 在 `extern "C"` 中声明 glibc `sincos` 以保持与 OCCT 逐位一致，macOS libSystem 无该符号，直接链接失败；适配器仅在 `cfg(target_os = "macos")` 下提供同名本地符号转发到 `sin`/`cos`（Linux 不启用，上游源码不改），`hello.config` 与结果备注记录该平台差异。
+- 适配器 `verify` 使用上游 shape validity analyzer（开启几何控制）与 gprop 体积/面积计算判定 `valid`/`closed`，拓扑计数通过 shape map 去重统计；遇到上游尚未移植的精确 pcurve 自交检查返回 `NotImplemented` 时，按上游 fillet 测试同样做法退回仅拓扑控制，并在 `check_notes` 记录跳过项。
 
 **第二梯队与后续候选（同样只需加目录与注册，不改核心）**
 
@@ -303,6 +312,7 @@ temp/perf/results/<run>/
 - 不新开仓库：工具放本仓库 `perf/`；外部内核通过适配器包的 dev-dependencies 引入，驱动为 `cargo xtask perf`。
 - `truck` 上游已停止更新，不比较性能、不建立适配器。
 - OCCT 参照列（2026-12-24 按用户确认加入）：`occt` 通过 cadrum 0.9.3 封装 OCCT 8.0.2 作为独立参考列接入，不链接进 ocad；构建与隔离说明见 §5。
+- OCCT-Rust 列（2026-12-24 按用户确认加入）：`occtrust` 接入 `Thrivima-Labs/OCCT-Rust`（纯 Rust 移植 OCCT 8.0.2，独立 pin 与独立适配器），与 `occt` 参考列及 `ocad` 各自独立，不链接进 ocad；构建差异见 §5。
 - 结果保存：原始数据留本机 `temp/perf/results/`，摘要报告提交到 `docs/perf-results/`（含可复现命令与 manifest 哈希）。
 - 构建配置：默认各自最佳配置并完整记录；统一 stock release 仅作单独对照列。
 - 验证口径：P1 闭式真值 + 几何不变量 + 有效性/闭合性；P2 独立/交叉读取器验证 STEP 写出与复杂操作；拓扑计数只作参考。
