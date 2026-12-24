@@ -1734,12 +1734,13 @@ struct AssembleState<'a> {
     /// identity of the flat body. Reference orientations ride the uses,
     /// not the rows.
     memo: HashMap<(usize, [u64; 12]), Assembled>,
-    /// The welded vertex rows: a flat body merges coincident vertex
-    /// instances (the same TShape referenced under locations that
-    /// evaluate to the same world point) — the file's instance identity
-    /// is finer than the flat body's. Linear scan; the corpus files stay
-    /// small.
-    welds: Vec<(Point3<f64>, f64, VertexId)>,
+    /// The welded vertex rows: a flat body merges coincident instances of
+    /// the same vertex record (the record referenced under different
+    /// locations that evaluate to the same world point). Distinct vertex
+    /// records stay distinct even when their tolerance spheres overlap:
+    /// the file's topology is authoritative. Linear scan; the corpus files
+    /// stay small.
+    welds: Vec<(usize, Point3<f64>, f64, VertexId)>,
 }
 
 #[derive(Clone)]
@@ -1822,24 +1823,24 @@ fn assemble(
             // wider of the two tolerances; the surviving row then carries
             // the wider tolerance, so it still covers both records.
             let mut hit = None;
-            for (i, (q, tol, _)) in state.welds.iter().enumerate() {
-                if (world - *q).norm() <= tolerance.max(*tol) {
+            for (i, (record, q, tol, _)) in state.welds.iter().enumerate() {
+                if *record == record_index && (world - *q).norm() <= tolerance.max(*tol) {
                     hit = Some(i);
                     break;
                 }
             }
             match hit {
                 Some(i) => {
-                    let (id, tol) = (state.welds[i].2, state.welds[i].1);
+                    let (id, tol) = (state.welds[i].3, state.welds[i].2);
                     if *tolerance > tol {
                         state.builder.set_vertex_tolerance(id, *tolerance);
-                        state.welds[i].1 = *tolerance;
+                        state.welds[i].2 = *tolerance;
                     }
                     assembled.vertices.push(id);
                 }
                 None => {
                     let id = state.builder.add_vertex_with_tolerance(world, *tolerance);
-                    state.welds.push((world, *tolerance, id));
+                    state.welds.push((record_index, world, *tolerance, id));
                     assembled.vertices.push(id);
                 }
             }
@@ -2344,6 +2345,32 @@ So
         assert!(
             (line.origin() - Point3::new(6.0, 1.0, 0.0)).norm() < 1e-12,
             "the edge curve follows the root location"
+        );
+    }
+
+    #[test]
+    fn restores_distinct_vertex_records_within_overlapping_tolerances() {
+        let text = std::fs::read_to_string("/Users/alex/works/opencascade-dataset-7.9.0/brep/b201")
+            .expect("corpus dataset present");
+        let body = read_brep_body(&text).unwrap();
+        let topo = body.topo();
+        let mut low = None;
+        let mut stepped = None;
+        for index in 0..topo.len_vertices() as u32 {
+            let id = VertexId(index);
+            let p = body.point(id).unwrap();
+            if (p - Point3::new(-25.0, 25.0, -25.0)).norm() < 1e-6 {
+                low = Some(id);
+            }
+            if (p - Point3::new(-25.0, 25.0, -24.44561386108)).norm() < 1e-6 {
+                stepped = Some(id);
+            }
+        }
+        let low = low.expect("corner vertex");
+        let stepped = stepped.expect("stepped vertex");
+        assert_ne!(
+            low, stepped,
+            "distinct vertex records 0.55 apart must not weld through a tolerance sphere"
         );
     }
 }

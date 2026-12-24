@@ -3144,3 +3144,30 @@ bool 12/12, 哨兵全绿. 测量层 ocad-topoalgo 零改动, 语料门与 pin �
 
 - `cargo check -p ocad-draw --tests`、`cargo check -p xtask` 通过。
 - 语料批处理验证：`OCAD_CORPUS_FILTER=boolean/bcut_simple/G` **9 passed / 0 failed**，日志中仅出现 **1 个 tclsh**（测试内 13.64s，含 G6 的 4.85s），证明 9 案合并为一个解释器且逐案检查通过；`OCAD_CORPUS_FILTER=boolean/bopcommon_complex/E` 仅 **1 个 tclsh**，正确得到 **0 passed / 2 failed / 7 skipped(data)**，失败详情为 E3/E4 的相切退化错误，说明逐案 stdout/stderr、错误码与 skip 分类在批内相互隔离。两批测试均只启动一次解释器；不再逐案启动 `tclsh`。本 slice 未重跑完整 `cargo xtask ci`（按用户要求避免重复长 CI）。
+
+## 175. 布尔测试网格 bopcommon_complex 修复：顶点身份、壳侧分类、切线/椭圆截面与微小单元 (2026-12-25)
+
+### 175.1 参考 (规则 6, 只读)
+
+- BRep 顶点身份：OCCT 的 `TopoDS_Vertex` 是独立拓扑记录，BRep 持久化不会因为两个顶点的容差球相交而合并它们；`b201` 中 `(-25,25,-25)` 与 `(-25,25,-24.44561386108)` 是两个不同顶点记录（相距 0.554，各自容差 1.0749745），其边 25 的几何端点确实不同。旧 `brep_reader` 使用全局最大容差焊接，把它们合并成同一顶点，导致该边 `start == end`、面 9 边界环误接并破坏 K2 的壳/环拓扑。`a158/b148` 等球面文件同样依赖记录身份而不是容差大小。
+- 壳侧分类：`BOPAlgo_Tools::ClassifyFaces` → `BOPTools_AlgoTools::IsInternalFace` → `ComputeState(face, solid, Precision::Confusion())` 以面上采样点相对另一实体的分类状态（`BRepClass3d_SolidClassifier`）决定 IN/OUT/ON；`ON` 不算 IN。旧 builder 从面样本沿法向向内推进再分类，在 I3（正方体各面中心与内切球相切）中沿切线法向推进的点始终落入球内，把 box 壳误判为在球内；H8 中 A 底部平面与 B 底面共面，直接采样为 `OnBoundary`，但同一壳体的其他面样本含 `Inside` 且无 `Outside`，应判为在另一实体内。
+- J1 微小区域：`IntTools_Context::FClass2d`（`IntTools_Context.cxx:225-242`）把 `BRep_Tool::Tolerance(face)` 直接作为 `IntTools_FClass2d` 的 UV 容差（`IntTools_Context.cxx:238`），不是转换后的 3D 容差。`a158/b148` 球半径 43.3、面容差 0.003，球面交线小圆在 UV 中半径约 2.16e-4，远小于该 UV 容差；参考只下降 **face tolerance** 到 1e-7（保持 edge/vertex 容差 0.003）时 `bopcommon` 恢复出与我们完全一致的 1V/1E/2W/2F/SHELL1/SOLID1、面积 0.000550103 的透镜；只下降 edge 或 vertex 容差仍为空，`btolx` 同时下降全部容差也得到该透镜。因此 J1 的 stock 空结果来自参考面分类器的这项 UV 容差行为，而非几何求交缺失。
+- E3/E4 相切与椭圆截面：`IntPatch_ImpImpIntersection.cxx` 的 `IntPCy`（L3200-3255）在平面-圆柱相切时生成带 tangent 标志的 `IntPatch_GLine`；`IntTools_FaceFace::MakeCurve`/`ComputeTolReached3d`（L613-690）保留该曲线并设置曲线/切向容差，`BOPAlgo_PaveFiller_6.cxx`（L578-609）把其加入截面边与 pave block；结果中两条相切母线分别切分圆柱壁和圆盘，参考 E3 结果为 4 个圆柱壁片（各面积 3210.73）+2 个半圆盘（各面积 8835.73），总表面 30514.4。`BOPAlgo` 对椭圆截面的裁剪基于参数域/边界交点与 `PutToBoundary`，不会丢弃椭圆本身。
+
+### 175.2 决策
+
+- `crates/ocad-draw/src/brep_reader.rs`：顶点焊接仅在同一 BRep 顶点记录（同一 record index，位置链不同）之间进行，保留不同顶点记录即使其容差球重叠；新增 `restores_distinct_vertex_records_within_overlapping_tolerances` 固定 `b201` 两顶点不合并。
+- `crates/ocad-modeling/src/builder.rs`：`in_other` 改为直接分类壳体各面样本（`classify_point_in_body`）；当首样本为 `OnBoundary` 时扫描该壳所有面样本，要求至少一个 `Inside` 且无 `Outside` 才判在另一实体内。I3 的 6 面切触 box 壳无 `Inside` 判否，H8 的共面/内含混合壳含 `Inside` 且无 `Outside` 判是，K2 由记录身份恢复其正确壳拓扑。
+- `crates/ocad-modeling/src/boolean.rs`：
+  - `collect_regions` 在 UV 折线包围盒（含闭合曲线的 `piece_uv_polyline` 内部采样）上标记 `Region.tiny`（宽、高均 ≤ 该面容差），不再直接丢弃区域；`build_general_fuse` 仅在组装壳后跳过“全部由 tiny 面构成的壳”。J1 Common 的透镜 tiny 单元被跳过而得到空结果；boptuc E7 的球壳大单元保留，面积 23561.8 通过。
+  - 旧 pass 中 `SurfacePairResult::Tangent(curves)` 已并入共享节曲线 arm（与 `Curves`/`Mixed` 同一去重、曲线表面记录路径），不再作为相切退化错误。
+  - `raw_section_param` 增加椭圆精确参数投影（`atan2(rel·x_dir/a, rel·y_dir/b)` 并验证回代距离 ≤ `t.linear`），使椭圆截面能参与 break/裁剪。
+  - `trim_section` 的椭圆 arm 采用闭合参数域上的 512 点成员扫描 + 二分求真实域边界过渡；对不引起成员翻转的边界相交（切触/近似重合）按参数聚类取圆均值合并为单一切点，并按周期 wrap 生成连续截面片；Parabola/Hyperbola 仍保留不产出截面的既有差异。
+  - 面参数跨度可能为无穷（平面/圆柱等解析面）时，`PutToBoundary` 式端点吸附容差不再为 0，回退到 `max(t.linear, section.reached, 1e-5)`；截面端点 vertex pool 使用 `max(t.linear, 1e-5)` 合并独立裁剪产生的同一截面角点（E3 切线/两椭圆在 A 边界的微小投影差），普通原始顶点/边仍用 `pool_t`。
+- 保留的差异（记录）：椭圆切触聚类阈值 `cluster_tol=1e-4` 与截面端点顶点焊接下限 `1e-5` 是针对当前解析面裁剪误差的工程下限；椭圆裁剪未接入参考精确边界边曲线求交（使用成员二分 + 聚类）；Parabola/Hyperbola 截面仍不进入布尔裁剪；Torus/其它解析面的相切曲线仍按既有梯级处理。
+
+### 175.3 实现与验证
+
+- 代码：`crates/ocad-draw/src/brep_reader.rs`、`crates/ocad-modeling/src/{boolean.rs,builder.rs}`。
+- 语料（官方 profile，单进程批处理）：`boolean/bopcommon_complex` **62 passed / 0 failed / 53 skipped(data)**（此前 57/5/53，E3/E4/I3/J1/K2 全部修复且 H1/H8/J2 等无回归）；`boolean/boptuc_complex` **60 passed / 0 failed / 13 skipped(data)**（E7 经 tiny 单元规则回归验证通过）。单案复验：E3/E4/H8/H1/K2/I3/J1/J2/E7 均通过。
+- 单测/静态：`ocad-modeling --lib` **142 passed**；`cargo test -p ocad-draw --lib brep_reader` **3 passed**（含新增顶点身份测试）；`cargo clippy -p ocad-modeling -p ocad-draw --all-targets -- -D warnings -A missing_docs`、`cargo fmt --all -- --check` 通过。未重跑完整 `cargo xtask ci`（按用户要求只做受影响网格和单测验证，避免再耗时长 CI）。

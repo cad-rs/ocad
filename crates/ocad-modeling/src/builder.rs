@@ -646,6 +646,7 @@ struct FaceImage {
     internal_loops: Vec<Loop>,
     edge_set: Vec<EdgeId>,
     sample: Point3<f64>,
+    tiny: bool,
 }
 
 /// One mapped face image: the welded face plus whether its source outward
@@ -674,6 +675,7 @@ struct FaceDef {
     loops: Vec<Vec<(EdgeId, bool)>>,
     internal_loops: Vec<Vec<(EdgeId, bool)>>,
     sample: Point3<f64>,
+    tiny: bool,
 }
 
 /// One split solid cell present in the source operands' image sets.
@@ -1026,6 +1028,7 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
             internal_loops,
             edge_set: edges_used.into_iter().collect(),
             sample,
+            tiny: region.tiny,
         });
     }
 
@@ -1162,6 +1165,7 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
                     loops,
                     internal_loops,
                     sample: img.sample,
+                    tiny: img.tiny,
                 },
             )
         })
@@ -1273,6 +1277,12 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
             if shell.is_empty() {
                 continue;
             }
+            if shell
+                .iter()
+                .all(|(face, _)| rep_faces.get(face).is_some_and(|def| def.tiny))
+            {
+                continue;
+            }
             let mut key_u32: Vec<u32> = shell.iter().map(|(f, _)| f.0).collect();
             key_u32.sort();
             key_u32.dedup();
@@ -1328,36 +1338,44 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
                 std::cmp::Ordering::Less => false,
                 std::cmp::Ordering::Equal => first_inward,
             };
-            // Probe the cell interior from its face sample, halving the
-            // inward step until the point is inside this cell. Thin shells
-            // need a step below their wall thickness, and the adaptive
-            // halving lands inside them while staying clear of the other
-            // body's boundary tolerance.
-            let mut in_other = false;
-            if !inward {
+            let in_other = if !inward {
                 let other_body = &engine.bodies[other_side as usize];
-                let mut step = eps;
-                for _ in 0..24 {
-                    let p_in = sample - step * normal;
-                    if point_in_faces(&shell, p_in) {
-                        match classify_point_in_body(
-                            other_body,
-                            p_in,
-                            t,
-                            &mut own_caches[other_side as usize],
-                        ) {
-                            Ok(PointClass::Inside) => {
-                                in_other = true;
-                                break;
+                let direct = classify_point_in_body(
+                    other_body,
+                    sample,
+                    t,
+                    &mut own_caches[other_side as usize],
+                );
+                match direct {
+                    Ok(PointClass::Inside) => true,
+                    Ok(PointClass::OnBoundary) => {
+                        let mut any_inside = false;
+                        let mut any_outside = false;
+                        for &(ff, _) in &shell {
+                            let Some(df) = rep_faces.get(&ff) else {
+                                continue;
+                            };
+                            match classify_point_in_body(
+                                other_body,
+                                df.sample,
+                                t,
+                                &mut own_caches[other_side as usize],
+                            ) {
+                                Ok(PointClass::Inside) => any_inside = true,
+                                Ok(PointClass::Outside) => {
+                                    any_outside = true;
+                                    break;
+                                }
+                                _ => {}
                             }
-                            Ok(PointClass::Outside) => break,
-                            Ok(PointClass::OnBoundary) => {}
-                            Err(_) => break,
                         }
+                        any_inside && !any_outside
                     }
-                    step *= 0.5;
+                    _ => false,
                 }
-            }
+            } else {
+                false
+            };
             crate::trace!(
                 "cells",
                 "{side:?} shell faces={} inward={inward} in_other={in_other}",

@@ -2072,11 +2072,6 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                         }
                     }
                 }
-                ocad_geomalgo::SurfacePairResult::Tangent(_) => {
-                    return Err(BoolError::DegenerateContact(format!(
-                        "tangential contact: faces {face_a:?} (A) and {face_b:?} (B)"
-                    )));
-                }
                 ocad_geomalgo::SurfacePairResult::Regions(_) => {
                     // The region boundary output only exists for the
                     // windowed section callers; the windowless boolean
@@ -2090,7 +2085,8 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                         "point contact: faces {face_a:?} (A) and {face_b:?} (B)"
                     )));
                 }
-                ocad_geomalgo::SurfacePairResult::Curves(curves)
+                ocad_geomalgo::SurfacePairResult::Tangent(curves)
+                | ocad_geomalgo::SurfacePairResult::Curves(curves)
                 | ocad_geomalgo::SurfacePairResult::Mixed { curves, points: _ } => {
                     for curve in curves {
                         let curve = canonical_section(curve);
@@ -2257,7 +2253,11 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                     }
                 }
             }
-            let atol = if atol.is_finite() { atol * 1.0e-3 } else { 0.0 };
+            let atol = if atol.is_finite() {
+                atol * 1.0e-3
+            } else {
+                t.linear.max(section.reached).max(1.0e-5)
+            };
             for piece in &mut trimmed {
                 piece.section = curve_index;
                 for end in [&mut piece.ends.0, &mut piece.ends.1] {
@@ -2341,9 +2341,17 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
     }
     split.section_curves = section_curves;
     split.section_reached = section_reached;
+    // Independent face trims can place the same section corner a few
+    // projection residuals apart (a tangent boundary line meeting two
+    // ellipses); weld section ends above that residual so the arrangement
+    // shares one corner vertex.
+    let section_pool_t = Tolerances {
+        linear: t.linear.max(1.0e-5),
+        angular: t.angular,
+    };
     for mut piece in pieces {
-        let end0 = split.vertex(piece.ends.0, &pool_t);
-        let end1 = split.vertex(piece.ends.1, &pool_t);
+        let end0 = split.vertex(piece.ends.0, &section_pool_t);
+        let end1 = split.vertex(piece.ends.1, &section_pool_t);
         piece.ends_v = (end0, end1);
         split.sections.push(piece);
     }
@@ -2757,6 +2765,18 @@ fn raw_section_param(curve: &SectionCurve, p: Point3<f64>, t: &Tolerances) -> Op
                     .rem_euclid(std::f64::consts::TAU),
             )
         }
+        SectionCurve::Ellipse(e) => {
+            let major = e.major_radius();
+            let minor = e.minor_radius();
+            if !(major.is_finite() && minor.is_finite() && major > 0.0 && minor > 0.0) {
+                return None;
+            }
+            let rel = p - e.center();
+            let cx = rel.dot(&e.x_dir()) / major;
+            let sy = rel.dot(&e.y_dir()) / minor;
+            let param = ocad_math::deterministic::atan2(sy, cx).rem_euclid(std::f64::consts::TAU);
+            ((e.point(param) - p).norm() <= t.linear).then_some(param)
+        }
         // March-carried spline sections: the projection the conic arms
         // never needed (sampled bracket + Newton onto the carrier).
         SectionCurve::Spline(sp) => {
@@ -2764,7 +2784,7 @@ fn raw_section_param(curve: &SectionCurve, p: Point3<f64>, t: &Tolerances) -> Op
             let on = (sp.point(foot).ok()? - p).norm() <= t.linear;
             on.then_some(foot)
         }
-        SectionCurve::Ellipse(_) | SectionCurve::Parabola(_) | SectionCurve::Hyperbola(_) => None,
+        SectionCurve::Parabola(_) | SectionCurve::Hyperbola(_) => None,
     }
 }
 
@@ -2865,13 +2885,127 @@ fn trim_section(
         inside_faces_gate(a, b, &section.faces, point_at(param), gate, domains)
     };
     match curve {
-        SectionCurve::Ellipse(_) | SectionCurve::Parabola(_) | SectionCurve::Hyperbola(_) => {
-            // The closed-form conic sections carry no boolean trim window
-            // yet: the sections contribute no pieces (the recorded
-            // divergence — a rejection here turned the corpus's
-            // cone-over-prism cuts red, their imprints riding the
-            // remaining sections).
+        SectionCurve::Parabola(_) | SectionCurve::Hyperbola(_) => {
+            // The open conic sections carry no boolean trim window yet:
+            // they contribute no pieces.
             return Ok(pieces);
+        }
+        SectionCurve::Ellipse(_) => {
+            let tau = std::f64::consts::TAU;
+            let samples = 512usize;
+            let mut transitions = Vec::new();
+            let mut prev_param = 0.0;
+            let mut prev_inside = inside_every(0.0);
+            for k in 1..=samples {
+                let param = tau * k as f64 / samples as f64;
+                let inside = inside_every(param);
+                if inside != prev_inside {
+                    let mut lo = prev_param;
+                    let mut hi = param;
+                    for _ in 0..60 {
+                        let mid = 0.5 * (lo + hi);
+                        let (a, b) = (point_at(lo), point_at(hi));
+                        if (b - a).norm() <= t.linear {
+                            break;
+                        }
+                        if inside_every(mid) == prev_inside {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    transitions.push(0.5 * (lo + hi));
+                }
+                prev_param = param;
+                prev_inside = inside;
+            }
+            // Boundary intersections that do not change membership are
+            // tangential touches (or near-coincident approximation noise);
+            // collapse each touch to one point so the arrangement carries a
+            // single contact vertex.
+            let eps = 1.0e-4;
+            let mut tangencies: Vec<f64> = cuts
+                .iter()
+                .map(|p| p.rem_euclid(tau))
+                .filter(|p| {
+                    let before = inside_every((p - eps).rem_euclid(tau));
+                    let after = inside_every((p + eps).rem_euclid(tau));
+                    before == after
+                })
+                .collect();
+            tangencies.sort_by(|x, y| x.total_cmp(y));
+            let cluster_tol = 1.0e-4;
+            let mut cuts_all: Vec<f64> = transitions.clone();
+            if !tangencies.is_empty() {
+                let mut clusters: Vec<Vec<f64>> = Vec::new();
+                let mut i = 0usize;
+                while i < tangencies.len() {
+                    let mut cluster = vec![tangencies[i]];
+                    i += 1;
+                    while i < tangencies.len() && tangencies[i] - tangencies[i - 1] <= cluster_tol {
+                        cluster.push(tangencies[i]);
+                        i += 1;
+                    }
+                    clusters.push(cluster);
+                }
+                if clusters.len() >= 2 {
+                    let last = clusters.last().cloned().unwrap_or_default();
+                    let first = clusters.first().cloned().unwrap_or_default();
+                    if let (Some(&lo), Some(&hi)) = (first.first(), last.last())
+                        && lo + tau - hi <= cluster_tol
+                    {
+                        clusters.pop();
+                        if let Some(first_cluster) = clusters.first_mut() {
+                            let mut merged = last;
+                            merged.append(first_cluster);
+                            *first_cluster = merged;
+                        }
+                    }
+                }
+                for cluster in clusters {
+                    let (mut sum_sin, mut sum_cos) = (0.0, 0.0);
+                    for p in &cluster {
+                        let s = ocad_math::deterministic::sin(*p);
+                        let c = ocad_math::deterministic::cos(*p);
+                        sum_sin += s;
+                        sum_cos += c;
+                    }
+                    let mean = ocad_math::deterministic::atan2(sum_sin, sum_cos).rem_euclid(tau);
+                    cuts_all.push(mean);
+                }
+            }
+            cuts_all.sort_by(|x, y| x.total_cmp(y));
+            dedup_params(&mut cuts_all, t);
+            if cuts_all.is_empty() {
+                if inside_every(0.0) {
+                    pieces.push(SectionPiece {
+                        section: usize::MAX,
+                        range: (0.0, tau),
+                        ends: (point_at(0.0), point_at(0.0)),
+                        ends_v: (usize::MAX, usize::MAX),
+                        faces: section.faces.clone(),
+                    });
+                }
+            } else {
+                for i in 0..cuts_all.len() {
+                    let a = cuts_all[i];
+                    let b = if i + 1 < cuts_all.len() {
+                        cuts_all[i + 1]
+                    } else {
+                        cuts_all[0] + tau
+                    };
+                    let mid = 0.5 * (a + b);
+                    if inside_every(mid) {
+                        pieces.push(SectionPiece {
+                            section: usize::MAX,
+                            range: (a, b),
+                            ends: (point_at(a), point_at(b)),
+                            ends_v: (usize::MAX, usize::MAX),
+                            faces: section.faces.clone(),
+                        });
+                    }
+                }
+            }
         }
         SectionCurve::Line(l) => {
             let mut lo = f64::INFINITY;
@@ -4354,6 +4488,10 @@ pub(crate) struct Region {
     /// (computed before the per-face normalization), when the loop encloses
     /// area; `None` for degenerate zero-area rings.
     raw_loop_sign: Option<f64>,
+    /// The region's uv footprint is below the face tolerance: the reference
+    /// face classifier cannot resolve it, so cells built only from such
+    /// regions collapse.
+    pub(crate) tiny: bool,
 }
 
 fn classify_regions(
@@ -4533,7 +4671,27 @@ fn collect_regions(
                 })
                 .collect();
             let groups = group_cycles(&cycles, &pieces, &surface, t)?;
+            let face_tolerance = own
+                .face(face)
+                .map(|geometry| geometry.tolerance)
+                .unwrap_or(t.linear);
             for group in groups {
+                let mut uv_lo = (f64::INFINITY, f64::INFINITY);
+                let mut uv_hi = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+                for cycle in &group {
+                    for &(piece, _) in &cycle.uses {
+                        if let Some(uv_piece) = pieces.get(piece) {
+                            for (u, v) in piece_uv_polyline(uv_piece, &surface) {
+                                uv_lo.0 = uv_lo.0.min(u);
+                                uv_lo.1 = uv_lo.1.min(v);
+                                uv_hi.0 = uv_hi.0.max(u);
+                                uv_hi.1 = uv_hi.1.max(v);
+                            }
+                        }
+                    }
+                }
+                let tiny =
+                    uv_hi.0 - uv_lo.0 <= face_tolerance && uv_hi.1 - uv_lo.1 <= face_tolerance;
                 let polygon_uv = region_interior_uv(&group, &pieces, &surface);
                 let mut sample_uv = polygon_uv;
                 let inside_own = |uv: Option<(f64, f64)>| -> bool {
@@ -4635,6 +4793,7 @@ fn collect_regions(
                         internal_cycles,
                         sample,
                         raw_loop_sign,
+                        tiny,
                     });
                 }
             }
