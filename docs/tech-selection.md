@@ -11424,7 +11424,7 @@ unknown panic 类失败清零）。
 
 - **适配器接入 `sew`** (`xtask/src/conformance_adapter.rs`)：`SUPPORTED_FUNCTIONS` 与 `COMMANDS.sew` 改为 offered；`cmd_sew` 解析 text，按 STEP 文件不确定度与调用容差构造 `HealingOptions`，调用 `ocad_healing::sew`，要求结果至少含一个 solid；不闭合时以非 `unsupported` 的拒绝返回（对应 Unsewn 夹具）。
 - **STEP 不确定度参与构造容差**：`read_step_body` / `cmd_sew` 将 `file.uncertainty_mm` 并入 `Tolerances.linear` 后再构造 body，使 slab 夹具声明的 `1e-5` 文件不确定度在面/边界容差与检查判定中生效。
-- **全参数域样条面的测量回退** (`ocad-topoalgo/src/measure.rs`)：新增 `spline_face_covers_domain` 检查面环边界是否都落在样条自然参数域边界上（允许极点退化边界缺失）；整域样条面面积用张量 Gauss（61 阶，按节点跨段）积分 `|Su×Sv|`；周期样条的整域体积在边界积分返回 `Unsupported` 时回退到 `spline_full_face_volume`，原有可精确积分的有界周期带仍优先走边界积分路径。修复球/锥 B 样条面在极点处的 `det=0` 不支持，以及透镜棱柱样条侧面面积精度。
+- **全参数域样条面的测量回退** (`ocad-topoalgo/src/measure.rs`)：新增 `spline_face_covers_domain` 检查面环边界是否都落在样条自然参数域边界上（允许极点退化边界缺失）；整域样条面面积用张量 Gauss（61 阶，按节点跨段）积分 `|Su×Sv|`；整域样条面体积（含极点闭合球/锥与覆盖整个自然参数域的周期带）同样直接对 `p·(Su×Sv)` 做全参数域张量 Gauss（24 阶）积分，避免在极点处求逆/det 退化；一般修剪样条仍走边界积分路径。修复球/锥 B 样条面在极点处的 `det=0` 不支持，以及透镜棱柱样条侧面面积精度（3b1018b 后 `surface_to_uv` 投影变化使原边界积分回退路径不再触发，故体积统一前置到整域积分）。
 - **零长度边不报 coincident 顶点** (`ocad-healing/src/lib.rs`)：顶点重合检查跳过由零长度边直接相连的两个顶点（STEP 中零长度边可携带两个同坐标的 `VERTEX_POINT`）；其他重合顶点仍照常报告。
 - **conformance STEP runner 修正** (`xtask/src/conformance_step.rs`)：`hello` 应答需先解包 `ok` 读取 `supports`（此前误在顶层读取，导致所有能力判定及 `check` 调用被跳过）；`Mode::Sew/Unsewn` 改调 `sew` 命令并携带 `2e-3` 容差（上游 `SEW_TOLERANCE = 20 × 1e-4`）；补充四个 sew 夹具的闭式体积/面积真值；`Unsewn` 以非 unsupported 拒绝判定通过。
 

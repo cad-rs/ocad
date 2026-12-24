@@ -206,19 +206,13 @@ pub fn face_volume(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, 
             if is_bilinear_patch(spline) {
                 return bilinear_face_volume(body, use_, spline);
             }
+            if spline_face_covers_domain(body, use_.face, spline)? {
+                return spline_full_face_volume(spline, geometry.sense);
+            }
             if spline.u_period().is_some() && cancelled_loops_ignoring_degenerate(body, loops)? {
                 return spline_full_face_volume(spline, geometry.sense);
             }
-            match spline_trimmed_face_volume(body, use_, spline) {
-                Ok(volume) => Ok(volume),
-                Err(MeasureError::Unsupported)
-                    if spline.u_period().is_some()
-                        && spline_face_covers_domain(body, use_.face, spline)? =>
-                {
-                    spline_full_face_volume(spline, geometry.sense)
-                }
-                Err(error) => Err(error),
-            }
+            spline_trimmed_face_volume(body, use_, spline)
         }
         Surface::Revolution(surface) => revolution_face_volume(body, use_.face, surface),
         Surface::Extrusion(surface) => extrusion_face_volume(body, use_.face, surface),
@@ -729,7 +723,7 @@ fn spline_full_face_volume(
     {
         return Err(MeasureError::Unsupported);
     }
-    let order = 8usize;
+    let order = 24usize;
     let xs = ocad_math::gauss_points::gauss_points(order);
     let ws = ocad_math::gauss_points::gauss_weights(order);
     let spans = |knots: &[f64], lo: f64, hi: f64| -> Vec<(f64, f64)> {
