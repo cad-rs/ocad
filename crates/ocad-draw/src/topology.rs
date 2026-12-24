@@ -380,9 +380,129 @@ pub fn bopaddpcs(session: &mut Session, args: &[String]) -> Result<String, Strin
     Ok(String::new())
 }
 
-/// `btolx shape [minTol]` / `fsameparameter shape` / `updatetolerance
-/// shape`: tolerance maintenance commands; the ocad edges already carry
-/// the tolerances their curves were built under.
+/// `btolx shape [minTol]`: lowers the edge, face, and vertex tolerances
+/// to the maintenance floor (the restored curve/surface carriers already
+/// coincide, so the pcurve deviation term is zero; the reference command's
+/// minimum is 1e-7).
+pub fn btolx(session: &mut Session, args: &[String]) -> Result<String, String> {
+    let Some(name) = args.first() else {
+        return Err(" use btolx Shape [minTol=1.e-7]\n".to_string());
+    };
+    let Some(mut body) = session.shape(name) else {
+        return Ok(" Null shape is not allowed\n".to_string());
+    };
+    let min_tol = if let Some(value) = args.get(1) {
+        value.parse::<f64>().unwrap_or(1.0e-7)
+    } else {
+        1.0e-7
+    };
+    let min_tol = min_tol.max(0.0);
+    let topo = body.topo().clone();
+    let n_edges = topo.len_edges();
+    let n_faces = topo.len_faces();
+    let n_vertices = topo.len_vertices();
+    let mut edge_faces: Vec<Vec<FaceId>> = vec![Vec::new(); n_edges];
+    for f in 0..n_faces {
+        let face = FaceId(f as u32);
+        if let Some(loops) = topo.face_loops(face) {
+            for loop_ in loops {
+                for use_ in &loop_.uses {
+                    let list = &mut edge_faces[use_.edge.0 as usize];
+                    if !list.contains(&face) {
+                        list.push(face);
+                    }
+                }
+            }
+        }
+    }
+    for (e, faces) in edge_faces.iter().enumerate() {
+        let edge = EdgeId(e as u32);
+        let Ok(geometry) = body.edge(edge) else {
+            continue;
+        };
+        if !geometry.degenerated && !faces.is_empty() {
+            let _ = body.set_edge_tolerance(edge, min_tol);
+        }
+    }
+    for f in 0..n_faces {
+        let face = FaceId(f as u32);
+        let Some(loops) = topo.face_loops(face) else {
+            continue;
+        };
+        let mut min_edge = f64::INFINITY;
+        for loop_ in loops {
+            for use_ in &loop_.uses {
+                if let Ok(geometry) = body.edge(use_.edge) {
+                    min_edge = min_edge.min(geometry.tolerance);
+                }
+            }
+        }
+        if min_edge.is_finite() {
+            let _ = body.set_face_tolerance(face, min_edge.max(min_tol));
+        }
+    }
+    for v in 0..n_vertices {
+        let vertex = VertexId(v as u32);
+        let Some(incident_edges) = topo.vertex_edges(vertex) else {
+            continue;
+        };
+        if incident_edges.is_empty() {
+            continue;
+        }
+        let Ok(vertex_point) = body.point(vertex) else {
+            continue;
+        };
+        let Ok(old_tol) = body.vertex_tolerance(vertex) else {
+            continue;
+        };
+        let mut max_distance = 0.0f64;
+        let mut incident_faces: Vec<FaceId> = Vec::new();
+        for &edge in incident_edges {
+            let Ok(geometry) = body.edge(edge) else {
+                continue;
+            };
+            let start = topo.edge_start(edge);
+            let end = topo.edge_end(edge);
+            let t = if end != Some(vertex) {
+                geometry.range.0
+            } else if start != Some(vertex) {
+                geometry.range.1
+            } else {
+                geometry.range.0
+            };
+            if let Ok(p) = geometry.curve.point(t) {
+                max_distance = max_distance.max((p - vertex_point).norm());
+            }
+            for &face in &edge_faces[edge.0 as usize] {
+                if !incident_faces.contains(&face) {
+                    incident_faces.push(face);
+                }
+            }
+        }
+        if max_distance > old_tol {
+            continue;
+        }
+        for &edge in incident_edges {
+            if let Ok(geometry) = body.edge(edge) {
+                max_distance = max_distance.max(geometry.tolerance);
+            }
+        }
+        for face in incident_faces {
+            if let Ok(geometry) = body.face(face) {
+                max_distance = max_distance.max(geometry.tolerance);
+            }
+        }
+        if max_distance <= old_tol {
+            let _ = body.set_vertex_tolerance(vertex, max_distance);
+        }
+    }
+    session.set_shape(name, body);
+    Ok(String::new())
+}
+
+/// `fsameparameter shape` / `updatetolerance shape`: tolerance
+/// maintenance commands outside the section path remain no-ops; the
+/// ocad edges already carry the tolerances their curves were built under.
 pub fn tolerance_noop(session: &mut Session, args: &[String]) -> Result<String, String> {
     let Some(name) = args.first() else {
         return Err(String::new());

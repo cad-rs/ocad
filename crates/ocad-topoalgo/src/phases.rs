@@ -189,11 +189,12 @@ fn capped_window(dt: f64, curve: &Curve3, tol: f64) -> f64 {
 /// Maps a principal angle into the circle's parameter window by whole
 /// turns; `None` when the angle misses the arc.
 fn angle_into_range(angle: f64, range: (f64, f64)) -> Option<f64> {
+    const RANGE_EPS: f64 = 1.0e-9;
     let tau = std::f64::consts::TAU;
     for shift in [-tau, 0.0, tau] {
         let t = angle + shift;
-        if t >= range.0 && t <= range.1 {
-            return Some(t);
+        if t >= range.0 - RANGE_EPS && t <= range.1 + RANGE_EPS {
+            return Some(t.clamp(range.0, range.1));
         }
     }
     None
@@ -1383,6 +1384,17 @@ fn intersect_segments(
     let (Some(c1), Some(c2)) = (table.edge_curve(edge1), table.edge_curve(edge2)) else {
         return Vec::new();
     };
+    // A trimmed carrier keeps its basis parameterization: unwrap it so the
+    // carrier-pair dispatch sees the analytic curve (the reference trims
+    // the basis result, preserving the parameters).
+    fn carrier(mut curve: &Curve3) -> &Curve3 {
+        while let Curve3::Trimmed(trimmed) = curve {
+            curve = &trimmed.basis;
+        }
+        curve
+    }
+    let c1 = carrier(c1);
+    let c2 = carrier(c2);
     let tol1 = table.tolerance_of(edge1) + fuzzy * 0.5;
     let tol2 = table.tolerance_of(edge2) + fuzzy * 0.5;
     let r1 = seg1.range();
@@ -1985,14 +1997,20 @@ fn coincident_circle_parts(
     let n = c1.normal();
     let x1 = c1.x_dir();
     let x2 = c2.x_dir();
-    // Signed rotation from the first frame to the second about the plane.
+    // Angle from the first frame's x axis to the second's.
     let phi = (x1.cross(&x2)).dot(&n).atan2(x1.dot(&x2));
-    // The second window in first-frame angles.
-    let w2 = (r2.0 + phi, r2.1 + phi);
+    // The second frame either rotates with the first normal or reflects when
+    // the two circle normals point in opposite directions.
+    let same_sense = n.dot(&c2.normal()) >= 0.0;
+    let (w2_a, w2_b) = if same_sense {
+        (r2.0 + phi, r2.1 + phi)
+    } else {
+        (phi - r2.1, phi - r2.0)
+    };
     let tau = std::f64::consts::TAU;
     let mut out = Vec::new();
     for shift in [-tau, 0.0, tau] {
-        let (a2, b2) = (w2.0 + shift, w2.1 + shift);
+        let (a2, b2) = (w2_a + shift, w2_b + shift);
         let lo = r1.0.max(a2);
         let hi = r1.1.min(b2);
         if hi - lo <= 0.0 {
@@ -2004,10 +2022,11 @@ fn coincident_circle_parts(
             continue;
         }
         // Map the piece back to the second circle's parameters.
-        let Some(ta) = angle_into_range(lo - phi, r2) else {
+        let to_second = |theta: f64| if same_sense { theta - phi } else { phi - theta };
+        let Some(ta) = angle_into_range(to_second(lo), r2) else {
             continue;
         };
-        let Some(tb) = angle_into_range(hi - phi, r2) else {
+        let Some(tb) = angle_into_range(to_second(hi), r2) else {
             continue;
         };
         out.push(CommonPrt {

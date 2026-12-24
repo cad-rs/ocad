@@ -11465,3 +11465,34 @@ unknown panic 类失败清零）。
 - 2 GB 不是从 OCCT 实测反推出来的数；它是 §5.2 的 wasm 绝对预算。本次标定证实：同一 500 MB 重型文件上 OCCT 8.0.2 自身约需 5.93 GB RSS，2 GB 若作为“比 OCCT 更省内存”的目标仍留有很大余量，但作为 wasm 绝对上限仍比当前 ocad 2.38 GB 严约 0.38 GB。
 - 后续若把 5.2 的验收改为相对比值口径，可记录参照基准为“同文件 OCCT RSS 5,930.7 MiB / wall 284 s”；若继续坚持 2 GB 绝值，则剩余缺口集中在 raw 参数表（约 1.2 GB 级）、Entity 表与 mapped 大枚举，需再削约 0.38 GB。
 
+## 163. 布尔截面/面分类/容差维护的参考对齐 (0.412, 2026-12-24)
+
+### 163.1 参考 (规则 6, 只读)
+
+- 截面结果数据源：`OCCT/src/ModelingAlgorithms/TKBO/BOPAlgo/BOPAlgo_Section.cxx` `BuildSection` L167-412（RC1 = face 的 VerticesSc/VerticesIn + PaveBlocksSc 边；公共块 Faces 非空取代表边；参数边界按 `myImages` 映射共享边/顶点并 `MapShapesAndAncestors` 回收关联边；结果按形状 identity `aMFence` 去重）。已有 pave block 复用后的公共块 Faces 与 IN 登记：`BOPAlgo_PaveFiller_6.cxx` `UpdateFaceInfo` L1688-1945、`UpdateExistingPaveBlocks` L3293-3510。
+- 样条面/平面有界投影与 2D 面分类：`IntTools_Context.cxx` `ProjPS` L247-264（UVBounds 限制的 `GeomAPI_ProjectPointOnSurf`）、`IsValidPointForFace` L647-675、`FClass2d` L225-243（`IntTools_FClass2d` 的 TolUV = face tolerance）、`IsPointInOnFace` L639-643；`IntTools_FClass2d.cxx` `Init` L77-576（默认每边 `20*4` 采样、折线偏差 FlecheU/V 记录并下限到 Toluv L536-546、`Perform` L637-756）；`CSLib_Class2d.cxx` `SiDans` L141-185、`SiDans_OnMode` L191-?、`internalSiDansOuOn` L279-?（容差带判 ON + 四角扰动检查）；`BRepClass_FClassifier.cxx` / `TopClass_FaceClassifier.pxx`（多边形不确定时的精确射线分类回退）。`Geom2dInt_Geom2dCurveTool.cxx` NbSamples 默认 20，圆按半径角度加密。
+- 平面-圆柱：`IntAna_QuadQuadGeo.cxx` `Perform(gp_Pln, gp_Cylinder, Tolang, Tol, H)` L543-705（近轴平行按 `H` 与线性 Tol 放宽并重算直线方向；圆/椭圆分流按 `sint < Tol/radius`）；`IntPatch_ImpImpIntersection.cxx` L2577-2598（由圆柱面 V 参数跨度给出 H）。
+- 容差维护命令：`BOPTest_TolerCommands.cxx` `btolx` L84-115、`ReduceEdgeTolerance` L123-139、`ReduceFaceTolerance` L141-173、`ReduceVertexTolerance` L175-195、`ProcessEdge` L197-284、`ProcessVertex` L286-397。
+- 收缩有效范围与曲线分辨率：`BRepLib_1.cxx` `findNearestValidPoint` L26-170、`FindValidRange` L173-259；`GeomAdaptor_Curve.cxx` `Resolution` L1116-1149（椭圆用 `R3D/MajorRadius`，圆用 `2*asin(R3D/(2R))`）；`IntTools_ShrunkRange.cxx`。
+- 边-边公共块分组：`BOPAlgo_PaveFiller_3.cxx` L1070-1360（同端点 PaveBlock 对求交，公共段类型 EDGE 才建公共块）；`IntTools_EdgeEdge.cxx` `Perform` L185-（曲线求交/投影判定重合方向，供我方圆-圆/Trimmed 载体的反射与参数映射核对）。
+
+### 163.2 决策
+
+- **截面构建器去除技术债**：`section_with_builder` 改为按参考 `BuildSection` 数据源收集：face `blocks_sc` 分段、face 非空公共组代表段、共享参数边影像；删除旧 `section_curves` raw fallback 与候选全局几何容差去重补丁。候选端点使用 segment 顶点行坐标（保留 DS 共享顶点，而不是从曲线求值重新生成），修复 A3/C6 的顶点数。复用已有 pave block 时在 `update_face_info` 把缺失 face 登记进公共组 Faces（对齐 `UpdateExistingPaveBlocks` 的 face book 更新），修复 A3/A9 长度与 B2 重复弧。
+- **样条面投影与面域分类**：样条面投影在粗网格 Newton 收敛不佳时按参考有界极值搜索形态做多起点精化；平面样条逆投影结果钳制到面域；`SweptFaceDomain` 增加 face tolerance 语义的 UV 边界邻近判定；`Surface::Offset` 面纳入通用链式分类（参考 `FClass2d` 对 offset adaptor 的处理）。
+- **参考 2D 面分类形态**：每环按参考 80 采样生成 UV 折线，记录折线偏差（FlecheU/V 语义）并把下限钳到 face tolerance；`polygon_relation` 复刻容差带 ON、垂直射线插值与四角扰动检查；多边形不确定时对非周期面按精确边界曲线做 UV 射线回退（周期面暂保留角度卷绕，记为差异）。移除了早期“UV 距离在 tol 内直接返回 OnBoundary”的捷径：参考分类器在边界不确定时进入精确分类器而不是直接接受，否则会错误纳入面外贴边小段（L8）；修复 M7 端点近边界误判、K6 边界容差、C2 样条曲线分裂与 L8 额外段。
+- **平面-圆柱近轴平行分支**：移植参考 `Tolang=1e-8`、线性 Tol、H 放宽与 `newparams` 方向重算，近相切分支优先于椭圆；ff 调用传入圆柱面 V 跨度作为 H。修复 B6 椭圆退化及 D3 重复边。
+- **btolx 实现**：按参考 `ProcessEdge/ReduceFaceTolerance/ReduceVertexTolerance` 顺序降边/面/顶点容差。差异：ocad 的恢复形状不物化 pcurve（`bopaddpcs` 为空操作、pcurve 按需投影生成），边容差按“曲线位于支撑面上、投影偏差为零”取 `minTol` 下限，面容差取关联边最小容差，顶点容差取关联边端点偏差与边/面容差最大值并仅在不超过原容差时下降；未执行 `BRepLib::SameParameter`。该差异由 `bopaddpcs` 的语义决定，后续若物化 pcurve 可在同接口替换为真实 3D-pcurve 偏差。
+- **收缩范围椭圆分辨率**：`curve_resolution` 按参考 `GeomAdaptor_Curve::Resolution` 闭式处理圆/椭圆（椭圆 `tol/major_radius`），修复 B6 微小参数椭圆收缩失败。
+- **边-边 Trimmed 载体与圆帧反射**：`intersect_segments` 按参考边-边求解形态剥离 Trimmed 外壳、保留基曲线参数区间；`coincident_circle_parts` 支持两圆法向相反时的参数反射映射并给角度区间映射加入数值 epsilon（参考公共块要求整段重合，修复 A5 互补弧误合并）。角度映射 epsilon 为数值鲁棒性补充，不改变几何判定语义。
+
+### 163.3 实现与验证
+
+- 代码: `crates/ocad-modeling/src/{builder.rs, boolean.rs}`, `crates/ocad-topoalgo/src/{domain.rs, ff.rs, make_blocks.rs, phases.rs, shrink.rs}`, `crates/ocad-geomalgo/src/{surface_surface.rs, lib.rs}`, `crates/ocad-draw/src/{topology.rs, registry.rs}`。
+- 门禁复跑（最终代码状态）：`boolean/bopsection` **35 passed / 0 failed / 13 skipped(data)**（33.2s）；`boolean/bsection` 全网格 **116 passed / 17 failed / 31 skipped(data)**（与基线 116/17/31 一致；A5/G2/K6/M7/N8/P4 均已恢复通过，L8 额外段回归已修复，剩余 17 为原有基线失败，其中 B2/F6 为读取数据错误）；`boolean/gdml_public` **25/25**；`boolean/bcut_simple` **110/110**；`pf_staged` **77/77 aligned**、`builder_staged` **77/77 aligned**；`cargo xtask ci` 通过（含 rustfmt、clippy `-D warnings`、layers、workspace tests、geometry grid）。
+
+### 163.4 限制与后续
+
+- 2D 面分类的周期面精确回退仍走角度卷绕；参考 `BRepClass_FClassifier` 的周期回退可后续补齐。多边形自交密化（参考 `IntTools_FClass2d.cxx` L490-560）尚未移植，当前由精确边界回退覆盖近边界误判。
+- 截面构建器仍保留 coincident-face 边界裁剪辅助 `same_surface_section_edges` 与其结果去重；它不属于参考 `BuildSection` 的四个数据源，后续需收敛到参考共享边/顶点与公共块路径后删除。
+- `bopsection` 测试中 `btolx` 对未物化 pcurve 的偏差按零处理，见 161.2 差异记录。

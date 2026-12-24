@@ -37,5 +37,6 @@ pub use profile_blend::{
 pub use surface_surface::{
     IntersectError, SectionCurve, SurfacePairResult, cylinder_cylinder_ellipse_nodes,
     implicit_value_gradient, intersect_analytic, intersect_analytic_in,
+    intersect_analytic_in_with_heights,
 };
 pub use surface_surface::{contact_deviation, section_deviation, section_deviation_ranged};

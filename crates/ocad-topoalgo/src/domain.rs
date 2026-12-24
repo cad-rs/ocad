@@ -602,14 +602,21 @@ pub fn surface_to_uv_seeded(
             Ok((u, v))
         }
         Surface::Spline(s) => {
+            let ((u0, u1), (v0, v1)) = s.domain();
+            let clamp = |u: f64, v: f64| -> (f64, f64) {
+                if u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite() {
+                    (u.clamp(u0, u1), v.clamp(v0, v1))
+                } else {
+                    (u, v)
+                }
+            };
             if let Some(uv) = s.bilinear_uv(p) {
-                return Ok(uv);
+                return Ok(clamp(uv.0, uv.1));
             }
             if let Some(pl) = s.planar_view() {
                 let d = p - pl.origin();
-                return Ok((d.dot(&pl.u_dir()), d.dot(&pl.v_dir())));
+                return Ok(clamp(d.dot(&pl.u_dir()), d.dot(&pl.v_dir())));
             }
-            let ((u0, u1), (v0, v1)) = s.domain();
             if !(u0.is_finite()
                 && u1.is_finite()
                 && v0.is_finite()
@@ -663,27 +670,56 @@ pub fn surface_to_uv_seeded(
                     return Ok((u, v));
                 }
             }
-            let grid = 8usize;
-            let mut best = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
-            let mut best_dist = f64::INFINITY;
-            for i in 0..=grid {
-                let u = u0 + (u1 - u0) * (i as f64) / (grid as f64);
-                for j in 0..=grid {
-                    let v = v0 + (v1 - v0) * (j as f64) / (grid as f64);
-                    let Ok(q) = s.point(u, v) else {
-                        continue;
-                    };
-                    let dist = (q - p).norm_squared();
-                    if dist < best_dist {
-                        best_dist = dist;
-                        best = (u, v);
+            let sample_grid = |grid: usize| -> Vec<(f64, f64, f64)> {
+                let mut samples = Vec::with_capacity((grid + 1) * (grid + 1));
+                for i in 0..=grid {
+                    let u = u0 + (u1 - u0) * (i as f64) / (grid as f64);
+                    for j in 0..=grid {
+                        let v = v0 + (v1 - v0) * (j as f64) / (grid as f64);
+                        let Ok(q) = s.point(u, v) else {
+                            continue;
+                        };
+                        samples.push((u, v, (q - p).norm_squared()));
+                    }
+                }
+                samples.sort_by(|a, b| a.2.total_cmp(&b.2));
+                samples
+            };
+            let samples = sample_grid(8);
+            if samples.is_empty() {
+                return Err(DomainError::Unsupported);
+            }
+            let scale = (1.0 + p.coords.norm()).max(1.0);
+            let (mut u, mut v, mut dist) = refine(samples[0].0, samples[0].1);
+            if dist > 1.0e-9 * scale {
+                // The bounded projector searches the surface for extrema; a
+                // single Newton start can land in a neighboring basin on
+                // highly curved splines, so refine from the best spread of
+                // scan minima and keep the closest foot.
+                let mut seeds: Vec<(f64, f64)> = Vec::new();
+                for &(su, sv, d) in &samples {
+                    if seeds.len() >= 8 && d > samples[0].2 * 1.0e4 {
+                        break;
+                    }
+                    let far_enough = seeds.iter().all(|&(pu, pv)| {
+                        (su - pu).abs() > 1.0e-3 * (u1 - u0) || (sv - pv).abs() > 1.0e-3 * (v1 - v0)
+                    });
+                    if far_enough {
+                        seeds.push((su, sv));
+                    }
+                    if seeds.len() >= 12 {
+                        break;
+                    }
+                }
+                for (su, sv) in seeds.into_iter().skip(1) {
+                    let (fu, fv, fd) = refine(su, sv);
+                    if fd < dist {
+                        u = fu;
+                        v = fv;
+                        dist = fd;
                     }
                 }
             }
-            if !best_dist.is_finite() {
-                return Err(DomainError::Unsupported);
-            }
-            let (mut u, mut v, dist) = refine(best.0, best.1);
             let ill_conditioned = s
                 .point_and_derivatives(u, v)
                 .ok()
@@ -1975,10 +2011,133 @@ pub struct SweptFaceDomain {
     period_u: Option<f64>,
     period_v: Option<f64>,
     chains: Vec<Vec<(f64, f64, bool)>>,
+    chain_edges: Vec<Vec<usize>>,
+    chain_tol: Vec<(f64, f64)>,
+    chain_bounds: Vec<((f64, f64), (f64, f64))>,
     boundaries: Vec<Vec<Point3<f64>>>,
     edges: Vec<(Curve3, (f64, f64))>,
     u_bounds: (f64, f64),
     v_bounds: (f64, f64),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PolygonSide {
+    Inside,
+    Outside,
+    Uncertain,
+}
+
+fn polygon_ray_inside(chain: &[(f64, f64, bool)], qu: f64, qv: f64) -> bool {
+    let n = chain.len();
+    if n < 3 {
+        return false;
+    }
+    let mut crossings = 0usize;
+    for i in 0..n {
+        let p0 = chain[i];
+        let p1 = chain[(i + 1) % n];
+        let d0 = p0.1 - qv;
+        let d1 = p1.1 - qv;
+        if (d0 < 0.0) != (d1 < 0.0) {
+            let dx0 = p0.0 - qu;
+            let dx1 = p1.0 - qu;
+            if dx0 > 0.0 && dx1 > 0.0 {
+                crossings += 1;
+            } else if dx0 > 0.0 || dx1 > 0.0 {
+                let denom = d1 - d0;
+                if denom.abs() > 1.0e-14 {
+                    let x_int = dx0 - d0 * (dx1 - dx0) / denom;
+                    if x_int > 0.0 {
+                        crossings += 1;
+                    }
+                }
+            }
+        }
+    }
+    crossings % 2 == 1
+}
+
+/// The two-dimensional polygon classification: the fast bounding-box
+/// rejection, boundary tolerance band, and corner perturbation check the
+/// reference 2D face classifier applies to its deflection-bounded polygon.
+fn polygon_relation(
+    chain: &[(f64, f64, bool)],
+    qu: f64,
+    qv: f64,
+    tol_u: f64,
+    tol_v: f64,
+) -> PolygonSide {
+    if chain.len() < 3 {
+        return PolygonSide::Outside;
+    }
+    let mut umin = f64::INFINITY;
+    let mut umax = f64::NEG_INFINITY;
+    let mut vmin = f64::INFINITY;
+    let mut vmax = f64::NEG_INFINITY;
+    for &(pu, pv, _) in chain {
+        if pu.is_finite() {
+            umin = umin.min(pu);
+            umax = umax.max(pu);
+        }
+        if pv.is_finite() {
+            vmin = vmin.min(pv);
+            vmax = vmax.max(pv);
+        }
+    }
+    if qu < umin - tol_u || qu > umax + tol_u || qv < vmin - tol_v || qv > vmax + tol_v {
+        return PolygonSide::Outside;
+    }
+    let n = chain.len();
+    let mut crossings = 0usize;
+    for i in 0..n {
+        let p0 = chain[i];
+        let p1 = chain[(i + 1) % n];
+        let dx1 = p1.0 - qu;
+        let dy1 = p1.1 - qv;
+        if dx1.abs() < tol_u && dy1.abs() < tol_v {
+            return PolygonSide::Uncertain;
+        }
+        let dx0 = p0.0 - qu;
+        let dy0 = p0.1 - qv;
+        let edge_dx = p1.0 - p0.0;
+        if dx0 * dx1 < 0.0 && edge_dx.abs() > 1.0e-12 {
+            let interp_y = p1.1 - (p1.1 - p0.1) / edge_dx * dx1;
+            if (interp_y - qv).abs() <= tol_v {
+                return PolygonSide::Uncertain;
+            }
+        }
+        if (dy0 < 0.0) != (dy1 < 0.0) {
+            if dx0 > 0.0 && dx1 > 0.0 {
+                crossings += 1;
+            } else if dx0 > 0.0 || dx1 > 0.0 {
+                let denom = dy1 - dy0;
+                if denom.abs() > 1.0e-14 {
+                    let x_int = dx0 - dy0 * (dx1 - dx0) / denom;
+                    if x_int > 0.0 {
+                        crossings += 1;
+                    }
+                }
+            }
+        }
+    }
+    let inside = crossings % 2 == 1;
+    if tol_u > 0.0 || tol_v > 0.0 {
+        for (du, dv) in [
+            (-tol_u, -tol_v),
+            (tol_u, -tol_v),
+            (-tol_u, tol_v),
+            (tol_u, tol_v),
+        ] {
+            if polygon_ray_inside(chain, qu + du, qv + dv) != inside {
+                return PolygonSide::Uncertain;
+            }
+        }
+    }
+    if inside {
+        PolygonSide::Inside
+    } else {
+        PolygonSide::Outside
+    }
 }
 
 impl SweptFaceDomain {
@@ -1996,7 +2155,9 @@ impl SweptFaceDomain {
             // per-edge ray parity has nothing to count and the chain
             // machinery (the reference classifier's shape) owns the
             // membership.
-            Surface::Sphere(_) | Surface::Torus(_) | Surface::Spline(_) => true,
+            Surface::Sphere(_) | Surface::Torus(_) | Surface::Spline(_) | Surface::Offset(_) => {
+                true
+            }
             // Analytic faces keep the direct line/circle parity path; a
             // ring carrying an arc outside those curves (a spline or conic
             // split boundary) needs the loop-chain winding instead.
@@ -2011,7 +2172,6 @@ impl SweptFaceDomain {
                     })
                 })
             }
-            _ => false,
         }
     }
 
@@ -2046,7 +2206,11 @@ impl SweptFaceDomain {
             _ => (None, None),
         };
         let loops = body.topo().face_loops(face).ok_or(DomainError::Missing)?;
+        let face_tol = geometry.tolerance.max(0.0);
         let mut chains = Vec::with_capacity(loops.len());
+        let mut chain_edges = Vec::with_capacity(loops.len());
+        let mut chain_tol = Vec::with_capacity(loops.len());
+        let mut chain_bounds = Vec::with_capacity(loops.len());
         let mut boundaries = Vec::with_capacity(loops.len());
         let mut edges: Vec<(Curve3, (f64, f64))> = Vec::new();
         for uses in loops {
@@ -2057,6 +2221,7 @@ impl SweptFaceDomain {
             // a seam-split ring keep their distinct u branches and the
             // chain closes around the face's real uv window.
             let mut chain: Vec<(f64, f64, bool)> = Vec::new();
+            let mut loop_edges: Vec<usize> = Vec::new();
             let mut polyline: Vec<Point3<f64>> = Vec::new();
             let mut walked: Vec<ocad_topo::EdgeId> = Vec::new();
             let mut edge_counts: std::collections::BTreeMap<ocad_topo::EdgeId, usize> =
@@ -2071,14 +2236,19 @@ impl SweptFaceDomain {
                     walked.push(use_.edge);
                     continue;
                 }
+                let edge_index = edges.len();
                 edges.push((edge_geometry.curve.clone(), edge_geometry.range));
+                loop_edges.push(edge_index);
                 let forward = use_.sense.is_forward();
                 let mut use_chain: Vec<(f64, f64, bool)> = Vec::new();
 
+                // The reference 2D classifier samples each wire at its
+                // default 20 points per edge, quadrupled, and uses the
+                // resulting polygon deflection as its boundary tolerance.
                 let samples = if matches!(surface, Surface::Sphere(_)) {
                     512usize
                 } else {
-                    32usize
+                    80usize
                 };
                 let mut seed_uv: Option<(f64, f64)> = None;
                 for k in 0..=samples {
@@ -2206,7 +2376,40 @@ impl SweptFaceDomain {
                 use_chain = branched;
                 chain.extend(use_chain);
             }
+            let mut deflection_u = 0.0f64;
+            let mut deflection_v = 0.0f64;
+            for i in 1..chain.len().saturating_sub(1) {
+                let p0 = chain[i - 1];
+                let p1 = chain[i];
+                let p2 = chain[i + 1];
+                let dx = p2.0 - p0.0;
+                let dy = p2.1 - p0.1;
+                let len2 = dx * dx + dy * dy;
+                if len2 <= 1.0e-30 {
+                    continue;
+                }
+                let s = ((p1.0 - p0.0) * dx + (p1.1 - p0.1) * dy) / len2;
+                deflection_u = deflection_u.max((p0.0 + s * dx - p1.0).abs());
+                deflection_v = deflection_v.max((p0.1 + s * dy - p1.1).abs());
+            }
+            let mut cu_lo = f64::INFINITY;
+            let mut cu_hi = f64::NEG_INFINITY;
+            let mut cv_lo = f64::INFINITY;
+            let mut cv_hi = f64::NEG_INFINITY;
+            for &(pu, pv, _) in &chain {
+                if pu.is_finite() {
+                    cu_lo = cu_lo.min(pu);
+                    cu_hi = cu_hi.max(pu);
+                }
+                if pv.is_finite() {
+                    cv_lo = cv_lo.min(pv);
+                    cv_hi = cv_hi.max(pv);
+                }
+            }
             chains.push(chain);
+            chain_edges.push(loop_edges);
+            chain_tol.push((deflection_u.max(face_tol), deflection_v.max(face_tol)));
+            chain_bounds.push(((cu_lo, cu_hi), (cv_lo, cv_hi)));
             boundaries.push(polyline);
         }
         let mut u_lo = f64::INFINITY;
@@ -2241,6 +2444,9 @@ impl SweptFaceDomain {
             period_u,
             period_v,
             chains,
+            chain_edges,
+            chain_tol,
+            chain_bounds,
             boundaries,
             edges,
             u_bounds,
@@ -2255,10 +2461,152 @@ impl SweptFaceDomain {
         (self.u_bounds, self.v_bounds)
     }
 
+    fn query_for_chain(&self, chain_index: usize, u: f64, v: f64) -> (f64, f64) {
+        let ((umin, umax), (vmin, vmax)) = self.chain_bounds[chain_index];
+        let mut query_u = u;
+        if let Some(p) = self.period_u {
+            let turns = ((query_u - umin) / p).floor();
+            query_u -= turns * p;
+            if umax - umin >= p - 1.0e-6 {
+                let edge = 1.0e-9 * p;
+                if query_u - umin <= edge {
+                    query_u = umin + edge;
+                } else if umax - query_u <= edge {
+                    query_u = umax - edge;
+                }
+            }
+        }
+        let mut query_v = v;
+        if let Some(p) = self.period_v {
+            let turns = ((query_v - vmin) / p).floor();
+            query_v -= turns * p;
+            if vmax - vmin >= p - 1.0e-6 {
+                let edge = 1.0e-9 * p;
+                if query_v - vmin <= edge {
+                    query_v = vmin + edge;
+                } else if vmax - query_v <= edge {
+                    query_v = vmax - edge;
+                }
+            }
+        }
+        (query_u, query_v)
+    }
+
+    fn exact_loop_inside(&self, loop_index: usize, qu: f64, qv: f64) -> Option<bool> {
+        if self.period_u.is_some() || self.period_v.is_some() {
+            return None;
+        }
+        let mut crossings = 0usize;
+        const STEPS: usize = 64;
+        for &edge_index in &self.chain_edges[loop_index] {
+            let (curve, range) = &self.edges[edge_index];
+            let (mut t0, mut t1) = *range;
+            if t0 > t1 {
+                std::mem::swap(&mut t0, &mut t1);
+            }
+            if t1 - t0 <= 1.0e-12 {
+                continue;
+            }
+            let point_at = |tt: f64, seed: Option<(f64, f64)>| -> Option<(f64, f64)> {
+                let p = curve.point(tt).ok()?;
+                surface_to_uv_seeded(&self.surface, p, seed).ok()
+            };
+            let mut prev_t = t0;
+            let mut prev_uv = point_at(prev_t, None)?;
+            for k in 1..=STEPS {
+                let t = if k == STEPS {
+                    t1
+                } else {
+                    t0 + (t1 - t0) * (k as f64) / (STEPS as f64)
+                };
+                let uv = point_at(t, Some(prev_uv))?;
+                if (prev_uv.1 < qv) != (uv.1 < qv) {
+                    let mut a = prev_t;
+                    let mut b = t;
+                    let fa = prev_uv.1 - qv;
+                    for _ in 0..48 {
+                        let m = 0.5 * (a + b);
+                        let uvm = point_at(m, Some(prev_uv))?;
+                        if ((uvm.1 - qv) < 0.0) == (fa < 0.0) {
+                            a = m;
+                        } else {
+                            b = m;
+                        }
+                        if (b - a).abs() <= 1.0e-12 * (1.0 + t.abs()) {
+                            break;
+                        }
+                    }
+                    let root = 0.5 * (a + b);
+                    let root_uv = point_at(root, Some(prev_uv))?;
+                    if root_uv.0 > qu {
+                        crossings += 1;
+                    }
+                }
+                prev_t = t;
+                prev_uv = uv;
+            }
+        }
+        Some(crossings % 2 == 1)
+    }
+
+    fn exact_face_inside(&self, u: f64, v: f64) -> Option<bool> {
+        if self.period_u.is_some() || self.period_v.is_some() {
+            return None;
+        }
+        let mut inside_count = 0usize;
+        for loop_index in 0..self.chains.len() {
+            if self.chain_edges[loop_index].is_empty() {
+                continue;
+            }
+            if self.exact_loop_inside(loop_index, u, v)? {
+                inside_count += 1;
+            }
+        }
+        Some(inside_count % 2 == 1)
+    }
+
+    fn winding_side(&self, u: f64, v: f64) -> DomainSide {
+        let mut crossings = 0usize;
+        for (chain_index, chain) in self.chains.iter().enumerate() {
+            if chain.is_empty() {
+                continue;
+            }
+            let unwrapped: Vec<(f64, f64)> = chain.iter().map(|s| (s.0, s.1)).collect();
+            let (query_u, query_v) = self.query_for_chain(chain_index, u, v);
+            let mut total = 0.0f64;
+            let mut pairs: Vec<((f64, f64), (f64, f64))> =
+                unwrapped.windows(2).map(|w| (w[0], w[1])).collect();
+            if let (Some(last), Some(first)) = (unwrapped.last(), unwrapped.first()) {
+                pairs.push((*last, *first));
+            }
+            for (pair_a, pair_b) in &pairs {
+                let (qu, qp_v) = *pair_a;
+                let (pu, pv) = *pair_b;
+                let a0 = ocad_math::deterministic::atan2(qp_v - query_v, qu - query_u);
+                let a1 = ocad_math::deterministic::atan2(pv - query_v, pu - query_u);
+                let mut d = a1 - a0;
+                while d > std::f64::consts::PI {
+                    d -= std::f64::consts::TAU;
+                }
+                while d < -std::f64::consts::PI {
+                    d += std::f64::consts::TAU;
+                }
+                total += d;
+            }
+            crossings += (total.abs() > std::f64::consts::PI) as usize;
+        }
+        if crossings % 2 == 1 {
+            DomainSide::Inside
+        } else {
+            DomainSide::Outside
+        }
+    }
+
     /// The face's domain side at the surface point `(u, v)`.
     pub fn classify(&self, u: f64, v: f64, t: &Tolerances) -> Result<DomainSide, DomainError> {
-        // Boundary proximity first: the metric-honest 3D distance from the
-        // query's world image to each boundary edge's sampled polyline.
+        // Boundary proximity first: both the metric 3D distance and the
+        // parameter-space distance the reference 2D classifier applies
+        // with the face tolerance in UV units.
         let world = match uv_to_surface_point(&self.surface, u, v) {
             Ok(world) => world,
             // A parameter outside the carrier's domain: the query sits on
@@ -2299,81 +2647,33 @@ impl SweptFaceDomain {
         if let Surface::Sphere(sphere) = &self.surface {
             return Ok(self.classify_sphere(sphere, world));
         }
-        // The winding number per loop: the signed uv-angle sum around the
-        // query. The ray-parity count degenerates on these regions (a pole
-        // face's boundary passes the axis point twice), while the angle sum
-        // only wants the chain's turn around the point.
         let mut crossings = 0usize;
-        for chain in &self.chains {
-            // The chains carry their final whole-period branches (built
-            // in [`Self::new`]: within-use unfold plus the per-use
-            // shift); re-unwrapping here would fold an intended +period
-            // branch back onto its neighbor, so the stored values stand.
-            let unwrapped: Vec<(f64, f64)> = chain.iter().map(|s| (s.0, s.1)).collect();
-            if unwrapped.is_empty() {
+        let mut uncertain = false;
+        for chain_index in 0..self.chains.len() {
+            let chain = &self.chains[chain_index];
+            if chain.len() < 3 {
                 continue;
             }
-            // The query folds into the unwrapped ring's u window by whole
-            // periods (the reference's periodic reframe): the winding only
-            // means anything when the point and the ring live in one
-            // window.
-            let mut query_u = u;
-            if let Some(p) = self.period_u {
-                let u_min = unwrapped.iter().map(|s| s.0).fold(f64::INFINITY, f64::min);
-                let u_max = unwrapped
-                    .iter()
-                    .map(|s| s.0)
-                    .fold(f64::NEG_INFINITY, f64::max);
-                let turns = ((query_u - u_min) / p).floor();
-                query_u -= turns * p;
-                if u_max - u_min >= p - 1.0e-6 {
-                    let edge = 1.0e-9 * p;
-                    if query_u - u_min <= edge {
-                        query_u = u_min + edge;
-                    } else if u_max - query_u <= edge {
-                        query_u = u_max - edge;
-                    }
+            let (qu, qv) = self.query_for_chain(chain_index, u, v);
+            let (tol_u, tol_v) = self.chain_tol[chain_index];
+            match polygon_relation(chain, qu, qv, tol_u, tol_v) {
+                PolygonSide::Inside => crossings += 1,
+                PolygonSide::Outside => {}
+                PolygonSide::Uncertain => {
+                    uncertain = true;
+                    break;
                 }
             }
-            let mut query_v = v;
-            if let Some(p) = self.period_v {
-                let v_min = unwrapped.iter().map(|s| s.1).fold(f64::INFINITY, f64::min);
-                let v_max = unwrapped
-                    .iter()
-                    .map(|s| s.1)
-                    .fold(f64::NEG_INFINITY, f64::max);
-                let turns = ((query_v - v_min) / p).floor();
-                query_v -= turns * p;
-                if v_max - v_min >= p - 1.0e-6 {
-                    let edge = 1.0e-9 * p;
-                    if query_v - v_min <= edge {
-                        query_v = v_min + edge;
-                    } else if v_max - query_v <= edge {
-                        query_v = v_max - edge;
-                    }
-                }
+        }
+        if uncertain {
+            if let Some(inside) = self.exact_face_inside(u, v) {
+                return Ok(if inside {
+                    DomainSide::Inside
+                } else {
+                    DomainSide::Outside
+                });
             }
-            let mut total = 0.0f64;
-            let mut pairs: Vec<((f64, f64), (f64, f64))> =
-                unwrapped.windows(2).map(|w| (w[0], w[1])).collect();
-            if let (Some(last), Some(first)) = (unwrapped.last(), unwrapped.first()) {
-                pairs.push((*last, *first));
-            }
-            for (pair_a, pair_b) in &pairs {
-                let (qu, qv) = *pair_a;
-                let (pu, pv) = *pair_b;
-                let a0 = ocad_math::deterministic::atan2(qv - query_v, qu - query_u);
-                let a1 = ocad_math::deterministic::atan2(pv - query_v, pu - query_u);
-                let mut d = a1 - a0;
-                while d > std::f64::consts::PI {
-                    d -= std::f64::consts::TAU;
-                }
-                while d < -std::f64::consts::PI {
-                    d += std::f64::consts::TAU;
-                }
-                total += d;
-            }
-            crossings += (total.abs() > std::f64::consts::PI) as usize;
+            return Ok(self.winding_side(u, v));
         }
         Ok(if crossings % 2 == 1 {
             DomainSide::Inside

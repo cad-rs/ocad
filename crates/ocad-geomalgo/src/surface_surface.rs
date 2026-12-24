@@ -119,10 +119,28 @@ pub fn intersect_analytic_in(
     win_a: Option<(f64, f64, f64, f64)>,
     win_b: Option<(f64, f64, f64, f64)>,
 ) -> Result<SurfacePairResult, IntersectError> {
+    intersect_analytic_in_with_heights(a, b, t, win_a, win_b, (0.0, 0.0))
+}
+
+/// [`intersect_analytic_in`] with the cylindrical face heights the
+/// reference plane/cylinder solver receives (`0.0` for an unbounded or
+/// non-cylindrical side).
+pub fn intersect_analytic_in_with_heights(
+    a: &AnalyticSurface,
+    b: &AnalyticSurface,
+    t: &Tolerances,
+    win_a: Option<(f64, f64, f64, f64)>,
+    win_b: Option<(f64, f64, f64, f64)>,
+    heights: (f64, f64),
+) -> Result<SurfacePairResult, IntersectError> {
     let result = match (a, b) {
         (AnalyticSurface::Plane(p1), AnalyticSurface::Plane(p2)) => Ok(plane_plane(p1, p2, t)),
-        (AnalyticSurface::Plane(p), AnalyticSurface::Cylinder(c)) => plane_cylinder(p, c, t),
-        (AnalyticSurface::Cylinder(c), AnalyticSurface::Plane(p)) => plane_cylinder(p, c, t),
+        (AnalyticSurface::Plane(p), AnalyticSurface::Cylinder(c)) => {
+            plane_cylinder(p, c, t, heights.1)
+        }
+        (AnalyticSurface::Cylinder(c), AnalyticSurface::Plane(p)) => {
+            plane_cylinder(p, c, t, heights.0)
+        }
         (AnalyticSurface::Plane(p), AnalyticSurface::Sphere(s)) => Ok(plane_sphere(p, s)),
         (AnalyticSurface::Sphere(s), AnalyticSurface::Plane(p)) => Ok(plane_sphere(p, s)),
         (AnalyticSurface::Sphere(s), AnalyticSurface::Cylinder(c))
@@ -2200,79 +2218,124 @@ fn plane_cylinder(
     pl: &Plane,
     cy: &Cylinder,
     t: &Tolerances,
+    height: f64,
 ) -> Result<SurfacePairResult, IntersectError> {
+    const ANGULAR_FLOOR: f64 = 1.0e-8;
     let n = pl.normal();
-    let axis_alignment = cy.axis().dot(&n).abs();
-    if (axis_alignment - 1.0).abs() <= t.angular {
-        // Plane perpendicular to the axis: both surfaces are infinite, so
-        // the section circle always exists, centered where the axis
-        // pierces the plane (the reference solver's line-plane crossing;
-        // tangency and emptiness are impossible in this configuration).
-        let denom = cy.axis().dot(&n);
-        let center = cy.origin() + cy.axis() * ((pl.origin() - cy.origin()).dot(&n) / denom);
-        let (x_dir, y_dir) = (cy.x_dir(), cy.y_dir());
-        match Circle3::try_new(center, x_dir, y_dir, cy.radius()) {
-            Ok(circle) => Ok(SurfacePairResult::Curves(vec![SectionCurve::Circle(
-                circle,
-            )])),
-            Err(_) => Ok(SurfacePairResult::Empty),
+    let axis = cy.axis();
+    let dot = axis.dot(&n);
+    let alignment = dot.abs();
+    let radius = cy.radius();
+    let tol = t.linear;
+    let mut parallel_tol = ANGULAR_FLOOR;
+    let mut linear_tol = tol;
+    let mut adjust_direction = false;
+    // Nearly parallel axes count as parallel when their deviation over
+    // the cylindrical face height fits the linear tolerance; the resulting
+    // ruling directions then follow points shifted along the axis (the
+    // reference quadric solver's near-parallel arm).
+    let axis_angle = dot.clamp(-1.0, 1.0).acos();
+    if axis_angle > std::f64::consts::FRAC_PI_4 {
+        let deviation = (axis_angle - std::f64::consts::FRAC_PI_2).abs();
+        if deviation > ANGULAR_FLOOR {
+            let sine = deviation.sin().abs();
+            let tolerance_delta = (sine - tol).abs();
+            if tolerance_delta < tol || (height > 0.0 && sine * height < 2.0 * tol) {
+                parallel_tol = sine * 2.0;
+                linear_tol = tol.max(sine * height * 1.01);
+                adjust_direction = true;
+            }
         }
-    } else if axis_alignment <= t.angular {
-        // Axis parallel to the plane, in the reference solver's shape
-        // (the reference quadric-quadric solver's parallel branch): the
-        // foot of the perpendicular from the axis anchor to the plane is
-        // omega = anchor - dist * n; rulings run from omega +/- h * axey
-        // with h^2 = r^2 - dist^2 and axey = axis x n (in-plane,
-        // perpendicular to the axis). A strictly positive h^2 keeps the
-        // two rulings even when their separation falls under the linear
-        // tolerance (the squared gap has a double-precision floor).
+    }
+    let parallel = alignment < parallel_tol
+        && (height <= 0.0 || alignment == 0.0 || height * alignment <= linear_tol);
+    if parallel {
         let dist = (cy.origin() - pl.origin()).dot(&n);
-        let r = cy.radius();
-        let h2 = r * r - dist * dist;
-        let near_tangent = (dist.abs() - r).abs() <= t.linear;
-        if h2 > 1.0e-14 * r * r || (!near_tangent && h2 > 0.0) {
-            let omega = cy.origin() - dist * n;
-            let h = h2.sqrt();
-            let axey = cy.axis().cross(&n).normalize();
+        let foot = cy.origin() - dist * n;
+        if (dist.abs() - radius).abs() < tol {
+            let dir = if adjust_direction {
+                let shifted = cy.origin() + axis * 100.0;
+                let shifted_dist = (shifted - pl.origin()).dot(&n);
+                let projected = shifted - shifted_dist * n;
+                (projected - foot).normalize()
+            } else {
+                axis
+            };
+            if dir.norm() <= 1.0e-300 {
+                return Ok(SurfacePairResult::Empty);
+            }
+            match Line3::try_new(foot, dir) {
+                Ok(line) => Ok(SurfacePairResult::Tangent(vec![SectionCurve::Line(line)])),
+                Err(_) => Ok(SurfacePairResult::Empty),
+            }
+        } else if dist.abs() < radius {
+            let h2 = radius * radius - dist * dist;
+            if h2 <= 0.0 {
+                return Ok(SurfacePairResult::Empty);
+            }
+            let half_gap = h2.sqrt();
+            let Some(side_axis) = axis.cross(&n).try_normalize(1.0e-14) else {
+                return Ok(SurfacePairResult::Empty);
+            };
+            let p1 = foot - side_axis * half_gap;
+            let p2 = foot + side_axis * half_gap;
+            let (dir1, dir2) = if adjust_direction {
+                let shifted = cy.origin() + axis * 100.0;
+                let shifted_dist = (shifted - pl.origin()).dot(&n);
+                let arg = radius * radius - shifted_dist * shifted_dist;
+                let shifted_half = if arg > 0.0 { arg.sqrt() } else { 0.0 };
+                let projected = shifted - shifted_dist * n;
+                let pp1 = projected - side_axis * shifted_half;
+                let pp2 = projected + side_axis * shifted_half;
+                ((pp1 - p1).normalize(), (pp2 - p2).normalize())
+            } else {
+                (axis, axis)
+            };
             let mut curves = Vec::new();
-            for signed in [-h, h] {
-                let anchor = omega + signed * axey;
-                if let Ok(line) = Line3::try_new(anchor, cy.axis()) {
+            for (anchor, direction) in [(p1, dir1), (p2, dir2)] {
+                if direction.norm() <= 1.0e-300 {
+                    continue;
+                }
+                if let Ok(line) = Line3::try_new(anchor, direction) {
                     curves.push(SectionCurve::Line(line));
                 }
             }
-            Ok(SurfacePairResult::Curves(curves))
-        } else if near_tangent {
-            // The shared ruling (the reference's tgline): the contact
-            // line runs along the axis through the foot point.
-            let omega = cy.origin() - dist * n;
-            match Line3::try_new(omega, cy.axis()) {
-                Ok(line) => Ok(SurfacePairResult::Tangent(vec![SectionCurve::Line(line)])),
-                Err(_) => Ok(SurfacePairResult::Empty),
+            if curves.is_empty() {
+                Ok(SurfacePairResult::Empty)
+            } else {
+                Ok(SurfacePairResult::Curves(curves))
             }
         } else {
             Ok(SurfacePairResult::Empty)
         }
     } else {
-        // Oblique plane: the section ellipse, exactly. The axis meets the
-        // plane at the ellipse center; the major semi-axis is R / |cos|
-        // along the tilt direction m (the axis's in-plane projection),
-        // the minor is R across it.
-        let cos_phi = cy.axis().dot(&n);
-        let center = cy.origin() + cy.axis() * ((pl.origin() - cy.origin()).dot(&n) / cos_phi);
-        let major_dir = (cy.axis() - n * cos_phi).normalize();
-        let minor_dir = major_dir.cross(&n);
-        let major = cy.radius() / cos_phi.abs();
-        let ellipse =
-            Ellipse3::try_new(center, major_dir, minor_dir, major, cy.radius()).map_err(|_| {
-                IntersectError::UnsupportedPair {
-                    a: "plane",
-                    b: "cylinder",
-                }
-            })?;
-        Ok(SurfacePairResult::Curves(vec![SectionCurve::Ellipse(
-            ellipse,
-        )]))
+        let cos_phi = dot;
+        let center = cy.origin() + axis * ((pl.origin() - cy.origin()).dot(&n) / cos_phi);
+        let axey = n.cross(&axis);
+        let sint = axey.norm();
+        if sint < tol / radius {
+            let (x_dir, y_dir) = (cy.x_dir(), cy.y_dir());
+            match Circle3::try_new(center, x_dir, y_dir, radius) {
+                Ok(circle) => Ok(SurfacePairResult::Curves(vec![SectionCurve::Circle(
+                    circle,
+                )])),
+                Err(_) => Ok(SurfacePairResult::Empty),
+            }
+        } else {
+            let major_dir = (axis - n * cos_phi).normalize();
+            let minor_dir = major_dir.cross(&n);
+            let major = radius / cos_phi.abs();
+            let ellipse =
+                Ellipse3::try_new(center, major_dir, minor_dir, major, radius).map_err(|_| {
+                    IntersectError::UnsupportedPair {
+                        a: "plane",
+                        b: "cylinder",
+                    }
+                })?;
+            Ok(SurfacePairResult::Curves(vec![SectionCurve::Ellipse(
+                ellipse,
+            )]))
+        }
     }
 }
 
@@ -4131,15 +4194,19 @@ mod march_tests {
         assert!(matches!(curves[0], SectionCurve::Circle(_)));
     }
 
-    /// A plane within the angular tolerance of perpendicular still gets a
-    /// circle centered on the axis-plane crossing, so every point stays on
-    /// the cylinder surface.
+    /// A plane inside the circle band (`sin(angle) < linear_tol / radius`)
+    /// still gets a circle centered on the axis-plane crossing, so every
+    /// point stays on the cylinder surface.
     #[test]
     fn near_perpendicular_plane_cylinder_circle_stays_on_the_cylinder() {
         let n = Vector3::new(1.0e-7, 0.0, 1.0).normalize();
         let pl = plane([0.0, 0.0, 4.0], n);
         let cy = cylinder(Vector3::new(0.0, 0.0, 1.0), 3.0, [0.0, 0.0, 0.0]);
-        let r = intersect_analytic(&pl, &cy, &tols()).unwrap();
+        let t = Tolerances {
+            linear: 1.0e-6,
+            angular: 1.0e-12,
+        };
+        let r = intersect_analytic(&pl, &cy, &t).unwrap();
         let SurfacePairResult::Curves(curves) = r else {
             panic!("expected curves");
         };

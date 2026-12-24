@@ -834,7 +834,7 @@ impl Registry {
                 Command {
                     name: "btolx",
                     bind: Some(Bind::Arg),
-                    handler: topology::tolerance_noop,
+                    handler: topology::btolx,
                 },
                 Command {
                     name: "breducetolerance",

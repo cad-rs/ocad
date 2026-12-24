@@ -1769,6 +1769,11 @@ fn update_face_info(
             }
             if ok {
                 engine.table.sides_mut(f).blocks_in.insert(sid);
+                if let Some(gid) = engine.table.group_of(sid) {
+                    engine.table.group_append_faces(gid, &[f]);
+                } else if let Some(gid) = engine.table.merge_into_group(&[sid]) {
+                    engine.table.group_append_faces(gid, &[f]);
+                }
             }
         }
     }

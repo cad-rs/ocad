@@ -1388,7 +1388,23 @@ fn spline_section_curves(
     let a1 = primitive(surface1);
     let a2 = primitive(surface2);
     let result = match (a1, a2) {
-        (Some(p1), Some(p2)) => ocad_geomalgo::intersect_analytic(&p1, &p2, &tols),
+        (Some(p1), Some(p2)) => {
+            let height_of = |d: &Domain| -> f64 {
+                if matches!(d.kind, SurfaceKind::Cylinder) && d.v0.is_finite() && d.v1.is_finite() {
+                    (d.v1 - d.v0).abs()
+                } else {
+                    0.0
+                }
+            };
+            ocad_geomalgo::intersect_analytic_in_with_heights(
+                &p1,
+                &p2,
+                &tols,
+                None,
+                None,
+                (height_of(d1), height_of(d2)),
+            )
+        }
         (Some(p1), None) => ocad_geomalgo::march_imp_param(&p1, &port2, &tols),
         (None, Some(p2)) => ocad_geomalgo::march_imp_param(&p2, &port1, &tols),
         (None, None) => ocad_geomalgo::march_param_pair(&port1, &port2, &tols),
@@ -1934,7 +1950,21 @@ pub(crate) fn run_ff(engine: &mut SplitEngine) {
             linear: my_tol,
             angular: 1.0e-12,
         };
-        let result = ocad_geomalgo::intersect_analytic(&a1, &a2, &tols);
+        let height_of = |d: &Domain| -> f64 {
+            if matches!(d.kind, SurfaceKind::Cylinder) && d.v0.is_finite() && d.v1.is_finite() {
+                (d.v1 - d.v0).abs()
+            } else {
+                0.0
+            }
+        };
+        let result = ocad_geomalgo::intersect_analytic_in_with_heights(
+            &a1,
+            &a2,
+            &tols,
+            None,
+            None,
+            (height_of(&d1), height_of(&d2)),
+        );
         let mut source_curves: Vec<ocad_geomalgo::SectionCurve> = Vec::new();
         match result {
             Ok(ocad_geomalgo::SurfacePairResult::Curves(cs)) => source_curves = cs,
