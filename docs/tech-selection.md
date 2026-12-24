@@ -11411,7 +11411,7 @@ unknown panic 类失败清零）。
 
 ### 160.4 限制与后续
 
-- 500 MB 重型峰值 2,379.4 MB 仍高于需求 §5.2 的 2 GB 目标；剩余主要来自逐实体参数堆（平均约 3.4 个 24 字节参数及 allocator 开销）、`Entity` 表（40 字节/实体）、`MappedCurve`/`MappedSurface` 大枚举（112/136 字节）与拓扑记录。500 MB 点文件峰值 1,550.8 MB 已达标。
+- 500 MB 重型峰值 2,379.4 MB 仍高于需求 §5.2 的 2 GB 目标；剩余主要来自逐实体参数堆（平均约 3.4 个 24 字节参数及 allocator 开销）、`Entity` 表（40 字节/实体）、`MappedCurve`/`MappedSurface` 大枚举（112/136 字节）与拓扑记录。500 MB 点文件峰值 1,550.8 MB 已达标。2 GB 目标的同文件 OCCT 实测标定见 §162（OCCT 峰值 5,930.7 MiB，2 GB 是更严格的绝对预算）。
 - 后续可评估参数值更紧凑表示（或按实体类型复用参数布局）、装箱大几何枚举变体、以及 `MetadataModel`/`AssemblyModel` 的紧凑表；真实重型基准的全量 108,688 实体体构建（`--bodies`）仍待限量或加速体构建路径。
 
 ## 161. 一致性 sew 协议与样条/零长度边检查修复 (0.412, 2026-12-24)
@@ -11439,4 +11439,29 @@ unknown panic 类失败清零）。
 
 - `conformance_step` 仍是最小夹具 runner：未接入上游 sample points、Betti 等全部检查；后续可在不复制上游代码的前提下补协议剩余函数。
 - 整域样条面积使用 61 阶张量 Gauss（仅对满足整域边界判定的面使用），对一般修剪样条仍走原边界积分；若有性能或精度回归需按实际 CAD 大面评估。
+
+## 162. 500 MB 重型基准的 OCCT 内存/时间参照标定 (2026-12-24)
+
+### 162.1 参考 (规则 6, 只读)
+
+使用本机只读 OCCT 8.0.2 安装（`/Users/alex/works/OCCT-install/bin/DRAWEXE`）作为独立参照，不修改 OCCT/DRAW 脚本与测试数据；文件与 ocad 重型基准为同一份生成的确定性 AP214 文件（`sha256 7bd7ab482f8768fc8d7d0dd5057bd9d5849ecdc1eaedbfb3f8931b9ce43e7ce5`，499.1 MB，11,289,982 实体，652,128 面，108,688 实体体，6,794 产品，13,586 occurrence，6,793 尺寸 + 6,793 公差）。
+
+### 162.2 决策/口径
+
+- OCCT 采用 DRAWEXE 完整加载脚本（沿用 `cargo xtask audit-step` 记录的配方）：
+  `pload ALL; stepread <file> st *; tpcompound res; puts [nbshapes res]; exit`。
+- 环境：`CASROOT=/Users/alex/works/OCCT-install`、`CSF_OCCTResourcePath=<root>/share/opencascade/resources`、`DRAWHOME`/`CSF_DrawPluginDefaults` 指向 `DrawResources`、`DYLD_LIBRARY_PATH=<root>/lib`；用 `/usr/bin/time -l` 读取 `maximum resident set size` 与 wall/user/sys 时间。
+- 口径为“完整加载全部实体/面/实体体并在 DRAW 会话中组成 compound”，包含 DRAWEXE 启动、插件加载和 `tpcompound` 时间；ocad 侧为 `step-bench --profile heavy` 的 parse+map（MappedFile 保留 raw entity 表、mapped geometry、assembly、PMI/metadata）及随后 `stream_document` 写出时间。两者都作为完整会话尺度参照，不把它当作纯 parser 微基准。
+
+### 162.3 实测结果
+
+- **OCCT 8.0.2，50 MB 重型文件**（1,178,374 实体 / 68,064 面 / 11,344 实体体）：`VERTEX 90752 EDGE 136128 WIRE 68064 FACE 68064 SHELL 11344 SOLID 11344 COMPOUND 711 SHAPE 386407`；real 22.41 s、user 21.50 s、sys 0.52 s；`maximum resident set size` 839,335,936 B = **800.5 MiB**。
+- **OCCT 8.0.2，500 MB 重型文件**：`VERTEX 869504 EDGE 1304256 WIRE 652128 FACE 652128 SHELL 108688 SOLID 108688 COMPOUND 6795 SHAPE 3702187`；real **283.98 s**、user **244.78 s**、sys 5.37 s；`maximum resident set size` 6,218,809,344 B = **5,930.7 MiB**（`peak memory footprint` 4,614,550,464 B = 4,400.8 MiB）。
+- **ocad 同文件（0.411）**：peak RSS **2,379.4 MiB**，parse 12.676 s + write 2.062 s = 14.738 s；同机点文件 500 MB 基准 peak RSS 1,550.8 MiB。
+- 对比：ocad 500 MB 重型峰值约为 OCCT 同文件的 **40.1%**（低 59.9%，OCCT/ocad ≈2.49×）；按需求 §5.2 的 2 GB 绝对预算，ocad 仍高约 19%（2,379.4 vs 2,048 MiB），但该 2 GB 预算明显比 OCCT 在同文件上的 5.93 GB 更严格。
+
+### 162.4 结论与目标校准
+
+- 2 GB 不是从 OCCT 实测反推出来的数；它是 §5.2 的 wasm 绝对预算。本次标定证实：同一 500 MB 重型文件上 OCCT 8.0.2 自身约需 5.93 GB RSS，2 GB 若作为“比 OCCT 更省内存”的目标仍留有很大余量，但作为 wasm 绝对上限仍比当前 ocad 2.38 GB 严约 0.38 GB。
+- 后续若把 5.2 的验收改为相对比值口径，可记录参照基准为“同文件 OCCT RSS 5,930.7 MiB / wall 284 s”；若继续坚持 2 GB 绝值，则剩余缺口集中在 raw 参数表（约 1.2 GB 级）、Entity 表与 mapped 大枚举，需再削约 0.38 GB。
 
