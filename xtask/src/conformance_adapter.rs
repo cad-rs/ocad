@@ -125,6 +125,7 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "interference",
     "betti",
     "section_area",
+    "section",
     "bounding_box",
     "split",
     "mesh",
@@ -898,90 +899,218 @@ fn cmd_raycast(adapter: &mut Adapter, request: &Value) -> Reply {
     }
 }
 
-/// The area of the faces of `body` that lie in the plane through `origin`
-/// square to the unit `normal`.
-fn area_in_plane(
+/// The faces of `body` that lie in the plane through `origin` square to the
+/// unit `normal`.
+fn faces_in_plane(
     body: &Body,
     origin: Point3<f64>,
     normal: Vector3<f64>,
     t: &Tolerances,
-) -> Result<f64, Refusal> {
-    let mut total = 0.0;
+) -> Result<Vec<FaceId>, Refusal> {
+    let mut faces = Vec::new();
     for index in 0..body.topo().len_faces() {
         let face = FaceId(index as u32);
         let geometry = body
             .face(face)
-            .map_err(|error| Refusal::failed(format!("section area: {error}")))?;
+            .map_err(|error| Refusal::failed(format!("section: {error}")))?;
         let Some(plane) = ocad_topoalgo::domain::geometric_plane(&geometry.surface) else {
             continue;
         };
         let along = plane.normal().normalize();
-        if along.cross(&normal).norm() > 1.0e-9
-            || (plane.origin() - origin).dot(&normal).abs() > t.linear
+        if along.cross(&normal).norm() <= 1.0e-9
+            && (plane.origin() - origin).dot(&normal).abs() <= t.linear
         {
-            continue;
+            faces.push(face);
         }
+    }
+    Ok(faces)
+}
+
+fn faces_area(body: &Body, faces: &[FaceId], t: &Tolerances) -> Result<f64, Refusal> {
+    let mut total = 0.0;
+    for &face in faces {
         let use_ = FaceUse {
             face,
             sense: ocad_topo::Sense::Forward,
         };
         total += ocad_topoalgo::face_area(body, &use_, t)
-            .map_err(|error| Refusal::failed(format!("section area: {error}")))?;
+            .map_err(|error| Refusal::failed(format!("section: {error}")))?;
     }
     Ok(total)
 }
 
-fn cmd_section_area(adapter: &mut Adapter, request: &Value) -> Reply {
-    let body = match adapter.solid(request, "s") {
-        Ok(body) => body,
-        Err(error) => return Reply::err(error),
-    };
-    let origin = match vec3_field(request, "origin") {
-        Ok(origin) => Point3::from(origin),
-        Err(error) => return Reply::err(error),
-    };
-    let normal = match vec3_field(request, "normal") {
-        Ok(normal) => Vector3::from(normal),
-        Err(error) => return Reply::err(error),
-    };
-    let Some(unit) = normal.try_normalize(f64::MIN_POSITIVE) else {
-        return Reply::err(Refusal::invalid("`normal` is the zero vector"));
-    };
+/// The cut a plane makes through a solid, as faces of one body lying in the
+/// plane: the cap of the planar slice that holds all of the plane the solid
+/// holds (on a ledge the wider side's cap carries the ledge, so the larger
+/// cap answers), or the solid's own faces in the plane when the plane does
+/// not divide it. `None` for a body with no solid.
+fn plane_cut(
+    body: &Body,
+    origin: Point3<f64>,
+    unit: Vector3<f64>,
+    t: &Tolerances,
+) -> Result<Option<(Body, Vec<FaceId>)>, Refusal> {
     if body.topo().len_solids() == 0 {
-        return Reply::Ok(json!(0.0));
+        return Ok(None);
     }
-    let t = adapter.tolerances;
     let tool = ocad_modeling::SliceTool::Plane {
         origin,
         normal: unit,
     };
-    // The cut is all of the plane the solid holds: on a ledge the wider
-    // side's cap carries the ledge, so the larger of the two caps answers.
-    let area = match ocad_modeling::slice(&body, tool, ocad_modeling::Keep::Both, &t) {
+    match ocad_modeling::slice(body, tool, ocad_modeling::Keep::Both, t) {
         Ok(result) => {
-            let mut largest = 0.0f64;
+            let mut best: Option<(f64, Body, Vec<FaceId>)> = None;
             for piece in [result.front, result.behind].into_iter().flatten() {
-                match area_in_plane(&piece, origin, unit, &t) {
-                    Ok(area) => largest = largest.max(area),
-                    Err(error) => return Reply::err(error),
+                let faces = faces_in_plane(&piece, origin, unit, t)?;
+                let area = faces_area(&piece, &faces, t)?;
+                if best.as_ref().is_none_or(|(largest, _, _)| area > *largest) {
+                    best = Some((area, piece, faces));
                 }
             }
-            largest
+            Ok(best.map(|(_, piece, faces)| (piece, faces)))
         }
         Err(ocad_modeling::SliceError::ToolDoesNotDivide) => {
-            match area_in_plane(&body, origin, unit, &t) {
-                Ok(area) => area,
-                Err(error) => return Reply::err(error),
+            let faces = faces_in_plane(body, origin, unit, t)?;
+            Ok(Some((body.clone(), faces)))
+        }
+        Err(ocad_modeling::SliceError::NotSolid) => Err(Refusal::unsupported(
+            "a plane cut takes a single closed solid for now",
+        )),
+        Err(error) => Err(Refusal::failed(format!("plane cut: {error}"))),
+    }
+}
+
+/// The origin, the unit normal and the body of a plane query.
+fn plane_query(
+    adapter: &Adapter,
+    request: &Value,
+) -> Result<(Body, Point3<f64>, Vector3<f64>), Refusal> {
+    let body = adapter.solid(request, "s")?;
+    let origin = Point3::from(vec3_field(request, "origin")?);
+    let normal = Vector3::from(vec3_field(request, "normal")?);
+    let unit = normal
+        .try_normalize(f64::MIN_POSITIVE)
+        .ok_or_else(|| Refusal::invalid("`normal` is the zero vector"))?;
+    Ok((body, origin, unit))
+}
+
+fn cmd_section_area(adapter: &mut Adapter, request: &Value) -> Reply {
+    let (body, origin, unit) = match plane_query(adapter, request) {
+        Ok(query) => query,
+        Err(error) => return Reply::err(error),
+    };
+    let t = adapter.tolerances;
+    match plane_cut(&body, origin, unit, &t) {
+        Ok(None) => Reply::Ok(json!(0.0)),
+        Ok(Some((piece, faces))) => match faces_area(&piece, &faces, &t) {
+            Ok(area) => Reply::Ok(json!(area)),
+            Err(error) => Reply::err(error),
+        },
+        Err(error) => Reply::err(error),
+    }
+}
+
+/// Points along `curve` from `range.0` to `range.1` whose chords stay
+/// within `tolerance` of it: each chord is bisected until three points of
+/// its stretch lie within half the tolerance of it.
+fn polyline(
+    curve: &ocad_brep::Curve3,
+    range: (f64, f64),
+    tolerance: f64,
+) -> Result<Vec<[f64; 3]>, Refusal> {
+    let at = |t: f64| {
+        curve
+            .point(t)
+            .map_err(|error| Refusal::failed(format!("section: {error}")))
+    };
+    let chord_gap = |a: Point3<f64>, b: Point3<f64>, p: Point3<f64>| {
+        let ab = b - a;
+        let length = ab.norm_squared();
+        let s = if length > 0.0 {
+            ((p - a).dot(&ab) / length).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (p - (a + ab * s)).norm()
+    };
+    let (t0, t1) = range;
+    let mut points = vec![at(t0)?];
+    // Each pending stretch: (start, end, end point, depth).
+    let mut pending = vec![(t0, t1, at(t1)?, 0u32)];
+    while let Some((a, b, pb, depth)) = pending.pop() {
+        let pa = *points
+            .last()
+            .ok_or_else(|| Refusal::failed("section: empty polyline"))?;
+        let mut worst = 0.0f64;
+        for k in 1..4 {
+            let probe = at(a + (b - a) * k as f64 / 4.0)?;
+            worst = worst.max(chord_gap(pa, pb, probe));
+        }
+        if worst <= 0.5 * tolerance || depth >= 24 {
+            points.push(pb);
+            continue;
+        }
+        let mid = 0.5 * (a + b);
+        let pm = at(mid)?;
+        pending.push((mid, b, pb, depth + 1));
+        pending.push((a, mid, pm, depth + 1));
+    }
+    Ok(points.into_iter().map(|p| [p.x, p.y, p.z]).collect())
+}
+
+fn cmd_section(adapter: &mut Adapter, request: &Value) -> Reply {
+    let (body, origin, unit) = match plane_query(adapter, request) {
+        Ok(query) => query,
+        Err(error) => return Reply::err(error),
+    };
+    let tolerance = match number_field(request, "tolerance") {
+        Ok(value) if value > 0.0 => value,
+        Ok(_) => return Reply::err(Refusal::invalid("`tolerance` must be positive")),
+        Err(error) => return Reply::err(error),
+    };
+    let t = adapter.tolerances;
+    let (piece, faces) = match plane_cut(&body, origin, unit, &t) {
+        Ok(Some(cut)) => cut,
+        Ok(None) => return Reply::Ok(json!([])),
+        Err(error) => return Reply::err(error),
+    };
+    // The cut's boundary: the edges its faces use once between them; an
+    // edge two of its faces share lies inside the cut.
+    let mut uses: BTreeMap<u32, u32> = BTreeMap::new();
+    for &face in &faces {
+        for loop_ in piece.topo().face_loops(face).unwrap_or(&[]) {
+            for use_ in &loop_.uses {
+                *uses.entry(use_.edge.0).or_insert(0) += 1;
             }
         }
-        Err(ocad_modeling::SliceError::NotSolid) => {
-            return Reply::err(Refusal::unsupported(
-                "section_area takes a single closed solid for now",
-            ));
+    }
+    let mut pieces = Vec::new();
+    for (edge, count) in uses {
+        if count != 1 {
+            continue;
         }
-        Err(error) => return Reply::err(Refusal::failed(format!("section area: {error}"))),
-    };
-    Reply::Ok(json!(area))
+        let geometry = match piece.edge(EdgeId(edge)) {
+            Ok(geometry) => geometry,
+            Err(error) => return Reply::err(Refusal::failed(format!("section: {error}"))),
+        };
+        if geometry.degenerated {
+            continue;
+        }
+        let closed = piece.topo().edge_start(EdgeId(edge)) == piece.topo().edge_end(EdgeId(edge));
+        match polyline(&geometry.curve, geometry.range, tolerance) {
+            Ok(mut points) => {
+                // A whole closed curve ends on its first point.
+                if let (true, Some(&first)) = (closed, points.first())
+                    && let Some(last) = points.last_mut()
+                {
+                    *last = first;
+                }
+                pieces.push(points);
+            }
+            Err(error) => return Reply::err(error),
+        }
+    }
+    Reply::Ok(json!(pieces))
 }
 
 fn cmd_split(adapter: &mut Adapter, request: &Value) -> Reply {
@@ -1473,8 +1602,8 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "section",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_section,
     },
     Command {
         name: "project",
@@ -1969,6 +2098,7 @@ mod tests {
                 "interference",
                 "betti",
                 "section_area",
+                "section",
                 "bounding_box",
                 "split",
                 "mesh",
@@ -2750,6 +2880,113 @@ mod tests {
             ok_value(call(&mut adapter, json!({"cmd": "check", "s": joined}))),
             json!([])
         );
+    }
+
+    /// The total polyline length of a section and its farthest point from
+    /// the plane `z = height`.
+    fn section_measure(pieces: &Value, height: f64) -> (usize, f64, f64) {
+        let mut length = 0.0;
+        let mut off = 0.0f64;
+        let pieces = pieces.as_array().expect("pieces");
+        for piece in pieces {
+            let points: Vec<Vector3<f64>> = piece
+                .as_array()
+                .expect("points")
+                .iter()
+                .map(|p| {
+                    Vector3::new(
+                        p[0].as_f64().expect("x"),
+                        p[1].as_f64().expect("y"),
+                        p[2].as_f64().expect("z"),
+                    )
+                })
+                .collect();
+            for pair in points.windows(2) {
+                length += (pair[1] - pair[0]).norm();
+            }
+            for p in &points {
+                off = off.max((p.z - height).abs());
+            }
+        }
+        (pieces.len(), length, off)
+    }
+
+    #[test]
+    fn sections_lie_on_the_plane_and_have_their_length() {
+        let mut adapter = Adapter::new();
+        let prism = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "box", "frame": identity_frame(), "size": [10.0, 20.0, 30.0]}),
+        ));
+        let cut = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "section", "s": prism, "origin": [0, 0, 15], "normal": [0, 0, 1], "tolerance": 0.01}),
+        ));
+        let (count, length, off) = section_measure(&cut, 15.0);
+        assert_eq!(count, 4, "{cut}");
+        assert!(
+            (length - 60.0).abs() < 1e-9 && off < 1e-9,
+            "box {length} {off}"
+        );
+        let top = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "section", "s": prism, "origin": [0, 0, 30], "normal": [0, 0, 1], "tolerance": 0.01}),
+        ));
+        let (count, length, _) = section_measure(&top, 30.0);
+        assert_eq!(count, 4, "{top}");
+        assert!((length - 60.0).abs() < 1e-9, "top {length}");
+        let miss = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "section", "s": prism, "origin": [0, 0, 31], "normal": [0, 0, 1], "tolerance": 0.01}),
+        ));
+        assert_eq!(miss, json!([]));
+        let rod = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "cylinder", "frame": identity_frame(), "radius": 3.0, "height": 8.0}),
+        ));
+        let ring = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "section", "s": rod, "origin": [0, 0, 4], "normal": [0, 0, 1], "tolerance": 0.001}),
+        ));
+        let (_, length, off) = section_measure(&ring, 4.0);
+        let full = 2.0 * std::f64::consts::PI * 3.0;
+        assert!(length <= full && full - length < 1e-3, "circle {length}");
+        assert!(off < 1e-9, "circle off the plane {off}");
+        for piece in ring.as_array().expect("pieces") {
+            let points = piece.as_array().expect("points");
+            assert_eq!(
+                points.first(),
+                points.last(),
+                "a whole circle closes on itself"
+            );
+            for p in points {
+                let r = p[0].as_f64().expect("x").hypot(p[1].as_f64().expect("y"));
+                assert!((r - 3.0).abs() < 1e-9, "point off the boundary {r}");
+            }
+        }
+        let plate = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "box", "frame": identity_frame(), "size": [10.0, 10.0, 10.0]}),
+        ));
+        let drill = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "cylinder", "frame": frame_at([5.0, 5.0, -5.0]), "radius": 2.0, "height": 20.0}),
+        ));
+        let holed = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "difference", "a": plate, "b": drill}),
+        ));
+        let cut = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "section", "s": holed, "origin": [0, 0, 5], "normal": [0, 0, 1], "tolerance": 0.001}),
+        ));
+        let (_, length, off) = section_measure(&cut, 5.0);
+        let expected = 40.0 + 4.0 * std::f64::consts::PI;
+        assert!(
+            length <= expected + 1e-9 && expected - length < 1e-3,
+            "holed {length}"
+        );
+        assert!(off < 1e-9, "holed off the plane {off}");
     }
 
     #[test]

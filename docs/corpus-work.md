@@ -385,6 +385,12 @@ cargo xtask bool-corpus diff   --old DIR --new DIR [--out FILE]
 - 结果: `transform` 支持全部相似变换 (刚体、镜像、缩放及其组合). `ocad-build::affine::similarity_body` 实现 (原点缩放 `scale::scaled_body` 后接刚体), 新增 `mirrored_body`; adapter 把 `M = cQ` 中 `det Q < 0` 的部分先做关于 x = 0 的镜像, 余下 `Q diag(-1,1,1)` 为真旋转. 单测: 盒、圆柱、球、环面、锥台各经沿 x 镜像、旋转加镜像、两倍缩放加平移三种变换, 合法、体积 ×c³、面积 ×c²、质心映射、内部点仍在内部; 零件与自身镜像相并体积 12000 且合法 (contract B29).
 - 决定/偏差: 见 `docs/tech-selection.md` §179.6. 已知缺口: 回转面带 pcurve 时镜像整体拒绝 (需要二维曲线的 u 反射); 偏置曲面与裁剪曲线的镜像拒绝. 套件在镜像被拒时改用镜像标架的基元 (contract "Stand-ins for a mirror image").
 
+### 2026-12-25 G1 第六片: section
+
+- 命令: `cargo test -p xtask` (67 通过).
+- 结果: adapter 接线 31 → **32 / 60**. `section` 与 `section_area` 共用平面切口 (`plane_cut`): `slice` 两块中落在切平面上的面积较大的一块的盖面, 平面未切开实体时取实体自身落在平面上的面. 截线取这些盖面只用一次的边 (两个盖面共用的边在切口内部), 每条边按弦偏差二分成折线 (每段的三个内点距弦不超过容差的一半), 首尾同顶点的边以第一个点收尾. 单测: 盒中截 4 段总长 60、顶面截、未切到为空、圆柱截圆长度在 1e-3 内且点都在平面与半径上、带孔板截出外框加孔圆 `40 + 4π`.
+- 决定/偏差: 截线在 adapter 里组合 (同 `section_area`), `ocad-topoalgo::query::section` 占位接口暂不动, 原因同前 (依赖方向够不到 `ocad-modeling` 的 slice).
+
 ## 10. 开放问题
 
 1. ✅ 已定 (2026-12-14): 评分器首版用 Rust 重写; Python 只用于 schema 调查.
