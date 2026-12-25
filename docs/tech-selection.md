@@ -3129,3 +3129,10 @@ bool 12/12, 哨兵全绿. 测量层 ocad-topoalgo 零改动, 语料门与 pin �
 - 单测: `ocad-topoalgo` 新增 box/圆柱/球/环面/锥台的质心与二阶矩闭式解 (相对 1e-10)、刚体运动后质心、协议示例 (10×20×30 盒: 质心 [5,10,15], 惯量对角 [650000, 500000, 250000])、Betti; adapter 新增带孔板 Betti [1,1,0] 与质心、盒∩球半球质心 `x = 10 − 3r/8`、盒/圆柱并交差的 B11 可加性 (一阶 < 1e-6, 二阶 < 1e-5)、刚体 transform 与三类拒绝.
 - 语料探查 (套件手写 STEP 夹具 18 个, `read_step` 后查询): 质心有答 12 个 (含整球 [0,0,0]、半球 x = 1.875 = 3R/8 两类极点情形), 拒绝 2 个 (`slab-top-still-row`: 退化样条行处本积分偏 1.5e-5, 自检拒绝; `void-outside-its-shell`: 非法实体), 其余 4 个为空实体 (`null`).
 - 本地 `conformance run --family box-box` 仍 60/60. `conformance step` 为 16/18, 两个失败 (`cone-as-one-face-and-its-base` 判为 InvertedSolid、`lens-prism-faces` 面积差 1.13e-3) 在本片之前的 HEAD 上同样存在, 与本片无关, 待查.
+
+### 179.4 最近点、法向与曲率 (G1 第三片)
+
+- 参考 (规则 6, 只读): 分解沿用参考实现的形状间距离 (`BRepExtrema_DistShapeShape` 的子形状逐对求极值, 面内解只在落入裁剪域时计入, 面的边界交给边与顶点); 本片没有重读参考源码, 依据是 §32 已记录的极值模块与这一分解. ❓ 待补: 对照至少一家宽松协议实现 (SolidCore / springrep 的点投影).
+- 设计: 面内足点由面参数盒 (`moments::face_parameter_box`, 复用矩积分的环展开) 上 7×7 个种子做带回溯的 Gauss–Newton 下降, 收敛点须使残差与两个偏导正交, 再经 `point_in_domain` 判定在面内. 种子网格找到的是网格能区分的全部局部极小, 不只是载体的全局极小 (环面等非凸载体上面片内的局部极小也算). 边用 `ocad_geom::project::curve_closest_point`, 顶点直接计入.
+- 法向: 与最近点距离相差在 `10·ε` 内的面都计入, 外向法向两两夹角在 1e-6 以内才算一个切平面, 否则为折棱 (`null`). 曲率: `k = −eig(I⁻¹ II)`, `II` 用外向法向, 实心球为正、孔为负, 与协议一致.
+

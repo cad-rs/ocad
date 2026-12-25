@@ -1,0 +1,369 @@
+//! Nearest boundary points of a body (E-03 slice): for a query point, the
+//! point of each face nearest it, from the face's interior feet, its edges
+//! and its vertices; and the outward normal and principal curvatures of a
+//! face at such a point.
+//!
+//! The decomposition follows the reference's shape-to-shape distance: every
+//! sub-shape pair gives its own extrema, and a face's interior solutions
+//! count only where they fall inside the face's trimmed domain; the face's
+//! boundary is covered by its edges and vertices. Interior feet come from a
+//! damped Gauss-Newton descent on the squared distance from a grid of seeds
+//! over the face's parameter box, so every local minimum the grid separates
+//! is found, not only the carrier's global one.
+
+use nalgebra::{Matrix2, Point3, Vector3};
+use ocad_brep::{Body, Surface};
+use ocad_math::Tolerances;
+use ocad_topo::{FaceId, SolidId};
+
+use crate::domain::{DomainSide, canonical_surface, point_in_domain};
+use crate::moments::{Carrier, MomentError, face_parameter_box};
+
+/// Seeds per parameter direction of the interior foot search.
+const SEEDS: usize = 7;
+
+/// Descent steps of one seed.
+const STEPS: usize = 60;
+
+/// The point of one face nearest a query point.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct FaceFoot {
+    /// The face.
+    pub face: FaceId,
+    /// The nearest point of the face.
+    pub point: Point3<f64>,
+    /// Its distance from the query point.
+    pub distance: f64,
+    /// The carrier parameters, when the point is an interior foot.
+    pub uv: Option<(f64, f64)>,
+}
+
+/// The faces of the body's solids, each once, in id order.
+pub(crate) fn solid_faces(body: &Body) -> Result<Vec<FaceId>, MomentError> {
+    let topo = body.topo();
+    let mut faces = std::collections::BTreeSet::new();
+    for index in 0..topo.len_solids() {
+        let data = body
+            .solid(SolidId(index as u32))
+            .map_err(|_| MomentError::Missing)?;
+        for shell in std::iter::once(data.shell).chain(data.voids.iter().copied()) {
+            for use_ in topo.shell_faces(shell).unwrap_or(&[]) {
+                faces.insert(use_.face.0);
+            }
+        }
+    }
+    Ok(faces.into_iter().map(FaceId).collect())
+}
+
+/// The nearest point of every face of the body's solids to `p`.
+pub(crate) fn face_feet(
+    body: &Body,
+    p: Point3<f64>,
+    tolerances: &Tolerances,
+) -> Result<Vec<FaceFoot>, MomentError> {
+    solid_faces(body)?
+        .into_iter()
+        .map(|face| face_foot(body, face, p, tolerances))
+        .collect()
+}
+
+fn surface_of(body: &Body, face: FaceId) -> Result<Surface, MomentError> {
+    let geometry = body.face(face).map_err(|_| MomentError::Missing)?;
+    Ok(canonical_surface(&geometry.surface).unwrap_or_else(|| geometry.surface.clone()))
+}
+
+/// The nearest point of one face to `p`.
+pub(crate) fn face_foot(
+    body: &Body,
+    face: FaceId,
+    p: Point3<f64>,
+    tolerances: &Tolerances,
+) -> Result<FaceFoot, MomentError> {
+    let topo = body.topo();
+    let surface = surface_of(body, face)?;
+    let carrier = Carrier::new(&surface);
+    let mut best = FaceFoot {
+        face,
+        point: p,
+        distance: f64::INFINITY,
+        uv: None,
+    };
+    let mut offer = |point: Point3<f64>, uv: Option<(f64, f64)>| {
+        let distance = (point - p).norm();
+        if distance < best.distance {
+            best = FaceFoot {
+                face,
+                point,
+                distance,
+                uv,
+            };
+        }
+    };
+    for loop_ in topo.face_loops(face).ok_or(MomentError::Missing)? {
+        for use_ in &loop_.uses {
+            for vertex in [topo.edge_start(use_.edge), topo.edge_end(use_.edge)]
+                .into_iter()
+                .flatten()
+            {
+                offer(body.point(vertex).map_err(|_| MomentError::Missing)?, None);
+            }
+            let edge = body.edge(use_.edge).map_err(|_| MomentError::Missing)?;
+            if edge.degenerated {
+                continue;
+            }
+            let (a, b) = edge.range;
+            let range = (a.min(b), a.max(b));
+            let (t, _) = ocad_geom::project::curve_closest_point(&edge.curve, range, p)
+                .map_err(|_| MomentError::Unsupported("an edge has no closest point".into()))?;
+            offer(edge.curve.point(t).map_err(|_| MomentError::Missing)?, None);
+        }
+    }
+    if let Some(bounds) = face_parameter_box(body, face, &carrier)? {
+        for (u, v) in interior_feet(&carrier, p, bounds) {
+            let side = point_in_domain(body, face, u, v, tolerances).map_err(|_| {
+                MomentError::Unsupported("a foot cannot be placed in its face".into())
+            })?;
+            if side != DomainSide::Outside {
+                let (point, _, _) = carrier.partials(u, v)?;
+                offer(point, Some((u, v)));
+            }
+        }
+    }
+    Ok(best)
+}
+
+/// The local minima of the distance from `p` to the carrier that a grid of
+/// seeds over `bounds` descends to, in the carrier's own parameters.
+fn interior_feet(
+    carrier: &Carrier,
+    p: Point3<f64>,
+    bounds: (f64, f64, f64, f64),
+) -> Vec<(f64, f64)> {
+    let (u0, u1, v0, v1) = bounds;
+    let span = (u1 - u0).abs().max((v1 - v0).abs()).max(1.0);
+    let mut feet: Vec<(f64, f64)> = Vec::new();
+    for i in 0..SEEDS {
+        let su = u0 + (u1 - u0) * (i as f64 + 0.5) / SEEDS as f64;
+        for j in 0..SEEDS {
+            let sv = v0 + (v1 - v0) * (j as f64 + 0.5) / SEEDS as f64;
+            let Some((u, v)) = descend(carrier, p, su, sv, span) else {
+                continue;
+            };
+            let known = feet
+                .iter()
+                .any(|&(a, b)| (a - u).abs() + (b - v).abs() <= 1.0e-9 * span);
+            if !known {
+                feet.push((u, v));
+            }
+        }
+    }
+    feet
+}
+
+/// Damped Gauss-Newton on `|S(u, v) - p|^2` from one seed; the foot when the
+/// residual ends square to both partials.
+fn descend(
+    carrier: &Carrier,
+    p: Point3<f64>,
+    mut u: f64,
+    mut v: f64,
+    span: f64,
+) -> Option<(f64, f64)> {
+    let mut previous = f64::INFINITY;
+    for _ in 0..STEPS {
+        let (q, su, sv) = carrier.partials(u, v).ok()?;
+        let r = p - q;
+        let distance = r.norm_squared();
+        let metric = Matrix2::new(su.dot(&su), su.dot(&sv), su.dot(&sv), sv.dot(&sv));
+        let gradient = nalgebra::Vector2::new(su.dot(&r), sv.dot(&r));
+        let step = metric.try_inverse()? * gradient;
+        let limit = 0.25 * span;
+        let scale = if step.norm() > limit {
+            limit / step.norm()
+        } else {
+            1.0
+        };
+        let (mut du, mut dv) = (step.x * scale, step.y * scale);
+        // Halve the step until the distance does not grow.
+        let mut accepted = false;
+        for _ in 0..30 {
+            let Ok((trial, _, _)) = carrier.partials(u + du, v + dv) else {
+                du *= 0.5;
+                dv *= 0.5;
+                continue;
+            };
+            if (p - trial).norm_squared() <= distance {
+                accepted = true;
+                break;
+            }
+            du *= 0.5;
+            dv *= 0.5;
+        }
+        if accepted {
+            u += du;
+            v += dv;
+        }
+        let moved = du.abs() + dv.abs();
+        if !accepted || moved <= 1.0e-15 * (1.0 + u.abs() + v.abs()) || distance >= previous {
+            break;
+        }
+        previous = distance;
+    }
+    let (q, su, sv) = carrier.partials(u, v).ok()?;
+    let r = p - q;
+    let square = |d: Vector3<f64>| r.dot(&d).abs() <= 1.0e-9 * (r.norm() * d.norm()).max(1.0e-12);
+    (square(su) && square(sv)).then_some((u, v))
+}
+
+/// The outward unit normal of `face` at its point `point`, `None` where the
+/// face has no tangent plane there (a cone's apex).
+pub(crate) fn outward_normal(
+    body: &Body,
+    face: FaceId,
+    point: Point3<f64>,
+    uv: Option<(f64, f64)>,
+) -> Result<Option<Vector3<f64>>, MomentError> {
+    let surface = surface_of(body, face)?;
+    if let Surface::Sphere(sphere) = &surface {
+        // The poles collapse the parametrization, not the tangent plane.
+        let radial = (point - sphere.center()).normalize();
+        let sign = body.face_outward_normal(face, radial).dot(&radial).signum();
+        return Ok(Some(radial * sign));
+    }
+    let carrier = Carrier::new(&surface);
+    let (u, v) = match uv {
+        Some(uv) => uv,
+        None => carrier.uv(point, None)?,
+    };
+    let (_, su, sv) = carrier.partials(u, v)?;
+    let n = su.cross(&sv);
+    if n.norm() <= 1.0e-12 * (su.norm() * sv.norm()).max(f64::MIN_POSITIVE) {
+        return Ok(None);
+    }
+    Ok(Some(body.face_outward_normal(face, n).normalize()))
+}
+
+/// The principal curvatures `[k1, k2]`, `k1 >= k2`, of `face` at its point
+/// `point`, positive where the face bends away from its outward normal.
+/// `None` where the parametrization collapses and no closed form stands in.
+pub(crate) fn principal_curvatures(
+    body: &Body,
+    face: FaceId,
+    point: Point3<f64>,
+    uv: Option<(f64, f64)>,
+) -> Result<Option<[f64; 2]>, MomentError> {
+    let surface = surface_of(body, face)?;
+    if let Surface::Sphere(sphere) = &surface {
+        let radial = (point - sphere.center()).normalize();
+        let bulges = body.face_outward_normal(face, radial).dot(&radial) > 0.0;
+        let k = if bulges { 1.0 } else { -1.0 } / sphere.radius();
+        return Ok(Some([k, k]));
+    }
+    let Some(normal) = outward_normal(body, face, point, uv)? else {
+        return Ok(None);
+    };
+    let carrier = Carrier::new(&surface);
+    let (u, v) = match uv {
+        Some(uv) => uv,
+        None => carrier.uv(point, None)?,
+    };
+    let (_, su, sv) = carrier.partials(u, v)?;
+    // Second partials by central differences of the exact first partials.
+    let hu = 1.0e-5 * (1.0 + u.abs());
+    let hv = 1.0e-5 * (1.0 + v.abs());
+    let (_, su_up, sv_up) = carrier.partials(u + hu, v)?;
+    let (_, su_down, sv_down) = carrier.partials(u - hu, v)?;
+    let (_, su_right, sv_right) = carrier.partials(u, v + hv)?;
+    let (_, su_left, sv_left) = carrier.partials(u, v - hv)?;
+    let suu = (su_up - su_down) / (2.0 * hu);
+    let svv = (sv_right - sv_left) / (2.0 * hv);
+    let suv = 0.5 * ((su_right - su_left) / (2.0 * hv) + (sv_up - sv_down) / (2.0 * hu));
+    let first = Matrix2::new(su.dot(&su), su.dot(&sv), su.dot(&sv), sv.dot(&sv));
+    let second = Matrix2::new(
+        suu.dot(&normal),
+        suv.dot(&normal),
+        suv.dot(&normal),
+        svv.dot(&normal),
+    );
+    let Some(inverse) = first.try_inverse() else {
+        return Ok(None);
+    };
+    let shape = inverse * second;
+    let trace = shape.trace();
+    let det = shape.determinant();
+    let root = (0.25 * trace * trace - det).max(0.0).sqrt();
+    let (a, b) = (0.5 * trace + root, 0.5 * trace - root);
+    // The shape operator bends toward the normal where positive; the
+    // protocol counts bending away from the outward normal as positive.
+    let (k1, k2) = (-b, -a);
+    Ok(Some([k1.max(k2), k1.min(k2)]))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn nearest(body: &Body, p: Point3<f64>) -> FaceFoot {
+        let feet = face_feet(body, p, &Tolerances::spike()).expect("feet");
+        feet.into_iter()
+            .min_by(|a, b| a.distance.total_cmp(&b.distance))
+            .expect("a face")
+    }
+
+    #[test]
+    fn nearest_points_of_round_primitives() {
+        let ball = ocad_build::prim::sphere_solid(3.0).unwrap();
+        let foot = nearest(&ball, Point3::new(0.0, 0.0, 10.0));
+        assert!(
+            (foot.point - Point3::new(0.0, 0.0, 3.0)).norm() < 1e-9,
+            "{foot:?}"
+        );
+        let rod = ocad_build::prim::cylinder_solid(5.0, 20.0).unwrap();
+        let foot = nearest(&rod, Point3::new(8.0, 0.0, 10.0));
+        assert!(
+            (foot.point - Point3::new(5.0, 0.0, 10.0)).norm() < 1e-9,
+            "{foot:?}"
+        );
+        let foot = nearest(&rod, Point3::new(8.0, 0.0, 25.0));
+        assert!(
+            (foot.point - Point3::new(5.0, 0.0, 20.0)).norm() < 1e-9,
+            "{foot:?}"
+        );
+        let ring = ocad_build::prim::torus_solid(10.0, 2.0).unwrap();
+        let foot = nearest(&ring, Point3::new(0.0, 15.0, 0.0));
+        assert!(
+            (foot.point - Point3::new(0.0, 12.0, 0.0)).norm() < 1e-9,
+            "{foot:?}"
+        );
+    }
+
+    #[test]
+    fn normals_and_curvatures_of_round_primitives() {
+        let rod = ocad_build::prim::cylinder_solid(5.0, 20.0).unwrap();
+        let foot = nearest(&rod, Point3::new(5.0, 0.0, 10.0));
+        let n = outward_normal(&rod, foot.face, foot.point, foot.uv)
+            .unwrap()
+            .unwrap();
+        assert!((n - Vector3::x()).norm() < 1e-9, "{n}");
+        let k = principal_curvatures(&rod, foot.face, foot.point, foot.uv)
+            .unwrap()
+            .unwrap();
+        assert!((k[0] - 0.2).abs() < 1e-7 && k[1].abs() < 1e-7, "{k:?}");
+        let ring = ocad_build::prim::torus_solid(10.0, 2.0).unwrap();
+        let foot = nearest(&ring, Point3::new(12.0, 0.0, 0.0));
+        let k = principal_curvatures(&ring, foot.face, foot.point, foot.uv)
+            .unwrap()
+            .unwrap();
+        assert!(
+            (k[0] - 0.5).abs() < 1e-7 && (k[1] - 1.0 / 12.0).abs() < 1e-7,
+            "{k:?}"
+        );
+        let ball = ocad_build::prim::sphere_solid(3.0).unwrap();
+        let foot = nearest(&ball, Point3::new(0.0, 0.0, 3.0));
+        let k = principal_curvatures(&ball, foot.face, foot.point, foot.uv)
+            .unwrap()
+            .unwrap();
+        assert!((k[0] - 1.0 / 3.0).abs() < 1e-12, "{k:?}");
+    }
+}

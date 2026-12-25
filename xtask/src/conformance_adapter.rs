@@ -115,6 +115,9 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "volume",
     "area",
     "classify",
+    "closest",
+    "normal",
+    "curvature",
     "check",
     "centroid",
     "inertia",
@@ -715,6 +718,55 @@ fn query_refusal(error: ocad_topoalgo::QueryError) -> Refusal {
     }
 }
 
+/// The suite's linear tolerance: `normal` and `curvature` read a point
+/// within `10·ε` of the boundary as on it.
+const SUITE_TOLERANCE: f64 = 1.0e-7;
+
+/// Answers one per-point query for every point of `points`.
+fn per_point(
+    adapter: &Adapter,
+    request: &Value,
+    answer: impl Fn(&Body, Point3<f64>, &Tolerances) -> Result<Value, ocad_topoalgo::QueryError>,
+) -> Reply {
+    let body = match adapter.solid(request, "s") {
+        Ok(body) => body,
+        Err(error) => return Reply::err(error),
+    };
+    let points = match vec3_list(request, "points") {
+        Ok(points) => points,
+        Err(error) => return Reply::err(error),
+    };
+    let mut t = adapter.tolerances;
+    t.linear = t.linear.max(SUITE_TOLERANCE);
+    let mut answers = Vec::with_capacity(points.len());
+    for point in points {
+        match answer(&body, Point3::from(point), &t) {
+            Ok(value) => answers.push(value),
+            Err(error) => return Reply::err(query_refusal(error)),
+        }
+    }
+    Reply::Ok(Value::Array(answers))
+}
+
+fn cmd_closest(adapter: &mut Adapter, request: &Value) -> Reply {
+    per_point(adapter, request, |body, point, t| {
+        ocad_topoalgo::closest_point(body, point, t).map(|q| json!([q.x, q.y, q.z]))
+    })
+}
+
+fn cmd_normal(adapter: &mut Adapter, request: &Value) -> Reply {
+    per_point(adapter, request, |body, point, t| {
+        ocad_topoalgo::normal_at(body, point, t)
+            .map(|n| n.map_or(Value::Null, |n| json!([n.x, n.y, n.z])))
+    })
+}
+
+fn cmd_curvature(adapter: &mut Adapter, request: &Value) -> Reply {
+    per_point(adapter, request, |body, point, t| {
+        ocad_topoalgo::curvature_at(body, point, t).map(|k| k.map_or(Value::Null, |k| json!(k)))
+    })
+}
+
 fn cmd_centroid(adapter: &mut Adapter, request: &Value) -> Reply {
     let body = match adapter.solid(request, "s") {
         Ok(body) => body,
@@ -1302,18 +1354,18 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "closest",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_closest,
     },
     Command {
         name: "normal",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_normal,
     },
     Command {
         name: "curvature",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_curvature,
     },
     Command {
         name: "check",
@@ -1838,6 +1890,9 @@ mod tests {
                 "volume",
                 "area",
                 "classify",
+                "closest",
+                "normal",
+                "curvature",
                 "check",
                 "centroid",
                 "inertia",
@@ -2407,6 +2462,82 @@ mod tests {
         ));
         let cap = area(&mut adapter, &ball, json!([0, 0, 1]), json!([0, 0, 1]));
         assert!((cap - std::f64::consts::PI * 8.0).abs() < 1e-7, "cap {cap}");
+    }
+
+    fn vector_close(value: &Value, want: [f64; 3]) -> bool {
+        value.as_array().is_some_and(|v| {
+            v.iter()
+                .zip(want)
+                .all(|(a, b)| (a.as_f64().unwrap_or(f64::NAN) - b).abs() < 1e-9)
+        })
+    }
+
+    #[test]
+    fn closest_normal_and_curvature_answer_the_protocol_examples() {
+        let mut adapter = Adapter::new();
+        let prism = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "box", "frame": identity_frame(), "size": [10.0, 20.0, 30.0]}),
+        ));
+        let nearest = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "closest", "s": prism, "points": [[5, 10, 15], [20, 10, 15], [-3, -4, 35]]}),
+        ));
+        assert!(vector_close(&nearest[0], [5.0, 10.0, 15.0]), "{nearest}");
+        assert!(vector_close(&nearest[1], [10.0, 10.0, 15.0]), "{nearest}");
+        assert!(vector_close(&nearest[2], [0.0, 0.0, 30.0]), "{nearest}");
+        let normals = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "normal", "s": prism, "points": [[5, 10, 30], [0, 0, 15], [5, 10, 31]]}),
+        ));
+        assert!(vector_close(&normals[0], [0.0, 0.0, 1.0]), "{normals}");
+        assert_eq!(normals[1], Value::Null, "an edge is a crease");
+        assert_eq!(normals[2], Value::Null, "off the boundary");
+
+        let rod = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "cylinder", "frame": identity_frame(), "radius": 5.0, "height": 20.0}),
+        ));
+        let k = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "curvature", "s": rod, "points": [[5, 0, 10], [1, 0, 10]]}),
+        ));
+        for row in k.as_array().expect("rows") {
+            let (k1, k2) = (row[0].as_f64().expect("k1"), row[1].as_f64().expect("k2"));
+            assert!((k1 - 0.2).abs() < 1e-7 && k2.abs() < 1e-7, "{k}");
+        }
+        let plate = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "box", "frame": identity_frame(), "size": [10.0, 10.0, 10.0]}),
+        ));
+        let drill = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "cylinder", "frame": frame_at([5.0, 5.0, -5.0]), "radius": 2.0, "height": 20.0}),
+        ));
+        let holed = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "difference", "a": plate, "b": drill}),
+        ));
+        let k = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "curvature", "s": holed, "points": [[7, 5, 5]]}),
+        ));
+        let (k1, k2) = (k[0][0].as_f64().expect("k1"), k[0][1].as_f64().expect("k2"));
+        assert!(k1.abs() < 1e-7 && (k2 + 0.5).abs() < 1e-7, "hole {k}");
+        let n = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "normal", "s": holed, "points": [[7, 5, 5]]}),
+        ));
+        assert!(vector_close(&n[0], [-1.0, 0.0, 0.0]), "hole normal {n}");
+        let ball = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "sphere", "frame": identity_frame(), "radius": 4.0}),
+        ));
+        let n = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "normal", "s": ball, "points": [[0, 0, 4]]}),
+        ));
+        assert!(vector_close(&n[0], [0.0, 0.0, 1.0]), "pole normal {n}");
     }
 
     #[test]

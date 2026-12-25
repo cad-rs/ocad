@@ -5,8 +5,8 @@
 //! the shared benchmark runner and the SolidCraft backend adapter. A query
 //! whose implementation has not landed returns
 //! [`QueryError::NotImplemented`] with the query name; no query panics or
-//! returns a guessed value. `centroid`, `inertia`, `betti` and `raycast`
-//! are implemented.
+//! returns a guessed value. `centroid`, `inertia`, `betti`, `raycast`,
+//! `closest_point`, `normal_at` and `curvature_at` are implemented.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -118,17 +118,81 @@ pub fn distance(a: &Body, b: &Body, tolerances: &Tolerances) -> Result<f64, Quer
     Err(QueryError::NotImplemented { query: "distance" })
 }
 
-/// The point of `body` nearest `point`, the interior included.
-///
-/// API placeholder: returns [`QueryError::NotImplemented`] until body point
-/// projection lands.
+/// The point of `body` nearest `point`, the interior included: `point`
+/// itself when a solid holds it, else the nearest point of the boundary,
+/// on a face, an edge or a vertex.
 pub fn closest_point(
     body: &Body,
     point: Point3<f64>,
     tolerances: &Tolerances,
 ) -> Result<Point3<f64>, QueryError> {
-    let _ = (body, point, tolerances);
-    Err(QueryError::NotImplemented { query: "closest" })
+    if body.topo().len_solids() == 0 {
+        return Err(QueryError::InvalidInput {
+            reason: "an empty body has no nearest point".to_string(),
+        });
+    }
+    let mut cache = crate::classify::ClassifyCache::new();
+    match crate::classify::classify_point_in_body(body, point, tolerances, &mut cache) {
+        Ok(crate::classify::PointClass::Inside | crate::classify::PointClass::OnBoundary) => {
+            return Ok(point);
+        }
+        Ok(crate::classify::PointClass::Outside) => {}
+        Err(error) => {
+            return Err(QueryError::UnsupportedGeometry {
+                reason: format!("classify: {error}"),
+            });
+        }
+    }
+    nearest_feet(body, point, tolerances)?
+        .first()
+        .map(|foot| foot.point)
+        .ok_or_else(|| QueryError::UnsupportedGeometry {
+            reason: "the body has no boundary face".to_string(),
+        })
+}
+
+/// The face feet of `point`, nearest first.
+fn nearest_feet(
+    body: &Body,
+    point: Point3<f64>,
+    tolerances: &Tolerances,
+) -> Result<Vec<crate::nearest::FaceFoot>, QueryError> {
+    let mut feet = crate::nearest::face_feet(body, point, tolerances)?;
+    feet.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+    Ok(feet)
+}
+
+/// Angle, in radians, within which the normals of faces meeting at a point
+/// count as one tangent plane.
+const TANGENT_AGREEMENT: f64 = 1.0e-6;
+
+/// The outward normals of the faces whose nearest points lie within
+/// `reach` of the nearest one, or `None` when they disagree (a crease) or
+/// one has no tangent plane.
+fn shared_normal(
+    body: &Body,
+    feet: &[crate::nearest::FaceFoot],
+    reach: f64,
+) -> Result<Option<Vector3<f64>>, QueryError> {
+    let Some(first) = feet.first() else {
+        return Ok(None);
+    };
+    let mut shared: Option<Vector3<f64>> = None;
+    for foot in feet
+        .iter()
+        .filter(|foot| foot.distance <= first.distance + reach)
+    {
+        let Some(normal) = crate::nearest::outward_normal(body, foot.face, foot.point, foot.uv)?
+        else {
+            return Ok(None);
+        };
+        match shared {
+            None => shared = Some(normal),
+            Some(n) if (n - normal).norm() <= TANGENT_AGREEMENT => {}
+            Some(_) => return Ok(None),
+        }
+    }
+    Ok(shared)
 }
 
 /// Shared volume and gap between two bodies.
@@ -321,31 +385,52 @@ pub fn section(
     Err(QueryError::NotImplemented { query: "section" })
 }
 
-/// Outward unit normal at `point`, or `None` at a crease or off the boundary.
-///
-/// API placeholder: returns [`QueryError::NotImplemented`] until boundary
-/// normal evaluation lands.
+/// Outward unit normal at a boundary point: `None` at a crease, where the
+/// faces through the point meet at an angle, at a point with no tangent
+/// plane (a cone's apex), and off the boundary by more than ten linear
+/// tolerances. Faces that meet smoothly share their normal.
 pub fn normal_at(
     body: &Body,
     point: Point3<f64>,
     tolerances: &Tolerances,
 ) -> Result<Option<Vector3<f64>>, QueryError> {
-    let _ = (body, point, tolerances);
-    Err(QueryError::NotImplemented { query: "normal" })
+    let reach = 10.0 * tolerances.linear;
+    let feet = nearest_feet(body, point, tolerances)?;
+    if feet.first().is_none_or(|foot| foot.distance > reach) {
+        return Ok(None);
+    }
+    shared_normal(body, &feet, reach)
 }
 
-/// Principal curvatures `[k1, k2]` at the nearest boundary point, or `None`
-/// where that point lies on a crease.
-///
-/// API placeholder: returns [`QueryError::NotImplemented`] until boundary
-/// curvature evaluation lands.
+/// Principal curvatures `[k1, k2]`, `k1 >= k2`, at the boundary point
+/// nearest `point`, positive where the boundary bends away from its outward
+/// normal (a ball) and negative round a hole; `None` where that point lies
+/// on a crease or has no tangent plane.
 pub fn curvature_at(
     body: &Body,
     point: Point3<f64>,
     tolerances: &Tolerances,
 ) -> Result<Option<[f64; 2]>, QueryError> {
-    let _ = (body, point, tolerances);
-    Err(QueryError::NotImplemented { query: "curvature" })
+    let reach = 10.0 * tolerances.linear;
+    let feet = nearest_feet(body, point, tolerances)?;
+    if shared_normal(body, &feet, reach)?.is_none() {
+        return Ok(None);
+    }
+    let Some(first) = feet.first() else {
+        return Ok(None);
+    };
+    // Prefer a face whose nearest point is an interior foot.
+    let chosen = feet
+        .iter()
+        .filter(|foot| foot.distance <= first.distance + reach)
+        .find(|foot| foot.uv.is_some())
+        .unwrap_or(first);
+    Ok(crate::nearest::principal_curvatures(
+        body,
+        chosen.face,
+        chosen.point,
+        chosen.uv,
+    )?)
 }
 
 /// Distances from `origin` along `direction` to every meeting of the ray
@@ -503,10 +588,6 @@ mod tests {
             Err(QueryError::NotImplemented { query: "distance" })
         ));
         assert!(matches!(
-            closest_point(&body, point, &tolerances),
-            Err(QueryError::NotImplemented { query: "closest" })
-        ));
-        assert!(matches!(
             interference(&body, &body, &tolerances),
             Err(QueryError::NotImplemented {
                 query: "interference"
@@ -521,14 +602,6 @@ mod tests {
         assert!(matches!(
             section(&body, point, direction, 0.01, &tolerances),
             Err(QueryError::NotImplemented { query: "section" })
-        ));
-        assert!(matches!(
-            normal_at(&body, point, &tolerances),
-            Err(QueryError::NotImplemented { query: "normal" })
-        ));
-        assert!(matches!(
-            curvature_at(&body, point, &tolerances),
-            Err(QueryError::NotImplemented { query: "curvature" })
         ));
         Ok(())
     }

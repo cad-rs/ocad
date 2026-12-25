@@ -15,6 +15,7 @@ pub mod ledger;
 mod make_blocks;
 pub mod measure;
 mod moments;
+mod nearest;
 mod pairscan;
 mod pcurves;
 mod phases;

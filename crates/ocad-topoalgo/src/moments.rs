@@ -199,6 +199,44 @@ fn face_integral(
     carrier.loop_integral(body, loops, geometry.sense, reference, rule)
 }
 
+/// The box the face's loops span in the unwrapped parameters they walk in,
+/// pole runs included; the carrier's natural bounds for a face whose loops
+/// run nowhere but along poles. `None` when neither is finite.
+pub(crate) fn face_parameter_box(
+    body: &Body,
+    face: FaceId,
+    carrier: &Carrier,
+) -> Result<Option<(f64, f64, f64, f64)>, MomentError> {
+    let geometry = body.face(face).map_err(|_| MomentError::Missing)?;
+    let loops = body.topo().face_loops(face).ok_or(MomentError::Missing)?;
+    let (mut u0, mut u1, mut v0, mut v1) = (
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for loop_ in loops {
+        let walk = carrier.walk(body, loop_, geometry.sense)?;
+        for node in &walk.nodes {
+            u0 = u0.min(node.u);
+            u1 = u1.max(node.u);
+            v0 = v0.min(node.v);
+            v1 = v1.max(node.v);
+        }
+        for run in &walk.poles {
+            u0 = u0.min(run.u0.min(run.u1));
+            u1 = u1.max(run.u0.max(run.u1));
+            v0 = v0.min(run.v);
+            v1 = v1.max(run.v);
+        }
+    }
+    if u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite() {
+        return Ok(Some((u0, u1, v0, v1)));
+    }
+    let (a, b, c, d) = carrier.bounds;
+    Ok((a.is_finite() && b.is_finite() && c.is_finite() && d.is_finite()).then_some((a, b, c, d)))
+}
+
 /// The ten densities `(q . n) m(q)` at one sample.
 fn density(q: Vector3<f64>, n: Vector3<f64>) -> Density {
     let flux = q.dot(&n);
@@ -469,7 +507,7 @@ struct LoopWalk {
 }
 
 /// A curved face carrier, with the parameter facts the walk needs.
-struct Carrier<'a> {
+pub(crate) struct Carrier<'a> {
     surface: &'a Surface,
     period_u: Option<f64>,
     period_v: Option<f64>,
@@ -481,7 +519,7 @@ struct Carrier<'a> {
 }
 
 impl<'a> Carrier<'a> {
-    fn new(surface: &'a Surface) -> Carrier<'a> {
+    pub(crate) fn new(surface: &'a Surface) -> Carrier<'a> {
         let (pu, pv) = crate::projection::surface_periods(surface);
         let (linear_u, linear_v) = match surface {
             Surface::Cylinder(_) | Surface::Cone(_) => (false, true),
@@ -519,7 +557,11 @@ impl<'a> Carrier<'a> {
         }
     }
 
-    fn partials(&self, u: f64, v: f64) -> Result<ocad_brep::SurfacePartials, MomentError> {
+    pub(crate) fn partials(
+        &self,
+        u: f64,
+        v: f64,
+    ) -> Result<ocad_brep::SurfacePartials, MomentError> {
         let u = Self::wrap(u, self.bounds.0, self.period_u);
         let v = Self::wrap(v, self.bounds.2, self.period_v);
         self.surface
@@ -532,7 +574,11 @@ impl<'a> Carrier<'a> {
         Ok(density(point - reference, su.cross(&sv)))
     }
 
-    fn uv(&self, p: Point3<f64>, seed: Option<(f64, f64)>) -> Result<(f64, f64), MomentError> {
+    pub(crate) fn uv(
+        &self,
+        p: Point3<f64>,
+        seed: Option<(f64, f64)>,
+    ) -> Result<(f64, f64), MomentError> {
         let wrapped = seed.map(|(u, v)| {
             (
                 Self::wrap(u, self.bounds.0, self.period_u),
