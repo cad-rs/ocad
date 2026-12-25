@@ -1,0 +1,5 @@
+# conformance-results
+
+brep-conformance 官方 runner 跑本仓 adapter 的成绩摘要台账 (需求 BC-02、BC-03). 原始结果 JSON 在本机 git 忽略的 `temp/bc-build/` (全套约 65 MB), 这里只提交按运行整理的 Markdown 摘要: 用例数、逐测试组的结果、失败按首个不满足的条款、被拒与崩溃的原因. 运行配方见 `docs/corpus-work.md` 的 G2 记录.
+
+- `2026-12-26-linux-x86_64.md`: 第一份官方成绩, suite 3.0.2 (快照 `0c56dd4`), 不含 NIST 文件, 主仓 `78febb7` 之后至 `2f0fb51` 的 adapter (34/60 个协议函数).

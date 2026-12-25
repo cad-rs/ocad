@@ -417,6 +417,15 @@ cargo xtask bool-corpus diff   --old DIR --new DIR [--out FILE]
 - 结果: adapter 接线 33 → **34 / 60**. `project` 建在 `ocad_hlr::hlr_lines` (平行视图) 上: 视平面坐标按协议自算 (`u = d × z`, d 沿 z 时 `d × x`; `v = −d × u`; 点画在 `(p·u, p·v)`), hlr 只用来分可见与隐藏; 相切面之间的光滑边与缝边 (同一面用两次的边) 不画. 单测: 俯视盒可见长 60 (顶面矩形); 侧视圆柱可见长 28 (两条轮廓 2×8 加侧视成线的上下两圈 2×6), 点都在图形范围内. 协议示例 (盒, `d = (0,0,-1)`) 的坐标范围与本实现一致.
 - 决定/偏差: hlr 判为 "不确定" 的段 (掠射) 归入可见; 协议只有可见与隐藏两类. ❓ 若官方成绩显示这类段常错, 改为再做一次射线判定.
 
+### 2026-12-26 G2: 用上游 runner 跑官方成绩 (运行配方)
+
+- 决定 (已确认, 2026-12-26, 按 BC-02 的建议执行): 上游 runner 固定在快照提交 `0c56dd4`, 构建前审读, 在 `temp/` 下独立构建运行, 环境不带凭据.
+- 审读结论 (该提交): 依赖只有 clap、serde_json、libm、libc; 无 build.rs. 会执行外部命令的只有 `--kernel` 模式 (`suite/src/registry.rs` 按 `kernels.json` git clone 各 adapter 并 `sh -c` 跑其构建步骤), 本仓不用该模式, 只用 `--adapter <命令>`; adapter 以子进程 (自成进程组) 起, 走 stdin/stdout. `remove_dir_all` 只在报告的临时目录与测试中.
+- 构建: 快照须含 `protocol/README.md`、`suite/assets/`、`CHANGELOG.md`、`doc/`、`kernels.json` (被 `include_str!`), 已补进 `cargo xtask conformance fetch` 的路径. 上游工作区含快照之外的 `viewer`, 所以把 `protocol/`、`suite/`、`doc/`、`kernels.json`、`CHANGELOG.md` 复制到 `temp/bc-build/`, 另写只含 `protocol`、`suite` 两个成员的工作区, `CARGO_TARGET_DIR=temp/bc-build/target cargo build --release -p brep-conformance` (约 1.5 分钟).
+- 运行: `temp/bc-build/target/release/brep-conformance --adapter "<仓库>/target/release/xtask conformance adapter" --skip-nist [--family <测试路径或 family,...>] --threads 4 --out <结果.json>`. 选项: `--family` 只跑指定测试 (如 `constructions/`), `--timeout` 单次调用上限 (默认 120 s), `--seed` 抽样种子 (默认 1), `--html` 另出报告页. NIST 的 STEP 文件需另跑 `nist/fetch.py` 联网下载, 未做.
+- 教训: debug 构建的 adapter 跑 `constructions/` 超过 20 分钟仍未完, 官方成绩必须用 release 构建的 adapter.
+- 第一份成绩 (2026-12-26): 全套 5,136 例 (不含 NIST) 约 45 分钟, pass 1,165 (22.7%), fail 653, refused 179, unsupported 3,130, crash 0; 摘要与先修方向见 `docs/conformance-results/2026-12-26-linux-x86_64.md`.
+
 ## 10. 开放问题
 
 1. ✅ 已定 (2026-12-14): 评分器首版用 Rust 重写; Python 只用于 schema 调查.
