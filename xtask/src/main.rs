@@ -43,6 +43,7 @@ mod bool_bench;
 mod bool_corpus;
 mod conformance;
 mod conformance_adapter;
+mod conformance_results;
 mod conformance_step;
 mod corpus_common;
 mod dodgy_corpus;

@@ -58,7 +58,7 @@ G 组是外部门, Q 组是质量支柱. 与第 3 节旧工作包的对应写在
 | 工作包 | 内容 | 需求 | 依赖 | 对应 |
 |---|---|---|---|---|
 | G1 | brep-conformance adapter 补全: 先测量与查询类 (`centroid`、`inertia`、`betti`、刚体 `transform`、`raycast`、`split`、`section_area`、`closest`、`normal`、`curvature`、`distance`、`interference`、镜像与缩放 `transform`、`section`、`display`、`project` 已做, 2026-12-25; 查询类只余 `affine`、`affine` 等), 再按内核已有能力接建模类 (圆角、倒角、偏移、抽壳、放样、扫掠); 不支持的按协议返回 `unsupported` | BC-01 | — | 新 |
-| G2 | 官方成绩: 按需求第 10 章待定 2 的结论接上游 runner (固定提交、隔离环境); 导出它的结果格式; 逐 family 报告与 diff, 摘要入 `docs/` (2026-12-26 第一份成绩已出, 见 `docs/conformance-results/`; 逐次 diff 与 xtask 入口待做) | BC-02, BC-03 | G1 起步即可 | 新 |
+| G2 | 官方成绩: 按需求第 10 章待定 2 的结论接上游 runner (固定提交、隔离环境); 导出它的结果格式; 逐 family 报告与 diff, 摘要入 `docs/` (2026-12-26 第一份成绩已出, 见 `docs/conformance-results/`; 摘要与逐测试对比由 `cargo xtask conformance summary` 生成, 运行本身仍按 `docs/corpus-work.md` 的配方手动起) | BC-02, BC-03 | G1 起步即可 | 新 |
 | G3 ★ | 内核溯源: 每个操作按 N-09 的词表输出面与边的历史, 过 N-10 的检查与复合. 顺序: 体素 → 拉伸 → 旋转 → 布尔 → 圆角/倒角 → 抽壳/加厚 | N-02, N-09, N-10 | — | WP1.12, WP2.14 的溯源部分 |
 | G4 | 命名层: `ocad` 门面的会话与句柄, 命名接口 (N-12) 加默认方案与查找 | N-01, N-03, N-04, N-12; C-01..C-03 | G3 (体素) | WP1.11 |
 | G5 ★ | 偏差与容差策略: 每实体偏差字段 (TL-01), 策略接口 (TL-02), 默认混合方案 (TL-03); 先接体素与布尔 | TL-01..TL-03, TL-05, TL-06 | — | WP1.12 的容差部分, WP2.15 |

@@ -7,6 +7,7 @@
 //!   cargo xtask conformance report [--dir DIR] [--out DIR]
 //!   cargo xtask conformance diff --old DIR --new DIR [--out FILE]
 //!   cargo xtask conformance step [--dir DIR] [--out FILE] [--filter TEXT]
+//!   cargo xtask conformance summary --results FILE [--previous FILE] [--out FILE]
 //!   cargo xtask conformance serve (JSON-line STEP adapter on stdin/stdout)
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -59,6 +60,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         "report" => cmd_report(&args[1..]),
         "diff" => cmd_diff(&args[1..]),
         "step" => crate::conformance_step::cmd_step(&args[1..]),
+        "summary" => crate::conformance_results::run(&args[1..]),
         "serve" => crate::conformance_adapter::run(&args[1..]),
         "adapter" => crate::conformance_adapter::run(&args[1..]),
         "run" => cmd_run(&args[1..]),
@@ -67,11 +69,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
 }
 
 fn usage() -> String {
-    "usage: cargo xtask conformance <fetch|report|diff|step|serve|adapter|run> [...]\
+    "usage: cargo xtask conformance <fetch|report|diff|step|summary|serve|adapter|run> [...]\
      \n  fetch   [--dir DIR] [--rev REV]\
      \n  report  [--dir DIR] [--out DIR]\
      \n  diff    --old DIR --new DIR [--out FILE]\
      \n  step    [--dir DIR] [--out FILE] [--filter TEXT]\
+     \n  summary --results FILE [--previous FILE] [--out FILE]\
      \n  serve   (JSON-line adapter on stdin/stdout; alias: adapter)\
      \n  run     [--family box-box] [--seed N] [--count N] [--adapter CMD] [--out FILE]"
         .into()

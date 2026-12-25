@@ -476,7 +476,23 @@ fn cmd_cone(adapter: &mut Adapter, request: &Value) -> Reply {
             "cone requires positive height, non-negative radii and at least one nonzero radius",
         ));
     }
-    match ocad_build::prim::cone_solid(bottom, top, height) {
+    let local = if bottom == top {
+        // Equal radii make the cone a cylinder.
+        ocad_build::prim::cylinder_solid(bottom, height)
+    } else if bottom == 0.0 {
+        // The primitive keeps its apex on top: build the cone upside
+        // down and turn it a half turn about x, back onto its base.
+        ocad_build::prim::cone_solid(top, 0.0, height).map(|upside_down| {
+            let turn = Matrix3::new(1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, -1.0);
+            ocad_build::transformed_body(
+                &upside_down,
+                &Rigid3::new(turn, Vector3::new(0.0, 0.0, height)),
+            )
+        })
+    } else {
+        ocad_build::prim::cone_solid(bottom, top, height)
+    };
+    match local {
         Ok(local) => Reply::ok(adapter.store(place(local, &frame))),
         Err(error) => Reply::err(Refusal::failed(format!("cone: {error}"))),
     }
@@ -3332,6 +3348,33 @@ mod tests {
                     "off the drawing {p}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn cones_with_their_apex_below_or_equal_radii_are_built() {
+        let mut adapter = Adapter::new();
+        for (bottom, top, centroid_z) in [(0.0, 3.0, 3.75), (2.0, 2.0, 2.5), (3.0, 0.0, 1.25)] {
+            let cone = ok_value(call(
+                &mut adapter,
+                json!({"cmd": "cone", "frame": frame_at([1.0, 2.0, 3.0]), "bottom": bottom, "top": top, "height": 5.0}),
+            ));
+            let (volume, first, _) = raw_moments(&mut adapter, cone.as_u64().expect("handle"));
+            let exact =
+                std::f64::consts::PI * 5.0 / 3.0 * (bottom * bottom + bottom * top + top * top);
+            assert!(
+                (volume - exact).abs() < 1e-7,
+                "cone {bottom}/{top}: volume {volume}"
+            );
+            let c = first / volume;
+            assert!(
+                (c - Vector3::new(1.0, 2.0, 3.0 + centroid_z)).norm() < 1e-7,
+                "cone {bottom}/{top}: centroid {c:?}"
+            );
+            assert_eq!(
+                ok_value(call(&mut adapter, json!({"cmd": "check", "s": cone}))),
+                json!([])
+            );
         }
     }
 

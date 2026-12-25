@@ -216,7 +216,7 @@ pub(crate) fn face_parameter_box(
         f64::NEG_INFINITY,
     );
     for loop_ in loops {
-        let walk = carrier.walk(body, loop_, geometry.sense)?;
+        let walk = carrier.walk(body, loop_, geometry.sense != carrier.left_handed)?;
         for node in &walk.nodes {
             u0 = u0.min(node.u);
             u1 = u1.max(node.u);
@@ -509,6 +509,11 @@ struct LoopWalk {
 /// A curved face carrier, with the parameter facts the walk needs.
 pub(crate) struct Carrier<'a> {
     surface: &'a Surface,
+    /// Whether the carrier of revolution sits on a left-handed frame: a
+    /// face's sense is read against the right-handed normal, so its loops
+    /// run clockwise in these parameters where they would otherwise run
+    /// counter-clockwise.
+    left_handed: bool,
     period_u: Option<f64>,
     period_v: Option<f64>,
     bounds: (f64, f64, f64, f64),
@@ -530,8 +535,17 @@ impl<'a> Carrier<'a> {
             Surface::Spline(spline) => (spline.knots_u().to_vec(), spline.knots_v().to_vec()),
             _ => (Vec::new(), Vec::new()),
         };
+        let frame = match surface {
+            Surface::Cylinder(c) => Some((c.x_dir(), c.y_dir(), c.axis())),
+            Surface::Cone(c) => Some((c.x_dir(), c.y_dir(), c.axis())),
+            Surface::Sphere(c) => Some((c.x_dir(), c.y_dir(), c.z_dir())),
+            Surface::Torus(c) => Some((c.x_dir(), c.y_dir(), c.z_dir())),
+            _ => None,
+        };
+        let left_handed = frame.is_some_and(|(x, y, z)| z.dot(&x.cross(&y)) < 0.0);
         Carrier {
             surface,
+            left_handed,
             period_u: (pu > 0.0).then_some(pu),
             period_v: (pv > 0.0).then_some(pv),
             bounds: surface.uv_bounds(),
@@ -887,6 +901,8 @@ impl<'a> Carrier<'a> {
         reference: Point3<f64>,
         rule: &Rule,
     ) -> Result<Density, MomentError> {
+        // Counter-clockwise in these parameters, as the pole runs read it.
+        let sense = sense != self.left_handed;
         let walks = loops
             .iter()
             .map(|loop_| self.walk(body, loop_, sense))
