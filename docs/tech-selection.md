@@ -3079,3 +3079,20 @@ bool 12/12, 哨兵全绿. 测量层 ocad-topoalgo 零改动, 语料门与 pin �
 - 代码：`crates/ocad-modeling/src/boolean.rs`、`crates/ocad-modeling/src/builder.rs`、`crates/ocad-build/src/lib.rs`（`BodyBuilder::set_edge_tolerance`）。
 - 语料（官方 profile，单进程批处理）：`boolean/bopcommon_complex` **62 passed / 0 failed / 53 skipped(data)**；`boolean/boptuc_complex` **60 passed / 0 failed / 13 skipped(data)**。单案复验 E3/E4/I3/J1/H5/H7/H8/K2/L3/L7/L9/C7/E7 全部通过。
 - 单测/静态：`ocad-modeling --lib` **142 passed**（含 `slice` 闭球/斜平面/圆柱/圆锥/球面保持解析面的回归）；`ocad-draw --lib brep_reader` **3 passed**；`cargo clippy -p ocad-modeling -p ocad-draw -p ocad-build --all-targets -- -D warnings -A missing_docs`、`cargo fmt --all` 通过。未重跑完整 `cargo xtask ci`（按用户要求只跑受影响网格、单测与静态检查）。
+
+## 177. 布尔环面（spindle torus）隐式/参数反演、极点边与周期面截线分支对齐 (2026-12-25)
+
+### 177.1 参考 (规则 6, 只读)
+
+- 圆环代数隐式：`gp_Torus::Coefficients`（`src/FoundationClasses/TKMath/gp/gp_Torus.cxx:24-39`）采用完整四次代数式 `4*R*R*(r*r - Z*Z) = (X*X + Y*Y + Z*Z - R*R - r*r)^2`，在环面局部坐标中即 `(rho^2 + Z^2 + R^2 - r^2)^2 - 4*R^2*rho^2 = 0`；该式同时包含 major<minor 的主轴内/外两片（spindle torus），而旧 `ocad-geomalgo/src/implicit.rs` 只取 `(rho - R)^2 + Z^2 - r^2` 单一因子，丢失内片，参数化 march 找不到 `cts17785-part.rle` 圆环 face v∈[π,4.576] 的截线。参考隐式值的梯度按上述四次式解析求导（`ocad-geomalgo/src/implicit.rs` 直接按 `a = rho_sq + R^2 + axial^2 - r^2`、`a^2 - 4R^2*rho_sq` 及其导数计算）。
+- 圆环参数反演：`ElSLib::TorusParameters`（`src/FoundationClasses/TKMath/ElSLib/ElSLib.cxx:1649-1701`）在 MajorRadius < MinorRadius 时比较 `D1=(x-R cos u)^2+(y-R sin u)^2+z^2-r^2` 与 `D2=(x+R cos u)^2+(y+R sin u)^2+z^2-r^2` 的绝对值，`|D2|<|D1|` 时 `u += π`；随后以 `dPV=(x-R cos u,y-R sin u,z)` 相对径向轴的角度求 `v`。`ocad-topoalgo/src/domain.rs` 的 `surface_to_uv_seeded` Torus 分支按同一双分支残差比较（外片/内片）、半周翻转与 `atan2(z, radial)` 求 `v`，仅在 `major < minor` 时启用分支翻转。
+- 圆环极轴与参数化坍缩：`ElSLib::TorusValue`（`ElSLib.cxx:126-144`）的环半径为 `MajorRadius + MinorRadius*cos V`；spindle torus 在该环半径过零处全部 U 映到轴上同一点，形成退化极点边。`IntPatch_Intersection.cxx:1150-1159` 对 major<minor 的 torus 不按几何-几何解析对处理，而是落入参数侧求解（`IntPatch_ImpPrmIntersection.cxx:617-739` 的 `reversed` 分支把非二次曲面（含 torus）作为参数面、plane/cyl/cone/sphere 作为隐式面）；本仓 `ocad-geomalgo/src/surface_surface.rs` 的 `march_pair_win` 对 Plane×Torus 回退同样以 torus 为参数面、plane 为隐式 level 函数，`ocad-topoalgo/src/domain.rs` 的 `SweptFaceDomain` 在 torus 轴点（径向距离≈0）标记极点，使缝边按矩形 UV 分支展开。
+- 退化极点边的周期跨度：BRep 文件中 torus 极点退化边的 pcurve 为一条沿 u 跨整周的直线（如 `cts17785-part.rle` `Curve2ds` 段 `1 0 4.57613013151782 1 0`）；本仓 `ocad-topoalgo/src/measure.rs` 的 `torus_loop_integral` 对退化边按 loop use 方向给出一整周 `±2π` 的 u 跨度，与既有 Green 边界积分中“周期面缝/退化极点边跨度取整周期”的参考处理一致（§166 扫掠面积积分条目与 `BRepGProp_Gauss`/`BRepGProp_Face` 边界积分路线）。
+- 周期面截线的 UV 分支：参考线构造器（`GeomInt_LineConstructor.cxx:106-118, 340, 674-700, 895-940`）按面参数矩形域裁剪每条交线并在面域内分类中点；截线 pcurve 必须落在该面的 UV 窗口分支上（`BRep_Tool::CurveOnSurface`/面 pcurve 分支）。本仓 `ocad-modeling/src/boolean.rs` 的 `face_uv_pieces_raw` 对 section piece 的 UV 端点按共享顶点 id 与已有边界 loop 端点对齐：在周期 u/v 轴上取整周期平移使端点落在边界顶点坐标上，无共享顶点时退回 loop 包围盒中心取整周期。
+- 阶段 4 壳面朝向：`BuildDraftSolid`/`ClassifyFaces`（`BOPAlgo_Builder_3.cxx:273-340`、`BOPAlgo_Tools.cxx:1622-1780`）继承壳/面 occurrence 朝向；本仓 `effective_face_sense` 组合面 sense 与壳 FaceUse sense，保证 reader 读入的带反向实例的面在草稿实体和壳装配中使用一致的朝向。
+
+### 177.3 实现与验证
+
+- 代码：`crates/ocad-geomalgo/src/{implicit.rs, surface_surface.rs}`、`crates/ocad-topoalgo/src/{domain.rs, measure.rs}`、`crates/ocad-modeling/src/boolean.rs`。
+- 单测/静态：`ocad-geomalgo --lib` **116 passed**、`ocad-topoalgo --lib` **118 passed**、`ocad-modeling --lib` **142 passed**、`ocad-draw --lib brep_reader` **3 passed**；`cargo clippy -p ocad-geomalgo -p ocad-topoalgo -p ocad-modeling -p ocad-draw --all-targets -- -D warnings -A missing_docs`、`cargo fmt --all` 通过。
+- 语料（官方 profile，单进程批处理）：回归 `boolean/bfuse_simple` **102 passed / 0 failed / 0 skipped**；`boolean/bcut_complex/F1` **1 passed**（圆环极点/面积 56064.6）、`H3` **1 passed**（472107）、`I2`、`I6` 均 **1 passed**（本轮由失败转通过）。本轮尚未重新跑完 `bcut_complex` 全网格（F2/F9/H4 等仍失败，继续定位）。

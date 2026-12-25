@@ -275,29 +275,36 @@ pub fn surface_to_uv_seeded(
             Ok((longitude.rem_euclid(std::f64::consts::TAU), latitude))
         }
         Surface::Torus(s) => {
-            let d = p - s.center();
-            let x = d.dot(&s.x_dir());
-            let y = d.dot(&s.y_dir());
-            let z = d.dot(&s.z_dir());
-            let rho = x.hypot(y);
-            let r = s.minor_radius();
             let major = s.major_radius();
-            let u0 = ocad_math::deterministic::atan2(y, x);
-            let sin_v = z / r;
-            // The tube angle's cosine follows the ring radius `major + r cos v`;
-            // a spindle torus's inner sheet has a negative ring radius, so the
-            // radial direction is reversed and u shifts by half a turn.
-            let c_outer = (rho - major) / r;
-            let c_inner = (-rho - major) / r;
-            let err_outer = (c_outer * c_outer + sin_v * sin_v - 1.0).abs();
-            let err_inner = (c_inner * c_inner + sin_v * sin_v - 1.0).abs();
-            let (u, c) = if err_inner < err_outer {
-                (u0 + std::f64::consts::PI, c_inner)
+            let minor = s.minor_radius();
+            let rel = p - s.center();
+            let x = rel.dot(&s.x_dir());
+            let y = rel.dot(&s.y_dir());
+            let z = rel.dot(&s.z_dir());
+            let mut u = ocad_math::deterministic::atan2(y, x);
+            if major < minor {
+                let (cosu, sinu) = (
+                    ocad_math::deterministic::cos(u),
+                    ocad_math::deterministic::sin(u),
+                );
+                let xm = x - major * cosu;
+                let ym = y - major * sinu;
+                let xp = x + major * cosu;
+                let yp = y + major * sinu;
+                let d1 = (xm * xm + ym * ym + z * z - minor * minor).abs();
+                let d2 = (xp * xp + yp * yp + z * z - minor * minor).abs();
+                if d2 < d1 {
+                    u += std::f64::consts::PI;
+                }
+            }
+            u = u.rem_euclid(std::f64::consts::TAU);
+            let radial =
+                x * ocad_math::deterministic::cos(u) + y * ocad_math::deterministic::sin(u) - major;
+            let v = if z.hypot(radial) <= f64::MIN_POSITIVE {
+                0.0
             } else {
-                (u0, c_outer)
+                ocad_math::deterministic::atan2(z, radial).rem_euclid(std::f64::consts::TAU)
             };
-            let u = u.rem_euclid(std::f64::consts::TAU);
-            let v = ocad_math::deterministic::atan2(sin_v, c).rem_euclid(std::f64::consts::TAU);
             Ok((u, v))
         }
         Surface::Extrusion(s) => {
@@ -2292,6 +2299,11 @@ impl SweptFaceDomain {
                             let d = sp - s.center();
                             let axial = d.dot(&s.z_dir());
                             (d - s.z_dir() * axial).norm() <= 1.0e-9 * s.radius()
+                        }
+                        Surface::Torus(s) => {
+                            let d = sp - s.center();
+                            let axial = d.dot(&s.z_dir());
+                            (d - s.z_dir() * axial).norm() <= 1.0e-9 * d.norm().max(1.0)
                         }
                         _ => false,
                     };

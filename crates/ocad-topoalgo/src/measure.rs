@@ -2112,6 +2112,23 @@ fn torus_loop_integral(
         for use_ in &loop_.uses {
             let edge_geometry = body.edge(use_.edge).map_err(|_| MeasureError::Missing)?;
             if edge_geometry.degenerated {
+                // A collapsed pole edge on the torus still traverses one
+                // whole parameter period in u along its face loop.
+                let p = edge_geometry
+                    .curve
+                    .point(edge_geometry.range.0)
+                    .map_err(|_| MeasureError::Missing)?;
+                let (_, v) = surface_to_uv(surface, p).map_err(domain_map)?;
+                let delta = if use_.sense.is_forward() { tau } else { -tau };
+                let (pu, pv) = match prev {
+                    Some(value) => value,
+                    None => {
+                        start = Some((0.0, v));
+                        (0.0, v)
+                    }
+                };
+                total += 0.5 * (pot(pv) + pot(v)) * delta;
+                prev = Some((pu + delta, v));
                 continue;
             }
             let (t0, t1) = edge_geometry.range;

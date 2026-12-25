@@ -1925,6 +1925,20 @@ fn march_pair_win(
     win_a: Option<(f64, f64, f64, f64)>,
     win_b: Option<(f64, f64, f64, f64)>,
 ) -> Result<SurfacePairResult, IntersectError> {
+    // The parametric side of the reference's implicit-parametric tier is
+    // the non-quadric carrier (the torus), with the plane as the level
+    // function; the torus parameter map covers the spindle branch.
+    match (a, b) {
+        (AnalyticSurface::Plane(_), AnalyticSurface::Torus(_)) => {
+            let port = AnalyticPort::windowed(b, win_b);
+            return crate::param_surface::march_imp_param_in(a, &port, t, None);
+        }
+        (AnalyticSurface::Torus(_), AnalyticSurface::Plane(_)) => {
+            let port = AnalyticPort::windowed(a, win_a);
+            return crate::param_surface::march_imp_param_in(b, &port, t, None);
+        }
+        _ => {}
+    }
     // A plane's parameter frame has no seams: the level-set walk on the
     // plane's (u, v) domain carries the whole section as one closed curve
     // (the other carrier's implicit form is the level function).

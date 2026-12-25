@@ -5626,31 +5626,90 @@ fn face_uv_pieces_raw(
                     }
                 }
             }
-            if ok && period_v > 0.0 && !sections.is_empty() && !loop_ranges.is_empty() {
-                let mut loop_lo = f64::INFINITY;
-                let mut loop_hi = f64::NEG_INFINITY;
-                for &(start, len) in &loop_ranges {
-                    for p in &pieces[start..start + len] {
-                        loop_lo = loop_lo.min(p.uv.0.1).min(p.uv.1.1);
-                        loop_hi = loop_hi.max(p.uv.0.1).max(p.uv.1.1);
-                    }
+            if ok && (period_u > 0.0 || period_v > 0.0) && !sections.is_empty() {
+                let mut vertex_uv: BTreeMap<usize, Vec<(f64, f64)>> = BTreeMap::new();
+                for piece in &pieces {
+                    vertex_uv.entry(piece.ends.0).or_default().push(piece.uv.0);
+                    vertex_uv.entry(piece.ends.1).or_default().push(piece.uv.1);
                 }
-                let mut sec_lo = f64::INFINITY;
-                let mut sec_hi = f64::NEG_INFINITY;
-                for p in &sections {
-                    sec_lo = sec_lo.min(p.uv.0.1).min(p.uv.1.1);
-                    sec_hi = sec_hi.max(p.uv.0.1).max(p.uv.1.1);
-                }
-                if loop_lo.is_finite() && sec_lo.is_finite() {
-                    let loop_center = 0.5 * (loop_lo + loop_hi);
-                    let sec_center = 0.5 * (sec_lo + sec_hi);
-                    let turns = ((loop_center - sec_center) / period_v).round();
-                    let shift = turns * period_v;
-                    if shift.abs() > 1.0e-9 {
-                        for p in sections.iter_mut() {
-                            p.uv.0.1 += shift;
-                            p.uv.1.1 += shift;
+                for section in &mut sections {
+                    let mut shift = (0.0, 0.0);
+                    let mut found = (false, false);
+                    for (vertex, uv) in [
+                        (section.ends.0, section.uv.0),
+                        (section.ends.1, section.uv.1),
+                    ] {
+                        let Some(candidates) = vertex_uv.get(&vertex) else {
+                            continue;
+                        };
+                        let axis_shift =
+                            |candidate: &(f64, f64), axis: f64, period: f64| -> Option<f64> {
+                                if period <= 0.0 {
+                                    return None;
+                                }
+                                let (raw, target) = if axis == 0.0 {
+                                    (uv.0, candidate.0)
+                                } else {
+                                    (uv.1, candidate.1)
+                                };
+                                Some(((target - raw) / period).round() * period)
+                            };
+                        if period_u > 0.0 && !found.0 {
+                            let mut best: Option<f64> = None;
+                            for candidate in candidates {
+                                if let Some(k) = axis_shift(candidate, 0.0, period_u) {
+                                    if best.is_none_or(|b| k.abs() < b.abs()) {
+                                        best = Some(k);
+                                    }
+                                }
+                            }
+                            if let Some(k) = best {
+                                shift.0 = k;
+                                found.0 = true;
+                            }
                         }
+                        if period_v > 0.0 && !found.1 {
+                            let mut best: Option<f64> = None;
+                            for candidate in candidates {
+                                if let Some(k) = axis_shift(candidate, 1.0, period_v) {
+                                    if best.is_none_or(|b| k.abs() < b.abs()) {
+                                        best = Some(k);
+                                    }
+                                }
+                            }
+                            if let Some(k) = best {
+                                shift.1 = k;
+                                found.1 = true;
+                            }
+                        }
+                    }
+                    if !found.0 || !found.1 {
+                        let mut loop_lo = (f64::INFINITY, f64::INFINITY);
+                        let mut loop_hi = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+                        for &(start, len) in &loop_ranges {
+                            for p in &pieces[start..start + len] {
+                                loop_lo.0 = loop_lo.0.min(p.uv.0.0).min(p.uv.1.0);
+                                loop_hi.0 = loop_hi.0.max(p.uv.0.0).max(p.uv.1.0);
+                                loop_lo.1 = loop_lo.1.min(p.uv.0.1).min(p.uv.1.1);
+                                loop_hi.1 = loop_hi.1.max(p.uv.0.1).max(p.uv.1.1);
+                            }
+                        }
+                        if period_u > 0.0 && !found.0 && loop_lo.0.is_finite() {
+                            let loop_center = 0.5 * (loop_lo.0 + loop_hi.0);
+                            let sec_center = 0.5 * (section.uv.0.0 + section.uv.1.0);
+                            shift.0 = ((loop_center - sec_center) / period_u).round() * period_u;
+                        }
+                        if period_v > 0.0 && !found.1 && loop_lo.1.is_finite() {
+                            let loop_center = 0.5 * (loop_lo.1 + loop_hi.1);
+                            let sec_center = 0.5 * (section.uv.0.1 + section.uv.1.1);
+                            shift.1 = ((loop_center - sec_center) / period_v).round() * period_v;
+                        }
+                    }
+                    if shift.0.abs() > 1.0e-9 || shift.1.abs() > 1.0e-9 {
+                        section.uv.0.0 += shift.0;
+                        section.uv.1.0 += shift.0;
+                        section.uv.0.1 += shift.1;
+                        section.uv.1.1 += shift.1;
                     }
                 }
             }
