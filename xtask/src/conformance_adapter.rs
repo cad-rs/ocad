@@ -121,6 +121,8 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "check",
     "centroid",
     "inertia",
+    "distance",
+    "interference",
     "betti",
     "section_area",
     "bounding_box",
@@ -795,6 +797,52 @@ fn cmd_inertia(adapter: &mut Adapter, request: &Value) -> Reply {
     }
 }
 
+fn cmd_distance(adapter: &mut Adapter, request: &Value) -> Reply {
+    let a = match adapter.solid(request, "a") {
+        Ok(body) => body,
+        Err(error) => return Reply::err(error),
+    };
+    let b = match adapter.solid(request, "b") {
+        Ok(body) => body,
+        Err(error) => return Reply::err(error),
+    };
+    match ocad_topoalgo::distance(&a, &b, &adapter.tolerances) {
+        Ok(gap) => Reply::Ok(json!(gap)),
+        Err(error) => Reply::err(query_refusal(error)),
+    }
+}
+
+fn cmd_interference(adapter: &mut Adapter, request: &Value) -> Reply {
+    let a = match adapter.solid(request, "a") {
+        Ok(body) => body,
+        Err(error) => return Reply::err(error),
+    };
+    let b = match adapter.solid(request, "b") {
+        Ok(body) => body,
+        Err(error) => return Reply::err(error),
+    };
+    let t = adapter.tolerances;
+    let shared =
+        match ocad_modeling::boolean_with_builder(ocad_modeling::BoolOp::Common, &a, &b, &t) {
+            Ok(body) => body,
+            Err(error) => return Reply::err(boolean_refusal(error)),
+        };
+    let volume = match body_volume(&shared, &t) {
+        Ok(volume) => volume.max(0.0),
+        Err(error) => return Reply::err(error),
+    };
+    // Solids that share material have no gap; the rest are measured.
+    let gap = if volume > 0.0 {
+        0.0
+    } else {
+        match ocad_topoalgo::distance(&a, &b, &t) {
+            Ok(gap) => gap,
+            Err(error) => return Reply::err(query_refusal(error)),
+        }
+    };
+    Reply::Ok(json!({"volume": volume, "gap": gap}))
+}
+
 fn cmd_betti(adapter: &mut Adapter, request: &Value) -> Reply {
     let body = match adapter.solid(request, "s") {
         Ok(body) => body,
@@ -1384,13 +1432,13 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "distance",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_distance,
     },
     Command {
         name: "interference",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_interference,
     },
     Command {
         name: "betti",
@@ -1896,6 +1944,8 @@ mod tests {
                 "check",
                 "centroid",
                 "inertia",
+                "distance",
+                "interference",
                 "betti",
                 "section_area",
                 "bounding_box",
@@ -1949,7 +1999,7 @@ mod tests {
             json!({"cmd": "no_such_command"}),
             json!({}),
             json!({"cmd": "fillet", "s": 1, "edges": [], "radius": 1.0}),
-            json!({"cmd": "distance", "a": 1, "b": 2}),
+            json!({"cmd": "fillet_g2", "s": 1, "edges": [], "radius": 1.0}),
         ] {
             match call(&mut adapter, request) {
                 Reply::Err(refusal) => assert_eq!(refusal.kind, RefusalKind::Unsupported),
@@ -2538,6 +2588,53 @@ mod tests {
             json!({"cmd": "normal", "s": ball, "points": [[0, 0, 4]]}),
         ));
         assert!(vector_close(&n[0], [0.0, 0.0, 1.0]), "pole normal {n}");
+    }
+
+    #[test]
+    fn distance_and_interference_answer_the_protocol_examples() {
+        let mut adapter = Adapter::new();
+        let prism = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "box", "frame": identity_frame(), "size": [10.0, 20.0, 30.0]}),
+        ));
+        let ball = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "sphere", "frame": frame_at([30.0, 0.0, 0.0]), "radius": 5.0}),
+        ));
+        let gap = number(
+            &mut adapter,
+            json!({"cmd": "distance", "a": prism, "b": ball}),
+        );
+        assert!((gap - 15.0).abs() < 1e-9, "gap {gap}");
+        let rod = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "cylinder", "frame": identity_frame(), "radius": 5.0, "height": 20.0}),
+        ));
+        let clash = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "interference", "a": prism, "b": rod}),
+        ));
+        let volume = clash["volume"].as_f64().expect("volume");
+        assert!((volume - 392.699081699).abs() < 1e-6, "{clash}");
+        assert_eq!(clash["gap"].as_f64(), Some(0.0));
+        let apart = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "interference", "a": prism, "b": ball}),
+        ));
+        assert_eq!(apart["volume"].as_f64(), Some(0.0));
+        assert!(
+            (apart["gap"].as_f64().expect("gap") - 15.0).abs() < 1e-9,
+            "{apart}"
+        );
+        let touching = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "box", "frame": frame_at([10.0, 0.0, 0.0]), "size": [5.0, 5.0, 5.0]}),
+        ));
+        let gap = number(
+            &mut adapter,
+            json!({"cmd": "distance", "a": prism, "b": touching}),
+        );
+        assert_eq!(gap, 0.0, "touching boxes");
     }
 
     #[test]

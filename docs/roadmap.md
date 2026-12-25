@@ -42,7 +42,7 @@
 
 | 项 | 现状 | 主要差距 |
 |---|---|---|
-| brep-conformance | adapter (`xtask/src/conformance_adapter.rs`) 接线 29/60 个协议函数 (2026-12-25 G1 补 `centroid`/`inertia`/`betti`/刚体 `transform`/`raycast`/`split`/`section_area`/`closest`/`normal`/`curvature`); 本地自写 box-box family 60/60; 套件手写 STEP 夹具 16/18 (两个失败是 12-24 之后的回退) | 其余 31 个函数; 还没有官方 runner 的成绩与逐 family 跟踪 (超时由套件客户端执行, adapter 不另设) |
+| brep-conformance | adapter (`xtask/src/conformance_adapter.rs`) 接线 31/60 个协议函数 (2026-12-25 G1 补 `centroid`/`inertia`/`betti`/刚体 `transform`/`raycast`/`split`/`section_area`/`closest`/`normal`/`curvature`/`distance`/`interference`); 本地自写 box-box family 60/60; 套件手写 STEP 夹具 16/18 (两个失败是 12-24 之后的回退) | 其余 29 个函数; 还没有官方 runner 的成绩与逐 family 跟踪 (超时由套件客户端执行, adapter 不另设) |
 | SolidCraft | `ocad-adapt` 空壳; `cargo xtask solidcraft-corpus` 编目 v0.60.2 的语料 | 前置条件全缺 (下三行); 版本要重新固定 |
 | 命名 | 建模操作不输出溯源 (`ocad-modeling` 里没有溯源类型); `ocad` 门面是空壳 | N-02、N-09、N-10、N-12 |
 | 容差 | `ocad-math` 有 `Tolerances`; 没有每实体偏差字段, 没有策略接口 | TL-01、TL-02、TL-03 |
@@ -57,7 +57,7 @@ G 组是外部门, Q 组是质量支柱. 与第 3 节旧工作包的对应写在
 
 | 工作包 | 内容 | 需求 | 依赖 | 对应 |
 |---|---|---|---|---|
-| G1 | brep-conformance adapter 补全: 先测量与查询类 (`centroid`、`inertia`、`betti`、刚体 `transform`、`raycast`、`split`、`section_area`、`closest`、`normal`、`curvature` 已做, 2026-12-25; 余 `distance`、`section`、`interference`、镜像与缩放 `transform`、`affine` 等), 再按内核已有能力接建模类 (圆角、倒角、偏移、抽壳、放样、扫掠); 不支持的按协议返回 `unsupported` | BC-01 | — | 新 |
+| G1 | brep-conformance adapter 补全: 先测量与查询类 (`centroid`、`inertia`、`betti`、刚体 `transform`、`raycast`、`split`、`section_area`、`closest`、`normal`、`curvature`、`distance`、`interference` 已做, 2026-12-25; 余 `section`、`project`、`display`、镜像与缩放 `transform`、`affine` 等), 再按内核已有能力接建模类 (圆角、倒角、偏移、抽壳、放样、扫掠); 不支持的按协议返回 `unsupported` | BC-01 | — | 新 |
 | G2 | 官方成绩: 按需求第 10 章待定 2 的结论接上游 runner (固定提交、隔离环境); 导出它的结果格式; 逐 family 报告与 diff, 摘要入 `docs/` | BC-02, BC-03 | G1 起步即可 | 新 |
 | G3 ★ | 内核溯源: 每个操作按 N-09 的词表输出面与边的历史, 过 N-10 的检查与复合. 顺序: 体素 → 拉伸 → 旋转 → 布尔 → 圆角/倒角 → 抽壳/加厚 | N-02, N-09, N-10 | — | WP1.12, WP2.14 的溯源部分 |
 | G4 | 命名层: `ocad` 门面的会话与句柄, 命名接口 (N-12) 加默认方案与查找 | N-01, N-03, N-04, N-12; C-01..C-03 | G3 (体素) | WP1.11 |

@@ -6,7 +6,8 @@
 //! whose implementation has not landed returns
 //! [`QueryError::NotImplemented`] with the query name; no query panics or
 //! returns a guessed value. `centroid`, `inertia`, `betti`, `raycast`,
-//! `closest_point`, `normal_at` and `curvature_at` are implemented.
+//! `closest_point`, `normal_at`, `curvature_at` and `distance` are
+//! implemented.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -109,13 +110,85 @@ pub fn inertia(body: &Body, tolerances: &Tolerances) -> Result<Matrix3<f64>, Que
     Ok((tensor + tensor.transpose()) * 0.5)
 }
 
-/// The least distance between two bodies, their interiors included.
+/// Boundary samples per face side of the distance search.
+const DISTANCE_SAMPLES: usize = 9;
+
+/// Face pairs the distance search refines, nearest sample pairs first.
+const DISTANCE_SEEDS: usize = 12;
+
+/// Alternating projection steps of one seed.
+const DISTANCE_STEPS: usize = 200;
+
+/// The nearest sample pair of one face pair: its distance and the two
+/// sample points.
+type SamplePair = (f64, Point3<f64>, Point3<f64>);
+
+/// The least distance between two bodies, their interiors included: zero
+/// where they share material, touch, or one holds the other.
 ///
-/// API placeholder: returns [`QueryError::NotImplemented`] until body-to-body
-/// distance lands.
+/// Exact boundary samples of both bodies (face grids kept inside their
+/// faces, edge points, vertices) decide shared material first: a sample of
+/// one that the other holds or touches gives zero. Otherwise the nearest
+/// sample pair of every face pair seeds a search, nearest pairs first: the
+/// search alternates between the two faces' nearest points (each face's
+/// interior, edges and vertices), which never lets the distance grow, and
+/// the least converged distance answers.
 pub fn distance(a: &Body, b: &Body, tolerances: &Tolerances) -> Result<f64, QueryError> {
-    let _ = (a, b, tolerances);
-    Err(QueryError::NotImplemented { query: "distance" })
+    if a.topo().len_solids() == 0 || b.topo().len_solids() == 0 {
+        return Err(QueryError::InvalidInput {
+            reason: "a distance needs two non-empty bodies".to_string(),
+        });
+    }
+    let samples_a = crate::nearest::boundary_samples(a, DISTANCE_SAMPLES, tolerances)?;
+    let samples_b = crate::nearest::boundary_samples(b, DISTANCE_SAMPLES, tolerances)?;
+    for (points, holder) in [(&samples_a, b), (&samples_b, a)] {
+        let mut cache = crate::classify::ClassifyCache::new();
+        for (point, _) in points.iter() {
+            match crate::classify::classify_point_in_body(holder, *point, tolerances, &mut cache) {
+                Ok(crate::classify::PointClass::Outside) => {}
+                Ok(_) => return Ok(0.0),
+                Err(error) => {
+                    return Err(QueryError::UnsupportedGeometry {
+                        reason: format!("classify: {error}"),
+                    });
+                }
+            }
+        }
+    }
+    let mut pairs: BTreeMap<(u32, u32), SamplePair> = BTreeMap::new();
+    for (pa, fa) in &samples_a {
+        for (pb, fb) in &samples_b {
+            let d = (pa - pb).norm();
+            let slot = pairs
+                .entry((fa.0, fb.0))
+                .or_insert((f64::INFINITY, *pa, *pb));
+            if d < slot.0 {
+                *slot = (d, *pa, *pb);
+            }
+        }
+    }
+    let mut seeds: Vec<((u32, u32), SamplePair)> = pairs.into_iter().collect();
+    seeds.sort_by(|x, y| x.1.0.total_cmp(&y.1.0).then(x.0.cmp(&y.0)));
+    let mut least = f64::INFINITY;
+    for ((fa, fb), (start, mut p, _)) in seeds.into_iter().take(DISTANCE_SEEDS) {
+        let mut d = start;
+        for _ in 0..DISTANCE_STEPS {
+            let q = crate::nearest::face_foot(b, FaceId(fb), p, tolerances)?.point;
+            p = crate::nearest::face_foot(a, FaceId(fa), q, tolerances)?.point;
+            let next = (p - q).norm();
+            let settled = d - next <= 1.0e-14 * (1.0 + d);
+            d = d.min(next);
+            if settled {
+                break;
+            }
+        }
+        least = least.min(d);
+    }
+    Ok(if least <= tolerances.linear {
+        0.0
+    } else {
+        least
+    })
 }
 
 /// The point of `body` nearest `point`, the interior included: `point`
@@ -578,15 +651,49 @@ mod tests {
     }
 
     #[test]
+    fn distances_meet_the_closed_forms() -> Result<(), String> {
+        let t = Tolerances::spike();
+        let prism = sample_box_sized([0.0; 3], [10.0, 20.0, 30.0])?;
+        let ball = ocad_build::transformed_body(
+            &ocad_build::prim::sphere_solid(5.0).map_err(|e| e.to_string())?,
+            &ocad_math::Rigid3::new(Matrix3::identity(), Vector3::new(30.0, 0.0, 0.0)),
+        );
+        let d = distance(&prism, &ball, &t).map_err(|e| e.to_string())?;
+        assert!((d - 15.0).abs() < 1e-9, "box to ball {d}");
+        let back = distance(&ball, &prism, &t).map_err(|e| e.to_string())?;
+        assert!((back - d).abs() < 1e-9, "both ways round {back}");
+        let corner = ocad_build::transformed_body(
+            &ocad_build::prim::sphere_solid(1.0).map_err(|e| e.to_string())?,
+            &ocad_math::Rigid3::new(Matrix3::identity(), Vector3::new(13.0, 24.0, 30.0)),
+        );
+        let d = distance(&prism, &corner, &t).map_err(|e| e.to_string())?;
+        assert!(
+            (d - (25.0f64.sqrt() - 1.0)).abs() < 1e-9,
+            "edge to ball {d}"
+        );
+        let inside = ocad_build::transformed_body(
+            &ocad_build::prim::sphere_solid(2.0).map_err(|e| e.to_string())?,
+            &ocad_math::Rigid3::new(Matrix3::identity(), Vector3::new(5.0, 10.0, 15.0)),
+        );
+        assert_eq!(
+            distance(&prism, &inside, &t).map_err(|e| e.to_string())?,
+            0.0
+        );
+        let rod = ocad_build::transformed_body(
+            &ocad_build::prim::cylinder_solid(2.0, 10.0).map_err(|e| e.to_string())?,
+            &ocad_math::Rigid3::new(Matrix3::identity(), Vector3::new(16.0, 10.0, 5.0)),
+        );
+        let d = distance(&prism, &rod, &t).map_err(|e| e.to_string())?;
+        assert!((d - 4.0).abs() < 1e-9, "box to rod {d}");
+        Ok(())
+    }
+
+    #[test]
     fn query_stubs_return_not_implemented() -> Result<(), String> {
         let body = sample_box()?;
         let tolerances = Tolerances::spike();
         let point = Point3::new(5.0, 5.0, 5.0);
         let direction = Vector3::z();
-        assert!(matches!(
-            distance(&body, &body, &tolerances),
-            Err(QueryError::NotImplemented { query: "distance" })
-        ));
         assert!(matches!(
             interference(&body, &body, &tolerances),
             Err(QueryError::NotImplemented {

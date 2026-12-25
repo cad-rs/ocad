@@ -146,7 +146,7 @@ fn interior_feet(
         let su = u0 + (u1 - u0) * (i as f64 + 0.5) / SEEDS as f64;
         for j in 0..SEEDS {
             let sv = v0 + (v1 - v0) * (j as f64 + 0.5) / SEEDS as f64;
-            let Some((u, v)) = descend(carrier, p, su, sv, span) else {
+            let Some((u, v)) = descend(carrier, p, su, sv, bounds) else {
                 continue;
             };
             let known = feet
@@ -160,59 +160,151 @@ fn interior_feet(
     feet
 }
 
-/// Damped Gauss-Newton on `|S(u, v) - p|^2` from one seed; the foot when the
-/// residual ends square to both partials.
+/// Damped Gauss-Newton on `|S(u, v) - p|^2` from one seed, non-periodic
+/// parameters held inside `bounds`; the foot when the residual ends square
+/// to both partials. The descent stops on its step, not on the distance:
+/// near the foot a tangential error moves the distance only at second
+/// order, below rounding long before the residual is square.
 fn descend(
     carrier: &Carrier,
     p: Point3<f64>,
     mut u: f64,
     mut v: f64,
-    span: f64,
+    bounds: (f64, f64, f64, f64),
 ) -> Option<(f64, f64)> {
-    let mut previous = f64::INFINITY;
+    let (u0, u1, v0, v1) = bounds;
+    let span = (u1 - u0).abs().max((v1 - v0).abs()).max(1.0);
+    let (periodic_u, periodic_v) = carrier.periodic();
+    let hold = |u: f64, v: f64| {
+        (
+            if periodic_u {
+                u
+            } else {
+                u.clamp(u0.min(u1), u0.max(u1))
+            },
+            if periodic_v {
+                v
+            } else {
+                v.clamp(v0.min(v1), v0.max(v1))
+            },
+        )
+    };
     for _ in 0..STEPS {
         let (q, su, sv) = carrier.partials(u, v).ok()?;
         let r = p - q;
         let distance = r.norm_squared();
         let metric = Matrix2::new(su.dot(&su), su.dot(&sv), su.dot(&sv), sv.dot(&sv));
         let gradient = nalgebra::Vector2::new(su.dot(&r), sv.dot(&r));
-        let step = metric.try_inverse()? * gradient;
+        // Newton on the distance where its Hessian `J^T J - r . S''` is
+        // positive definite, the Gauss-Newton step elsewhere: Gauss-Newton
+        // alone stalls once the distance exceeds the curvature radius.
+        let hessian = second_partials(carrier, u, v).map(|(suu, suv, svv)| {
+            metric - Matrix2::new(r.dot(&suu), r.dot(&suv), r.dot(&suv), r.dot(&svv))
+        });
+        let newton = hessian
+            .filter(|h| h.determinant() > 0.0 && h.trace() > 0.0)
+            .and_then(|h| h.try_inverse())
+            .map(|inverse| inverse * gradient);
+        let step = match newton {
+            Some(step) => step,
+            None => metric.try_inverse()? * gradient,
+        };
         let limit = 0.25 * span;
         let scale = if step.norm() > limit {
             limit / step.norm()
         } else {
             1.0
         };
-        let (mut du, mut dv) = (step.x * scale, step.y * scale);
-        // Halve the step until the distance does not grow.
-        let mut accepted = false;
+        let mut factor = scale;
+        let mut moved = None;
         for _ in 0..30 {
-            let Ok((trial, _, _)) = carrier.partials(u + du, v + dv) else {
-                du *= 0.5;
-                dv *= 0.5;
-                continue;
-            };
-            if (p - trial).norm_squared() <= distance {
-                accepted = true;
+            let (tu, tv) = hold(u + step.x * factor, v + step.y * factor);
+            if let Ok((trial, _, _)) = carrier.partials(tu, tv)
+                && (p - trial).norm_squared() <= distance * (1.0 + 1.0e-14) + f64::MIN_POSITIVE
+            {
+                moved = Some((tu, tv));
                 break;
             }
-            du *= 0.5;
-            dv *= 0.5;
+            factor *= 0.5;
         }
-        if accepted {
-            u += du;
-            v += dv;
-        }
-        let moved = du.abs() + dv.abs();
-        if !accepted || moved <= 1.0e-15 * (1.0 + u.abs() + v.abs()) || distance >= previous {
+        let (nu, nv) = moved?;
+        let shift = (nu - u).abs() + (nv - v).abs();
+        u = nu;
+        v = nv;
+        if shift <= 1.0e-15 * (1.0 + u.abs() + v.abs()) {
             break;
         }
-        previous = distance;
     }
     let (q, su, sv) = carrier.partials(u, v).ok()?;
     let r = p - q;
     let square = |d: Vector3<f64>| r.dot(&d).abs() <= 1.0e-9 * (r.norm() * d.norm()).max(1.0e-12);
     (square(su) && square(sv)).then_some((u, v))
+}
+
+/// Second partials `(Suu, Suv, Svv)` by central differences of the exact
+/// first partials.
+fn second_partials(
+    carrier: &Carrier,
+    u: f64,
+    v: f64,
+) -> Option<(Vector3<f64>, Vector3<f64>, Vector3<f64>)> {
+    let hu = 1.0e-5 * (1.0 + u.abs());
+    let hv = 1.0e-5 * (1.0 + v.abs());
+    let (_, su_up, sv_up) = carrier.partials(u + hu, v).ok()?;
+    let (_, su_down, sv_down) = carrier.partials(u - hu, v).ok()?;
+    let (_, su_right, sv_right) = carrier.partials(u, v + hv).ok()?;
+    let (_, su_left, sv_left) = carrier.partials(u, v - hv).ok()?;
+    let suu = (su_up - su_down) / (2.0 * hu);
+    let svv = (sv_right - sv_left) / (2.0 * hv);
+    let suv = 0.5 * ((su_right - su_left) / (2.0 * hv) + (sv_up - sv_down) / (2.0 * hu));
+    Some((suu, suv, svv))
+}
+
+/// Points of the body's boundary that seed a distance search, each with a
+/// face it lies on: a grid over every face's parameter box kept where it
+/// falls inside the face, points along every edge, and every vertex.
+pub(crate) fn boundary_samples(
+    body: &Body,
+    per_side: usize,
+    tolerances: &Tolerances,
+) -> Result<Vec<(Point3<f64>, FaceId)>, MomentError> {
+    let topo = body.topo();
+    let mut samples = Vec::new();
+    for face in solid_faces(body)? {
+        let surface = surface_of(body, face)?;
+        let carrier = Carrier::new(&surface);
+        if let Some((u0, u1, v0, v1)) = face_parameter_box(body, face, &carrier)? {
+            for i in 0..per_side {
+                let u = u0 + (u1 - u0) * (i as f64 + 0.5) / per_side as f64;
+                for j in 0..per_side {
+                    let v = v0 + (v1 - v0) * (j as f64 + 0.5) / per_side as f64;
+                    let side = point_in_domain(body, face, u, v, tolerances).map_err(|_| {
+                        MomentError::Unsupported("a sample cannot be placed in its face".into())
+                    })?;
+                    if side == DomainSide::Inside {
+                        samples.push((carrier.partials(u, v)?.0, face));
+                    }
+                }
+            }
+        }
+        for loop_ in topo.face_loops(face).ok_or(MomentError::Missing)? {
+            for use_ in &loop_.uses {
+                let edge = body.edge(use_.edge).map_err(|_| MomentError::Missing)?;
+                if let Some(vertex) = topo.edge_start(use_.edge) {
+                    samples.push((body.point(vertex).map_err(|_| MomentError::Missing)?, face));
+                }
+                if edge.degenerated {
+                    continue;
+                }
+                let (a, b) = edge.range;
+                for k in 1..per_side {
+                    let t = a + (b - a) * k as f64 / per_side as f64;
+                    samples.push((edge.curve.point(t).map_err(|_| MomentError::Missing)?, face));
+                }
+            }
+        }
+    }
+    Ok(samples)
 }
 
 /// The outward unit normal of `face` at its point `point`, `None` where the
@@ -268,16 +360,9 @@ pub(crate) fn principal_curvatures(
         None => carrier.uv(point, None)?,
     };
     let (_, su, sv) = carrier.partials(u, v)?;
-    // Second partials by central differences of the exact first partials.
-    let hu = 1.0e-5 * (1.0 + u.abs());
-    let hv = 1.0e-5 * (1.0 + v.abs());
-    let (_, su_up, sv_up) = carrier.partials(u + hu, v)?;
-    let (_, su_down, sv_down) = carrier.partials(u - hu, v)?;
-    let (_, su_right, sv_right) = carrier.partials(u, v + hv)?;
-    let (_, su_left, sv_left) = carrier.partials(u, v - hv)?;
-    let suu = (su_up - su_down) / (2.0 * hu);
-    let svv = (sv_right - sv_left) / (2.0 * hv);
-    let suv = 0.5 * ((su_right - su_left) / (2.0 * hv) + (sv_up - sv_down) / (2.0 * hu));
+    let Some((suu, suv, svv)) = second_partials(&carrier, u, v) else {
+        return Ok(None);
+    };
     let first = Matrix2::new(su.dot(&su), su.dot(&sv), su.dot(&sv), sv.dot(&sv));
     let second = Matrix2::new(
         suu.dot(&normal),

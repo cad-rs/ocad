@@ -542,6 +542,11 @@ impl<'a> Carrier<'a> {
         }
     }
 
+    /// Whether each parameter is periodic.
+    pub(crate) fn periodic(&self) -> (bool, bool) {
+        (self.period_u.is_some(), self.period_v.is_some())
+    }
+
     /// The parameter inside the natural domain on a periodic axis.
     fn wrap(value: f64, lo: f64, period: Option<f64>) -> f64 {
         match period {

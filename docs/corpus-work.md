@@ -373,6 +373,12 @@ cargo xtask bool-corpus diff   --old DIR --new DIR [--out FILE]
 - 结果: adapter 接线 26 → **29 / 60**. 新模块 `ocad-topoalgo/src/nearest.rs` 求每个面上离查询点最近的点 (面内 Gauss–Newton 足点 + 边 + 顶点), `query::closest_point`/`normal_at`/`curvature_at` 建在其上. adapter 单测覆盖协议示例 (盒内点取自身、外点取面上最近点、角点、边上法向为 null、离开边界为 null)、球极点法向、圆柱曲率 `[1/r, 0]` (含内部点取最近边界)、孔壁曲率 `[0, −1/r]` 与孔壁法向.
 - 决定/偏差: `normal`/`curvature` 在 adapter 里把线性容差放宽到套件的 ε = 1e-7 (协议按 `10·ε` 判定点是否在边界上), 其余查询仍用内核的 1e-9. 曲面二阶偏导用一阶偏导的中心差分 (步长 `1e-5·(1+|u|)`); 球用闭式法向与曲率 (参数化在极点退化而切平面不退化); 其它载体在参数化退化处返回 `null`. `distance`/`interference` 需要面与面之间的极值, 留给下一片.
 
+### 2026-12-25 G1 第四片: distance 与 interference
+
+- 命令: `cargo test -p ocad-topoalgo` (lib 129 + 集成 7); `cargo test -p xtask` (65); `cargo clippy -p ocad-topoalgo --all-targets -- -D warnings` 干净; `cargo xtask conformance run` box-box 仍 **60/60**.
+- 结果: adapter 接线 29 → **31 / 60**. `ocad-topoalgo::query::distance` 实现 (见 `docs/tech-selection.md` §179.5); `interference` 在 adapter 里组合布尔交的体积与 `distance`. adapter 单测覆盖协议两个示例 (盒到球 15; 盒与圆柱干涉体积 392.699、间隙 0)、分开时体积 0 间隙 15、贴合的两个盒距离 0; 内核单测另有反向求距一致、边角到小球 `√25 − 1`、内含为 0、盒到圆柱 4.
+- 决定/偏差: 点投影的下降从 Gauss–Newton 换成 Hessian 正定时的 Newton 步 (二阶偏导用中心差分). 查询点离曲面超过曲率半径时 Gauss–Newton 会越过极小点, 回溯后收敛极慢, 第三片的球面足点因此在这类点上找不到 (旧测试碰巧把极小点放在了种子上).
+
 ## 10. 开放问题
 
 1. ✅ 已定 (2026-12-14): 评分器首版用 Rust 重写; Python 只用于 schema 调查.
