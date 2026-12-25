@@ -5,6 +5,8 @@
 > 覆盖清单与 epilogue 检查进入，不修改脚本本身。
 >
 > **参考源变更 (2026-12-24 用户指令)**: 本文历史条目中的 rcad-draw/rocct-draw 引用仅为当时的工作记录；rocct 未完成且错误较多，不再作为参考来源（见 `AGENTS.md` 规则 6 与 `docs/tech-selection.md` 顶部说明）。后续 DRAW 命令语义以 OCCT DRAW 测试语料与 OCCT 源码为准。
+>
+> **冻结 (2026-12-25 用户指令)**: DRAW 降级为冻结的历史回归 (`docs/requirements.md` 4.13): 本文的工具与修正覆盖层保留, 但不再新增 DRAW 命令、Tcl 兼容和按 DRAW 用例对齐 OCCT 输出的轮次 (下文第 5 节起的各轮即这类工作, 只作历史记录). DRAW 期望与两道外部门或独立真值冲突时, 以后者为准, 在覆盖清单里记为 `stock-divergence`. 当前主线见 `docs/roadmap.md` 第 0 节.
 
 ## 1. 三个层次
 

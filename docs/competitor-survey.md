@@ -7,6 +7,7 @@
 2. 每节末设「路线结论」，归纳行业收敛做法、主流坑点与 `ocad` 选型，精炼决策同步落入 `docs/tech-selection.md`。
 3. 参照代码只读学习机制与边界，不直接复制（许可与改编纪律见 `docs/requirements.md` §5.7 与 `AGENTS.md` 规则 6/7）。
 4. **参考源排除 (2026-12-24 用户指令)**: `rcad-pro/rocct`（含 `rocct-algo`/`rocct-draw`/`rocct-step`/`rocct-kernel`/`rocct-brep`/`rocct-tess` 及历史别名 `rcad-draw`/`rcad-step` 移植线）未完成且存在较多错误，不再作为参考来源；本文件中的 rocct/rcad 记录仅保留为历史调研，不作为实现依据。参考以 OCCT 源码、OCCT DRAW 测试语料及其他已核实开源实现为准。
+5. **行为权威变更 (2026-12-25 用户指令)**: 上一条里“以 OCCT 源码与 OCCT DRAW 测试语料为准”的部分不再生效 (rocct 排除仍有效). 期望行为以两道外部门 (brep-conformance; SolidCraft 命名门与精度门) 的契约和独立真值为准; 机制参照优先读宽松协议的已核实开源实现, 非平凡设计至少对照两家; OCCT 与其他 copyleft 项目只读、只作交叉核对. DRAW 冻结为历史回归, 不再新增命令与 OCCT 输出对齐. 见 `docs/requirements.md` 0.41 (4.13、4.15、4.19、5.7) 与 `AGENTS.md` 规则 6、9.
 
 ---
 
