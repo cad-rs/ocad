@@ -403,6 +403,7 @@ cargo xtask bool-corpus diff   --old DIR --new DIR [--out FILE]
 - 根因调查: 内核实际的约定是, 面的 sense 相对于回转载体在右手标架下的法向 `frame_sign·(Du × Dv)` (`ocad_geom::offset` 的 `cone_shift`/球偏置都乘 `frame_sign`, 闭式体积与偏置实体的构造也按此读). prim 锥 (`r1 > r2`) 的左手标架因此不是错的; 按严格的 `Du × Dv` 读 sense 的只有细分和第三片新写的 `nearest::outward_normal`. 试过把 prim 锥改成右手标架: 锥台网格好了, 尖锥要把环改成从锥顶起才能剖分, 但 `ocad-modeling` 的 4 个锥偏置测试转为失败 (偏置实体的直接构造按 `x, y` 拼圆边), 故撤回.
 - 修复: `nearest::outward_normal` 对圆柱、锥、环面乘 `frame_sign`, `normal`/`curvature` 在 prim 锥侧面上改为朝外 (adapter 单测: 法向 `(5, 0, 3)/√34`, 曲率 `cos α / ρ`). 细分仍按严格定义读, 左手标架上的网格由第七片的朝向修复兜底. ❓ 细分是否改为按 `frame_sign` 读 sense, 留待细分专项.
 - 发现的已有缺陷 (HEAD 上同样存在): **prim 球在任何容差下都不能剖分** ("face boundary could not be triangulated"), `mesh` 与 `display` 的球用例因此全部失败. 推测原因: 细分离开第二个极点时按"离已有角度最近"取 u 分支, 第二条缝边落在第一条缝边的分支上, 多边形宽度为零. 下一片处理.
+- 球的第一次修复尝试 (未提交): 在 `ocad-tess/src/face.rs` 的 `walk_face_loops` 离开极点处加规则 "同一条缝边第二次离开极点时取离第一次相差一整周期的分支, 侧别按面在环左侧 (sense 为真时 uv 中逆时针) 定". 结果球的报错从 "face boundary could not be triangulated" 变为 "surface kind is not supported by tessellation", 且 `silhouette::tests::full_sphere_body_silhouette_is_a_full_circle` 转为失败 (该测试此前通过, 说明轮廓线路径对现有分支选择有依赖). 已撤回. 下一次要先读清细分对整周期跨度环的后续处理 (面域构造与 `UnsupportedSurface` 的来源), 再决定改哪一层.
 
 ## 10. 开放问题
 
