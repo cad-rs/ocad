@@ -129,6 +129,7 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "bounding_box",
     "split",
     "mesh",
+    "display",
     "raycast",
     "transform",
 ];
@@ -594,13 +595,76 @@ fn cmd_mesh(adapter: &mut Adapter, request: &Value) -> Reply {
                     failure.face, failure.reason
                 )));
             }
+            // Wind every face outward, whichever way its carrier faces.
+            let flips = ocad_tess::outward_face_flips(&mesh);
+            let mut triangles = mesh.triangles.clone();
+            for (range, flip) in mesh.faces.iter().zip(flips) {
+                if flip {
+                    for triangle in triangles.iter_mut().skip(range.start).take(range.count) {
+                        triangle.swap(1, 2);
+                    }
+                }
+            }
             Reply::Ok(json!({
                 "positions": mesh.vertices,
-                "triangles": mesh.triangles,
+                "triangles": triangles,
             }))
         }
         Err(error) => Reply::err(Refusal::failed(format!("mesh: {error}"))),
     }
+}
+
+fn cmd_display(adapter: &mut Adapter, request: &Value) -> Reply {
+    let body = match adapter.solid(request, "s") {
+        Ok(body) => body,
+        Err(error) => return Reply::err(error),
+    };
+    let tolerance = match number_field(request, "tolerance") {
+        Ok(value) if value > 0.0 => value,
+        Ok(_) => return Reply::err(Refusal::invalid("display requires a positive tolerance")),
+        Err(error) => return Reply::err(error),
+    };
+    let display = match ocad_tess::display_body(&body, tolerance) {
+        Ok(display) => display,
+        Err(ocad_tess::DisplayError::InvalidInput { reason }) => {
+            return Reply::err(Refusal::invalid(reason));
+        }
+        Err(error) => return Reply::err(Refusal::failed(format!("display: {error}"))),
+    };
+    let point = |p: &Point3<f64>| json!([p.x, p.y, p.z]);
+    let faces: Vec<Value> = display
+        .faces
+        .iter()
+        .map(|face| {
+            json!({
+                "positions": face.positions.iter().map(point).collect::<Vec<_>>(),
+                "normals": face.normals.iter().map(|n| json!([n.x, n.y, n.z])).collect::<Vec<_>>(),
+                "triangles": face.triangles,
+            })
+        })
+        .collect();
+    let index_of = |id: FaceId| display.faces.iter().position(|face| face.face == id);
+    let mut edge_faces = Vec::with_capacity(display.edges.len());
+    for edge in &display.edges {
+        let mut indices = Vec::with_capacity(edge.faces.len());
+        for &face in &edge.faces {
+            match index_of(face) {
+                Some(index) => indices.push(index),
+                None => {
+                    return Reply::err(Refusal::failed("display: an edge names a face it lacks"));
+                }
+            }
+        }
+        edge_faces.push(indices);
+    }
+    Reply::Ok(json!({
+        "faces": faces,
+        "edges": display.edges.iter().map(|e| e.points.iter().map(point).collect::<Vec<_>>()).collect::<Vec<_>>(),
+        "edge_faces": edge_faces,
+        "edge_turns": display.edges.iter().map(|e| e.turn.map_or(Value::Null, |t| json!(t))).collect::<Vec<_>>(),
+        "edge_split": display.edges.iter().map(|e| e.split).collect::<Vec<_>>(),
+        "seams": display.seams.iter().map(|s| s.iter().map(point).collect::<Vec<_>>()).collect::<Vec<_>>(),
+    }))
 }
 
 fn boolean_command(adapter: &mut Adapter, request: &Value, op: ocad_modeling::BoolOp) -> Reply {
@@ -1627,8 +1691,8 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "display",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_display,
     },
     Command {
         name: "raycast",
@@ -2102,6 +2166,7 @@ mod tests {
                 "bounding_box",
                 "split",
                 "mesh",
+                "display",
                 "raycast",
                 "transform",
             ]
@@ -2987,6 +3052,113 @@ mod tests {
             "holed {length}"
         );
         assert!(off < 1e-9, "holed off the plane {off}");
+    }
+
+    fn mesh_volume(positions: &Value, triangles: &Value) -> f64 {
+        let p = |i: &Value| {
+            let row = &positions[i.as_u64().expect("index") as usize];
+            Vector3::new(
+                row[0].as_f64().expect("x"),
+                row[1].as_f64().expect("y"),
+                row[2].as_f64().expect("z"),
+            )
+        };
+        triangles
+            .as_array()
+            .expect("triangles")
+            .iter()
+            .map(|t| p(&t[0]).dot(&p(&t[1]).cross(&p(&t[2]))) / 6.0)
+            .sum()
+    }
+
+    #[test]
+    fn display_and_mesh_close_the_solid_facing_outward() {
+        let mut adapter = Adapter::new();
+        let prism = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "box", "frame": identity_frame(), "size": [10.0, 20.0, 30.0]}),
+        ));
+        let shown = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "display", "s": prism, "tolerance": 0.1}),
+        ));
+        assert_eq!(shown["faces"].as_array().map(Vec::len), Some(6));
+        assert_eq!(shown["edges"].as_array().map(Vec::len), Some(12));
+        assert_eq!(shown["seams"], json!([]));
+        for (faces, turn) in shown["edge_faces"]
+            .as_array()
+            .expect("edge faces")
+            .iter()
+            .zip(shown["edge_turns"].as_array().expect("turns"))
+        {
+            assert_eq!(faces.as_array().map(Vec::len), Some(2));
+            let half = std::f64::consts::FRAC_PI_2;
+            assert!(
+                (turn[0].as_f64().expect("least") - half).abs() < 1e-9,
+                "{turn}"
+            );
+        }
+        let volume: f64 = shown["faces"]
+            .as_array()
+            .expect("faces")
+            .iter()
+            .map(|face| mesh_volume(&face["positions"], &face["triangles"]))
+            .sum();
+        assert!((volume - 6000.0).abs() < 1e-9, "display volume {volume}");
+        for (bottom, top, exact) in [(3.0, 0.0, 47.12388980384690), (3.0, 1.0, 68.06784082777885)] {
+            let cone = ok_value(call(
+                &mut adapter,
+                json!({"cmd": "cone", "frame": identity_frame(), "bottom": bottom, "top": top, "height": 5.0}),
+            ));
+            let mesh = ok_value(call(
+                &mut adapter,
+                json!({"cmd": "mesh", "s": cone, "tolerance": 0.01}),
+            ));
+            let volume = mesh_volume(&mesh["positions"], &mesh["triangles"]);
+            assert!(
+                (volume - exact).abs() < 0.5,
+                "cone {bottom}/{top} mesh volume {volume}"
+            );
+        }
+        let drilled = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "box", "frame": identity_frame(), "size": [10.0, 10.0, 10.0]}),
+        ));
+        let drill = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "cylinder", "frame": frame_at([5.0, 5.0, -5.0]), "radius": 2.0, "height": 20.0}),
+        ));
+        let holed = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "difference", "a": drilled, "b": drill}),
+        ));
+        let shown = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "display", "s": holed, "tolerance": 0.01}),
+        ));
+        let volume: f64 = shown["faces"]
+            .as_array()
+            .expect("faces")
+            .iter()
+            .map(|face| mesh_volume(&face["positions"], &face["triangles"]))
+            .sum();
+        let exact = 1000.0 - std::f64::consts::PI * 40.0;
+        // B42's bound: twice the tolerance times the area.
+        let area = 600.0 - 8.0 * std::f64::consts::PI + 40.0 * std::f64::consts::PI;
+        assert!(
+            (volume - exact).abs() < 2.0 * 0.01 * area,
+            "drilled display volume {volume}"
+        );
+        for turn in shown["edge_turns"].as_array().expect("turns") {
+            if turn.is_null() {
+                continue;
+            }
+            let least = turn[0].as_f64().expect("least");
+            assert!(
+                (least.abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-3,
+                "drilled turn {turn}"
+            );
+        }
     }
 
     #[test]
