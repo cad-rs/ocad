@@ -126,6 +126,7 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "betti",
     "section_area",
     "section",
+    "project",
     "bounding_box",
     "split",
     "mesh",
@@ -612,6 +613,96 @@ fn cmd_mesh(adapter: &mut Adapter, request: &Value) -> Reply {
         }
         Err(error) => Reply::err(Refusal::failed(format!("mesh: {error}"))),
     }
+}
+
+/// The protocol's view plane for a line of sight `d`: across `u = d x z`
+/// (or `d x x` when `d` runs along z), up `v = -d x u`.
+fn view_axes(d: Vector3<f64>) -> (Vector3<f64>, Vector3<f64>) {
+    let across = d.cross(&Vector3::z());
+    let across = if across.norm() <= 1.0e-12 * d.norm() {
+        d.cross(&Vector3::x())
+    } else {
+        across
+    };
+    let u = across.normalize();
+    (u, -d.cross(&u))
+}
+
+fn cmd_project(adapter: &mut Adapter, request: &Value) -> Reply {
+    let body = match adapter.solid(request, "s") {
+        Ok(body) => body,
+        Err(error) => return Reply::err(error),
+    };
+    let direction = match vec3_field(request, "direction") {
+        Ok(direction) => Vector3::from(direction),
+        Err(error) => return Reply::err(error),
+    };
+    let Some(d) = direction.try_normalize(f64::MIN_POSITIVE) else {
+        return Reply::err(Refusal::invalid("`direction` is the zero vector"));
+    };
+    let tolerance = match number_field(request, "tolerance") {
+        Ok(value) if value > 0.0 => value,
+        Ok(_) => return Reply::err(Refusal::invalid("`tolerance` must be positive")),
+        Err(error) => return Reply::err(error),
+    };
+    let (u, v) = view_axes(d);
+    let view = match ocad_hlr::HlrView::parallel(d, v) {
+        Ok(view) => view,
+        Err(error) => return Reply::err(Refusal::invalid(format!("project: {error}"))),
+    };
+    let mut params = ocad_hlr::HlrParams::new(tolerance);
+    params.tolerances = adapter.tolerances;
+    let curves = match ocad_hlr::hlr_lines(&body, &view, &params, &ocad_tess::CancelToken::never())
+    {
+        Ok(curves) => curves,
+        Err(error) => return Reply::err(Refusal::failed(format!("project: {error}"))),
+    };
+    // A seam marks no change in the shape: the face that uses it twice
+    // closes on itself there.
+    let topo = body.topo();
+    let is_seam = |edge: EdgeId| {
+        (0..topo.len_faces()).any(|index| {
+            let uses = topo
+                .face_loops(FaceId(index as u32))
+                .unwrap_or(&[])
+                .iter()
+                .flat_map(|loop_| loop_.uses.iter())
+                .filter(|use_| use_.edge == edge)
+                .count();
+            uses >= 2
+        })
+    };
+    let mut visible = Vec::new();
+    let mut hidden = Vec::new();
+    for curve in curves {
+        if curve.kind == ocad_hlr::HlrLineKind::Smooth {
+            continue;
+        }
+        if let ocad_hlr::HlrSource::Edge(edge) = curve.source
+            && is_seam(edge)
+        {
+            continue;
+        }
+        let points: Vec<[f64; 2]> = curve
+            .points
+            .iter()
+            .map(|p| {
+                let p = Vector3::new(p[0], p[1], p[2]);
+                [p.dot(&u), p.dot(&v)]
+            })
+            .collect();
+        if points.len() < 2 {
+            continue;
+        }
+        match curve.visibility {
+            ocad_hlr::HlrVisibility::Hidden => hidden.push(points),
+            // An undecided stretch grazes a face; it is drawn as seen.
+            ocad_hlr::HlrVisibility::Visible | ocad_hlr::HlrVisibility::Uncertain => {
+                visible.push(points)
+            }
+        }
+    }
+    Reply::Ok(json!({"visible": visible, "hidden": hidden}))
 }
 
 fn cmd_display(adapter: &mut Adapter, request: &Value) -> Reply {
@@ -1671,8 +1762,8 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "project",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_project,
     },
     Command {
         name: "bounding_box",
@@ -2163,6 +2254,7 @@ mod tests {
                 "betti",
                 "section_area",
                 "section",
+                "project",
                 "bounding_box",
                 "split",
                 "mesh",
@@ -3182,6 +3274,64 @@ mod tests {
                 (least.abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-3,
                 "drilled turn {turn}"
             );
+        }
+    }
+
+    /// Total drawn length of a list of view-plane polylines.
+    fn drawn_length(lines: &Value) -> f64 {
+        let mut length = 0.0;
+        for line in lines.as_array().expect("lines") {
+            let points: Vec<(f64, f64)> = line
+                .as_array()
+                .expect("points")
+                .iter()
+                .map(|p| (p[0].as_f64().expect("u"), p[1].as_f64().expect("v")))
+                .collect();
+            for pair in points.windows(2) {
+                length += (pair[1].0 - pair[0].0).hypot(pair[1].1 - pair[0].1);
+            }
+        }
+        length
+    }
+
+    #[test]
+    fn projections_draw_the_seen_and_hidden_edges() {
+        let mut adapter = Adapter::new();
+        let prism = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "box", "frame": identity_frame(), "size": [10.0, 20.0, 30.0]}),
+        ));
+        // Looking straight down: the top rectangle is seen, the bottom one
+        // lies under it, hidden, and the upright edges shrink to points.
+        let down = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "project", "s": prism, "direction": [0, 0, -1], "tolerance": 0.01}),
+        ));
+        let seen = drawn_length(&down["visible"]);
+        let behind = drawn_length(&down["hidden"]);
+        assert!((seen - 60.0).abs() < 1e-6, "seen {seen} {down}");
+        assert!(behind < 60.0 + 1e-6, "hidden {behind}");
+        // A cylinder seen from its side: two outlines and the two rim
+        // ellipses (seen as lines), the far halves of the rims hidden.
+        let rod = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "cylinder", "frame": identity_frame(), "radius": 3.0, "height": 8.0}),
+        ));
+        let side = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "project", "s": rod, "direction": [0, -1, 0], "tolerance": 0.01}),
+        ));
+        let seen = drawn_length(&side["visible"]);
+        // Outlines 2 * 8 and the top and bottom rims seen edge-on, 2 * 6.
+        assert!((seen - 28.0).abs() < 0.05, "cylinder seen {seen}");
+        for line in side["visible"].as_array().expect("lines") {
+            for p in line.as_array().expect("points") {
+                let (a, b) = (p[0].as_f64().expect("u"), p[1].as_f64().expect("v"));
+                assert!(
+                    a.abs() <= 3.0 + 1e-6 && (-1e-6..=8.0 + 1e-6).contains(&b),
+                    "off the drawing {p}"
+                );
+            }
         }
     }
 
