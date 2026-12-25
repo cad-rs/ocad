@@ -120,7 +120,9 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "inertia",
     "betti",
     "bounding_box",
+    "split",
     "mesh",
+    "raycast",
     "transform",
 ];
 
@@ -751,6 +753,101 @@ fn cmd_betti(adapter: &mut Adapter, request: &Value) -> Reply {
     }
 }
 
+fn cast_ray(
+    adapter: &Adapter,
+    body: &Body,
+    origin: &Value,
+    direction: &Value,
+) -> Result<Vec<f64>, Refusal> {
+    let origin = vector(origin, "origin")?;
+    let direction = vector(direction, "direction")?;
+    ocad_topoalgo::raycast(body, Point3::from(origin), direction, &adapter.tolerances)
+        .map_err(query_refusal)
+}
+
+fn cmd_raycast(adapter: &mut Adapter, request: &Value) -> Reply {
+    let body = match adapter.solid(request, "s") {
+        Ok(body) => body,
+        Err(error) => return Reply::err(error),
+    };
+    if let Some(rays) = request.get("rays") {
+        let Some(rays) = rays.as_array() else {
+            return Reply::err(Refusal::invalid("`rays` is not an array"));
+        };
+        let mut answers = Vec::with_capacity(rays.len());
+        for (index, ray) in rays.iter().enumerate() {
+            let Some([origin, direction]) = ray.as_array().map(Vec::as_slice) else {
+                return Reply::err(Refusal::invalid(format!(
+                    "`rays[{index}]` is not an origin and a direction"
+                )));
+            };
+            match cast_ray(adapter, &body, origin, direction) {
+                Ok(distances) => answers.push(distances),
+                Err(error) => return Reply::err(error),
+            }
+        }
+        return Reply::Ok(json!(answers));
+    }
+    let (Some(origin), Some(direction)) = (request.get("origin"), request.get("direction")) else {
+        return Reply::err(Refusal::invalid("`origin` and `direction` are required"));
+    };
+    match cast_ray(adapter, &body, origin, direction) {
+        Ok(distances) => Reply::Ok(json!(distances)),
+        Err(error) => Reply::err(error),
+    }
+}
+
+fn cmd_split(adapter: &mut Adapter, request: &Value) -> Reply {
+    let body = match adapter.solid(request, "s") {
+        Ok(body) => body,
+        Err(error) => return Reply::err(error),
+    };
+    let origin = match vec3_field(request, "origin") {
+        Ok(origin) => Point3::from(origin),
+        Err(error) => return Reply::err(error),
+    };
+    let normal = match vec3_field(request, "normal") {
+        Ok(normal) => Vector3::from(normal),
+        Err(error) => return Reply::err(error),
+    };
+    if !(normal.norm() > 0.0) {
+        return Reply::err(Refusal::invalid("`normal` is the zero vector"));
+    }
+    let (front, behind) = if body.topo().len_solids() == 0 {
+        (Body::new(), Body::new())
+    } else {
+        let tool = ocad_modeling::SliceTool::Plane { origin, normal };
+        match ocad_modeling::slice(&body, tool, ocad_modeling::Keep::Both, &adapter.tolerances) {
+            Ok(result) => (
+                result.front.unwrap_or_else(Body::new),
+                result.behind.unwrap_or_else(Body::new),
+            ),
+            Err(ocad_modeling::SliceError::ToolDoesNotDivide) => {
+                // The whole solid lies on one side: its bounds' centre says
+                // which, since the plane at most touches it.
+                let Some(bounds) = ocad_topoalgo::body_bounds(&body) else {
+                    return Reply::err(Refusal::failed("split: the solid has no bounds"));
+                };
+                let centre = nalgebra::center(&bounds.min, &bounds.max);
+                if (centre - origin).dot(&normal) > 0.0 {
+                    (body, Body::new())
+                } else {
+                    (Body::new(), body)
+                }
+            }
+            Err(ocad_modeling::SliceError::NotSolid) => {
+                return Reply::err(Refusal::unsupported(
+                    "split takes a single closed solid for now",
+                ));
+            }
+            Err(error) => return Reply::err(Refusal::failed(format!("split: {error}"))),
+        }
+    };
+    let front = adapter.store(front);
+    let behind = adapter.store(behind);
+    Reply::Ok(json!([front, behind]))
+}
+
 /// The `[M | t]` rows of a `Number[3][4]` field.
 fn placement_field(request: &Value, key: &str) -> Result<(Matrix3<f64>, Vector3<f64>), Refusal> {
     let rows = request
@@ -1183,8 +1280,8 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "split",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_split,
     },
     Command {
         name: "mesh",
@@ -1198,8 +1295,8 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "raycast",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_raycast,
     },
     Command {
         name: "transform",
@@ -1659,7 +1756,9 @@ mod tests {
                 "inertia",
                 "betti",
                 "bounding_box",
+                "split",
                 "mesh",
+                "raycast",
                 "transform",
             ]
         );
@@ -2137,6 +2236,56 @@ mod tests {
                 other => panic!("expected a refusal for {matrix}, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn split_and_raycast_answer_the_protocol_examples() {
+        let mut adapter = Adapter::new();
+        let prism = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "box", "frame": identity_frame(), "size": [10.0, 20.0, 30.0]}),
+        ));
+        let pieces = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "split", "s": prism, "origin": [0, 0, 12], "normal": [0, 0, 1]}),
+        ));
+        let (upper, lower) = (pieces[0].clone(), pieces[1].clone());
+        let upper_volume = number(&mut adapter, json!({"cmd": "volume", "s": upper}));
+        let lower_volume = number(&mut adapter, json!({"cmd": "volume", "s": lower}));
+        assert!((upper_volume - 3600.0).abs() < 1e-7, "upper {upper_volume}");
+        assert!((lower_volume - 2400.0).abs() < 1e-7, "lower {lower_volume}");
+        for piece in [&upper, &lower] {
+            assert_eq!(
+                ok_value(call(&mut adapter, json!({"cmd": "check", "s": piece}))),
+                json!([])
+            );
+        }
+        let sides = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "classify", "s": upper, "points": [[5, 10, 20], [5, 10, 5]]}),
+        ));
+        assert_eq!(sides, json!(["in", "out"]));
+        let missed = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "split", "s": prism, "origin": [0, 0, 40], "normal": [0, 0, 1]}),
+        ));
+        let below = number(&mut adapter, json!({"cmd": "volume", "s": missed[1]}));
+        let above = number(&mut adapter, json!({"cmd": "volume", "s": missed[0]}));
+        assert!(
+            (below - 6000.0).abs() < 1e-9 && above == 0.0,
+            "{above} {below}"
+        );
+
+        let hits = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "raycast", "s": prism, "origin": [-5, 10, 15], "direction": [1, 0, 0]}),
+        ));
+        assert_eq!(hits, json!([5.0, 15.0]));
+        let many = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "raycast", "s": prism, "rays": [[[-5, 10, 15], [1, 0, 0]], [[5, 10, -1], [0, 0, 3]]]}),
+        ));
+        assert_eq!(many, json!([[5.0, 15.0], [1.0, 31.0]]));
     }
 
     #[test]

@@ -358,6 +358,14 @@ cargo xtask bool-corpus diff   --old DIR --new DIR [--out FILE]
 - 产物: `crates/ocad-topoalgo/src/moments.rs` (新增), `query.rs`/`bounds.rs`/`lib.rs`; `xtask/src/conformance_adapter.rs`.
 - 决定/偏差: 矩积分对每个壳用精确体积自检, 不一致即拒绝 (协议: 不返回已知可能错的结果). 超时由套件客户端执行 (contract "Time": 每次调用 120 s, 超时换 worker), adapter 不另设超时, 改为积分内部的求值预算. `transform` 只做刚体, 镜像与缩放留下一片 (需要逐类改写曲面参数化与面 sense). 本地 box-box runner 还没有 B10–B12 的矩检查, 留待补.
 
+### 2026-12-25 G1 第二片: raycast 与 split; 慢测试改为按需跑
+
+- 命令: `cargo test -p ocad-topoalgo --lib -- query moments` (9 passed); `cargo test -p xtask -- conformance_adapter` (14 passed); 全工作区测试二进制逐个计时 (debug, 单进程依次跑, 41 个二进制共约 1140 s).
+- 结果: adapter 接线 23 → **25 / 60** (`raycast` 单射线与多射线两种形式, `split`). `raycast` 在 `ocad-topoalgo::query` 实现: 遍历各壳的面, 取落在面域内或边界上、且不在原点之后的交点, 距离按法向化后的方向计. `split` 复用 `ocad-modeling::slice` (平面工具, `Keep::Both`), 法向一侧在前; 平面没切到实体时按包围盒中心的有向距离把整个实体放到一侧, 另一侧为空实体.
+- 慢测试 (debug 实测): `ocad-topoalgo/tests/pf_staged.rs` 502 s、`ocad-modeling/tests/builder_staged.rs` 347 s (两者都是逐阶段比对参考实现内部状态)、`ocad-draw` 三个圆角面积参考测试 70–105 s、`ocad-tess` 两个测试 45–89 s. 已标 `#[ignore = "slow: ..."]`, 由新增的 `cargo xtask ci --full` (`--include-ignored`) 运行; 两个外部文件探针在未设 `OCAD_BOOL_PROBE` 时直接返回, 使 `--full` 不依赖外部数据. 规则写入 `AGENTS.md` 规则 8.
+- 现有失败 (与本片无关, 在改动之前的代码上同样存在): `ocad-modeling` lib 3 个 (`blend::cone_rim_tests::sequential_cone_rim_blends_preserve_existing_and_new`、`offset::tests::sharp_offset_of_bezier_prism_mitres_with_caps`、`offset::tests::sharp_offset_of_bezier_slab_resolves_spline_caps`), `ocad-geomalgo` lib 1 个 (`param_surface::tests::parallel_extruded_circles_march_the_two_lens_rulings`), `ocad-draw` lib 2 个. 另外 stable 1.101 的 clippy 在 `ocad-modeling` (7 处 `needless_range_loop`)、`ocad-geom` (1 处测试模块之后的条目) 与 `xtask/src/step_coverage.rs` (未使用的变量与常量) 报错, 所以 `cargo xtask ci` 在当前 stable 上不通过, 待单独修.
+- 产物: `crates/ocad-topoalgo/src/query.rs`; `xtask/src/conformance_adapter.rs`; `xtask/src/main.rs` (`ci --full`); 上述测试文件的 `#[ignore]`.
+
 ## 10. 开放问题
 
 1. ✅ 已定 (2026-12-14): 评分器首版用 Rust 重写; Python 只用于 schema 调查.

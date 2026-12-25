@@ -5,8 +5,8 @@
 //! the shared benchmark runner and the SolidCraft backend adapter. A query
 //! whose implementation has not landed returns
 //! [`QueryError::NotImplemented`] with the query name; no query panics or
-//! returns a guessed value. `centroid`, `inertia` and `betti` are
-//! implemented.
+//! returns a guessed value. `centroid`, `inertia`, `betti` and `raycast`
+//! are implemented.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -348,18 +348,56 @@ pub fn curvature_at(
     Err(QueryError::NotImplemented { query: "curvature" })
 }
 
-/// Distances from `origin` along `direction` to the body's faces.
+/// Distances from `origin` along `direction` to every meeting of the ray
+/// with the faces of the body's solids, sorted, in length units whatever
+/// the length of `direction`.
 ///
-/// API placeholder: returns [`QueryError::NotImplemented`] until solid-level
-/// ray casting lands.
+/// Each face reports the hits that land inside its trimmed domain or on
+/// its boundary, so a ray through an edge meets every face there and may
+/// list that point once per face; meetings behind the origin by more than
+/// the linear tolerance are dropped.
 pub fn raycast(
     body: &Body,
     origin: Point3<f64>,
     direction: Vector3<f64>,
     tolerances: &Tolerances,
 ) -> Result<Vec<f64>, QueryError> {
-    let _ = (body, origin, direction, tolerances);
-    Err(QueryError::NotImplemented { query: "raycast" })
+    let length = direction.norm();
+    if !(length.is_finite() && length > 0.0) || !origin.coords.iter().all(|c| c.is_finite()) {
+        return Err(QueryError::InvalidInput {
+            reason: "a ray needs a finite origin and a nonzero direction".to_string(),
+        });
+    }
+    let unit = direction / length;
+    let topo = body.topo();
+    let mut faces = BTreeSet::new();
+    for index in 0..topo.len_solids() {
+        let data =
+            body.solid(SolidId(index as u32))
+                .map_err(|_| QueryError::UnsupportedGeometry {
+                    reason: "a solid of the body has no shell".to_string(),
+                })?;
+        for shell in std::iter::once(data.shell).chain(data.voids.iter().copied()) {
+            for use_ in topo.shell_faces(shell).unwrap_or(&[]) {
+                faces.insert(use_.face.0);
+            }
+        }
+    }
+    let mut distances = Vec::new();
+    for face in faces {
+        let hits = crate::classify::ray_face_hits(body, FaceId(face), origin, unit, tolerances)
+            .map_err(|error| QueryError::UnsupportedGeometry {
+                reason: format!("ray against face {face}: {error}"),
+            })?;
+        for hit in hits.hits {
+            if hit.side != crate::domain::DomainSide::Outside && hit.distance >= -tolerances.linear
+            {
+                distances.push(hit.distance.max(0.0));
+            }
+        }
+    }
+    distances.sort_by(f64::total_cmp);
+    Ok(distances)
 }
 
 #[cfg(test)]
@@ -422,6 +460,39 @@ mod tests {
     }
 
     #[test]
+    fn rays_meet_the_box_faces_at_their_distances() -> Result<(), String> {
+        let body = sample_box_sized([0.0; 3], [10.0, 20.0, 30.0])?;
+        let t = Tolerances::spike();
+        let hits = raycast(
+            &body,
+            Point3::new(-5.0, 10.0, 15.0),
+            Vector3::new(2.0, 0.0, 0.0),
+            &t,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert!(
+            (hits[0] - 5.0).abs() < 1e-9 && (hits[1] - 15.0).abs() < 1e-9,
+            "{hits:?}"
+        );
+        let miss = raycast(&body, Point3::new(-5.0, 30.0, 15.0), Vector3::x(), &t)
+            .map_err(|e| e.to_string())?;
+        assert!(miss.is_empty(), "{miss:?}");
+        let inside = raycast(&body, Point3::new(5.0, 10.0, 15.0), Vector3::z(), &t)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(inside.len(), 1, "{inside:?}");
+        assert!((inside[0] - 15.0).abs() < 1e-9);
+        let ball = ocad_build::prim::sphere_solid(3.0).map_err(|e| e.to_string())?;
+        let through = raycast(&ball, Point3::new(-10.0, 0.5, 0.2), Vector3::x(), &t)
+            .map_err(|e| e.to_string())?;
+        let half = (9.0f64 - 0.25 - 0.04).sqrt();
+        assert_eq!(through.len(), 2, "{through:?}");
+        assert!((through[0] - (10.0 - half)).abs() < 1e-9, "{through:?}");
+        assert!((through[1] - (10.0 + half)).abs() < 1e-9, "{through:?}");
+        Ok(())
+    }
+
+    #[test]
     fn query_stubs_return_not_implemented() -> Result<(), String> {
         let body = sample_box()?;
         let tolerances = Tolerances::spike();
@@ -458,10 +529,6 @@ mod tests {
         assert!(matches!(
             curvature_at(&body, point, &tolerances),
             Err(QueryError::NotImplemented { query: "curvature" })
-        ));
-        assert!(matches!(
-            raycast(&body, point, direction, &tolerances),
-            Err(QueryError::NotImplemented { query: "raycast" })
         ));
         Ok(())
     }
