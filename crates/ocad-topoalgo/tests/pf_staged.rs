@@ -1453,6 +1453,7 @@ fn compare_expect(
 }
 
 #[test]
+#[ignore = "slow: reference stage diff over 77 cases; run with cargo xtask ci --full"]
 fn staged_cases_match_the_reference_at_covered_stages() {
     assert_eq!(
         pf_stage_expect::CASES.len(),
@@ -1577,6 +1578,7 @@ fn pcurve_pairs(engine: &SplitEngine) -> Vec<(ocad_topoalgo::RowId, ocad_topoalg
 /// tolerance the phase left behind (the reference dump carries no pcurve
 /// truth, so the phase's own contract is the gate).
 #[test]
+#[ignore = "slow: reference stage diff over 77 cases; run with cargo xtask ci --full"]
 fn staged_cases_attach_pcurves_for_every_booked_pair() {
     let mut problems = Vec::new();
     let (mut checked, mut attached) = (0usize, 0usize);

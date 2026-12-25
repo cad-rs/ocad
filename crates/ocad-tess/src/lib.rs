@@ -2083,6 +2083,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "slow: about a minute or more in debug; run with cargo xtask ci --full"]
     fn a_truly_crossing_pcurve_refines_the_shared_edge_then_the_face_refuses() {
         let (body, top) = crossed_pcurve_body();
         // Deflection 0.1 samples the arc at exactly the trace's knots, so
@@ -3900,6 +3901,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "slow: about a minute or more in debug; run with cargo xtask ci --full"]
     fn streaming_chunks_equal_chunk_mesh_of_the_finished_mesh() {
         let (body, _) = unit_square_face();
         let params = TessellationParams::new(0.1, 0.5);

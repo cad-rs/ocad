@@ -3,7 +3,8 @@
 //! Commands:
 //! - `layers`: verify the dependency-direction rules of docs/requirements.md (chapter 6).
 //! - `ci`: the pre-push gate — rustfmt check, clippy with warnings denied, layer check, tests,
-//!   the ocad-draw geometry grid.
+//!   the ocad-draw geometry grid. `ci --full` also runs the slow tests, those marked
+//!   `#[ignore = "slow: ..."]`.
 //! - `audit-step`: the OCCT DRAWEXE corpus audit driver.
 //! - `align-props`: the corpus digit-alignment driver (measurement, not a gate).
 //! - `ssi-corpus`: fetch and inspect the external SSI corpus (read-only data).
@@ -247,7 +248,9 @@ fn run_step(label: &str, args: &[&str]) -> Result<(), String> {
     }
 }
 
-fn cmd_ci() -> Result<(), String> {
+/// The pre-push gate. `full` also runs the tests marked
+/// `#[ignore = "slow: ..."]`, which stay out of the per-commit gate.
+fn cmd_ci(full: bool) -> Result<(), String> {
     run_step("rustfmt", &["fmt", "--all", "--", "--check"])?;
     // missing_docs stays a warning until 1.0 (TS-06); only clippy lints deny here.
     run_step(
@@ -264,7 +267,14 @@ fn cmd_ci() -> Result<(), String> {
         ],
     )?;
     cmd_layers()?;
-    run_step("test", &["test", "--workspace"])?;
+    if full {
+        run_step(
+            "test (full, slow tests included)",
+            &["test", "--workspace", "--", "--include-ignored"],
+        )?;
+    } else {
+        run_step("test", &["test", "--workspace"])?;
+    }
     // The ocad-draw geometry grid (the boolean grid stays red until the
     // known pipeline defects land; it runs via `cargo run -p ocad-draw --
     // boolean` by hand).
@@ -280,7 +290,13 @@ fn main() -> ExitCode {
     let command = std::env::args().nth(1);
     let result = match command.as_deref() {
         Some("layers") => cmd_layers(),
-        Some("ci") => cmd_ci(),
+        Some("ci") => match std::env::args().nth(2).as_deref() {
+            None => cmd_ci(false),
+            Some("--full") => cmd_ci(true),
+            Some(other) => Err(format!(
+                "usage: cargo xtask ci [--full]  (unknown argument {other})"
+            )),
+        },
         Some("audit-step") => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             audit_step::run(&rest)

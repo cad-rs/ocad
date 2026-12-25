@@ -3255,6 +3255,7 @@ mod tests {
     /// are trimmed by a traced mitre seam, with an extra cut curve on the
     /// face beyond the third edge when the two outer rails meet it apart.
     #[test]
+    #[ignore = "slow: about a minute or more in debug; run with cargo xtask ci --full"]
     fn two_edge_curved_prism_corners_match_reference_areas() {
         let mut s = Session::new();
         let args: Vec<String> = [
@@ -3380,6 +3381,7 @@ mod tests {
     /// one vertex, a two-edge mitre at the far vertex they share, and a free
     /// end arc at the remaining vertical edge end.
     #[test]
+    #[ignore = "slow: about a minute or more in debug; run with cargo xtask ci --full"]
     fn multi_edge_curved_prism_corners_match_reference_areas() {
         let mut s = Session::new();
         let args: Vec<String> = [
@@ -4327,6 +4329,7 @@ mod tests {
     /// Multi-edge blends on a circular pipe with an analytic profile: the
     /// selected cap edges and seam share vertices of mixed convexity.
     #[test]
+    #[ignore = "slow: about a minute or more in debug; run with cargo xtask ci --full"]
     fn analytic_pipe_multi_edge_blends_match_reference_areas() {
         for (edges, expected) in [
             (["s_4", "s_2", "s_1"], 90904.5),

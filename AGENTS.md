@@ -58,6 +58,7 @@ Working conventions for AI agents in this repository. What the project builds, a
 
 - Network access to GitHub requires the local proxy: `HTTPS_PROXY=http://127.0.0.1:7890 HTTP_PROXY=http://127.0.0.1:7890 git push origin main`. A bare push times out after 75 s.
 - After `cargo xtask ci` passes and the English commit lands, push with the proxy; never leave committed slices only local.
+- `cargo xtask ci` is the per-commit gate and stays fast. A test that takes more than about a minute in a debug build is marked `#[ignore = "slow: <what it covers>; run with cargo xtask ci --full"]` instead of slowing every commit. `cargo xtask ci --full` runs the same gate with every ignored test included; run it when a change touches what a slow test guards, and before a release. An ignored test that needs external data returns early when the data is not configured, so `--full` stays green without it.
 
 ## 9. Ported code keeps its licence and attribution
 

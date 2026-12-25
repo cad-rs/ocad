@@ -1284,6 +1284,7 @@ fn operation_of(key: &str) -> Option<BoolOp> {
 }
 
 #[test]
+#[ignore = "slow: reference stage diff over every collected case; run with cargo xtask ci --full"]
 fn collected_cases_match_the_reference_at_covered_builder_stages() {
     assert_eq!(PATS.len(), builder_stage_expect::CASES.len(), "77 cases");
     let t = Tolerances::spike();
