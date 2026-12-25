@@ -1581,6 +1581,32 @@ struct SectionData {
     window: Option<(f64, f64)>,
     /// Boundary vertices of the source edge, as canonical curve params.
     fixed_breaks: Vec<f64>,
+    /// Pair arc tolerance: the sum of the two bordering face tolerances
+    /// (the reference face-face solver's `TolArc`).
+    tolerance: f64,
+    /// Multiple-point vertex parameters on periodic analytic section
+    /// curves (the reference's cylinder/cylinder tangent nodes).
+    nodes: Vec<f64>,
+}
+
+/// End point metadata of one trimmed section piece (point and tolerance).
+type PieceEndMeta = ((Point3<f64>, f64), (Point3<f64>, f64));
+/// One boundary crossing candidate: section parameter, edge point, tolerance.
+type BoundaryBreak = (f64, Point3<f64>, f64);
+/// Boundary breaks and their candidate points.
+type BoundaryBreaks = (Vec<f64>, Vec<BoundaryBreak>);
+
+/// The stored tolerance of one face (the reference face tolerance).
+fn face_tolerance(body: &Body, face: FaceId, t: &Tolerances) -> f64 {
+    body.face(face)
+        .map(|geometry| geometry.tolerance)
+        .unwrap_or(t.linear)
+}
+
+/// The reference face-face arc tolerance: the sum of the two face
+/// tolerances (`myTol = myTolF1 + myTolF2`).
+fn arc_tolerance(a: &Body, face_a: FaceId, b: &Body, face_b: FaceId, t: &Tolerances) -> f64 {
+    face_tolerance(a, face_a, t) + face_tolerance(b, face_b, t)
 }
 
 /// One trimmed piece of a section curve, inside every bordering face.
@@ -1621,6 +1647,8 @@ pub(crate) struct EdgePiece {
     range: (f64, f64),
     /// Global vertex ids of the ends.
     ends: (usize, usize),
+    /// Edge tolerance carried by this piece.
+    tolerance: f64,
 }
 
 /// Stage 2 output: the global vertex pool and the global piece table.
@@ -1629,7 +1657,13 @@ pub(crate) struct EdgePiece {
 #[derive(Debug, Default)]
 pub(crate) struct Split {
     pub(crate) points: Vec<Point3<f64>>,
+    /// Per-vertex tolerance (the reference topology vertex tolerance, grown
+    /// to the actual curve-point mismatch by the same update rule the
+    /// reference applies when attaching vertices to section edges).
+    point_tols: Vec<f64>,
     pub(crate) section_curves: Vec<SectionCurve>,
+    /// Each section curve's edge tolerance, aligned with `section_curves`.
+    pub(crate) section_tolerances: Vec<f64>,
     /// Each section curve's reached tolerance (the interpolation
     /// deflection scale its endpoints ride at), aligned with
     /// `section_curves`.
@@ -1643,6 +1677,10 @@ pub(crate) struct Split {
 impl Split {
     pub(crate) fn point(&self, id: usize) -> Point3<f64> {
         self.points[id]
+    }
+
+    pub(crate) fn point_tolerance(&self, id: usize) -> f64 {
+        self.point_tols.get(id).copied().unwrap_or(0.0)
     }
 
     pub(crate) fn piece_curve(&self, piece: usize) -> Curve3 {
@@ -1668,6 +1706,19 @@ impl Split {
         }
     }
 
+    /// Tolerance of one stored piece (section edges by their curve row,
+    /// source edges by their own edge tolerance).
+    pub(crate) fn piece_tolerance(&self, piece: usize) -> f64 {
+        if piece < self.sections.len() {
+            self.section_tolerances
+                .get(self.sections[piece].section)
+                .copied()
+                .unwrap_or(1.0e-9)
+        } else {
+            self.edges[piece - self.sections.len()].tolerance
+        }
+    }
+
     /// The global point ends of one piece (sections first, then edges).
     pub(crate) fn piece_ends(&self, piece: usize) -> (usize, usize) {
         if piece < self.sections.len() {
@@ -1679,12 +1730,23 @@ impl Split {
 
     /// Finds or inserts a vertex at `p` (linear scan; pools are small).
     fn vertex(&mut self, p: Point3<f64>, t: &Tolerances) -> usize {
+        self.vertex_with_tolerance(p, t.linear, t)
+    }
+
+    fn vertex_with_tolerance(&mut self, p: Point3<f64>, tol: f64, t: &Tolerances) -> usize {
+        let confusion = reference_confusion(t);
         for (id, existing) in self.points.iter().enumerate() {
-            if (existing - p).norm() <= t.linear {
+            let distance = (existing - p).norm();
+            let allowed = tol + self.point_tols[id] + confusion;
+            if distance <= allowed {
+                if tol > self.point_tols[id] {
+                    self.point_tols[id] = tol;
+                }
                 return id;
             }
         }
         self.points.push(p);
+        self.point_tols.push(tol);
         self.points.len() - 1
     }
 }
@@ -1879,6 +1941,8 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                             reached: 0.0,
                             window: None,
                             fixed_breaks: Vec::new(),
+                            tolerance: arc_tolerance(a, face_a, b, face_b, t),
+                            nodes: Vec::new(),
                         });
                     }
                 }
@@ -2058,6 +2122,13 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                                     // pieces ride faces' boundaries.
                                     existing.same_domain = true;
                                     existing.fixed_breaks.extend(fixed_breaks.clone());
+                                    existing.tolerance = existing.tolerance.max(arc_tolerance(
+                                        own,
+                                        edge_face,
+                                        host.0.body(a, b),
+                                        host.1,
+                                        t,
+                                    ));
                                 } else {
                                     section_data.push(SectionData {
                                         curve: section_curve,
@@ -2066,6 +2137,14 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                                         reached: 0.0,
                                         window,
                                         fixed_breaks,
+                                        tolerance: arc_tolerance(
+                                            own,
+                                            edge_face,
+                                            host.0.body(a, b),
+                                            host.1,
+                                            t,
+                                        ),
+                                        nodes: Vec::new(),
                                     });
                                 }
                             }
@@ -2088,14 +2167,35 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                 ocad_geomalgo::SurfacePairResult::Tangent(curves)
                 | ocad_geomalgo::SurfacePairResult::Curves(curves)
                 | ocad_geomalgo::SurfacePairResult::Mixed { curves, points: _ } => {
+                    let pair_tol = arc_tolerance(a, face_a, b, face_b, t);
+                    let pair_nodes = match (
+                        surface_a.analytic_primitive(),
+                        surface_b.analytic_primitive(),
+                    ) {
+                        (Some(x), Some(y)) => {
+                            ocad_geomalgo::cylinder_cylinder_ellipse_nodes(&x, &y, t)
+                        }
+                        _ => None,
+                    };
                     for curve in curves {
                         let curve = canonical_section(curve);
+                        let nodes = if matches!(curve, SectionCurve::Ellipse(_)) {
+                            pair_nodes.map(|n| n.to_vec()).unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
                         // A curve shared by several faces of one operand
                         // (split walls) is one section with merged faces.
                         if let Some(existing) = section_data.iter_mut().find(|s| s.curve == curve) {
                             for pair in [(Side::A, face_a), (Side::B, face_b)] {
                                 if !existing.faces.contains(&pair) {
                                     existing.faces.push(pair);
+                                }
+                            }
+                            existing.tolerance = existing.tolerance.max(pair_tol);
+                            for node in &nodes {
+                                if !existing.nodes.iter().any(|p| (p - node).abs() <= t.linear) {
+                                    existing.nodes.push(*node);
                                 }
                             }
                             existing.reached = existing.reached.max(section_reached(
@@ -2120,6 +2220,8 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                                 reached,
                                 window: None,
                                 fixed_breaks: Vec::new(),
+                                tolerance: pair_tol,
+                                nodes,
                             });
                         }
                     }
@@ -2157,10 +2259,13 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
     // Trim each section curve at its breaks: boundary-edge crossings plus
     // edge-face hit points lying on the curve.
     let mut pieces: Vec<SectionPiece> = Vec::new();
+    let mut piece_end_meta: Vec<PieceEndMeta> = Vec::new();
     let mut section_curves: Vec<SectionCurve> = Vec::new();
+    let mut section_tolerances: Vec<f64> = Vec::new();
     let mut section_reached: Vec<f64> = Vec::new();
+    let mut section_vertex_tols: Vec<f64> = Vec::new();
     for (index, section) in section_data.iter().enumerate() {
-        let mut breaks = section_boundary_breaks(section, a, b, t)?;
+        let (mut breaks, boundary_candidates) = section_boundary_breaks(section, a, b, t)?;
         for (side, edge, param) in &edge_hits {
             let own = side.body(a, b);
             let geometry = edge_geometry(own, *edge)?;
@@ -2220,10 +2325,11 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
         trimmed.retain(|piece| !piece.faces.is_empty());
         crate::trace!(
             "split",
-            "section {index} {:?}: section.faces {:?} breaks {} kept {} ranges {:?} faces {:?}",
+            "section {index} {:?}: section.faces {:?} breaks {} {:?} kept {} ranges {:?} faces {:?}",
             section.curve,
             section.faces,
             breaks.len(),
+            breaks,
             trimmed.len(),
             trimmed.iter().map(|p| p.range).collect::<Vec<_>>(),
             trimmed.iter().map(|p| p.faces.clone()).collect::<Vec<_>>(),
@@ -2231,74 +2337,74 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
         if !trimmed.is_empty() {
             section_curves.push(section.curve.clone());
             section_reached.push(section.reached);
+            let vertex_tol = section
+                .faces
+                .iter()
+                .map(|(side, face)| face_tolerance(side.body(a, b), *face, t))
+                .fold(t.linear, f64::max);
+            section_vertex_tols.push(vertex_tol);
+            section_tolerances.push(vertex_tol.max(t.linear));
             // Re-index into the compacted curve table.
             let curve_index = section_curves.len() - 1;
-            // The reference's PutToBoundary: a march line's end within the
-            // pair's boundary tolerance of the carriers' domain bounds
-            // snaps onto the bound exactly (min parametric range * 1e-3,
-            // IntPatch_PrmPrmIntersection's post-walk snap). The operand
-            // edges ride those bounds (a ruling IS the u bound), so the
-            // snapped end's projection onto the edge replaces the point -
-            // the piece's vertex and the edge's split vertex then merge
-            // in the pool instead of duplicating a sub-tolerance apart.
-            let mut atol = f64::INFINITY;
-            for (side, face) in &section.faces {
-                let body = side.body(a, b);
-                if let Ok(geometry) = body.face(*face) {
-                    let (u_span, v_span) = ocad_topoalgo::surface_param_spans(&geometry.surface);
-                    for span in [u_span, v_span] {
-                        if span.is_finite() && span > 0.0 {
-                            atol = atol.min(span);
-                        }
-                    }
-                }
-            }
-            let atol = if atol.is_finite() {
-                atol * 1.0e-3
-            } else {
-                t.linear.max(section.reached).max(1.0e-5)
-            };
             for piece in &mut trimmed {
                 piece.section = curve_index;
-                for end in [&mut piece.ends.0, &mut piece.ends.1] {
-                    for (side, face) in &section.faces {
-                        let body = side.body(a, b);
-                        let Some(loops) = body.topo().face_loops(*face) else {
-                            continue;
+            }
+            let periodic_curve = matches!(
+                section.curve,
+                SectionCurve::Circle(_) | SectionCurve::Ellipse(_)
+            );
+            let duplicate_tol = curve_vertex_duplicate_tolerance(t);
+            let base_tol = section_vertex_tols
+                .last()
+                .copied()
+                .unwrap_or(t.linear)
+                .max(reference_confusion(t));
+            for piece in &mut trimmed {
+                let mut meta = ((piece.ends.0, base_tol), (piece.ends.1, base_tol));
+                for which in 0..2usize {
+                    let param = if which == 0 {
+                        piece.range.0
+                    } else {
+                        piece.range.1
+                    };
+                    let curve_end = if which == 0 {
+                        piece.ends.0
+                    } else {
+                        piece.ends.1
+                    };
+                    let mut best: Option<(Point3<f64>, f64)> = None;
+                    for &(bparam, bpoint, btol) in &boundary_candidates {
+                        let param_diff = if periodic_curve {
+                            let tau = std::f64::consts::TAU;
+                            let a = param.rem_euclid(tau);
+                            let b = bparam.rem_euclid(tau);
+                            let diff = (a - b).abs();
+                            diff.min(tau - diff)
+                        } else {
+                            (param - bparam).abs()
                         };
-                        'snap: for uses in loops {
-                            for use_ in &uses.uses {
-                                let Ok(geometry) = edge_geometry(body, use_.edge) else {
-                                    continue;
-                                };
-                                let Some(param) = param_on_edge_within(&geometry, *end, atol)
-                                else {
-                                    continue;
-                                };
-                                if let Ok(snapped) = geometry.curve.point(param) {
-                                    // A march section's end and an
-                                    // edge-face crossing of the same
-                                    // boundary point can sit apart by the
-                                    // section's reached tolerance; unify
-                                    // onto the existing cut instead of
-                                    // splitting the edge twice.
-                                    let merge = t.linear.max(1.0e-7) + section.reached;
-                                    let cuts = edge_cuts.entry((*side, use_.edge)).or_default();
-                                    if let Some(&existing) =
-                                        cuts.iter().find(|p| (**p - param).abs() <= merge)
-                                        && let Ok(pointed) = geometry.curve.point(existing)
-                                    {
-                                        *end = pointed;
-                                        break 'snap;
-                                    }
-                                    *end = snapped;
-                                    cuts.push(param);
-                                    break 'snap;
-                                }
-                            }
+                        if param_diff > duplicate_tol {
+                            continue;
+                        }
+                        let replace = best.is_none_or(|(bp, _)| {
+                            (curve_end - bpoint).norm() < (curve_end - bp).norm()
+                        });
+                        if replace {
+                            best = Some((bpoint, btol));
+                        }
+                    }
+                    if let Some((bpoint, btol)) = best {
+                        let actual_tol = btol.max((curve_end - bpoint).norm()).max(base_tol);
+                        if which == 0 {
+                            piece.ends.0 = bpoint;
+                            meta.0 = (bpoint, actual_tol);
+                        } else {
+                            piece.ends.1 = bpoint;
+                            meta.1 = (bpoint, actual_tol);
                         }
                     }
                 }
+                piece_end_meta.push(meta);
             }
             pieces.extend(trimmed);
         }
@@ -2328,8 +2434,9 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
     // adjacent edge curves can differ by a few ulps above the strict
     // linear tolerance while staying inside each edge's own tolerance.
     let mut split = Split::default();
+    let confusion = reference_confusion(t);
     let pool_t = Tolerances {
-        linear: t.linear.max(1.0e-7),
+        linear: confusion,
         angular: t.angular,
     };
     for side in [Side::A, Side::B] {
@@ -2340,18 +2447,21 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
         }
     }
     split.section_curves = section_curves;
+    split.section_tolerances = section_tolerances;
     split.section_reached = section_reached;
-    // Independent face trims can place the same section corner a few
-    // projection residuals apart (a tangent boundary line meeting two
-    // ellipses); weld section ends above that residual so the arrangement
-    // shares one corner vertex.
-    let section_pool_t = Tolerances {
-        linear: t.linear.max(1.0e-5),
-        angular: t.angular,
-    };
-    for mut piece in pieces {
-        let end0 = split.vertex(piece.ends.0, &section_pool_t);
-        let end1 = split.vertex(piece.ends.1, &section_pool_t);
+    for (mut piece, meta) in pieces.into_iter().zip(piece_end_meta) {
+        let vertex_tol = section_vertex_tols
+            .get(piece.section)
+            .copied()
+            .unwrap_or(confusion)
+            .max(confusion);
+        let piece_t = Tolerances {
+            linear: vertex_tol,
+            angular: t.angular,
+        };
+        let end0 = split.vertex_with_tolerance(meta.0.0, meta.0.1.max(vertex_tol), &piece_t);
+        let end1 = split.vertex_with_tolerance(meta.1.0, meta.1.1.max(vertex_tol), &piece_t);
+        piece.ends = (meta.0.0, meta.1.0);
         piece.ends_v = (end0, end1);
         split.sections.push(piece);
     }
@@ -2369,6 +2479,7 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                     side,
                     range: geometry.range,
                     ends: (end, end),
+                    tolerance: geometry.tolerance.max(pool_t.linear),
                 });
                 continue;
             }
@@ -2403,15 +2514,30 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
             );
             params.sort_by(|x, y| x.total_cmp(y));
             dedup_params(&mut params, t);
+            let edge_start_point = own
+                .topo()
+                .edge_start(edge)
+                .and_then(|vertex| vertex_point(own, vertex).ok());
+            let edge_end_point = own
+                .topo()
+                .edge_end(edge)
+                .and_then(|vertex| vertex_point(own, vertex).ok());
             for pair in params.windows(2) {
-                let p0 = geometry
-                    .curve
-                    .point(pair[0])
-                    .map_err(|_| BoolError::Missing)?;
-                let p1 = geometry
-                    .curve
-                    .point(pair[1])
-                    .map_err(|_| BoolError::Missing)?;
+                let point_at_edge_param = |param: f64| -> Result<Point3<f64>, BoolError> {
+                    if (param - geometry.range.0).abs() <= t.linear {
+                        if let Some(p) = edge_start_point {
+                            return Ok(p);
+                        }
+                    }
+                    if (param - geometry.range.1).abs() <= t.linear {
+                        if let Some(p) = edge_end_point {
+                            return Ok(p);
+                        }
+                    }
+                    geometry.curve.point(param).map_err(|_| BoolError::Missing)
+                };
+                let p0 = point_at_edge_param(pair[0])?;
+                let p1 = point_at_edge_param(pair[1])?;
                 let end0 = split.vertex(p0, &pool_t);
                 let end1 = split.vertex(p1, &pool_t);
                 split.edges.push(EdgePiece {
@@ -2420,6 +2546,7 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                     side,
                     range: (pair[0], pair[1]),
                     ends: (end0, end1),
+                    tolerance: geometry.tolerance.max(pool_t.linear),
                 });
             }
         }
@@ -2427,92 +2554,197 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
     Ok(split)
 }
 
-/// Breaks of one section curve against the boundary edges of both faces.
+/// The reference curve-vertex duplicate tolerance
+/// (1000 times the reference parametric confusion).
+fn curve_vertex_duplicate_tolerance(t: &Tolerances) -> f64 {
+    1000.0 * t.linear
+}
+
+/// The reference line-constructor domain tolerance
+/// (35 times the reference parametric confusion).
+fn line_constructor_tolerance(t: &Tolerances) -> f64 {
+    35.0 * t.linear
+}
+
+/// The reference geometric confusion tolerance
+/// (100 times the reference parametric confusion).
+fn reference_confusion(t: &Tolerances) -> f64 {
+    100.0 * t.linear
+}
+
+fn section_curve_point(curve: &SectionCurve, param: f64) -> Point3<f64> {
+    match curve {
+        SectionCurve::Line(line) => line.point(param),
+        SectionCurve::Circle(circle) => circle.point(param),
+        SectionCurve::Ellipse(ellipse) => ellipse.point(param),
+        SectionCurve::Parabola(parabola) => parabola.point(param),
+        SectionCurve::Hyperbola(hyperbola) => hyperbola.point(param),
+        SectionCurve::Spline(spline) => spline.point(param).unwrap_or_default(),
+    }
+}
+
+/// Breaks of one section curve against the boundary edges of both faces:
+/// each face boundary arc is intersected with the other face's support
+/// quadric (the reference arc-on-boundary search), and the exact boundary
+/// point is projected onto the section curve (the reference line fit).
 fn section_boundary_breaks(
     section: &SectionData,
     a: &Body,
     b: &Body,
     t: &Tolerances,
-) -> Result<Vec<f64>, BoolError> {
+) -> Result<BoundaryBreaks, BoolError> {
     let mut breaks = Vec::new();
-    for (side, face) in &section.faces {
-        let body = side.body(a, b);
-        // A wireless face (the reference's untrimmed carrier) has no
-        // boundary ring: it contributes no breaks.
-        let Some(loops) = body.topo().face_loops(*face) else {
-            continue;
-        };
-        let sheet_pair = a.solid_faces(SolidId(0)).is_err() || b.solid_faces(SolidId(0)).is_err();
-        let periodic = sheet_pair
-            && body.face(*face).ok().is_some_and(|geometry| {
-                let (period_u, period_v) =
-                    ocad_topoalgo::projection::surface_periods(&geometry.surface);
-                period_u > 0.0 || period_v > 0.0
-            });
-        for uses in loops {
-            let mut edge_uses: BTreeMap<ocad_topo::EdgeId, usize> = BTreeMap::new();
-            for use_ in &uses.uses {
-                *edge_uses.entry(use_.edge).or_default() += 1;
-            }
-            for use_ in &uses.uses {
-                // Seam edges repeat in a periodic face's wire but still
-                // bound its cut: sections crossing one break there.
-                if !periodic && edge_uses.get(&use_.edge).copied().unwrap_or(0) > 1 {
-                    continue;
+    let mut boundary = Vec::new();
+    let tol_arc = section.tolerance.max(t.linear);
+    if section.same_domain {
+        // A same-domain section is the partner's boundary imprint: trim it
+        // against the host faces' boundary edges by edge/edge intersection
+        // (the reference PaveFiller's edge-edge stage for same-domain faces).
+        for (side, face) in &section.faces {
+            let body = side.body(a, b);
+            let Some(loops) = body.topo().face_loops(*face) else {
+                continue;
+            };
+            let sheet_pair =
+                a.solid_faces(SolidId(0)).is_err() || b.solid_faces(SolidId(0)).is_err();
+            let periodic = sheet_pair
+                && body.face(*face).ok().is_some_and(|geometry| {
+                    let (period_u, period_v) =
+                        ocad_topoalgo::projection::surface_periods(&geometry.surface);
+                    period_u > 0.0 || period_v > 0.0
+                });
+            for uses in loops {
+                let mut edge_uses: BTreeMap<ocad_topo::EdgeId, usize> = BTreeMap::new();
+                for use_ in &uses.uses {
+                    *edge_uses.entry(use_.edge).or_default() += 1;
                 }
-                let geometry = edge_geometry(body, use_.edge)?;
-                if geometry.degenerated || (geometry.range.1 - geometry.range.0).abs() <= t.linear {
-                    continue;
-                }
-                // Spline sections and edges (the march tiers' outputs and
-                // the swept carriers' rings) intersect through the
-                // sampled pair refinement; lines and circles keep the
-                // closed-form tier.
-                let points = match (&section.curve, &geometry.curve) {
-                    (
-                        SectionCurve::Spline(_)
-                        | SectionCurve::Ellipse(_)
-                        | SectionCurve::Parabola(_)
-                        | SectionCurve::Hyperbola(_),
-                        _,
-                    )
-                    | (
-                        _,
-                        Curve3::Spline(_)
-                        | Curve3::Ellipse(_)
-                        | Curve3::Parabola(_)
-                        | Curve3::Hyperbola(_),
-                    ) => sampled_pair_points(&section.curve, &geometry.curve, geometry.range, t),
-                    (SectionCurve::Line(_), Curve3::Line(_)) => {
-                        let line_t = Tolerances {
-                            linear: t.linear,
-                            angular: t.angular.max(1.0e-8),
-                        };
-                        hit_points(ocad_geomalgo::curve_curve(
-                            &section_lc(&section.curve)?,
-                            &edge_lc(&geometry.curve)?,
-                            &line_t,
-                        ))
-                    }
-                    _ => hit_points(ocad_geomalgo::curve_curve(
-                        &section_lc(&section.curve)?,
-                        &edge_lc(&geometry.curve)?,
-                        t,
-                    )),
-                };
-                for point in points {
-                    if param_on_edge(&geometry, point, t).is_none() {
+                for use_ in &uses.uses {
+                    if !periodic && edge_uses.get(&use_.edge).copied().unwrap_or(0) > 1 {
                         continue;
                     }
-                    if let Some(raw) = raw_section_param(&section.curve, point, t) {
-                        breaks.push(raw);
+                    let geometry = edge_geometry(body, use_.edge)?;
+                    if geometry.degenerated
+                        || (geometry.range.1 - geometry.range.0).abs() <= t.linear
+                    {
+                        continue;
+                    }
+                    let points = match (&section.curve, &geometry.curve) {
+                        (
+                            SectionCurve::Spline(_)
+                            | SectionCurve::Ellipse(_)
+                            | SectionCurve::Parabola(_)
+                            | SectionCurve::Hyperbola(_),
+                            _,
+                        )
+                        | (
+                            _,
+                            Curve3::Spline(_)
+                            | Curve3::Ellipse(_)
+                            | Curve3::Parabola(_)
+                            | Curve3::Hyperbola(_),
+                        ) => {
+                            sampled_pair_points(&section.curve, &geometry.curve, geometry.range, t)
+                        }
+                        (SectionCurve::Line(_), Curve3::Line(_)) => {
+                            let line_t = Tolerances {
+                                linear: t.linear,
+                                angular: t.angular.max(1.0e-8),
+                            };
+                            hit_points(ocad_geomalgo::curve_curve(
+                                &section_lc(&section.curve)?,
+                                &edge_lc(&geometry.curve)?,
+                                &line_t,
+                            ))
+                        }
+                        _ => hit_points(ocad_geomalgo::curve_curve(
+                            &section_lc(&section.curve)?,
+                            &edge_lc(&geometry.curve)?,
+                            t,
+                        )),
+                    };
+                    for point in points {
+                        let Some(edge_param) = param_on_edge(&geometry, point, t) else {
+                            continue;
+                        };
+                        let Ok(boundary_point) = geometry.curve.point(edge_param) else {
+                            continue;
+                        };
+                        if let Some(raw) = raw_section_param(&section.curve, point, t) {
+                            let curve_point = section_curve_point(&section.curve, raw);
+                            let distance = (curve_point - boundary_point).norm();
+                            breaks.push(raw);
+                            boundary.push((raw, boundary_point, tol_arc.max(distance)));
+                        }
+                    }
+                }
+            }
+        }
+        breaks.extend(section.fixed_breaks.iter().copied());
+        breaks.extend(section.nodes.iter().copied());
+        return Ok((breaks, boundary));
+    }
+    let root_t = Tolerances {
+        linear: tol_arc,
+        angular: t.angular.max(1.0e-8),
+    };
+    let point_on_surface = |surface: &Surface, point: Point3<f64>| -> bool {
+        let Ok((u, v)) = ocad_topoalgo::surface_to_uv(surface, point) else {
+            return false;
+        };
+        surface
+            .point(u, v)
+            .is_ok_and(|foot| (foot - point).norm() <= tol_arc)
+    };
+    for (own_index, (side, face)) in section.faces.iter().enumerate() {
+        let own = side.body(a, b);
+        let Some(loops) = own.topo().face_loops(*face) else {
+            continue;
+        };
+        for (other_index, (other_side, other_face)) in section.faces.iter().enumerate() {
+            if own_index == other_index || side == other_side {
+                continue;
+            }
+            let other = other_side.body(a, b);
+            let other_surface = &other
+                .face(*other_face)
+                .map_err(|_| BoolError::Missing)?
+                .surface;
+            for uses in loops.iter() {
+                for use_ in &uses.uses {
+                    let geometry = edge_geometry(own, use_.edge)?;
+                    if geometry.degenerated
+                        || (geometry.range.1 - geometry.range.0).abs() <= t.linear
+                    {
+                        continue;
+                    }
+                    let mut points: Vec<Point3<f64>> =
+                        curve_surface_hits(&geometry, other_surface, &root_t)?
+                            .into_iter()
+                            .map(|(_, point)| point)
+                            .collect();
+                    for param in [geometry.range.0, geometry.range.1] {
+                        if let Ok(point) = geometry.curve.point(param)
+                            && point_on_surface(other_surface, point)
+                            && !points.iter().any(|q| (*q - point).norm() <= tol_arc)
+                        {
+                            points.push(point);
+                        }
+                    }
+                    for point in points {
+                        if let Some(raw) = raw_section_param(&section.curve, point, &root_t) {
+                            let curve_point = section_curve_point(&section.curve, raw);
+                            let distance = (curve_point - point).norm();
+                            breaks.push(raw);
+                            boundary.push((raw, point, tol_arc.max(distance)));
+                        }
                     }
                 }
             }
         }
     }
     breaks.extend(section.fixed_breaks.iter().copied());
-    Ok(breaks)
+    breaks.extend(section.nodes.iter().copied());
+    Ok((breaks, boundary))
 }
 
 /// The intersection points of two generic curves (the closed-form
@@ -2890,120 +3122,81 @@ fn trim_section(
             // they contribute no pieces.
             return Ok(pieces);
         }
-        SectionCurve::Ellipse(_) => {
+        SectionCurve::Circle(_) | SectionCurve::Ellipse(_) => {
             let tau = std::f64::consts::TAU;
-            let samples = 512usize;
-            let mut transitions = Vec::new();
-            let mut prev_param = 0.0;
-            let mut prev_inside = inside_every(0.0);
-            for k in 1..=samples {
-                let param = tau * k as f64 / samples as f64;
-                let inside = inside_every(param);
-                if inside != prev_inside {
-                    let mut lo = prev_param;
-                    let mut hi = param;
-                    for _ in 0..60 {
-                        let mid = 0.5 * (lo + hi);
-                        let (a, b) = (point_at(lo), point_at(hi));
-                        if (b - a).norm() <= t.linear {
-                            break;
-                        }
-                        if inside_every(mid) == prev_inside {
-                            lo = mid;
-                        } else {
-                            hi = mid;
-                        }
-                    }
-                    transitions.push(0.5 * (lo + hi));
-                }
-                prev_param = param;
-                prev_inside = inside;
+            let radius = match curve {
+                SectionCurve::Circle(circle) => circle.radius(),
+                SectionCurve::Ellipse(ellipse) => ellipse.major_radius(),
+                _ => 0.0,
+            };
+            // The reference line constructor rejects conic sections whose
+            // radius is below the arc tolerance (RejectMicroCircle).
+            if radius < line_constructor_tolerance(t) {
+                return Ok(pieces);
             }
-            // Boundary intersections that do not change membership are
-            // tangential touches (or near-coincident approximation noise);
-            // collapse each touch to one point so the arrangement carries a
-            // single contact vertex.
-            let eps = 1.0e-4;
-            let mut tangencies: Vec<f64> = cuts
-                .iter()
-                .map(|p| p.rem_euclid(tau))
-                .filter(|p| {
-                    let before = inside_every((p - eps).rem_euclid(tau));
-                    let after = inside_every((p + eps).rem_euclid(tau));
-                    before == after
-                })
-                .collect();
-            tangencies.sort_by(|x, y| x.total_cmp(y));
-            let cluster_tol = 1.0e-4;
-            let mut cuts_all: Vec<f64> = transitions.clone();
-            if !tangencies.is_empty() {
-                let mut clusters: Vec<Vec<f64>> = Vec::new();
-                let mut i = 0usize;
-                while i < tangencies.len() {
-                    let mut cluster = vec![tangencies[i]];
-                    i += 1;
-                    while i < tangencies.len() && tangencies[i] - tangencies[i - 1] <= cluster_tol {
-                        cluster.push(tangencies[i]);
-                        i += 1;
-                    }
-                    clusters.push(cluster);
-                }
-                if clusters.len() >= 2 {
-                    let last = clusters.last().cloned().unwrap_or_default();
-                    let first = clusters.first().cloned().unwrap_or_default();
-                    if let (Some(&lo), Some(&hi)) = (first.first(), last.last())
-                        && lo + tau - hi <= cluster_tol
-                    {
-                        clusters.pop();
-                        if let Some(first_cluster) = clusters.first_mut() {
-                            let mut merged = last;
-                            merged.append(first_cluster);
-                            *first_cluster = merged;
+            let duplicate_tol = curve_vertex_duplicate_tolerance(t);
+            let mut verts: Vec<f64> = breaks.iter().map(|param| param.rem_euclid(tau)).collect();
+            // Circle and ellipse GLine vertices always include parameter 0
+            // (and its 2*pi duplicate).
+            verts.push(0.0);
+            verts.sort_by(|x, y| x.total_cmp(y));
+            verts.dedup_by(|a, b| (*a - *b).abs() <= duplicate_tol);
+            if let (Some(first), Some(last)) = (verts.first().copied(), verts.last().copied())
+                && first + tau - last <= duplicate_tol
+            {
+                verts.pop();
+            }
+            if let Some((w0, w1)) = section.window
+                && w1 - w0 < tau - t.angular
+            {
+                let mut params = vec![w0, w1];
+                for cut in &verts {
+                    let k = ((w0 - *cut) / tau).ceil();
+                    for delta in [0.0, 1.0] {
+                        let candidate = *cut + (k + delta) * tau;
+                        if candidate > w0 + duplicate_tol && candidate < w1 - duplicate_tol {
+                            params.push(candidate);
                         }
                     }
                 }
-                for cluster in clusters {
-                    let (mut sum_sin, mut sum_cos) = (0.0, 0.0);
-                    for p in &cluster {
-                        let s = ocad_math::deterministic::sin(*p);
-                        let c = ocad_math::deterministic::cos(*p);
-                        sum_sin += s;
-                        sum_cos += c;
-                    }
-                    let mean = ocad_math::deterministic::atan2(sum_sin, sum_cos).rem_euclid(tau);
-                    cuts_all.push(mean);
-                }
-            }
-            cuts_all.sort_by(|x, y| x.total_cmp(y));
-            dedup_params(&mut cuts_all, t);
-            if cuts_all.is_empty() {
-                if inside_every(0.0) {
-                    pieces.push(SectionPiece {
-                        section: usize::MAX,
-                        range: (0.0, tau),
-                        ends: (point_at(0.0), point_at(0.0)),
-                        ends_v: (usize::MAX, usize::MAX),
-                        faces: section.faces.clone(),
-                    });
-                }
-            } else {
-                for i in 0..cuts_all.len() {
-                    let a = cuts_all[i];
-                    let b = if i + 1 < cuts_all.len() {
-                        cuts_all[i + 1]
-                    } else {
-                        cuts_all[0] + tau
-                    };
-                    let mid = 0.5 * (a + b);
+                params.sort_by(|x, y| x.total_cmp(y));
+                params.dedup_by(|a, b| (*a - *b).abs() <= duplicate_tol);
+                for pair in params.windows(2) {
+                    let mid = (pair[0] + pair[1]) / 2.0;
                     if inside_every(mid) {
                         pieces.push(SectionPiece {
                             section: usize::MAX,
-                            range: (a, b),
-                            ends: (point_at(a), point_at(b)),
+                            range: (pair[0], pair[1]),
+                            ends: (point_at(pair[0]), point_at(pair[1])),
                             ends_v: (usize::MAX, usize::MAX),
                             faces: section.faces.clone(),
                         });
                     }
+                }
+                return Ok(pieces);
+            }
+            if verts.is_empty() {
+                return Ok(pieces);
+            }
+            for i in 0..verts.len() {
+                let a = verts[i];
+                let b = if i + 1 < verts.len() {
+                    verts[i + 1]
+                } else {
+                    verts[0] + tau
+                };
+                if b - a <= duplicate_tol {
+                    continue;
+                }
+                let mid = 0.5 * (a + b);
+                if inside_every(mid) {
+                    pieces.push(SectionPiece {
+                        section: usize::MAX,
+                        range: (a, b),
+                        ends: (point_at(a), point_at(b)),
+                        ends_v: (usize::MAX, usize::MAX),
+                        faces: section.faces.clone(),
+                    });
                 }
             }
         }
@@ -3074,78 +3267,6 @@ fn trim_section(
                         faces: section.faces.clone(),
                     });
                 }
-            }
-        }
-        SectionCurve::Circle(_) => {
-            let tau = std::f64::consts::TAU;
-            if let Some((w0, w1)) = section.window
-                && w1 - w0 < tau - t.angular
-            {
-                let mut params = vec![w0, w1];
-                for cut in &cuts {
-                    let k = ((w0 - *cut) / tau).ceil();
-                    for delta in [0.0, 1.0] {
-                        let candidate = *cut + (k + delta) * tau;
-                        if candidate > w0 && candidate < w1 {
-                            params.push(candidate);
-                        }
-                    }
-                }
-                params.sort_by(|x, y| x.total_cmp(y));
-                dedup_params(&mut params, t);
-                for pair in params.windows(2) {
-                    let mid = (pair[0] + pair[1]) / 2.0;
-                    if inside_every(mid) {
-                        pieces.push(SectionPiece {
-                            section: usize::MAX,
-                            range: (pair[0], pair[1]),
-                            ends: (point_at(pair[0]), point_at(pair[1])),
-                            ends_v: (usize::MAX, usize::MAX),
-                            faces: section.faces.clone(),
-                        });
-                    }
-                }
-                return Ok(pieces);
-            }
-            if cuts.is_empty() {
-                // One closed piece around the whole circle.
-                if inside_every(0.0) {
-                    pieces.push(SectionPiece {
-                        section: usize::MAX,
-                        range: (0.0, tau),
-                        ends: (point_at(0.0), point_at(0.0)),
-                        ends_v: (usize::MAX, usize::MAX),
-                        faces: section.faces.clone(),
-                    });
-                }
-                return Ok(pieces);
-            }
-            for pair in cuts.windows(2) {
-                let mid = (pair[0] + pair[1]) / 2.0;
-                if inside_every(mid) {
-                    pieces.push(SectionPiece {
-                        section: usize::MAX,
-                        range: (pair[0], pair[1]),
-                        ends: (point_at(pair[0]), point_at(pair[1])),
-                        ends_v: (usize::MAX, usize::MAX),
-                        faces: section.faces.clone(),
-                    });
-                }
-            }
-            // The wrap interval last -> first + tau.
-            let Some(last) = cuts.last().copied() else {
-                return Ok(pieces);
-            };
-            let first = cuts[0];
-            let mid = (last + first + tau) / 2.0;
-            if inside_every(mid) {
-                pieces.push(SectionPiece {
-                    section: usize::MAX,
-                    range: (last, first + tau),
-                    ends: (point_at(last), point_at(first)),
-                    ends_v: (usize::MAX, usize::MAX),
-                    faces: section.faces.clone(),
-                });
             }
         }
     }
@@ -3475,25 +3596,29 @@ fn edge_lies_on_surface(surface: &Surface, edge: &EdgeGeometry, t: &Tolerances) 
     true
 }
 
-fn edge_face_hits(
+/// Raw intersections of one edge curve with one support surface (no face
+/// domain filter). This is the curve/surface root search the reference
+/// runs on a face boundary arc against the other face's support quadric
+/// (docs/tech-selection.md §176): exact closed forms where the carriers
+/// allow them, the implicit level root finder otherwise.
+fn curve_surface_hits(
     geometry: &EdgeGeometry,
-    other: &Body,
-    face: FaceId,
+    surface: &Surface,
     t: &Tolerances,
-) -> Result<Vec<f64>, BoolError> {
-    let surface = &other.face(face).map_err(|_| BoolError::Missing)?.surface;
-    let (t0, t1) = geometry.range;
-    let mut params = Vec::new();
+) -> Result<Vec<(f64, Point3<f64>)>, BoolError> {
+    let mut hits: Vec<(f64, Point3<f64>)> = Vec::new();
+    let range = geometry.range;
     let mut push = |param: f64, q: Point3<f64>| {
-        if param > t0 + t.linear
-            && param < t1 - t.linear
-            && inside_face(other, face, q, t)
-            && !params
-                .iter()
-                .any(|existing: &f64| (existing - param).abs() <= t.linear)
-        {
-            params.push(param);
+        if !param.is_finite() {
+            return;
         }
+        if hits
+            .iter()
+            .any(|(existing, _)| (existing - param).abs() <= t.linear)
+        {
+            return;
+        }
+        hits.push((param, q));
     };
     match (&geometry.curve, surface) {
         (Curve3::Line(line), Surface::Plane(plane)) => {
@@ -3505,8 +3630,6 @@ fn edge_face_hits(
             }
         }
         (Curve3::Line(line), Surface::Cylinder(cyl)) => {
-            // |(line(t) - anchor) perpendicular to axis| = r: quadratic in
-            // the parameter (same reduced form as the classifier's ray).
             let w = line.point(0.0) - cyl.origin();
             let d = line.derivative();
             let dw = d - d.dot(&cyl.axis()) * cyl.axis();
@@ -3514,24 +3637,24 @@ fn edge_face_hits(
             let qa = dw.norm_squared();
             let qb = 2.0 * dw.dot(&ww);
             let qc = ww.norm_squared() - cyl.radius() * cyl.radius();
-            let disc = qb * qb - 4.0 * qa * qc;
-            if disc > t.linear && qa > t.linear * t.linear {
-                let root = disc.sqrt();
-                for s in [(-qb - root) / (2.0 * qa), (-qb + root) / (2.0 * qa)] {
-                    push(s, line.point(s));
+            if qa > t.linear * t.linear {
+                let disc = qb * qb - 4.0 * qa * qc;
+                let s0 = -qb / (2.0 * qa);
+                let min_value = qa * s0 * s0 + qb * s0 + qc;
+                let tangent_band = 2.0 * cyl.radius() * t.linear + t.linear * t.linear;
+                if disc >= 0.0 {
+                    let root = disc.sqrt();
+                    for s in [(-qb - root) / (2.0 * qa), (-qb + root) / (2.0 * qa)] {
+                        push(s, line.point(s));
+                    }
+                } else if min_value <= tangent_band {
+                    push(s0, line.point(s0));
                 }
             }
         }
         (Curve3::Circle(circle), Surface::Cylinder(cyl)) => {
-            // A circle in a plane perpendicular to the cylinder axis (the
-            // latitude form the stacked-cylinder family produces: cap rims
-            // meeting the partner's wall) keeps a constant distance to the
-            // axis, so it either lies ON the surface entirely — equal
-            // radii, the edge-on-face contact whose splits belong to the
-            // section machinery (section piece endpoints land on the edge)
-            // — or never touches it at all. Both answer no crossing
-            // params. Oblique circle planes take the polling tier below
-            // (the exact curve-surface numeric arm).
+            // A circle in a plane perpendicular to the cylinder axis keeps a
+            // constant axis distance: it lies on the carrier or misses it.
             if circle.normal().cross(&cyl.axis()).norm() > t.angular {
                 let analytic = surface
                     .analytic()
@@ -3540,18 +3663,18 @@ fn edge_face_hits(
             }
         }
         (Curve3::Circle(circle), Surface::Plane(plane)) => {
-            // n . radial(theta) = |n_perp| cos(theta - phi): two angles.
+            // n . radial(theta) = n_u cos(theta) + n_v sin(theta) = offset.
             let n = plane.normal();
-            let denom = n.dot(&circle.normal());
-            if denom.abs() > t.angular {
-                let offset = (circle.center() - plane.origin()).dot(&n);
-                let n_u = n.dot(&circle.x_dir());
-                let n_v = n.dot(&circle.y_dir());
-                let n_perp = (n_u * n_u + n_v * n_v).sqrt();
+            let offset = (circle.center() - plane.origin()).dot(&n);
+            let n_u = n.dot(&circle.x_dir());
+            let n_v = n.dot(&circle.y_dir());
+            let n_perp = (n_u * n_u + n_v * n_v).sqrt();
+            if n_perp > t.angular {
                 let ratio = offset / (circle.radius() * n_perp);
-                if ratio.abs() <= 1.0 {
+                let tangent_band = t.linear / (circle.radius() * n_perp).max(t.linear);
+                if ratio.abs() <= 1.0 + tangent_band {
                     let base = ocad_math::deterministic::acos(ratio.clamp(-1.0, 1.0));
-                    let phi = ocad_math::deterministic::atan2(-n_v, -n_u);
+                    let phi = ocad_math::deterministic::atan2(n_v, n_u);
                     for angle in [phi + base, phi - base] {
                         let wrapped = angle.rem_euclid(std::f64::consts::TAU);
                         push(wrapped, circle.point(wrapped));
@@ -3559,13 +3682,6 @@ fn edge_face_hits(
                 }
             }
         }
-        // The polling tier: the analytic faces carry implicit forms, so
-        // the crossing parameters are the roots of the implicit
-        // restricted to the edge's range — deterministic scan,
-        // bisection, and a distance gate (the reference's exact
-        // curve-surface numeric arm; provenance docs/tech-selection.md
-        // §60). Tangential grazes (no sign change) stay with the
-        // overlap machinery, as in the closed forms.
         (
             _,
             surface @ (Surface::Plane(_)
@@ -3579,10 +3695,6 @@ fn edge_face_hits(
                 .ok_or_else(|| BoolError::UnsupportedGeometry("analytic face".into()))?;
             implicit_polling_hits(&geometry.curve, geometry.range, &analytic, &mut push, t)?;
         }
-        // The swept faces: a 3-unknown Newton on the parametric system
-        // edge(t) = surface(u, v), seeded from the edge's samples, gated
-        // on transversality (a riding edge belongs to the overlap
-        // machinery, not to the crossing set).
         (_, surface @ (Surface::Extrusion(_) | Surface::Revolution(_) | Surface::Spline(_))) => {
             swept_face_hits(surface, &geometry.curve, geometry.range, &mut push, t)?;
         }
@@ -3592,16 +3704,51 @@ fn edge_face_hits(
             )));
         }
     }
+    let period = match &geometry.curve {
+        Curve3::Circle(_) | Curve3::Ellipse(_) => Some(std::f64::consts::TAU),
+        _ => None,
+    };
+    if let Some(period) = period {
+        for (param, point) in &mut hits {
+            let mid = 0.5 * (range.0 + range.1);
+            let turns = ((mid - *param) / period).round();
+            let shifted = *param + turns * period;
+            if shifted >= range.0 - t.linear && shifted <= range.1 + t.linear {
+                *param = shifted;
+                if let Ok(p) = geometry.curve.point(shifted) {
+                    *point = p;
+                }
+            }
+        }
+        hits.retain(|(param, _)| *param >= range.0 - t.linear && *param <= range.1 + t.linear);
+    } else {
+        hits.retain(|(param, _)| *param >= range.0 - t.linear && *param <= range.1 + t.linear);
+    }
+    Ok(hits)
+}
+
+fn edge_face_hits(
+    geometry: &EdgeGeometry,
+    other: &Body,
+    face: FaceId,
+    t: &Tolerances,
+) -> Result<Vec<f64>, BoolError> {
+    let surface = &other.face(face).map_err(|_| BoolError::Missing)?.surface;
+    let (t0, t1) = geometry.range;
+    let mut params = Vec::new();
+    for (param, q) in curve_surface_hits(geometry, surface, t)? {
+        if param > t0 + t.linear && param < t1 - t.linear && inside_face(other, face, q, t) {
+            params.push(param);
+        }
+    }
     Ok(params)
 }
 
-/// The polling tier's hit parameters (docs/tech-selection.md §60): the
-/// roots of the analytic face's implicit form restricted to the edge's
-/// range. A fixed deterministic scan brackets the sign changes,
-/// bisection narrows each bracket until the point sits within the
-/// linear tolerance of the surface (`|F| <= tol * |grad F|` — the
-/// implicit value scaled to a distance), and every root passes through
-/// the caller's border predicate.
+/// The implicit level roots on a curve range: the reference boundary
+/// search's all-roots shape (`math_FunctionAllRoots` with at least 100
+/// samples on the arc): sign changes are bracketed by sampling and
+/// bisected, tangential touches are local minima of the distance-scaled
+/// implicit level and are refined by golden-section minimization.
 fn implicit_polling_hits(
     curve: &Curve3,
     range: (f64, f64),
@@ -3613,58 +3760,135 @@ fn implicit_polling_hits(
         let p = curve.point(param).map_err(|_| BoolError::Missing)?;
         let (f, grad) = ocad_geomalgo::implicit_value_gradient(analytic, p)
             .ok_or_else(|| BoolError::UnsupportedGeometry("implicit form of the face".into()))?;
-        Ok((f, grad.norm()))
+        let scale = grad.norm();
+        let dist = if scale > 0.0 { f / scale } else { f };
+        Ok((dist, scale))
     };
-    // Sample count: conic and line carriers poll at 64; splines scale
-    // with their spans (4 per span, bounded) so a wiggly basis cannot
-    // hide a pair of crossings between samples.
     let samples = match curve {
         Curve3::Spline(s) => {
             let spans = s.knots().len().saturating_sub(1);
-            (spans * 4).clamp(16, 256)
+            (spans * 4).max(100)
         }
-        _ => 64,
+        _ => 100,
     };
-    // Unevaluable samples are skipped (an edge whose stated range runs
-    // past its carrier's own domain — a restore-semantics gap — polls
-    // over the evaluable prefix instead of failing the whole boolean).
-    let mut prev_t = f64::NAN;
-    let mut prev_f = 0.0;
+    let span = range.1 - range.0;
+    if !(span.is_finite() && span > 0.0) {
+        return Ok(());
+    }
+    let tol = t.linear;
+    let mut params: Vec<(f64, f64)> = Vec::with_capacity(samples + 1);
     for k in 0..=samples {
-        let param = range.0 + (range.1 - range.0) * k as f64 / samples as f64;
-        let Ok(value) = level(param).map(|(f, _)| f) else {
-            continue;
-        };
-        if prev_t.is_nan() {
-            prev_t = param;
-            prev_f = value;
+        let param = range.0 + span * k as f64 / samples as f64;
+        if curve.point(param).is_err() {
             continue;
         }
-        if (prev_f > 0.0) != (value > 0.0) {
-            let (mut lo, mut hi) = (prev_t, param);
-            let (mut f_lo, mut f_hi) = (prev_f, value);
-            let mut root = 0.5 * (lo + hi);
-            for _ in 0..80 {
-                root = 0.5 * (lo + hi);
-                let (mid_f, mid_scale) = level(root)?;
-                if mid_f.abs() <= t.linear * mid_scale {
+        let Ok((f, _)) = level(param) else { continue };
+        if f.abs() <= tol {
+            let mut found = false;
+            for (existing, _) in params.iter_mut() {
+                if (param - *existing).abs() <= t.linear {
+                    found = true;
                     break;
                 }
-                if (f_lo > 0.0) != (mid_f > 0.0) {
-                    hi = root;
-                    f_hi = mid_f;
-                } else {
-                    lo = root;
-                    f_lo = mid_f;
-                }
             }
-            let _ = f_hi;
-            if let Ok(p) = curve.point(root) {
-                push(root, p);
+            if !found {
+                params.push((param, f));
             }
         }
-        prev_t = param;
-        prev_f = value;
+    }
+    // Sign-change roots between the sampled grid points.
+    let mut prev: Option<(f64, f64)> = None;
+    for k in 0..=samples {
+        let param = range.0 + span * k as f64 / samples as f64;
+        let Ok((value, _)) = level(param) else {
+            prev = None;
+            continue;
+        };
+        if let Some((prev_t, prev_f)) = prev {
+            if prev_f != 0.0 && value != 0.0 && (prev_f > 0.0) != (value > 0.0) {
+                let (mut lo, mut hi) = (prev_t, param);
+                let (mut f_lo, mut f_hi) = (prev_f, value);
+                let mut root = 0.5 * (lo + hi);
+                for _ in 0..80 {
+                    root = 0.5 * (lo + hi);
+                    let Ok((mid_f, _)) = level(root) else { break };
+                    if mid_f.abs() <= tol {
+                        break;
+                    }
+                    if (f_lo > 0.0) != (mid_f > 0.0) {
+                        hi = root;
+                        f_hi = mid_f;
+                    } else {
+                        lo = root;
+                        f_lo = mid_f;
+                    }
+                }
+                let _ = f_hi;
+                if !params
+                    .iter()
+                    .any(|(existing, _)| (existing - root).abs() <= t.linear)
+                {
+                    params.push((root, 0.0));
+                }
+            }
+        }
+        prev = Some((param, value));
+    }
+    // Tangential touches: local minima of |distance| below the tolerance.
+    let mut vals: Vec<(f64, f64)> = Vec::with_capacity(samples + 1);
+    for k in 0..=samples {
+        let param = range.0 + span * k as f64 / samples as f64;
+        if let Ok((value, _)) = level(param) {
+            vals.push((param, value.abs()));
+        }
+    }
+    for i in 1..vals.len().saturating_sub(1) {
+        let (p0, d0) = vals[i - 1];
+        let (_p1, d1) = vals[i];
+        let (p2, d2) = vals[i + 1];
+        if d1 <= d0 && d1 <= d2 && d1 <= tol {
+            let (mut lo, mut hi) = (p0, p2);
+            let phi = 0.5 * (5.0f64.sqrt() - 1.0);
+            let abs_level =
+                |u: f64| -> f64 { level(u).map(|(v, _)| v.abs()).unwrap_or(f64::INFINITY) };
+            let mut x1 = hi - phi * (hi - lo);
+            let mut x2 = lo + phi * (hi - lo);
+            let mut f1 = abs_level(x1);
+            let mut f2 = abs_level(x2);
+            for _ in 0..80 {
+                if f1 < f2 {
+                    hi = x2;
+                    x2 = x1;
+                    f2 = f1;
+                    x1 = hi - phi * (hi - lo);
+                    f1 = abs_level(x1);
+                } else {
+                    lo = x1;
+                    x1 = x2;
+                    f1 = f2;
+                    x2 = lo + phi * (hi - lo);
+                    f2 = abs_level(x2);
+                }
+                if hi - lo <= t.linear {
+                    break;
+                }
+            }
+            let root = 0.5 * (lo + hi);
+            let value = abs_level(root);
+            if value <= tol
+                && !params
+                    .iter()
+                    .any(|(existing, _)| (existing - root).abs() <= t.linear)
+            {
+                params.push((root, 0.0));
+            }
+        }
+    }
+    params.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (param, _) in params {
+        if let Ok(p) = curve.point(param) {
+            push(param, p);
+        }
     }
     Ok(())
 }
@@ -4488,10 +4712,6 @@ pub(crate) struct Region {
     /// (computed before the per-face normalization), when the loop encloses
     /// area; `None` for degenerate zero-area rings.
     raw_loop_sign: Option<f64>,
-    /// The region's uv footprint is below the face tolerance: the reference
-    /// face classifier cannot resolve it, so cells built only from such
-    /// regions collapse.
-    pub(crate) tiny: bool,
 }
 
 fn classify_regions(
@@ -4671,27 +4891,7 @@ fn collect_regions(
                 })
                 .collect();
             let groups = group_cycles(&cycles, &pieces, &surface, t)?;
-            let face_tolerance = own
-                .face(face)
-                .map(|geometry| geometry.tolerance)
-                .unwrap_or(t.linear);
             for group in groups {
-                let mut uv_lo = (f64::INFINITY, f64::INFINITY);
-                let mut uv_hi = (f64::NEG_INFINITY, f64::NEG_INFINITY);
-                for cycle in &group {
-                    for &(piece, _) in &cycle.uses {
-                        if let Some(uv_piece) = pieces.get(piece) {
-                            for (u, v) in piece_uv_polyline(uv_piece, &surface) {
-                                uv_lo.0 = uv_lo.0.min(u);
-                                uv_lo.1 = uv_lo.1.min(v);
-                                uv_hi.0 = uv_hi.0.max(u);
-                                uv_hi.1 = uv_hi.1.max(v);
-                            }
-                        }
-                    }
-                }
-                let tiny =
-                    uv_hi.0 - uv_lo.0 <= face_tolerance && uv_hi.1 - uv_lo.1 <= face_tolerance;
                 let polygon_uv = region_interior_uv(&group, &pieces, &surface);
                 let mut sample_uv = polygon_uv;
                 let inside_own = |uv: Option<(f64, f64)>| -> bool {
@@ -4793,7 +4993,6 @@ fn collect_regions(
                         internal_cycles,
                         sample,
                         raw_loop_sign,
-                        tiny,
                     });
                 }
             }
@@ -9082,6 +9281,7 @@ mod wire_walk_tests {
             side: Side::A,
             range: (0.0, std::f64::consts::PI),
             ends: (1, 0),
+            tolerance: 1.0e-9,
         });
         split.edges.push(EdgePiece {
             curve: Curve3::Circle(circle.clone()),
@@ -9089,6 +9289,7 @@ mod wire_walk_tests {
             side: Side::A,
             range: (std::f64::consts::PI, std::f64::consts::TAU),
             ends: (0, 1),
+            tolerance: 1.0e-9,
         });
         // Face-loop traversal of the rim runs the parameters descending
         // (backward parent uses), so `face_forward` is false while the walk
@@ -9891,7 +10092,9 @@ mod table_split {
                     return i;
                 }
                 let p = table.vertex_point(r);
-                let i = split.vertex(p, t);
+                let i = split.points.len();
+                split.points.push(p);
+                split.point_tols.push(table.tolerance_of(r).max(t.linear));
                 vmap.insert(r, i);
                 i
             };
@@ -9933,6 +10136,7 @@ mod table_split {
                     side,
                     range,
                     ends: (p0, p1),
+                    tolerance: table.tolerance_of(row).max(t.linear),
                 });
                 edge_piece_rows.push(row);
                 edge_piece_vs.push((v0, v1));
@@ -9949,12 +10153,17 @@ mod table_split {
                 }
                 let p0 = point_of(&mut split, table, vs.0);
                 let p1 = point_of(&mut split, table, vs.1);
+                let edge_tol = table
+                    .tolerance_of(seg.edge.unwrap_or(row))
+                    .max(table.tolerance_of(row))
+                    .max(t.linear);
                 split.edges.push(EdgePiece {
                     curve: curve.clone(),
                     edge: ocad_topo::EdgeId(sr.source),
                     side,
                     range,
                     ends: (p0, p1),
+                    tolerance: edge_tol,
                 });
                 edge_piece_rows.push(seg.edge.unwrap_or(row));
                 edge_piece_vs.push(vs);
@@ -10030,6 +10239,9 @@ mod table_split {
             }
             let curve_idx = split.section_curves.len();
             split.section_curves.push(curve3_to_section(&curve)?);
+            split
+                .section_tolerances
+                .push(table.tolerance_of(edge_row).max(t.linear));
             split.section_reached.push(table.tolerance_of(edge_row));
             split.sections.push(SectionPiece {
                 section: curve_idx,
@@ -10102,6 +10314,7 @@ mod table_split {
                         side: piece.side,
                         range: (ta, tb),
                         ends: (va, vb),
+                        tolerance: piece.tolerance,
                     });
                     edge_piece_rows.push(old_rows[index]);
                     edge_piece_vs.push(old_vs[index]);

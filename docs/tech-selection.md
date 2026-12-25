@@ -3145,29 +3145,53 @@ bool 12/12, 哨兵全绿. 测量层 ocad-topoalgo 零改动, 语料门与 pin �
 - `cargo check -p ocad-draw --tests`、`cargo check -p xtask` 通过。
 - 语料批处理验证：`OCAD_CORPUS_FILTER=boolean/bcut_simple/G` **9 passed / 0 failed**，日志中仅出现 **1 个 tclsh**（测试内 13.64s，含 G6 的 4.85s），证明 9 案合并为一个解释器且逐案检查通过；`OCAD_CORPUS_FILTER=boolean/bopcommon_complex/E` 仅 **1 个 tclsh**，正确得到 **0 passed / 2 failed / 7 skipped(data)**，失败详情为 E3/E4 的相切退化错误，说明逐案 stdout/stderr、错误码与 skip 分类在批内相互隔离。两批测试均只启动一次解释器；不再逐案启动 `tclsh`。本 slice 未重跑完整 `cargo xtask ci`（按用户要求避免重复长 CI）。
 
-## 175. 布尔测试网格 bopcommon_complex 修复：顶点身份、壳侧分类、切线/椭圆截面与微小单元 (2026-12-25)
+## 175. 布尔测试网格 bopcommon_complex/boptuc_complex 修复：参考面分类、容差传递与同域焊接 (2026-12-25)
 
 ### 175.1 参考 (规则 6, 只读)
 
-- BRep 顶点身份：OCCT 的 `TopoDS_Vertex` 是独立拓扑记录，BRep 持久化不会因为两个顶点的容差球相交而合并它们；`b201` 中 `(-25,25,-25)` 与 `(-25,25,-24.44561386108)` 是两个不同顶点记录（相距 0.554，各自容差 1.0749745），其边 25 的几何端点确实不同。旧 `brep_reader` 使用全局最大容差焊接，把它们合并成同一顶点，导致该边 `start == end`、面 9 边界环误接并破坏 K2 的壳/环拓扑。`a158/b148` 等球面文件同样依赖记录身份而不是容差大小。
-- 壳侧分类：`BOPAlgo_Tools::ClassifyFaces` → `BOPTools_AlgoTools::IsInternalFace` → `ComputeState(face, solid, Precision::Confusion())` 以面上采样点相对另一实体的分类状态（`BRepClass3d_SolidClassifier`）决定 IN/OUT/ON；`ON` 不算 IN。旧 builder 从面样本沿法向向内推进再分类，在 I3（正方体各面中心与内切球相切）中沿切线法向推进的点始终落入球内，把 box 壳误判为在球内；H8 中 A 底部平面与 B 底面共面，直接采样为 `OnBoundary`，但同一壳体的其他面样本含 `Inside` 且无 `Outside`，应判为在另一实体内。
-- J1 微小区域：`IntTools_Context::FClass2d`（`IntTools_Context.cxx:225-242`）把 `BRep_Tool::Tolerance(face)` 直接作为 `IntTools_FClass2d` 的 UV 容差（`IntTools_Context.cxx:238`），不是转换后的 3D 容差。`a158/b148` 球半径 43.3、面容差 0.003，球面交线小圆在 UV 中半径约 2.16e-4，远小于该 UV 容差；参考只下降 **face tolerance** 到 1e-7（保持 edge/vertex 容差 0.003）时 `bopcommon` 恢复出与我们完全一致的 1V/1E/2W/2F/SHELL1/SOLID1、面积 0.000550103 的透镜；只下降 edge 或 vertex 容差仍为空，`btolx` 同时下降全部容差也得到该透镜。因此 J1 的 stock 空结果来自参考面分类器的这项 UV 容差行为，而非几何求交缺失。
-- E3/E4 相切与椭圆截面：`IntPatch_ImpImpIntersection.cxx` 的 `IntPCy`（L3200-3255）在平面-圆柱相切时生成带 tangent 标志的 `IntPatch_GLine`；`IntTools_FaceFace::MakeCurve`/`ComputeTolReached3d`（L613-690）保留该曲线并设置曲线/切向容差，`BOPAlgo_PaveFiller_6.cxx`（L578-609）把其加入截面边与 pave block；结果中两条相切母线分别切分圆柱壁和圆盘，参考 E3 结果为 4 个圆柱壁片（各面积 3210.73）+2 个半圆盘（各面积 8835.73），总表面 30514.4。`BOPAlgo` 对椭圆截面的裁剪基于参数域/边界交点与 `PutToBoundary`，不会丢弃椭圆本身。
+- BRep 顶点记录身份：`TopoDS_Vertex` 是独立拓扑记录，BRep 持久化不会因两个顶点的容差球相交而合并。`b201` 的 `(-25,25,-25)` 与 `(-25,25,-24.44561386108)` 是两个不同顶点记录；旧 `brep_reader` 的全局最大容差焊接会把它们合并，导致 K2 的边 25 `start == end` 和面环误接。`crates/ocad-draw/src/brep_reader.rs` 已改为仅同一 BRep 顶点记录（同一 record index）内焊接。
+- 同域面合并：`BOPAlgo_Builder::FillSameDomainFaces`（`BOPAlgo_Builder_2.cxx:580-1010`）按相同边集分组，调用 `BOPTools_AlgoTools::AreFacesSameDomain`（`BOPTools_AlgoTools.cxx:1139-1198`）：取面 1 内部点投影/域判定是否落在面 2 上，判定容差为 `max(tolF1, maxEdgeTol) + max(tolF2, maxEdgeTol) + max(fuzz, Precision::Confusion())`（`Precision::Confusion = 1e-7`）；有界平面同边集直接判同域（`BOPAlgo_Builder_2.cxx` 的 `aMFPlanar` 分支）。`a158/b148` 透镜面双方同边集、面容差 0.003，容差 0.006 远大于球面半径差，参考将两透镜面合并成同一共享面；随后 `BOPAlgo_Tools::ClassifyFaces`（`BOPAlgo_Tools.cxx:1622-1780`）以草稿实体已有面集 `aMSF.Contains` 跳过该共享面，因此 J1 `bopcommon` 为空，而 `boptuc` 保留整球单元得到 23561.8。
+- 参考内面分类：`BOPAlgo_Builder::FillIn3DParts`/`BuildDraftSolid`（`BOPAlgo_Builder_3.cxx:97-375`）为每个源实体建立草稿实体（自身面图像，含同域代表面）；`BOPAlgo_Tools::ClassifyFaces` 对不在草稿面集内的图像面调用 `BOPTools_AlgoTools::IsInternalFace(face, draftSolid, edgeFaceMap, Precision::Confusion(), ctx)`（`BOPTools_AlgoTools.cxx:807-980`）。角度法：`MinStep3D`（`BOPTools_AlgoTools.cxx:2243-2310`，步长 `2*(tolE+tolF)`，球/一般面最小 `5e-4`，曲率半径 >100 再加大；`UVBounds` 的 `2*UResolution/VResolution > span` 判小面）；`GetFaceDir`（`BOPTools_AlgoTools.cxx:2118-2160`）→ `FindPointInFace`（2168-2240）→ `GetApproxNormalToFaceOnEdge`/`PointNearEdge`（`BOPTools_AlgoTools3D.cxx:443-760`，含 `PointInFace` hatch 回退）；`GetFaceOff`（`BOPTools_AlgoTools.cxx:994-1105`）以 `AngleWithRef`（`gp_Dir.cxx:55-82`，轴 `DTF = DN1 ^ DBF1`）选择最小夹角面，`abs(angle) < Precision::Angular (1e-12)` 或与前最小角差 `< Precision::Confusion (1e-7)` 判不可决并回退；回退 `ComputeState(face, solid)`（`BOPTools_AlgoTools.cxx:660-780`）取首个不属于实体边的面边中点（或面内点）用 `BRepClass3d_SolidClassifier`（容差 1e-7）分类。`BOPTools_AlgoTools2D::IntermediatePoint` 参数为 0.43213918（`BOPTools_AlgoTools2D.cxx:404-412`），`Precision::SquareConfusion` 为 1e-14。
+- 参考面法向：`BOPTools_AlgoTools3D::GetNormalToFaceOnEdge` 返回曲面一阶导数叉积（`Surface::D1`），`GetFaceDir`/`FaceNormal` 仅当 `TopoDS_Face::Orientation() == REVERSED` 时反向；不按“几何外法向”重定向。`b132` 的独立柱面帧 `Position().Direct()==false` 时该叉积指向轴心，参考法向随面朝向保留该方向；本实现必须使用同一约定，否则角度法把候选面判成错误夹角（H5/H7 回归的根因）。
+- 单元面集归属：`BOPAlgo_Builder::BuildSplitSolids`（`BOPAlgo_Builder_3.cxx:413-560`）对每个源实体的草稿面集加入内面正反两份后用 `BOPAlgo_BuilderSolid` 分裂成单元；`BOPAlgo_BOP::BuildRC`/`BuildResult`（`BOPAlgo_BOP.cxx:583-790`，`aMSetArgs`/`aMSetTools` 的 `BOPTools_Set` 比较）按面集对应选择 Common/Cut 保留单元，不按单元内点做几何采样。本实现以单元面 ID 集作键、以该单元由哪些源实体的分裂结果产生来填 `sides`，与参考面集归属同构。
+- 壳内空腔归属：`BOPAlgo_BuilderSolid::PerformAreas`（`BOPAlgo_BuilderSolid.cxx:580-780`）通过 `IsHole`（`BRepClass3d_SolidClassifier(shell).PerformInfinitePoint`）区分外法向/反向孔壳，`IsInside(holeShell, solid)` 使用 `ComputeState(face, solid, Precision::Confusion())`：该壳首面找不在实体边界的边并按 0.432 中点分类，否则取面内点分类。本实现 `is_inside_hole_shell` 按同一面点/边中点路径分类；壳正负向沿用既有点分类多数判定（几何外法向），内面角度法采用参考面法向。
 
 ### 175.2 决策
 
-- `crates/ocad-draw/src/brep_reader.rs`：顶点焊接仅在同一 BRep 顶点记录（同一 record index，位置链不同）之间进行，保留不同顶点记录即使其容差球重叠；新增 `restores_distinct_vertex_records_within_overlapping_tolerances` 固定 `b201` 两顶点不合并。
-- `crates/ocad-modeling/src/builder.rs`：`in_other` 改为直接分类壳体各面样本（`classify_point_in_body`）；当首样本为 `OnBoundary` 时扫描该壳所有面样本，要求至少一个 `Inside` 且无 `Outside` 才判在另一实体内。I3 的 6 面切触 box 壳无 `Inside` 判否，H8 的共面/内含混合壳含 `Inside` 且无 `Outside` 判是，K2 由记录身份恢复其正确壳拓扑。
-- `crates/ocad-modeling/src/boolean.rs`：
-  - `collect_regions` 在 UV 折线包围盒（含闭合曲线的 `piece_uv_polyline` 内部采样）上标记 `Region.tiny`（宽、高均 ≤ 该面容差），不再直接丢弃区域；`build_general_fuse` 仅在组装壳后跳过“全部由 tiny 面构成的壳”。J1 Common 的透镜 tiny 单元被跳过而得到空结果；boptuc E7 的球壳大单元保留，面积 23561.8 通过。
-  - 旧 pass 中 `SurfacePairResult::Tangent(curves)` 已并入共享节曲线 arm（与 `Curves`/`Mixed` 同一去重、曲线表面记录路径），不再作为相切退化错误。
-  - `raw_section_param` 增加椭圆精确参数投影（`atan2(rel·x_dir/a, rel·y_dir/b)` 并验证回代距离 ≤ `t.linear`），使椭圆截面能参与 break/裁剪。
-  - `trim_section` 的椭圆 arm 采用闭合参数域上的 512 点成员扫描 + 二分求真实域边界过渡；对不引起成员翻转的边界相交（切触/近似重合）按参数聚类取圆均值合并为单一切点，并按周期 wrap 生成连续截面片；Parabola/Hyperbola 仍保留不产出截面的既有差异。
-  - 面参数跨度可能为无穷（平面/圆柱等解析面）时，`PutToBoundary` 式端点吸附容差不再为 0，回退到 `max(t.linear, section.reached, 1e-5)`；截面端点 vertex pool 使用 `max(t.linear, 1e-5)` 合并独立裁剪产生的同一截面角点（E3 切线/两椭圆在 A 边界的微小投影差），普通原始顶点/边仍用 `pool_t`。
-- 保留的差异（记录）：椭圆切触聚类阈值 `cluster_tol=1e-4` 与截面端点顶点焊接下限 `1e-5` 是针对当前解析面裁剪误差的工程下限；椭圆裁剪未接入参考精确边界边曲线求交（使用成员二分 + 聚类）；Parabola/Hyperbola 截面仍不进入布尔裁剪；Torus/其它解析面的相切曲线仍按既有梯级处理。
+- `crates/ocad-draw/src/brep_reader.rs`：顶点焊接仅在同 BRep 顶点记录内进行，保留容差球重叠的不同记录（`restores_distinct_vertex_records_within_overlapping_tolerances` 固定 b201）。
+- `crates/ocad-modeling/src/builder.rs`：
+  - 面/边/顶点容差从源几何与 `Split` 表行传播：`FaceImage`/`FaceDef` 携带面容差与最大边界边容差，`EdgeDef` 携带边容差并随焊接取最大，`FaceImage` 同域判定用参考 `AreFacesSameDomain` 公式（面 tolerances 求和 + `Precision::Confusion`，有界平面同边集直接合并）；J1 透镜面因 0.006 容差合并，去掉 `tiny` 区域字段与跳过规则。
+  - 删除旧“其他实体样本点 Inside”内面判定，完整移植参考 `IsInternalFace`：`MinStep3D`、`FindPointInFace`、`GetFaceDir`、`GetApproxNormalToFaceOnEdge`/`PointNearEdge`/`PointInFace` 回落、`GetFaceOff` + `AngleWithRef` 判据、`ComputeState` 面回退；候选面已在草稿面集内（同域共享面）直接跳过。
+  - 删除 `in_other` 几何采样与壳面样本聚合：单元 sides 只来自按面 ID 集键合并各源分裂单元（参考 `BOPTools_Set` 面集归属）；空腔归属改用 `is_inside_hole_shell` 的 `ComputeState` 边中点/面内点分类。
+  - 面法向改为参考 `D1U×D1V` 并按 TopoDS 面朝向反转；朝向由面环 UV 绕向求得（`face_loop_forward`，球面按源面 `sense` 约定），修复 `b132` 左/间接帧柱面、`b132` 平面 H5/H7 与 `cone_solid` 参数化差异下的误分类。
+- 保留差异：`point_in_face_by_edge` 的 hatch、`face_uv_bounds` 的 UV 范围与 `project_to_face` 的有界投影用 64/16 点离散/参数钳制实现参考 `Geom2dHatch`/`BRepTools::UVBounds`/`Extrema_ExtPS` 的数值行为；`face_loop_forward` 以边界 UV 采样绕向判定参考 TopoDS 面朝向（球面按源面 `sense`，避免极点经线 UV 跳变）；`Parabola`/`Hyperbola` 截面仍不进入布尔裁剪；壳正负向多数判定沿用既有点分类方式（几何外法向），未改成参考 `IsHole` 的随机线重试。
+- `crates/ocad-modeling/src/boolean.rs` 的截面重写见 §176。
 
 ### 175.3 实现与验证
 
-- 代码：`crates/ocad-draw/src/brep_reader.rs`、`crates/ocad-modeling/src/{boolean.rs,builder.rs}`。
-- 语料（官方 profile，单进程批处理）：`boolean/bopcommon_complex` **62 passed / 0 failed / 53 skipped(data)**（此前 57/5/53，E3/E4/I3/J1/K2 全部修复且 H1/H8/J2 等无回归）；`boolean/boptuc_complex` **60 passed / 0 failed / 13 skipped(data)**（E7 经 tiny 单元规则回归验证通过）。单案复验：E3/E4/H8/H1/K2/I3/J1/J2/E7 均通过。
-- 单测/静态：`ocad-modeling --lib` **142 passed**；`cargo test -p ocad-draw --lib brep_reader` **3 passed**（含新增顶点身份测试）；`cargo clippy -p ocad-modeling -p ocad-draw --all-targets -- -D warnings -A missing_docs`、`cargo fmt --all -- --check` 通过。未重跑完整 `cargo xtask ci`（按用户要求只做受影响网格和单测验证，避免再耗时长 CI）。
+- 语料（官方 profile，单进程批处理）：`boolean/bopcommon_complex` **62 passed / 0 failed / 53 skipped(data)**；`boolean/boptuc_complex` **60 passed / 0 failed / 13 skipped(data)**（J1/E3/E4/I3/H8/K2/H5/H7/C7/E7 以及全部子网格通过）。
+- 单测/静态：见 §176.3 的最终验证记录。
+
+## 176. 布尔截线参考化：边界搜索、线构造裁剪、同域边交与容差传递 (2026-12-25)
+
+### 176.1 参考 (规则 6, 只读)
+
+- 边界搜索：`IntPatch_ImpImpIntersection::Perform`（`IntPatch_ImpImpIntersection.cxx:2545-2900`）在 `isPostProcessingRequired && !SameSurf` 时以 `IntPatch_ArcFunction` 设置对侧支撑二次曲面，调用 `IntPatch_TheSOnBounds::Perform`（`IntStart_SearchOnBoundaries.gxx`，参考实现按 `Domain` 的边界弧遍历）求每条边界边与对侧曲面的交点/切点，再由 `IntPatch_ImpImpIntersection` 的 `PutPointsOnLine`/`FindLine` 投影到截面线并记录 `(P, tol=max(TolArc, projection distance))`。本实现 `section_boundary_breaks` 对非同一域截面逐边界边调用 `curve_surface_hits`（精确解析闭式 + `implicit_polling_hits` 100 点离散/二分/局部极小），端点落在对侧支撑面时也加入，并用 `raw_section_param` 投影、`distance` 扩大端点容差。
+- 截面线构造裁剪：实际使用的线构造器为 `GeomInt_LineConstructor`（`GeomInt_LineConstructor.cxx:106-118, 340, 674-700, 895-940`；`IntPatch_LineConstructor` 为独立诊断类）：`Tol = 35 * Precision::PConfusion() = 3.5e-8`，`RejectMicroCircle` 拒绝半径/长轴小于 `35*PConfusion` 的微圆，顶点参数归一化到 `[0,2π)`、排序、重复阈值 `1000 * PConfusion() = 1e-6`，首尾 wrap 合并为 `last -> first+2π`，每段取中点在两矩形参数域内分类；`IntPatch_ImpImpIntersection::IntCyCy` 对等半径圆柱交椭圆加入 0/2π 及 π/2、3π/2 的多重点（本实现 `ocad_geomalgo::cylinder_cylinder_ellipse_nodes`）。
+- 相切/椭圆闭式：`IntPatch_ImpImpIntersection::IntPCy`（`IntPatch_ImpImpIntersection.cxx:3200-3255`）平面-圆柱相切时生成切触线；相切/椭圆闭式对应 `IntAna_QuadQuadGeo`。本实现 `curve_surface_hits` 的 Line-Cylinder 判别式在 `disc < 0` 且最小隐式值落在 `2*r*tol + tol²` 时取切点，Circle-Plane 用 `n_perp = |n·(x_dir,y_dir)|` 的正弦/余弦形式并接受切线带，修复 E3/E4 两条切母线与椭圆端点。
+- 同域边界：同一域/重叠面的截面不是支撑面交线，而是双方边界边在对方参数域内的印记；参考在 `BOPAlgo_PaveFiller` 的边-边阶段（`IntTools_EdgeEdge`）求这些边界交点。本实现 `section.same_domain` 分支直接对宿主面边界边与截面线做曲线-曲线求交（线与圆用 `ocad_geomalgo::curve_curve` 闭式，其余用采样配对+Newton），取代旧实现把同一域截面误按异面支撑面搜索（导致 L3/L7/L9 缺断点）。
+- 容差传递：`IntTools_FaceFace` 的 `TolArc = TolF1 + TolF2`（`IntTools_FaceFace.cxx:386`）；`BOPTools_AlgoTools::UpdateVertex` 将顶点容差增长到顶点与曲线点距离；`BOPAlgo_PaveFiller`/`MakeEdge` 边容差来自 `aTolR3D + DTolerance`；分割表行容差经 `Split` 传播到 builder 的顶点/边/面。旧实现用 `1e-5` 顶点焊接下限与 `max(t.linear, section.reached, 1e-5)` 端点吸附容差；本次删除这些工程常数与自由裁剪快照块。
+
+### 176.2 决策
+
+- `crates/ocad-modeling/src/boolean.rs`：
+  - `section_boundary_breaks` 对非同一域截面统一走参考边界弧/对侧支撑面搜索并返回精确边界点 `(param, point, tol)`；`same_domain` 走边界边-截面边曲线交；移除 512 点椭圆成员扫描、1e-4 切触聚类、固定 `1e-4`/`1e-5` 阈值与吸附容差块。
+  - 周期圆/椭圆裁剪按 `GeomInt_LineConstructor::TreatCircle` 实现：微圆拒绝、0 断点、归一化/重复阈值、中点双侧域分类、wrap 区间；`SectionData` 加 `tolerance`（`TolArc` 和）与 `nodes`（`IntCyCy` 多重点）。
+  - 截面端点吸附到边界候选精确点并按 `max(边界点容差, 端点偏差)` 注册顶点；顶点池 `Split::vertex_with_tolerance` 使用 `tol + existing + Precision::Confusion`；`Split` 存储 `section_tolerances` 与 `EdgePiece.tolerance`；`split_table_to_split` 保留表行顶点身份（按 RowId 独立插入，不因源边大容差误焊不同顶点记录——K2 的修复点）并传播行容差到拆分后的边/截面片。
+- 保留差异：`raw_section_param` 对椭圆用 `atan2(rel·x_dir/a, rel·y_dir/b)` 精确投影；`Parabola`/`Hyperbola` 截面仍不产出裁剪片；`PutToBoundary` 仅用于参考行走路径，当前解析截面由边界搜索直接给出精确截点，因此删除旧的自造吸附块而非保留近似回退。
+
+### 176.3 实现与验证
+
+- 代码：`crates/ocad-modeling/src/boolean.rs`、`crates/ocad-modeling/src/builder.rs`、`crates/ocad-build/src/lib.rs`（`BodyBuilder::set_edge_tolerance`）。
+- 语料（官方 profile，单进程批处理）：`boolean/bopcommon_complex` **62 passed / 0 failed / 53 skipped(data)**；`boolean/boptuc_complex` **60 passed / 0 failed / 13 skipped(data)**。单案复验 E3/E4/I3/J1/H5/H7/H8/K2/L3/L7/L9/C7/E7 全部通过。
+- 单测/静态：`ocad-modeling --lib` **142 passed**（含 `slice` 闭球/斜平面/圆柱/圆锥/球面保持解析面的回归）；`ocad-draw --lib brep_reader` **3 passed**；`cargo clippy -p ocad-modeling -p ocad-draw -p ocad-build --all-targets -- -D warnings -A missing_docs`、`cargo fmt --all` 通过。未重跑完整 `cargo xtask ci`（按用户要求只跑受影响网格、单测与静态检查）。

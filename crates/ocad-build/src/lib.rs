@@ -84,6 +84,11 @@ impl BodyBuilder {
         let _ = self.body.set_vertex_tolerance(vertex, tolerance);
     }
 
+    /// Replaces the tolerance of an already added edge.
+    pub fn set_edge_tolerance(&mut self, edge: EdgeId, tolerance: f64) {
+        let _ = self.body.set_edge_tolerance(edge, tolerance);
+    }
+
     /// Adds an edge over `curve` restricted to `range`, between two already
     /// added vertices; a closed edge passes the same vertex twice. The range
     /// must lie inside the curve's natural domain and its endpoints must
