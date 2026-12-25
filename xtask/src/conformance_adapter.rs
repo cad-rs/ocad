@@ -2796,6 +2796,30 @@ mod tests {
             json!({"cmd": "normal", "s": ball, "points": [[0, 0, 4]]}),
         ));
         assert!(vector_close(&n[0], [0.0, 0.0, 1.0]), "pole normal {n}");
+        // A cone narrowing upward: its side leans `alpha` from the axis,
+        // the outward normal tips up, and the curvature is `cos(alpha) / rho`.
+        let cone = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "cone", "frame": identity_frame(), "bottom": 3.0, "top": 0.0, "height": 5.0}),
+        ));
+        let slant = 34.0f64.sqrt();
+        let n = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "normal", "s": cone, "points": [[1.5, 0, 2.5]]}),
+        ));
+        assert!(
+            vector_close(&n[0], [5.0 / slant, 0.0, 3.0 / slant]),
+            "cone normal {n}"
+        );
+        let k = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "curvature", "s": cone, "points": [[1.5, 0, 2.5]]}),
+        ));
+        let k1 = k[0][0].as_f64().expect("k1");
+        assert!(
+            (k1 - (5.0 / slant) / 1.5).abs() < 1e-6 && k[0][1].as_f64().expect("k2").abs() < 1e-6,
+            "cone curvature {k}"
+        );
     }
 
     #[test]

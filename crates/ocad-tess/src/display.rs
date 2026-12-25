@@ -384,6 +384,45 @@ mod tests {
         assert!((enclosed_volume(&display) - 6000.0).abs() < 1e-9);
     }
 
+    // Carriers on right-handed frames mesh outward on their own; the
+    // primitive cone narrowing upward (left-handed frame) leans on the
+    // repair, and the primitive sphere does not triangulate yet (its second
+    // seam leaves the south pole on the first seam's branch).
+    #[test]
+    fn primitive_meshes_wind_outward_without_repair() {
+        for (name, body) in [
+            (
+                "widening frustum",
+                ocad_build::prim::cone_solid(1.0, 3.0, 5.0).unwrap(),
+            ),
+            (
+                "cylinder",
+                ocad_build::prim::cylinder_solid(2.0, 4.0).unwrap(),
+            ),
+            ("torus", ocad_build::prim::torus_solid(5.0, 1.0).unwrap()),
+        ] {
+            let mesh =
+                crate::tessellate_body(&body, &crate::TessellationParams::new(0.01, 0.5)).unwrap();
+            assert!(mesh.errors.is_empty(), "{name}: {:?}", mesh.errors);
+            assert!(
+                outward_face_flips(&mesh).iter().all(|flip| !flip),
+                "a face winds inward"
+            );
+            for (triangle, normals) in mesh.triangles.iter().zip(&mesh.normals) {
+                let [a, b, c] = triangle.map(|i| Vector3::from(mesh.vertices[i as usize]));
+                let facing = (b - a).cross(&(c - a));
+                if facing.norm() > 1e-12 {
+                    for n in normals {
+                        assert!(
+                            Vector3::from(*n).dot(&facing) > 0.0,
+                            "a corner normal points inward"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn round_solids_display_with_exact_normals_and_their_seams() {
         let rod = ocad_build::prim::cylinder_solid(3.0, 8.0).unwrap();

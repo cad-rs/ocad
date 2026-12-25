@@ -397,6 +397,13 @@ cargo xtask bool-corpus diff   --old DIR --new DIR [--out FILE]
 - 结果: adapter 接线 32 → **33 / 60**. `ocad-tess::display_body` 实现: 每个面用自己的顶点 (按全局顶点与法向去重, 锥顶每个三角形一个顶点, 法向取三角形另两个角点法向的平均, 即跨过的母线的法向), 边带折线、所界的面、两面外向法向夹角的有符号范围 (凸为正, 以 `(n1 × t)·n2` 判凸凹) 与 split 标记, 缝边单列, 退化边不画. 单测: 盒 6 面 12 边转角 π/2、体积 6000; 圆柱 3 面 2 边 1 缝、侧面法向精确; 锥 (尖顶) 体积在 B42 界内、锥顶多顶点且法向朝外; 带孔盒体积在 B42 界内、各边转角 ±π/2.
 - 发现的已有缺陷: `ocad-build::prim::cone_solid` 在上窄下宽 (`r1 > r2`) 时锥轴取 `(0,0,-1)` 而 `x = (1,0,0), y = (0,1,0)`, 标架为左手系, 侧面 sense 却为 true. 闭式体积与合法性检查不受影响 (公式的符号恰好抵消), 但按严格定义读 sense 的消费方得到内向结果: 细分的 `mesh` 侧面绕向与角点法向整体朝内 (锥台网格体积 −57.5, 尖锥 −47.0), `face_outward_normal` 在锥侧面给内向法向 (故 `normal`/`curvature` 在 prim 锥侧面上目前是内向的). 试过把 prim 的 y 取成 `(0, axis_dir, 0)` 改成右手系: 锥台修好了, 尖锥却无法剖分 (细分的锥顶处理与旧标架约定绑定), 已撤回. 本片改为对网格做朝向修复 (`ocad_tess::outward_face_flips`: 共享段在相邻两面中须反向, 从每个未访问的面遍历定翻转, 总有向体积为负则全翻), `display` 与 `mesh` 都用它, 并按三角形绕向翻正角点法向. ❓ 根因 (prim 锥的左手标架与细分锥顶约定) 待单独修.
 
+### 2026-12-25 G1 第八片: 锥面朝向的根因; prim 球不能剖分
+
+- 命令: `cargo test -p ocad-topoalgo` (129); `cargo test -p ocad-tess` (93); `cargo test -p xtask` (68); `cargo test -p ocad-modeling --lib` 147 通过、3 失败 (即已有的 3 个); `cargo clippy -p ocad-topoalgo -p ocad-tess --all-targets -- -D warnings` 干净.
+- 根因调查: 内核实际的约定是, 面的 sense 相对于回转载体在右手标架下的法向 `frame_sign·(Du × Dv)` (`ocad_geom::offset` 的 `cone_shift`/球偏置都乘 `frame_sign`, 闭式体积与偏置实体的构造也按此读). prim 锥 (`r1 > r2`) 的左手标架因此不是错的; 按严格的 `Du × Dv` 读 sense 的只有细分和第三片新写的 `nearest::outward_normal`. 试过把 prim 锥改成右手标架: 锥台网格好了, 尖锥要把环改成从锥顶起才能剖分, 但 `ocad-modeling` 的 4 个锥偏置测试转为失败 (偏置实体的直接构造按 `x, y` 拼圆边), 故撤回.
+- 修复: `nearest::outward_normal` 对圆柱、锥、环面乘 `frame_sign`, `normal`/`curvature` 在 prim 锥侧面上改为朝外 (adapter 单测: 法向 `(5, 0, 3)/√34`, 曲率 `cos α / ρ`). 细分仍按严格定义读, 左手标架上的网格由第七片的朝向修复兜底. ❓ 细分是否改为按 `frame_sign` 读 sense, 留待细分专项.
+- 发现的已有缺陷 (HEAD 上同样存在): **prim 球在任何容差下都不能剖分** ("face boundary could not be triangulated"), `mesh` 与 `display` 的球用例因此全部失败. 推测原因: 细分离开第二个极点时按"离已有角度最近"取 u 分支, 第二条缝边落在第一条缝边的分支上, 多边形宽度为零. 下一片处理.
+
 ## 10. 开放问题
 
 1. ✅ 已定 (2026-12-14): 评分器首版用 Rust 重写; Python 只用于 schema 调查.

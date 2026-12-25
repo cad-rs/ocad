@@ -328,11 +328,27 @@ pub(crate) fn outward_normal(
         None => carrier.uv(point, None)?,
     };
     let (_, su, sv) = carrier.partials(u, v)?;
-    let n = su.cross(&sv);
+    let n = su.cross(&sv) * frame_sign(&surface);
     if n.norm() <= 1.0e-12 * (su.norm() * sv.norm()).max(f64::MIN_POSITIVE) {
         return Ok(None);
     }
     Ok(Some(body.face_outward_normal(face, n).normalize()))
+}
+
+/// `-1` for an analytic carrier of revolution on a left-handed frame, else
+/// `1`. A face's sense is read against the carrier's normal on its
+/// right-handed frame, as the kernel's closed-form measures and analytic
+/// offsets read it: the primitive cone that narrows upward carries its
+/// axis down on an unchanged `x, y`, so `Du x Dv` there points inward
+/// while its forward sense means outward.
+fn frame_sign(surface: &Surface) -> f64 {
+    let (x, y, z) = match surface {
+        Surface::Cylinder(c) => (c.x_dir(), c.y_dir(), c.axis()),
+        Surface::Cone(c) => (c.x_dir(), c.y_dir(), c.axis()),
+        Surface::Torus(t) => (t.x_dir(), t.y_dir(), t.z_dir()),
+        _ => return 1.0,
+    };
+    if z.dot(&x.cross(&y)) < 0.0 { -1.0 } else { 1.0 }
 }
 
 /// The principal curvatures `[k1, k2]`, `k1 >= k2`, of `face` at its point
