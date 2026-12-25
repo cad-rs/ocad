@@ -2845,13 +2845,6 @@ bool 12/12, 哨兵全绿. 测量层 ocad-topoalgo 零改动, 语料门与 pin �
 
 使用本机只读 OCCT 8.0.2 安装（`/Users/alex/works/OCCT-install/bin/DRAWEXE`）作为独立参照，不修改 OCCT/DRAW 脚本与测试数据；文件与 ocad 重型基准为同一份生成的确定性 AP214 文件（`sha256 7bd7ab482f8768fc8d7d0dd5057bd9d5849ecdc1eaedbfb3f8931b9ce43e7ce5`，499.1 MB，11,289,982 实体，652,128 面，108,688 实体体，6,794 产品，13,586 occurrence，6,793 尺寸 + 6,793 公差）。
 
-### 162.2 决策/口径
-
-- OCCT 采用 DRAWEXE 完整加载脚本（沿用 `cargo xtask audit-step` 记录的配方）：
-  `pload ALL; stepread <file> st *; tpcompound res; puts [nbshapes res]; exit`。
-- 环境：`CASROOT=/Users/alex/works/OCCT-install`、`CSF_OCCTResourcePath=<root>/share/opencascade/resources`、`DRAWHOME`/`CSF_DrawPluginDefaults` 指向 `DrawResources`、`DYLD_LIBRARY_PATH=<root>/lib`；用 `/usr/bin/time -l` 读取 `maximum resident set size` 与 wall/user/sys 时间。
-- 口径为“完整加载全部实体/面/实体体并在 DRAW 会话中组成 compound”，包含 DRAWEXE 启动、插件加载和 `tpcompound` 时间；ocad 侧为 `step-bench --profile heavy` 的 parse+map（MappedFile 保留 raw entity 表、mapped geometry、assembly、PMI/metadata）及随后 `stream_document` 写出时间。两者都作为完整会话尺度参照，不把它当作纯 parser 微基准。
-
 ### 162.3 实测结果
 
 - **OCCT 8.0.2，50 MB 重型文件**（1,178,374 实体 / 68,064 面 / 11,344 实体体）：`VERTEX 90752 EDGE 136128 WIRE 68064 FACE 68064 SHELL 11344 SOLID 11344 COMPOUND 711 SHAPE 386407`；real 22.41 s、user 21.50 s、sys 0.52 s；`maximum resident set size` 839,335,936 B = **800.5 MiB**。
@@ -2875,16 +2868,6 @@ bool 12/12, 哨兵全绿. 测量层 ocad-topoalgo 零改动, 语料门与 pin �
 - 收缩有效范围与曲线分辨率：`BRepLib_1.cxx` `findNearestValidPoint` L26-170、`FindValidRange` L173-259；`GeomAdaptor_Curve.cxx` `Resolution` L1116-1149（椭圆用 `R3D/MajorRadius`，圆用 `2*asin(R3D/(2R))`）；`IntTools_ShrunkRange.cxx`。
 - 边-边公共块分组：`BOPAlgo_PaveFiller_3.cxx` L1070-1360（同端点 PaveBlock 对求交，公共段类型 EDGE 才建公共块）；`IntTools_EdgeEdge.cxx` `Perform` L185-（曲线求交/投影判定重合方向，供我方圆-圆/Trimmed 载体的反射与参数映射核对）。
 
-### 163.2 决策
-
-- **截面构建器去除技术债**：`section_with_builder` 改为按参考 `BuildSection` 数据源收集：face `blocks_sc` 分段、face 非空公共组代表段、共享参数边影像；删除旧 `section_curves` raw fallback 与候选全局几何容差去重补丁。候选端点使用 segment 顶点行坐标（保留 DS 共享顶点，而不是从曲线求值重新生成），修复 A3/C6 的顶点数。复用已有 pave block 时在 `update_face_info` 把缺失 face 登记进公共组 Faces（对齐 `UpdateExistingPaveBlocks` 的 face book 更新），修复 A3/A9 长度与 B2 重复弧。
-- **样条面投影与面域分类**：样条面投影在粗网格 Newton 收敛不佳时按参考有界极值搜索形态做多起点精化；平面样条逆投影结果钳制到面域；`SweptFaceDomain` 增加 face tolerance 语义的 UV 边界邻近判定；`Surface::Offset` 面纳入通用链式分类（参考 `FClass2d` 对 offset adaptor 的处理）。
-- **参考 2D 面分类形态**：每环按参考 80 采样生成 UV 折线，记录折线偏差（FlecheU/V 语义）并把下限钳到 face tolerance；`polygon_relation` 复刻容差带 ON、垂直射线插值与四角扰动检查；多边形不确定时对非周期面按精确边界曲线做 UV 射线回退（周期面暂保留角度卷绕，记为差异）。移除了早期“UV 距离在 tol 内直接返回 OnBoundary”的捷径：参考分类器在边界不确定时进入精确分类器而不是直接接受，否则会错误纳入面外贴边小段（L8）；修复 M7 端点近边界误判、K6 边界容差、C2 样条曲线分裂与 L8 额外段。
-- **平面-圆柱近轴平行分支**：移植参考 `Tolang=1e-8`、线性 Tol、H 放宽与 `newparams` 方向重算，近相切分支优先于椭圆；ff 调用传入圆柱面 V 跨度作为 H。修复 B6 椭圆退化及 D3 重复边。
-- **btolx 实现**：按参考 `ProcessEdge/ReduceFaceTolerance/ReduceVertexTolerance` 顺序降边/面/顶点容差。差异：ocad 的恢复形状不物化 pcurve（`bopaddpcs` 为空操作、pcurve 按需投影生成），边容差按“曲线位于支撑面上、投影偏差为零”取 `minTol` 下限，面容差取关联边最小容差，顶点容差取关联边端点偏差与边/面容差最大值并仅在不超过原容差时下降；未执行 `BRepLib::SameParameter`。该差异由 `bopaddpcs` 的语义决定，后续若物化 pcurve 可在同接口替换为真实 3D-pcurve 偏差。
-- **收缩范围椭圆分辨率**：`curve_resolution` 按参考 `GeomAdaptor_Curve::Resolution` 闭式处理圆/椭圆（椭圆 `tol/major_radius`），修复 B6 微小参数椭圆收缩失败。
-- **边-边 Trimmed 载体与圆帧反射**：`intersect_segments` 按参考边-边求解形态剥离 Trimmed 外壳、保留基曲线参数区间；`coincident_circle_parts` 支持两圆法向相反时的参数反射映射并给角度区间映射加入数值 epsilon（参考公共块要求整段重合，修复 A5 互补弧误合并）。角度映射 epsilon 为数值鲁棒性补充，不改变几何判定语义。
-
 ### 163.3 实现与验证
 
 - 代码: `crates/ocad-modeling/src/{builder.rs, boolean.rs}`, `crates/ocad-topoalgo/src/{domain.rs, ff.rs, make_blocks.rs, phases.rs, shrink.rs}`, `crates/ocad-geomalgo/src/{surface_surface.rs, lib.rs}`, `crates/ocad-draw/src/{topology.rs, registry.rs}`。
@@ -2901,13 +2884,6 @@ bool 12/12, 哨兵全绿. 测量层 ocad-topoalgo 零改动, 语料门与 pin �
 ### 164.1 参考 (规则 6, 只读)
 
 无外部参考：以本仓 50 MB / 500 MB 重型基准的 `step-bench --bodies` 与 `sample` 采样定位 `solid_body` 路径，沿用本仓已有的 `RecordIndex`（flat 记录列表的 id 视图）做缓存化；行为以 `ocad-step` 单测、`conformance step`、`fixture-corpus step` 和语义 roundtrip 门为契约。
-
-### 164.2 决策
-
-- **惰性 `BrepIndex` 缓存** (`geom.rs`, `brep.rs`)：`MappedFile` 增加 `Arc<OnceLock<BrepIndex>>` 字段，首次实体体构建时按记录列表构造 id 索引，后续 `solid_body` / `definition_bodies` / `instantiated_bodies` 共享同一索引；解析/写出路径不触发索引构建，不增加常规 parse 的内存峰值。
-- **零额外内存的有序快路径**：每个记录向量用 `IdLookup` 判定 id 是否严格递增；有序时直接在原切片上二分查找（不保存额外逐条目映射），仅在乱序文件回退到 `BTreeMap<u64, u32>` id→下标表，保持与原先线性查找一致的语义（重复 id 以兼容方式保留）。
-- **替换逐实体线性扫描**：`RecordIndex` 改为 `&BrepIndex` 的零成本视图；`brep.rs` 中实体体、松散几何、线框、tessellated、CSG 等构建路径对 `solids/shells/faces/bounds/loops/oriented_*/vertex_points/edge_curves/pcurves/surface_curves/composite_*/...` 的 `.iter().find/any` 全部改为缓存查询；`build_face_groups_body_with_source` 去掉每个实体体遍历整个 `file.edge_curves` 的循环，改为用 `BTreeSet` 收集所需 edge/vertex id 后按 id 精确查询。
-- **保持行为**：`step-bench --bodies` 仍逐件调用公开 `solid_body(file, solid_id, t)`，统计 `built/failed`；不改变实体体拓扑、容差、来源映射或错误语义。
 
 ### 164.3 实现与验证
 
@@ -2942,12 +2918,6 @@ bool 12/12, 哨兵全绿. 测量层 ocad-topoalgo 零改动, 语料门与 pin �
 - 片体验证：OCCT `BRepCheck_Analyzer`/`BRepCheck_Shell` 对 face compound 不限制自由面共享边的使用次数；DRAWEXE `checkshape` 在 `pro15203` 结果（边由 4 个面共享、2+2 方向平衡）判 valid（实测参考结果与 `checkprops` 均接受）。
 - 扫掠面面积积分：`BRepGProp_Gauss.cxx` `Compute` L534-1103（边界曲线参数化与 Gauss 求积阶数）、`BRepGProp_Face.cxx` L164-470（`SIntOrder`/`LIntOrder`/边界加载）与 L650-760（按基曲线节点取积分节点）；本仓沿用 `spline_boundary_integral` 的边界 Green 积分形态，将扫掠面边界分支改为按边参数分段的 Gauss 求积；周期缝配对（同一非退化边在 wire 中正反各用一次）使退化极点边角跨度取整周期，与参考周期面 seam/pole 行为一致（DRAWEXE `sprops` 对 `buc60290a/b` 单面闭体测 1.0638e6，修正后本仓 1.06375e6）。
 
-### 166.2 决策
-
-- 片体-片体 `Fuse` 的保留表：保留 A 侧全部切分区域 + B 侧不在 A 内的区域（重叠区由 A 侧代表，等价于参考同域代表面去重）；`Common`/`Cut` 保留表不变。
-- 片体结果校验：允许任意数量面共享同一条边，只要各边使用方向平衡（`forward == backward`）或为单次自由边；不再按 `<=2` 次使用拒绝。
-- `swept_loop_density_integral`：保留 Green 定理 + `DensityTable` 累计反导；非解析/非精确分支按边参数节点分段做 Gauss 线积分（`boundary_edge_quadrature` + 参数导数解 `dp = Su du + Sv dv`），移除原 32 点左矩形采样；另显式计入边界连接处的方位分支跳变：从旋转极点出发的边以上一段展开角为基准、按曲线内部极限方位角乘 `F(v_start)` 计入跳变（原左矩形采样靠首段采样隐式包含），终点落在极点时继承内部展开角而非采用极点未定义的原始角；`face_u_span` 对含 seam 复用的周期 wire 直接返回 `TAU`，供极点退化边跳转使用。该条与 §165.1 的技术选择登记互指（其他开源内核的扫掠面积求积选型待补比较）。
-
 ### 166.3 实现与验证
 
 - 代码：`crates/ocad-modeling/src/boolean.rs`（sheet-sheet Fuse 保留表、sheet 结果方向平衡校验）、`crates/ocad-topoalgo/src/domain.rs`（`swept_loop_density_integral` Gauss 分支与 `face_u_span` seam 检测）、`crates/ocad-topoalgo/src/measure.rs`（边界求积可见性）。
@@ -2970,14 +2940,6 @@ bool 12/12, 哨兵全绿. 测量层 ocad-topoalgo 零改动, 语料门与 pin �
 - 曲线读取与参数：`GeomTools_CurveSet.cxx:530-585/875-886/1014-1040` 定义 Trimmed/Offset 曲线表项及递归 basis；`Geom_TrimmedCurve.cxx:212-245` 的 `EvalD0` 直接委托 basis 曲线求值，不把 U 钳进 trim 区间；`BRepTools_ShapeSet.cxx:955-1000` 按文件原样保存边 curve range。B2/F6 的 wire 成员含 `i`（internal）边，参考 wire 保留内部成员但不作为外环边界链（本仓 `ShapeRef` 记录 internal 并在 wire 链组装时跳过）。
 - Section 结果装配：`BOPAlgo_Section.cxx:167-250` `BuildSection` 从各面的 `PaveBlocksSc`、边/面公共块与参数边界取 section edges；本仓 `ocad-modeling/src/builder.rs::section_with_builder` 的 candidates 来自 split table 的 FF section segments、公共组代表、共享边与 same-domain 边界，并新增 `section_with_builder_ff` 报告是否确有 FF 段生成。
 
-### 167.2 决策
-
-- 周期面域：`raw_face_domain` 对 torus 采用双轴连续展开（seam 重复边或整周期扫描判 full u/v，归一化到自然周期副本），并在 `uv_of_point_seeded`/`boundary_cuts` 支持 v 周期 seam；`face_u_span` 保留先前 seam-pair 与分支跳变修正。
-- 面域判定：`ledger::register_operand` 对 seam-split 全周 wall 的包围盒改为「边界边包围盒 ∪ 采样窗口 ∪ 球面包围盒」，不再用内缩的 8×8 采样盒替换精确边盒；面行容差钳到 `CONFUSION`（1e-7），`make_blocks` 的 `block_valid`/`put_bound_pave_on_curve` 用两面容差和 + fuzzy 的参考分类容差（而非仅曲线容差）。
-- 面域参数保持：`plane_view` 仅接受与样条定义域实际点吻合的平面化约；`Generic`/EF/块域判定始终用原曲面 UV。
-- 单面 section 路由：`bsection` 对单面-单面输入优先尝试统一 split engine（仅在 FF 段实际生成时采用其结果），否则回退原直接 surface-pair+窗口裁剪路径；参考本体只有一条 section 管线（`BOPAlgo_Section`），此处为兼容未收敛面型分支的临时双路径（继承 §166/§163.4 记录）。
-- BREP 读取：移除 edge range 向曲线域的硬钳制，Trimmed basis 与参考一致按原参数求值；仅对域端点的 1e-9 量级舍入越界做快照钳制；wire 的 internal/external 成员不进入外环链。
-
 ### 167.3 实现与验证
 
 - 代码：`ocad-draw/src/{booleans.rs,brep_reader.rs,bin_reader.rs}`、`ocad-geomalgo/src/surface_surface.rs`、`ocad-modeling/src/{builder.rs,lib.rs}`、`ocad-topoalgo/src/{domain.rs,ef.rs,ff.rs,ledger.rs,make_blocks.rs}`。
@@ -2997,16 +2959,6 @@ bool 12/12, 哨兵全绿. 测量层 ocad-topoalgo 零改动, 语料门与 pin �
 - 周期面边界分类与射线回退：`BRepClass_FClassifier.cxx`、`TopClass_FaceClassifier.pxx:30-145`（分类器 UNKNOWN/Head/End 时用 `BRepClass_FaceExplorer::OtherSegment` 从边界探测点另取射线重试）、`BRepClass_FaceExplorer.cxx:121-280`（`Probing_Start=0.123`, `Probing_End=0.7`, `Probing_Step=0.2111`；剔除过近点/近切方向/两端共线方向）、`TopClass_Classifier2d.pxx`（射线与边交点过渡/状态）。本仓 `SweptFaceDomain` 原有的周期面精确回退是角度卷绕，且周期参数 `< vmin` 的边界值会被 `floor` 折到下一周期、边界折线弦高超过 1e-2 时精确边校验不触发（R9 蒙皮边界点被误判 Outside）；现按参考式射线探测与弦高实测修正。
 - `bopcurves -2d` 的 Tolerance Reached：`BOPTest_BOPCommands.cxx:528-680` 调 `IntTools_FaceFace` 并打印 `Lines()` 最大 `IntTools_Curve::Tolerance()`；`IntTools_FaceFace.cxx:613-691` 的 `ComputeTolReached3d` 在存在 pcurve 时调 `IntTools_Tools::ComputeTolerance`（`IntTools_Tools.cxx:737-780`，`GeomLib_CheckCurveOnSurface` 测 3D 与 pcurve 提升曲线最大距离再乘 `1+1e-5`）；无 pcurve 时测曲线到面的最大距离。M3 两张面为 degree 11×10 Bézier，参考 `IntTools_FaceFace.cxx:1175-1420` 走 `GeomInt_WLApprox`（degree 4..8、`approxTol=1e-7`），输出 degree 8/103 poles 的 3D 曲线和同基 pcurve，二者几何不一致给出 2.83124985e-7 的参考近似噪声；本仓行走曲线相对两张载体曲面的真实 3D 残差约 3.86e-11，`-2d` pcurve 以 513 采样精确投影生成，按 §44 口径 Tolerance Reached 保留诚实 3D 载体残差、不把参考 pcurve 同时近似噪声算进来。
 - `btolx` 与 `bopaddpcs`：`BOPTest_TolerCommands.cxx:84-119`（`btolx` 依次缩边/面/顶点容差并 `SameParameter`）、`:197-275`（`ProcessEdge` 对每条 3D 曲线在 24 等分点处遍历所有 `IsCurveOnSurface` pcurve，取 3D 与表面点最大距离与 `minTol` 的较大者）、`:464-558`（`bopaddpcs` 补 pcurve）。
-
-### 168.2 决策
-
-- **低层尺度工具先对齐**：`ocad-geom/src/spline.rs` 新增 `BSplineSurface::resolution`（移植 `BSplSLib::Resolution` 的非有理/有理公式）；`ocad-geomalgo/src/surface_surface.rs` 的 `AnalyticPort` 与 `ocad-topoalgo/src/ff.rs` 的 `FfPort` 实现 `u_resolution`/`v_resolution`（各面型公式）、`curve_basis_resolution`/`surface_resolution`；`param_surface.rs` 的 `walk_resolutions` 按 `ComputePasInit` 的 `precision::LINEAR`、窗口跨度缩放与 `1e-5*host` 钳制生成固定 `param_reso`，替换行走中按速度反算的步长下限；有限窗口成对时 `work_box` 由两边界面采样几何尺度推导，不再用 `extent_hint + 10` 的固定下限（修复 G7/E4 微小几何被压成点）。分辨率规则抽到 `ocad-topoalgo/src/resolution.rs` 供 `FfPort` 与 `ocad-draw` 的 `SurfacePort` 共用（`Extrusion` 的 u 用基曲线分辨率而非默认 `r3d*0.01`、v 为 `r3d`，`Revolution` 的 u 为默认 `r3d*0.01`、v 用基曲线分辨率）；闭环缺口桥接 `walk_gap_bridge` 属参考未提供的记录性分歧，保持其自身按切向速度反算 `tol/speed` 的爬行下限（若改用主行走的固定窗口 `Reso`，目标命中前的半距步长帽会先触发爬行中止，bug26509_1 结果由 3 条降为 1 条）。
-- **torus 及近接触面面对**：`ff.rs::spline_section_curves` 的 `primitive` 对 `Surface::Torus` 返回 `None`，使 torus×spline 走两参数行走；`param_surface.rs::march_param_pair_impl` 在标准粗/细网格种子均未得到有效种子时执行参考 `PerformAdv` 的 4 组 ±1.5×deflection 位移网格干涉，并用 `refine_pair_crossings` 做域钳制/切向门/4D Newton 修正。位移网格只作为种子来源，最终曲线由原有 4D 追踪得到，不引入新算法。
-- **边界曲线保留与复用**：删除 `ff.rs::spline_section_curves` 里的 `curve_on_face_boundary` 跳过逻辑（曲面面面对阶段不因曲线贴近面边界而丢弃；是否共享既有边交给 `make_blocks.rs::is_existing_pave_block` / `apply_section_blocks` 的公共块路径），并保留 `clip_curve` 的域裁剪。
-- **周期面分类**：`domain.rs::SweptFaceDomain` 增加实测边界折线弦高 `boundary_deflection`，精确边投影阈值由固定 1e-2 改为 `t.linear + boundary_deflection`；`query_for_chain` 的周期折回给 `floor` 加 `1e-9` 参数容差，避免边界点因 1e-15 负偏差被折到下一周期；新增 `ray_parity` 与 `exact_periodic_inside` 按参考 `OtherSegment` 在边界采样段内部探测方向，做 UV 多边形射线交点奇偶分类，角度卷绕 `winding_side` 仅作最后兜底。
-- **截面构建器**：删除非参考数据源 `same_surface_section_edges` 及其结果去重调用（`builder.rs` section 候选只保留 split table 的 `blocks_sc`、公共组代表与共享参数边界图像等 reference `BuildSection` 路径）；`ocad-topoalgo` 的 `SweptFaceDomain` 边界修正同时适用于面域判定与 paves。
-- **`bopcurves -2d` 与 `btolx`**：`bopcurves` 在 `-2d` 模式下用 `pcurve_over_range` 为每条 3D 曲线生成 2D 投影；`pcurve_over_range` 采样数从 129 提升到 513 并收紧 `refine_uv_from` 的投影收敛判定（64 次迭代、相对 1e-13 接受），消除高次曲面投影误差；`Tolerance Reached` 按 §44 保持诚实 3D 载体残差，不采用 256 点 pcurve 提升偏差口径（该口径在 bug26509_1 超参考噪声带且会把投影实现噪声混入曲线精度）；`btolx` 的边容差在原维护下限基础上增加对已物化 face pcurves 的 24 点 3D-vs-surface 最大偏差测量（无 pcurve 时保持 maintenance floor），并新增单测覆盖。
-- **参考噪声记录**：M3 的参考 2.83124985e-7 为参考自身 `GeomInt_WLApprox` 同时近似 3D/pcurve 的残差；本仓不复制该近似噪声，`bopcurves -2d` 改为真实 pcurve 偏差口径后为约 2.23e-10，按 §44 记录为参考噪声钉（官方 profile 下 M3 预期仍差，不作为本仓几何缺陷）。
 
 ### 168.3 实现与验证
 
@@ -3036,13 +2988,6 @@ bool 12/12, 哨兵全绿. 测量层 ocad-topoalgo 零改动, 语料门与 pin �
 - 球载波分派：`shares_sphere_carrier` 的旧布尔路径带同载体球面特殊处理，B7/B9、C9/D1/D4/D5 依赖它；D8/D9 的结果为双壳双实体（V6/E11/W8/F8/SHELL2/SOLID2 与 V6/E12/W8/F8/SHELL2/SOLID2），旧单壳重建的验证拒绝该形状，而 SplitEngine/Builder 的多 cell 路径能给出参考拓扑。
 - `prism` 基面：N6 的 `aface` 顶层为单面壳（SHELL1/FACE1/SOLID0）；参考 `prism` 接受单面或单面壳，旧实现只接受无壳单面（`single_face` 要求 `len_shells()==0`）。上游 469c759 的通用回退已把条件放宽为 `len_faces()==1 && len_solids()==0`，本提交 rebase 后无需保留独立改动。
 
-### 170.2 决策
-
-- `ocad-topoalgo/src/classify.rs` 新增 `halfspace_side_class`：对无空洞的单面 solid（排除 Sphere/Torus 全闭合面）用载体逆映射求足点与法向，按有效外法向（`geometry.sense` 与壳 face-use 组合）划分材料侧，边界容差内返回 `OnBoundary`；`classify_point_cached` 在射线阶梯前走该分支。`ocad-draw/src/topology.rs::halfspace` 改用 `face_body` 抽取输入面并保留原壳 face-use 朝向（翻转时整体取反），不再复制输入壳，输出与参考一致的单壳单实体。
-- `ocad-modeling/src/boolean.rs::table_split::split_from_engine` 在构造截面片前把区间端点投影回端点顶点：当两端投影距离在顶点容差内且两端都相对区间端点内收（`t0-range.0 > 0` 且 `range.1-t1 > 0`）时取投影参数；限制双侧内收避免误改单侧浮点微小偏差（H2 回归即由此产生）。仅此预处理，不改变 `drop_redundant_sections` 的几何去重规则。
-- `region_kept` 的 Fuse 路径先用 `region_interior_uv`/`sphere_loop_interior_uv` 取区域内部见证点，对另一实体分类：Inside 丢弃自然、Outside 保留；OnBoundary 时仅同载体（`body_has_same_carrier_at`）且两侧偏移探测确认同向外法向（`material_other == Inside` 且 `void_other == Outside`）才走“保留 A、丢弃 B”的同面去重；反向接触面（如并排盒共享面）继续原有片循环并按 void 侧被对方占据丢弃。原 Fuse 片循环前移 `other_in != other_out` 缝点跳过逻辑，避免边界片中点误判；原非 Fuse 的同判据去重保留在原位或合并，Cut/Common 语义不变。
-- `ocad-modeling/src/builder.rs::boolean_with_builder` 先尝试共享球载体旧布尔路径；仅在旧路径返回 `Err`（例如 D8/D9 的单壳验证拒绝多实体结果）时继续走 SplitEngine/Builder 多 cell 路径。
-
 ### 170.3 实现与验证
 
 - 代码：`crates/ocad-draw/src/topology.rs`（半空间）、`crates/ocad-topoalgo/src/classify.rs`、`crates/ocad-modeling/src/{boolean.rs,builder.rs}`。
@@ -3061,42 +3006,11 @@ bool 12/12, 哨兵全绿. 测量层 ocad-topoalgo 零改动, 语料门与 pin �
 - 面域精确回退的探测射线：`BRepClass_FClassifier.cxx` 调 `TopClass_FaceClassifier.pxx:30-145`；射线由 `BRepClass_FaceExplorer.cxx:111-280` 的 `Segment`/`OtherSegment` 选定（`Probing_Start=0.123`、`Probing_Step=0.2111`、`Probing_End=0.7`，从查询点指向边曲线上的探测点，剔除过近点、近切方向、两端共线方向，并用 `IntRes2d` 精确求射线与边的交点）；`CSLib_Class2d::SiDans` 的多边形容差带判 Uncertain 时转回精确面分类器。本仓旧 `exact_loop_inside` 固定水平 +u 射线，射线恰好经过圆弧接缝采样点（`v=0`）时半开区间规则漏算/多算交点，C7 的近边缘点被误判 Outside。
 - 既有 pave block 的 MakeBlocks 后处理：`BOPAlgo_PaveFiller_6.cxx` `MakeBlocks` L649-1155 在构造每对截线块后调用两种 `ProcessExistingPaveBlocks`（L3087-3290：截面边/实体边包围盒相交时检查既有 ON/IN block 的边面距离；L3186-3290：`PutBoundPaveOnCurve` 生成的有界顶点与既有 block 的 `ComputeVE` 判定），把命中的既有 pave block 经 `PreparePostTreatFF`（L3624-3656）加入后处理；`PostTreatFF`（L1180-1688）在同批截面边与既有边上运行子 PaveFiller，把既有边的 pave block 在落点处切分并写回 `aDMExEdges`/顶点 SD，随后 `UpdateFaceInfo`（L1688-1790）与 `UpdatePaveBlocks`（L3694）更新面书与 pave block。本仓 `make_blocks.rs` 的 `process_existing_bound_vertices`/`process_existing_after_edge` 此前只登记面书，没有对既有 block 落 cut 或切分；B5 的 b60 样条边 `row 6` 因此保持单段，面环被切成少一块区域（结果 20 面/4 实体，参考 24 面/6 实体）。
 
-### 171.2 决策
-
-- `classify.rs` 样条射线命中在 `push_domain_uv_hit` 前过滤 `distance <= t.linear`，与其他面型（平面/圆锥/圆环/扫掠）的正向过滤口径一致；新增样条背后命中单测断言。
-- `domain.rs::SweptFaceDomain` 的精确回退改为参考式探测射线阶梯：先试 `(1,0)`、`(0,1)`，再按边界链内部采样点（0.123/0.3341/0.5452 分数位置）生成探测方向；每条射线沿边曲线 64 段采样求 2D 有向距离 `cross(dir, p - q)`，符号变化二分到根后按射线正向参数计数，采样点落在射线容差带内即判该方向歧义并换下一方向；所有方向歧义时再退回 `exact_periodic_inside`/`winding_side`。周期面仍走既有周期分类器。
-- `make_blocks.rs` 后处理：在 `post_treat_ff` 生成截面段并融合端点后，把截面段端点（以及 `PutBoundPaveOnCurve` 的 bound 顶点）对两接触面 ON/IN 既有 block 的端点投影按 `tol_v + tol_e + CONFUSION` 判定，命中则在既有 segment 上追加该顶点的 interior cut，复用既有 `split_pave_blocks` 切分池，并把面书 `blocks_on/in/sc` 与 `pb_faces_map` 由旧 segment 重映射到新段。**与参考的差异（已记录）**：参考把这些既有 block 交给 `PostTreatFF` 的子 PaveFiller 通过 VE/EE 自动切分；本仓暂不递归启动子 SplitEngine，而是直接按同一投影落点追加 cut 并切分，语义等价于参考子 PaveFiller 对该单顶点-单边命中的结果，后续接入通用子 PaveFiller 后再替换此局部路径。
-
 ### 171.3 实现与验证
 
 - 代码：`crates/ocad-topoalgo/src/{classify.rs, domain.rs, make_blocks.rs, phases.rs}`（`split_pave_blocks` 改为 `pub(crate)` 供 MakeBlocks 后处理复用）。
 - 单测：`planar_spline_patch_ray_hits_respect_the_patch_bounds` 增加射线原点后方交点必须被过滤的断言；`domain.rs` 新增 `disc_rim_points_classify_through_the_exact_ray_fallback`（圆盘边缘内外 1e-6 处经精确探测射线判定）；`ocad-topoalgo --lib` 113/113 通过。
 - 语料（官方 profile，默认快速路关闭）：`boolean/boptuc_complex` **60 passed / 0 failed / 13 skipped(data)**（基线失败 B5/B7/C7/F8/F9 全部修复；B5 拓扑 14 顶点/36 边/24 面/6 壳/6 实体与参考一致，B7 面积 23235.6/体积 187500、C7 面积 12566.4/体积 9817.48 与参考一致）。回归抽检：`boolean/bfuse_simple` **102 passed / 0 failed**；`boolean/bfuse_complex` **95 passed / 19 failed / 51 skipped(data)**（§166 旧基线 94/20/51，未引入回归）；`bcut_simple` 的 G6 走通用 `split_mutual_section_crossings` 在 debug 下耗时数分钟，本轮未跑完该网格。
-
-## 172. 布尔通用路径极慢点审计：周期缝裁剪、互交分割与边面重合判定参考化 (2026-12-24)
-
-### 172.1 参考与审计结论
-
-- G6（`bcut_simple`）极慢根因（自写实现偏差）：`ff.rs::boundary_cuts` 是自写参数域裁剪。Revolution 面的子午截面曲线贴在周期缝 `u≈0/2π` 上时，投影噪声使原始 `u` 在 0/2π 间跳变且缝值符号翻转；旧逻辑对每对相邻样本用原始 `u` 差值 `>π` 加缝值异号判根，产出 237 个伪缝切分（236 段子曲线），随后 `split_mutual_section_crossings` 的自写 O(n²·96²) 最近样本扫描在 debug 下耗时数分钟。参考的截面域裁剪以面参数域边界/裁剪环为准，周期缝本身不是域边界；贴合缝的曲线不应因采样噪声产生缝根。
-- `split_mutual_section_crossings` 的角色：参考 `BOPAlgo_PaveFiller_6.cxx:1180-1688`（`PostTreatFF`，段首 "Intersection of section edges" L1402）把截面边加入子 `BOPAlgo_PaveFiller`（`aPF.SetArguments(aLS)` L1406）做截面边之间的 EE 求交，得到切触节点的共享顶点/切分；本仓 §171 已记录不递归启动子 PFF，此函数是局部替代。旧实现对每对曲线 96×96 全对全采样扫描，是自写复杂度，不是参考算法；空间哈希只改变候选邻域搜索方式，保留相同采样数、距离门与 Newton 精化。
-- pf_staged 极慢根因（自写实现偏差）：`ef.rs::line_surface_parts` 的 `grid_counts` 在移植参考 `Adaptor3d_HSurfaceTool.cxx:27-120` 的 `NbSamples`（`NbUKnots*UDegree`、>10 才按窗口缩放、5..50）后加了无依据的 `.max(20)` 下限；参考 `IntCurveSurface_ThePolyhedronOfHInter.cxx:46-55` 把有效剖分下限钳到 3、`IntCurveSurface_Inter.pxx:206-215/604-613` 上限钳到 40，双线性样条 twin 只需 3×3 剖分而非 20×20。另一个自写热点是 `line_rides_surface` 用 17 个采样点 × 全部网格三角形的最近点扫描，再加 5 个网格点投影；参考 `IntTools_BeanFaceIntersector::Perform`（L288-350）先做 `TestComputeCoinside`（L2129-2200）：23 段采样（首尾 + 21 个内点，`Distance` 走面参数界限内的投影）在 `criteria` 内即判整段重合；只有非重合才走求交臂。
-- `generic_edge_face_parts` 的投影热点（自写实现偏差）：旧实现对 96 个曲线采样点逐个调用无种子的全局 `surface_to_uv`（样条每点 8×8 网格 + 多起点 Newton，离面点也会跑满多起点），且不经参考的 `TestComputeCoinside` 23 点快速出口；对 NURBS twin 的边面配对（大量远离面的边面组合）代价极高。参考对任意曲线类型同样先做 23 点重合判定、失败即进入求交/极值臂；本仓给通用极值采样加逐点参数种子延续，且把重合判定应用到通用曲线臂。
-- 参考的面分类器缓存（pf_staged 采样热点）：用 macOS `sample` 采样 pf_staged 发现 `phase_ef -> compute_vf -> point_in_domain -> SweptFaceDomain::new` 反复重建整张面的 UV 链/边界折线（`local_step` 外每个顶点-面分类都重建一次，SweptFaceDomain::new 内对每条边做 `surface_to_uv_seeded` 样条投影）。参考 `IntTools_Context::FClass2d`（`IntTools_Context.cxx:225-242`）按面缓存 `IntTools_FClass2d`，所有分类经 `IsValidPointForFace`（同文件 L597）复用该面分类器，不按查询重建。本仓 `SweptFaceDomain::new` 是查询无关的面域表，却只在 make_blocks 通过 `FaceDomainCache` 复用，phases 里的 `compute_vf`/`compute_vf_over_band`/`in_domain_tol`/force-EF 检查仍走无缓存 `point_in_domain`。
-- 参考的求交臂：`IntTools_BeanFaceIntersector.cxx` `bLocalize` 仅对 Bezier/Other 或 BSpline（次数>2 且双向 knot 数>2）启用局部网格；线/一般曲线与非二次曲面的 `IntCurveSurface_HInter` 在 `IntCurveSurface_Inter.pxx:532-700` 使用按 `NbSamplesU/V` 采样的多面体相交。本仓 `ParamMesh` 的采样规模、`3..40` 剖分钳制、UV 重心偏差 ×1.2 的 deflection 已按参考公式对齐（deflection 公式见 §168 记录），Newton 精化沿用既有通用求交阶梯。
-- 采样还显示 pf_staged 剩余时间集中在 `ff::spline_section_curves -> param_surface::march_imp_param`（NURBS twin 的解析-参数化面面向行走）与样条 `point_and_derivatives` 基础求值；`march_imp_param` 是 §168 已记录的参考 `IntPatch_ImpPrmIntersection` 行走移植，不是自写算法，本轮未改其语义。但注意其内部种子网格 `nu=nv=33` 固定密度未按参考 `IntTools_TopolTool::ComputeSamplePoints`（`IntTools_TopolTool.cxx:320-390`：BSpline `NbKnots*Degree` 下限 10、`Analyse` 极点分析、各向异性加倍）和 `IntStart_SearchInside.gxx:62-170`（用 `T->SamplePoint(i)` + 局部 ±du 窗）推导，属 §168 已记录的矩形窗口形态简化延续，列为后续性能项（本轮只修明显自写错误/遗漏，不冒然改变种子语义）。
-
-### 172.2 决策
-
-- `ff.rs::boundary_cuts`：周期轴缝检测以 `SEAM_FLAT=1e-8` 的四样本窗口识别平缝段，平缝段的孤立缝样本与原始 `u` 跳变均不产出切分；`split_mutual_section_crossings` 保留 96 采样、最近样本距离门和 2D Newton 精化，改用空间哈希（单元边长 1.5×最大采样弦长，3×3×3 邻域）找候选样本对，去掉全对全 O(n²·96²) 扫描。
-- `ef.rs::edge_face_parts_in`：删除 `grid_counts` 的 20 下限，改为参考 `NbSamples` 公式（Spline `distinct_knots*degree`，Extrusion/Revolution (10,15)，其余 (10,10)）+ 窗口缩放 + `clamp(3,40)`；`line_surface_parts` 先调用 `curve_rides_surface`（参考 23 段重合判定，含 `finite_window` 有界投影与区间中点面域检查），未重合才构建 `ParamMesh`；通用臂在 `generic_edge_face_parts` 前同样先做 `curve_rides_surface`，未重合时采样投影改为有界窗口 + 逐点种子延续（`project_window_point` 有界窗：种子 Newton 命中容差带即返回，否则 8×8 窗扫描 + 最多 3 个分散种子精化）。
-- `engine.rs` 增加每操作数 `FaceDomainCache`（`RefCell` 包装进 `SplitEngine::face_domains`），提供 `point_in_domain_cached`；`phases.rs` 的 `compute_vf`/`compute_vf_over_band`/`in_domain_tol`/force-EF 检查改用该缓存，面域表在引擎生命周期内只构建一次（参考每个引擎上下文按面缓存 2D 分类器）。
-- 保留的差异（记录）：参考 `bLocalize` 按面类型/次数分派局部网格臂与精确求交/极值臂；本仓对未重合的线面/一般曲线面仍统一走参考采样规模的多面体网格三角扫 + Newton 精化，未拆分 `IntCurveSurface_HInter` / `Extrema_ExtCS` 的独立实现；`split_mutual_section_crossings` 仍是 §171 所记子 PFF 的局部替代而非递归子 PaveFiller。
-
-### 172.3 实现与验证
-
-- 代码：`crates/ocad-topoalgo/src/{ff.rs, ef.rs, engine.rs, phases.rs}`。
-- 单测：`ef.rs` 新增 `line_lying_on_a_bilinear_spline_rides_through_coincidence`、`line_crossing_a_bilinear_spline_finds_the_root`、`spline_curve_lying_on_a_spline_face_rides_through_coincidence`；`ff.rs` 新增 `mutual_section_crossing_splits_both_curves`、`far_apart_section_curves_are_not_split`；`ocad-topoalgo --lib` **118 passed**。
-- 语料：`boolean/bcut_simple/G6` **1 passed / 0 failed**，测试内耗时 **4.87–5.23s**（修复前 debug 下数分钟未完成）；`boolean/boptuc_complex` 回归 **60 passed / 0 failed / 13 skipped(data)**（测试内 58.58s）；`ocad-topoalgo --test pf_staged` **2 passed / 0 failed**（`PF staged: 77 aligned, 0 diffing, 77 cases total`），测试内耗时 **306.04s**（交接记录修复前 debug 约 9 分钟；debug + 双测试并行，含 `sample` 显示的剩余行走/样条求值成本），EXIT=0。
 
 ## 173. 按参考重写隐式-参数行走种子网格 (2026-12-24)
 
@@ -3105,17 +3019,6 @@ bool 12/12, 哨兵全绿. 测量层 ocad-topoalgo 零改动, 语料门与 pin �
 - 面域采样阶梯：`IntTools_TopolTool::ComputeSamplePoints`（`IntTools_TopolTool.cxx:78-390`）按曲面类型给出 `NbSamplesU/V`：平面 10×10；圆柱按半径偏转 `2*acos(1-1e-2/r)` 算 U、`span_v/10` 算 V（下限 2、上限 50）；圆锥取 v 两端环半径同式，下限 10；球/环面按环半径/管半径同式，下限 10；拉伸 15×max(15, span_v/10)、回转 15×15；默认 10×10；BSpline `NbUKnots*UDegree`（下限 4），任一方向 >10 时 `Analyse`（同文件 L454-570）按极点二阶差分向量符号变化数给 `nbch+5`，下限 10；再按 `UResolution(1)/VResolution(1)` 的跨度比 ≥10 或 ≤0.1 将对应方向加倍，整体上限 `aMaxNbSample=50`（L85）；`SamplePoint`（L431-452）给出 `(n+1)` 等分格点，`NbSamples`（L420）为两方向乘积。
 - 内部种子：`IntStart_SearchInside.gxx:42-245` 用上述 `NbSamplesU/V`，取 `du=span_u/(NbsampleU*0.5)`、`dv=span_v/(NbsampleV*0.5)`；以曲面分辨率 `UResolution(Confusion)`/`VResolution` 计算分类容差 `max*1000` 并钳到 `du*0.001/dv*0.001`；`umin/umax/vmin/vmax` 内缩 `du/dv*0.01`；遍历 `SamplePoint(1..NbSamples)` 及 12 个近角点（`du/dv*0.02` 与 `*0.005` 偏移），每个采样点构造 `±du/±dv` 局部盒并把采样点夹到内缩窗内；先做 `rvalf^2 > 3*DistPP` 预筛（`DistPP` 为局部盒对角的平方距离），再 `math_FunctionSetRoot` 求根；接收条件 `|Root| <= Tol`、`!Func.IsTangent()`、按面域分类器 `Classify(p2d, Maxtoler, false)==TopAbs_IN` 过滤，并按三维点/UV 容差去重。`IsTangent` 定义在 `IntImp_ZerImpFunc.gxx:121-150`；`Tol` 为 `IntSurf_QuadricTool::Tolerance`（球/柱 `2e-6*radius`，其余 `Confusion`，`IntSurf_QuadricTool.cxx:17-27`）。
 - 边界种子：`IntPatch_ImpPrmIntersection::Perform`（`IntPatch_ImpPrmIntersection.cxx:617-850`）分别调用 `IntPatch_TheSOnBounds`/`IntStart_SearchOnBoundaries`（`IntStart_SearchOnBoundaries.gxx:229-380`：沿真实边界弧至少 100 采样点 `math_FunctionAllRoots`，带值域拒绝、二次曲面走 `IntCurveSurface_HInter` 精确求交；`Perform` L1135+）和 `solins.Perform`（`IntStart_SearchInside`）；边界弧来自 `IntTools_TopolTool` 的面裁剪环。
-- `SplitEngine` 的本仓实现此前用固定 `nu=nv=33` 矩形窗格点、网格边变号与局部 |F| 极小作为种子，并在 F 全零的共面/相切面上把每个采样点当孤立切触，和参考的阶梯/裁剪边界/切触过滤不一致；§172 已将其记录为保留分歧。
-
-### 173.2 决策
-
-- `ocad-brep/src/lib.rs` 新增 `Surface::domain_sample_counts(window)`，按 `ComputeSamplePoints`/`Analyse` 的曲面类型阶梯、极点曲率二阶差分变化数、各向异性加倍与 [2/10,50] 钳制实现采样数；`ParamSurface` 新增 `seed_sample_counts(window)`（默认 10×10）、`boundary_arcs()`（默认空）与 `contains_domain_uv(u,v,tol)`（默认窗内判定），`FfPort`/`FacePort`/`SurfacePort` 委托 `domain_sample_counts`。
-- `ocad-topoalgo/src/domain.rs` 新增 `face_boundary_uv_arcs`：按面边界环遍历边，采样参数顺序（含反向 use）并沿周期轴连续展开，得到 UV 折线；`FfPort` 的 `Domain` 复用 `raw_face_domain` 已有的每边 32 段采样作为边界弧（不再额外做投影），`FacePort` 在 legacy 路径按面缓存边界弧（33 点/边）。
-- `param_surface.rs::march_imp_param_in` 重写种子阶段：
-  - 边界：优先使用 `ps.boundary_arcs()`（无弧时退回矩形窗四边），每条弧按 UV 弦长线性重采样到至少 100 点（参考 `SearchOnBoundaries` 的采样下限），仅做点求值 `F(S(u,v))` 与梯度范数；整条弧落在水平集内（|F|<=tol_root*|grad|）时按弧三维采样点生成边界曲线（有真实面弧时清掉 `coincident_border_curves` 对矩形窗边的重复输出，避免重复曲线在互交分割时爆炸）；孤立零点经 `level_correct` 校正后入种子，符号变化沿弧段二分+`level_correct` 求根。
-  - 内部：取未扩展的 `sample_win = ps.window_near(...)`，用 `seed_sample_counts` 得 `(nbsu,nbsv)`；按参考 `SamplePoint` 公式生成内部采样点并加入 12 个近角点；每个采样点构造 `±du/±dv` 局部盒（同时夹在内缩窗内），用 `level_correct_in_box`（最小范数 Newton，限制在局部盒内）求根；保留参考的 `F²>3*|P1-P2|²` 预筛、`level_ok` 残差门（`tol_root` 按 `IntSurf_QuadricTool` 口径：球/柱 `2e-6*r`，其余 `Confusion`）与 `contains_domain_uv` 面域判定；按参考 `IsTangent` 过滤切触根（`level_normal_sine < TANGENT_SIN` 不生成行走种子）。
-  - 删除固定 33×33 网格、旧网格边扫描、旧孤立切触网格循环与无用的 `bisect_uv`。
-- 保留的差异（记录）：①边界弧为 33 点 UV 折线再线性重采样到 ≥100 点后求 F 根，不是参考的精确边曲线 `math_FunctionAllRoots`；②面域内部判定沿用本仓既有 UV 窗口/矩形 Domain 语义（新增边界弧只在种子边界搜索使用），未改成 pcurve 驱动的 `Classify`；③Bezier 与 BSpline 统一走 BSpline 阶梯（本仓 `Surface` 无独立 Bezier 变体）；④局部求根用水平集最小范数 Newton 而非 `math_FunctionSetRoot` 的欠定求解器。这些均在本节明确记录，后续如继续对齐可按需替换。
 
 ### 173.3 实现与验证
 
@@ -3154,18 +3057,7 @@ bool 12/12, 哨兵全绿. 测量层 ocad-topoalgo 零改动, 语料门与 pin �
 - 参考内面分类：`BOPAlgo_Builder::FillIn3DParts`/`BuildDraftSolid`（`BOPAlgo_Builder_3.cxx:97-375`）为每个源实体建立草稿实体（自身面图像，含同域代表面）；`BOPAlgo_Tools::ClassifyFaces` 对不在草稿面集内的图像面调用 `BOPTools_AlgoTools::IsInternalFace(face, draftSolid, edgeFaceMap, Precision::Confusion(), ctx)`（`BOPTools_AlgoTools.cxx:807-980`）。角度法：`MinStep3D`（`BOPTools_AlgoTools.cxx:2243-2310`，步长 `2*(tolE+tolF)`，球/一般面最小 `5e-4`，曲率半径 >100 再加大；`UVBounds` 的 `2*UResolution/VResolution > span` 判小面）；`GetFaceDir`（`BOPTools_AlgoTools.cxx:2118-2160`）→ `FindPointInFace`（2168-2240）→ `GetApproxNormalToFaceOnEdge`/`PointNearEdge`（`BOPTools_AlgoTools3D.cxx:443-760`，含 `PointInFace` hatch 回退）；`GetFaceOff`（`BOPTools_AlgoTools.cxx:994-1105`）以 `AngleWithRef`（`gp_Dir.cxx:55-82`，轴 `DTF = DN1 ^ DBF1`）选择最小夹角面，`abs(angle) < Precision::Angular (1e-12)` 或与前最小角差 `< Precision::Confusion (1e-7)` 判不可决并回退；回退 `ComputeState(face, solid)`（`BOPTools_AlgoTools.cxx:660-780`）取首个不属于实体边的面边中点（或面内点）用 `BRepClass3d_SolidClassifier`（容差 1e-7）分类。`BOPTools_AlgoTools2D::IntermediatePoint` 参数为 0.43213918（`BOPTools_AlgoTools2D.cxx:404-412`），`Precision::SquareConfusion` 为 1e-14。
 - 参考面法向：`BOPTools_AlgoTools3D::GetNormalToFaceOnEdge` 返回曲面一阶导数叉积（`Surface::D1`），`GetFaceDir`/`FaceNormal` 仅当 `TopoDS_Face::Orientation() == REVERSED` 时反向；不按“几何外法向”重定向。`b132` 的独立柱面帧 `Position().Direct()==false` 时该叉积指向轴心，参考法向随面朝向保留该方向；本实现必须使用同一约定，否则角度法把候选面判成错误夹角（H5/H7 回归的根因）。
 - 单元面集归属：`BOPAlgo_Builder::BuildSplitSolids`（`BOPAlgo_Builder_3.cxx:413-560`）对每个源实体的草稿面集加入内面正反两份后用 `BOPAlgo_BuilderSolid` 分裂成单元；`BOPAlgo_BOP::BuildRC`/`BuildResult`（`BOPAlgo_BOP.cxx:583-790`，`aMSetArgs`/`aMSetTools` 的 `BOPTools_Set` 比较）按面集对应选择 Common/Cut 保留单元，不按单元内点做几何采样。本实现以单元面 ID 集作键、以该单元由哪些源实体的分裂结果产生来填 `sides`，与参考面集归属同构。
-- 壳内空腔归属：`BOPAlgo_BuilderSolid::PerformAreas`（`BOPAlgo_BuilderSolid.cxx:580-780`）通过 `IsHole`（`BRepClass3d_SolidClassifier(shell).PerformInfinitePoint`）区分外法向/反向孔壳，`IsInside(holeShell, solid)` 使用 `ComputeState(face, solid, Precision::Confusion())`：该壳首面找不在实体边界的边并按 0.432 中点分类，否则取面内点分类。本实现 `is_inside_hole_shell` 按同一面点/边中点路径分类；壳正负向沿用既有点分类多数判定（几何外法向），内面角度法采用参考面法向。
-
-### 175.2 决策
-
-- `crates/ocad-draw/src/brep_reader.rs`：顶点焊接仅在同 BRep 顶点记录内进行，保留容差球重叠的不同记录（`restores_distinct_vertex_records_within_overlapping_tolerances` 固定 b201）。
-- `crates/ocad-modeling/src/builder.rs`：
-  - 面/边/顶点容差从源几何与 `Split` 表行传播：`FaceImage`/`FaceDef` 携带面容差与最大边界边容差，`EdgeDef` 携带边容差并随焊接取最大，`FaceImage` 同域判定用参考 `AreFacesSameDomain` 公式（面 tolerances 求和 + `Precision::Confusion`，有界平面同边集直接合并）；J1 透镜面因 0.006 容差合并，去掉 `tiny` 区域字段与跳过规则。
-  - 删除旧“其他实体样本点 Inside”内面判定，完整移植参考 `IsInternalFace`：`MinStep3D`、`FindPointInFace`、`GetFaceDir`、`GetApproxNormalToFaceOnEdge`/`PointNearEdge`/`PointInFace` 回落、`GetFaceOff` + `AngleWithRef` 判据、`ComputeState` 面回退；候选面已在草稿面集内（同域共享面）直接跳过。
-  - 删除 `in_other` 几何采样与壳面样本聚合：单元 sides 只来自按面 ID 集键合并各源分裂单元（参考 `BOPTools_Set` 面集归属）；空腔归属改用 `is_inside_hole_shell` 的 `ComputeState` 边中点/面内点分类。
-  - 面法向改为参考 `D1U×D1V` 并按 TopoDS 面朝向反转；朝向由面环 UV 绕向求得（`face_loop_forward`，球面按源面 `sense` 约定），修复 `b132` 左/间接帧柱面、`b132` 平面 H5/H7 与 `cone_solid` 参数化差异下的误分类。
-- 保留差异：`point_in_face_by_edge` 的 hatch、`face_uv_bounds` 的 UV 范围与 `project_to_face` 的有界投影用 64/16 点离散/参数钳制实现参考 `Geom2dHatch`/`BRepTools::UVBounds`/`Extrema_ExtPS` 的数值行为；`face_loop_forward` 以边界 UV 采样绕向判定参考 TopoDS 面朝向（球面按源面 `sense`，避免极点经线 UV 跳变）；`Parabola`/`Hyperbola` 截面仍不进入布尔裁剪；壳正负向多数判定沿用既有点分类方式（几何外法向），未改成参考 `IsHole` 的随机线重试。
-- `crates/ocad-modeling/src/boolean.rs` 的截面重写见 §176。
+- 壳内空腔归属：`BOPAlgo_BuilderSolid::PerformAreas`（`BOPAlgo_BuilderSolid.cxx:580-780`）通过 `IsHole`（`BRepClass3d_SolidClassifier(shell).PerformInfinitePoint`）区分外法向/反向孔壳，`IsInside(holeShell, solid)` 使用 `ComputeState(face, solid, Precision::Confusion())`：该壳首面找不在实体边界的边并按 0.432 中点分类，否则取面内点分类。
 
 ### 175.3 实现与验证
 
@@ -3179,16 +3071,8 @@ bool 12/12, 哨兵全绿. 测量层 ocad-topoalgo 零改动, 语料门与 pin �
 - 边界搜索：`IntPatch_ImpImpIntersection::Perform`（`IntPatch_ImpImpIntersection.cxx:2545-2900`）在 `isPostProcessingRequired && !SameSurf` 时以 `IntPatch_ArcFunction` 设置对侧支撑二次曲面，调用 `IntPatch_TheSOnBounds::Perform`（`IntStart_SearchOnBoundaries.gxx`，参考实现按 `Domain` 的边界弧遍历）求每条边界边与对侧曲面的交点/切点，再由 `IntPatch_ImpImpIntersection` 的 `PutPointsOnLine`/`FindLine` 投影到截面线并记录 `(P, tol=max(TolArc, projection distance))`。本实现 `section_boundary_breaks` 对非同一域截面逐边界边调用 `curve_surface_hits`（精确解析闭式 + `implicit_polling_hits` 100 点离散/二分/局部极小），端点落在对侧支撑面时也加入，并用 `raw_section_param` 投影、`distance` 扩大端点容差。
 - 截面线构造裁剪：实际使用的线构造器为 `GeomInt_LineConstructor`（`GeomInt_LineConstructor.cxx:106-118, 340, 674-700, 895-940`；`IntPatch_LineConstructor` 为独立诊断类）：`Tol = 35 * Precision::PConfusion() = 3.5e-8`，`RejectMicroCircle` 拒绝半径/长轴小于 `35*PConfusion` 的微圆，顶点参数归一化到 `[0,2π)`、排序、重复阈值 `1000 * PConfusion() = 1e-6`，首尾 wrap 合并为 `last -> first+2π`，每段取中点在两矩形参数域内分类；`IntPatch_ImpImpIntersection::IntCyCy` 对等半径圆柱交椭圆加入 0/2π 及 π/2、3π/2 的多重点（本实现 `ocad_geomalgo::cylinder_cylinder_ellipse_nodes`）。
 - 相切/椭圆闭式：`IntPatch_ImpImpIntersection::IntPCy`（`IntPatch_ImpImpIntersection.cxx:3200-3255`）平面-圆柱相切时生成切触线；相切/椭圆闭式对应 `IntAna_QuadQuadGeo`。本实现 `curve_surface_hits` 的 Line-Cylinder 判别式在 `disc < 0` 且最小隐式值落在 `2*r*tol + tol²` 时取切点，Circle-Plane 用 `n_perp = |n·(x_dir,y_dir)|` 的正弦/余弦形式并接受切线带，修复 E3/E4 两条切母线与椭圆端点。
-- 同域边界：同一域/重叠面的截面不是支撑面交线，而是双方边界边在对方参数域内的印记；参考在 `BOPAlgo_PaveFiller` 的边-边阶段（`IntTools_EdgeEdge`）求这些边界交点。本实现 `section.same_domain` 分支直接对宿主面边界边与截面线做曲线-曲线求交（线与圆用 `ocad_geomalgo::curve_curve` 闭式，其余用采样配对+Newton），取代旧实现把同一域截面误按异面支撑面搜索（导致 L3/L7/L9 缺断点）。
-- 容差传递：`IntTools_FaceFace` 的 `TolArc = TolF1 + TolF2`（`IntTools_FaceFace.cxx:386`）；`BOPTools_AlgoTools::UpdateVertex` 将顶点容差增长到顶点与曲线点距离；`BOPAlgo_PaveFiller`/`MakeEdge` 边容差来自 `aTolR3D + DTolerance`；分割表行容差经 `Split` 传播到 builder 的顶点/边/面。旧实现用 `1e-5` 顶点焊接下限与 `max(t.linear, section.reached, 1e-5)` 端点吸附容差；本次删除这些工程常数与自由裁剪快照块。
-
-### 176.2 决策
-
-- `crates/ocad-modeling/src/boolean.rs`：
-  - `section_boundary_breaks` 对非同一域截面统一走参考边界弧/对侧支撑面搜索并返回精确边界点 `(param, point, tol)`；`same_domain` 走边界边-截面边曲线交；移除 512 点椭圆成员扫描、1e-4 切触聚类、固定 `1e-4`/`1e-5` 阈值与吸附容差块。
-  - 周期圆/椭圆裁剪按 `GeomInt_LineConstructor::TreatCircle` 实现：微圆拒绝、0 断点、归一化/重复阈值、中点双侧域分类、wrap 区间；`SectionData` 加 `tolerance`（`TolArc` 和）与 `nodes`（`IntCyCy` 多重点）。
-  - 截面端点吸附到边界候选精确点并按 `max(边界点容差, 端点偏差)` 注册顶点；顶点池 `Split::vertex_with_tolerance` 使用 `tol + existing + Precision::Confusion`；`Split` 存储 `section_tolerances` 与 `EdgePiece.tolerance`；`split_table_to_split` 保留表行顶点身份（按 RowId 独立插入，不因源边大容差误焊不同顶点记录——K2 的修复点）并传播行容差到拆分后的边/截面片。
-- 保留差异：`raw_section_param` 对椭圆用 `atan2(rel·x_dir/a, rel·y_dir/b)` 精确投影；`Parabola`/`Hyperbola` 截面仍不产出裁剪片；`PutToBoundary` 仅用于参考行走路径，当前解析截面由边界搜索直接给出精确截点，因此删除旧的自造吸附块而非保留近似回退。
+- 同域边界：同一域/重叠面的截面不是支撑面交线，而是双方边界边在对方参数域内的印记；参考在 `BOPAlgo_PaveFiller` 的边-边阶段（`IntTools_EdgeEdge`）求这些边界交点。同域截面的边界交点属于该边-边阶段。
+- 容差传递：`IntTools_FaceFace` 的 `TolArc = TolF1 + TolF2`（`IntTools_FaceFace.cxx:386`）；`BOPTools_AlgoTools::UpdateVertex` 将顶点容差增长到顶点与曲线点距离；`BOPAlgo_PaveFiller`/`MakeEdge` 边容差来自 `aTolR3D + DTolerance`；分割表行容差经 `Split` 传播到 builder 的顶点/边/面。
 
 ### 176.3 实现与验证
 
