@@ -3096,3 +3096,10 @@ bool 12/12, 哨兵全绿. 测量层 ocad-topoalgo 零改动, 语料门与 pin �
 - 代码：`crates/ocad-geomalgo/src/{implicit.rs, surface_surface.rs}`、`crates/ocad-topoalgo/src/{domain.rs, measure.rs}`、`crates/ocad-modeling/src/boolean.rs`。
 - 单测/静态：`ocad-geomalgo --lib` **116 passed**、`ocad-topoalgo --lib` **118 passed**、`ocad-modeling --lib` **142 passed**、`ocad-draw --lib brep_reader` **3 passed**；`cargo clippy -p ocad-geomalgo -p ocad-topoalgo -p ocad-modeling -p ocad-draw --all-targets -- -D warnings -A missing_docs`、`cargo fmt --all` 通过。
 - 语料（官方 profile，单进程批处理）：回归 `boolean/bfuse_simple` **102 passed / 0 failed / 0 skipped**；`boolean/bcut_complex/F1` **1 passed**（圆环极点/面积 56064.6）、`H3` **1 passed**（472107）、`I2`、`I6` 均 **1 passed**（本轮由失败转通过）。本轮尚未重新跑完 `bcut_complex` 全网格（F2/F9/H4 等仍失败，继续定位）。
+
+## 178. 样条面面积边界积分的奇异边界节点处理 (2026-12-25)
+
+### 178.1 参考 (规则 6, 只读)
+
+- 参考面积积分：`BRepGProp_Gauss.cxx` `Compute`（L534-1103）与 `BRepGProp_Face.cxx`（L164-470、L650-760）在面参数域内按 Gauss 节点求积并沿边界 pcurve 组织积分，节点落在面参数域内部，避免在参数化退化边界点上求逆度量。本仓 `ocad-topoalgo/src/measure.rs` 的 `spline_boundary_integral`、`bilinear_face_volume` 与 `offset_face_integral` 用 Green 边界线积分，边界 Gauss 节点落在表面 Jacobian 行列式为零的退化边界/极点时，`(u' , v')` 的逆度量无定义；参考等价处理是忽略这些零测度且无定义的点而不是拒绝整个面的面积。现三个边界积分分支在 `!det.is_finite() || det <= 1e-30` 时跳过该节点。
+- 验证：`boolean/bcut_complex/Q9` **1 passed**（面积 57618.4 与参考一致；此前 `checkprops` 报 `measurement does not support this geometry`）。`ocad-geomalgo --lib` 116、`ocad-topoalgo --lib` 118、`ocad-modeling --lib` 142、`ocad-draw --lib brep_reader` 3 全部通过，clippy/fmt 通过。

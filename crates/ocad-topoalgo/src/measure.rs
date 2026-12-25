@@ -1048,7 +1048,8 @@ fn spline_boundary_integral(
                 let (g00, g01, g11) = (su.dot(&su), su.dot(&sv), sv.dot(&sv));
                 let det = g00 * g11 - g01 * g01;
                 if !det.is_finite() || det <= 1.0e-30 {
-                    return Err(MeasureError::Unsupported);
+                    // Singular boundary nodes carry no defined parameter rates.
+                    continue;
                 }
                 let (a, b) = (su.dot(&dp), sv.dot(&dp));
                 let integrand = if use_v_primitive {
@@ -1164,7 +1165,8 @@ fn bilinear_face_volume(
                 let (g00, g01, g11) = (su.dot(&su), su.dot(&sv), sv.dot(&sv));
                 let det = g00 * g11 - g01 * g01;
                 if !det.is_finite() || det <= 1.0e-30 {
-                    return Err(MeasureError::Unsupported);
+                    // Singular boundary nodes carry no defined parameter rates.
+                    continue;
                 }
                 let (a, b) = (su.dot(&dp), sv.dot(&dp));
                 let u_speed = (g11 * a - g01 * b) / det;
@@ -1975,7 +1977,8 @@ where
                 let (g00, g01, g11) = (su.dot(&su), su.dot(&sv), sv.dot(&sv));
                 let det = g00 * g11 - g01 * g01;
                 if !det.is_finite() || det <= 1.0e-30 {
-                    return Err(MeasureError::Unsupported);
+                    // Singular boundary nodes carry no defined parameter rates.
+                    continue;
                 }
                 let (a, b) = (su.dot(&dp), sv.dot(&dp));
                 let dv_dt = (g00 * b - g01 * a) / det;
