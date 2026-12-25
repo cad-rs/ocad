@@ -20,6 +20,7 @@ mod phases;
 mod process_de;
 pub mod projection;
 pub mod query;
+pub mod resolution;
 pub mod shrink;
 
 pub use crate::domain::{
@@ -31,7 +32,8 @@ pub use crate::domain::{
 pub use bounds::{BodyBounds, body_bounds, body_bounds_tight};
 pub use classify::{
     ClassifyCache, ClassifyError, PointClass, RayFaceHit, RayFaceHits, SplineRayGrid,
-    classify_point, classify_point_cached, ray_face_hits, ray_face_hits_prepared,
+    classify_point, classify_point_cached, classify_point_in_body, ray_face_hits,
+    ray_face_hits_prepared,
 };
 pub use engine::{
     Phase, PhaseSummary, RunReport, SplitEngine, SummaryCounts, SummaryEdge, SummaryFace,

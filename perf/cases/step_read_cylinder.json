@@ -1,0 +1,23 @@
+{
+  "id": "step/read-cylinder",
+  "group": "step",
+  "requires": ["load_file", "step_read"],
+  "prepare": [
+    {"let": "file", "op": "load_file", "args": {"path": "perf/corpus/fixtures/cylinder.step"}}
+  ],
+  "timed": {
+    "op": "step_read",
+    "args": {"file": "$file"}
+  },
+  "verify": {
+    "expect": {
+      "valid": true,
+      "closed": true,
+      "volume": 9424.77796076938,
+      "volume_rel": 1e-6,
+      "area": 2513.2741228718345,
+      "area_rel": 1e-4
+    }
+  },
+  "timeout_s": 60
+}

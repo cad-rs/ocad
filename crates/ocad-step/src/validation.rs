@@ -9,15 +9,18 @@
 //! Length-derived figures are converted to millimetres through the item's
 //! derived unit; centroids use the representation context's length unit.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use nalgebra::{Point3, Vector3};
+use ocad_brep::{Body, Curve3, Surface};
 use ocad_math::Tolerances;
+use ocad_topo::FaceId;
 
 use crate::access::{
-    first_string, has_group, keyword_has_group, number_of, reference_at, reference_of,
-    simple_keyword, string_at,
+    entities_matching, first_string, has_group, keyword_has_group, number_of, reference_at,
+    reference_of, simple_keyword, string_at,
 };
+use crate::entity_table::EntityLookup;
 use crate::geom::MappedFile;
 use crate::parser::{Entity, Param};
 use crate::units::{Facet, group_params, unit_factor};
@@ -255,7 +258,7 @@ fn measure_definition(file: &MappedFile, definition: u64, t: &Tolerances) -> Mea
             let volume = volume.abs();
             part.solid_volume += volume;
             part.solid_area += area;
-            match mesh_centroid(body, true) {
+            match planar_solid_centroid(body).or_else(|| mesh_centroid(body, true)) {
                 Some(centroid) if volume > 0.0 => {
                     solid_moment += centroid.coords * volume;
                     solid_weight += volume;
@@ -277,7 +280,7 @@ fn measure_definition(file: &MappedFile, definition: u64, t: &Tolerances) -> Mea
                 }
             }
             part.sheet_area += area;
-            match mesh_centroid(body, false) {
+            match planar_sheet_centroid(body).or_else(|| mesh_centroid(body, false)) {
                 Some(centroid) if area > 0.0 => {
                     sheet_moment += centroid.coords * area;
                     sheet_weight += area;
@@ -297,6 +300,132 @@ fn measure_definition(file: &MappedFile, definition: u64, t: &Tolerances) -> Mea
         None
     };
     part
+}
+
+fn planar_face_moments(
+    body: &Body,
+    face: FaceId,
+    n_out: Vector3<f64>,
+) -> Option<(Point3<f64>, f64)> {
+    let geometry = body.face(face).ok()?;
+    let Surface::Plane(plane) = &geometry.surface else {
+        return None;
+    };
+    let origin = plane.origin();
+    let u = plane.u_dir();
+    let mut v = plane.v_dir();
+    if plane.normal().dot(&n_out) < 0.0 {
+        v = -v;
+    }
+    let loops = body.topo().face_loops(face)?;
+    if loops.is_empty() {
+        return None;
+    }
+    const ORDER: usize = 24;
+    let xs = ocad_math::gauss_points::gauss_points(ORDER);
+    let ws = ocad_math::gauss_points::gauss_weights(ORDER);
+    let mut area = 0.0;
+    let mut moment_x = 0.0;
+    let mut moment_y = 0.0;
+    for lp in loops {
+        for use_ in &lp.uses {
+            let edge = body.edge(use_.edge).ok()?;
+            let (start, end) = if use_.sense.is_forward() {
+                (edge.range.0, edge.range.1)
+            } else {
+                (edge.range.1, edge.range.0)
+            };
+            let lo = start.min(end);
+            let hi = start.max(end);
+            let orientation = if end >= start { 1.0 } else { -1.0 };
+            let mut breaks = vec![lo, hi];
+            if let Curve3::Spline(spline) = &edge.curve {
+                for &knot in spline.knots() {
+                    if knot > lo && knot < hi {
+                        breaks.push(knot);
+                    }
+                }
+            }
+            breaks.sort_by(|a, b| a.total_cmp(b));
+            breaks.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
+            for window in breaks.windows(2) {
+                let (a, b) = (window[0], window[1]);
+                if b <= a {
+                    continue;
+                }
+                let mid = 0.5 * (a + b);
+                let half = 0.5 * (b - a) * orientation;
+                for (&xi, &wi) in xs.iter().zip(&ws) {
+                    let t = mid + (b - a) * 0.5 * xi;
+                    let weight = half * wi;
+                    let (point, derivative) = edge.curve.point_and_derivative(t).ok()?;
+                    let p = point - origin;
+                    let x = p.dot(&u);
+                    let y = p.dot(&v);
+                    let dx = derivative.dot(&u);
+                    let dy = derivative.dot(&v);
+                    area += 0.5 * (x * dy - y * dx) * weight;
+                    moment_x += 0.5 * x * x * dy * weight;
+                    moment_y += -0.5 * y * y * dx * weight;
+                }
+            }
+        }
+    }
+    if area.abs() <= 1e-18 || !area.is_finite() {
+        return None;
+    }
+    let x = moment_x / area;
+    let y = moment_y / area;
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    Some((origin + u * x + v * y, area))
+}
+
+fn planar_solid_centroid(body: &Body) -> Option<Point3<f64>> {
+    let mut total_volume = 0.0;
+    let mut moment = Vector3::zeros();
+    let mut any = false;
+    for index in 0..body.topo().len_faces() {
+        let face = FaceId(index as u32);
+        let geometry = body.face(face).ok()?;
+        let Surface::Plane(plane) = &geometry.surface else {
+            return None;
+        };
+        let n_out = body.face_outward_normal(face, plane.normal());
+        let (centroid, area) = planar_face_moments(body, face, n_out)?;
+        let offset = n_out.dot(&plane.origin().coords);
+        let volume = offset * area / 3.0;
+        total_volume += volume;
+        moment += centroid.coords * (0.75 * volume);
+        any = true;
+    }
+    if !any || total_volume.abs() <= 1e-18 {
+        return None;
+    }
+    Some(Point3::from(moment / total_volume))
+}
+
+fn planar_sheet_centroid(body: &Body) -> Option<Point3<f64>> {
+    let mut total_area = 0.0;
+    let mut moment = Vector3::zeros();
+    let mut any = false;
+    for index in 0..body.topo().len_faces() {
+        let face = FaceId(index as u32);
+        let geometry = body.face(face).ok()?;
+        let Surface::Plane(plane) = &geometry.surface else {
+            return None;
+        };
+        let (centroid, area) = planar_face_moments(body, face, plane.normal())?;
+        let area = area.abs();
+        total_area += area;
+        moment += centroid.coords * area;
+        any = true;
+    }
+    if !any || total_area <= 1e-18 {
+        return None;
+    }
+    Some(Point3::from(moment / total_area))
 }
 
 fn mesh_centroid(body: &ocad_brep::Body, volume_weighted: bool) -> Option<Point3<f64>> {
@@ -522,18 +651,48 @@ fn compare_quantity(
 
 const PROPERTY_NAME: &str = "geometric validation property";
 
+/// Definition and representation references of a property-definition
+/// representation record, accepting the shape-definition subtype used by
+/// several AP203/AP214 writers for validation properties.
+fn property_representation_pair(entity: &Entity) -> Option<(u64, u64)> {
+    let params = if simple_keyword(entity, "property_definition_representation")
+        || simple_keyword(entity, "shape_definition_representation")
+    {
+        entity.params.as_ref()
+    } else if keyword_has_group(entity.keyword, "property_definition_representation") {
+        group_params(
+            entity.keyword,
+            &entity.params,
+            "property_definition_representation",
+        )?
+    } else if keyword_has_group(entity.keyword, "shape_definition_representation") {
+        group_params(
+            entity.keyword,
+            &entity.params,
+            "shape_definition_representation",
+        )?
+    } else {
+        return None;
+    };
+    Some((reference_at(params, 0)?, reference_at(params, 1)?))
+}
+
+fn is_validation_keyword(keyword: &str) -> bool {
+    if !keyword.contains('&') {
+        return keyword == "property_definition_representation"
+            || keyword == "shape_definition_representation";
+    }
+    keyword.split('&').any(|group| {
+        group == "property_definition_representation" || group == "shape_definition_representation"
+    })
+}
+
 /// Extracts geometric validation property records from buffered instances.
-pub(crate) fn extract_validation(instances: &BTreeMap<u64, Entity>, file: &mut MappedFile) {
+pub(crate) fn extract_validation(instances: &impl EntityLookup, file: &mut MappedFile) {
     let fallback_length = file.units.length_to_mm;
     let mut out = ValidationModel::default();
-    for entity in instances.values() {
-        if !simple_keyword(entity, "property_definition_representation") {
-            continue;
-        }
-        let (Some(property_id), Some(rep_id)) = (
-            reference_at(&entity.params, 0),
-            reference_at(&entity.params, 1),
-        ) else {
+    for entity in entities_matching(instances, is_validation_keyword) {
+        let Some((property_id, rep_id)) = property_representation_pair(entity) else {
             continue;
         };
         let Some(property) = instances.get(&property_id) else {
@@ -545,7 +704,8 @@ pub(crate) fn extract_validation(instances: &BTreeMap<u64, Entity>, file: &mut M
         let Some(name) = string_at(&property.params, 0) else {
             continue;
         };
-        if !name.trim().eq_ignore_ascii_case(PROPERTY_NAME) {
+        let normalized = name.trim().replace('_', " ").to_ascii_lowercase();
+        if normalized != PROPERTY_NAME {
             continue;
         }
         let Some(target_id) = reference_at(&property.params, 2) else {
@@ -600,7 +760,7 @@ pub(crate) fn extract_validation(instances: &BTreeMap<u64, Entity>, file: &mut M
     file.validation = out;
 }
 
-fn resolve_target(instances: &BTreeMap<u64, Entity>, id: u64) -> Option<ValidationTarget> {
+fn resolve_target(instances: &impl EntityLookup, id: u64) -> Option<ValidationTarget> {
     let entity = instances.get(&id)?;
     if has_group(entity, "product_definition_shape") {
         return Some(ValidationTarget::ProductDefinitionShape(id));
@@ -616,7 +776,7 @@ fn resolve_target(instances: &BTreeMap<u64, Entity>, id: u64) -> Option<Validati
 }
 
 fn resolve_product_definition(
-    instances: &BTreeMap<u64, Entity>,
+    instances: &impl EntityLookup,
     target: ValidationTarget,
 ) -> Option<u64> {
     let pds = match target {
@@ -642,10 +802,10 @@ fn resolve_product_definition(
 
 fn representation_items(entity: &Entity) -> Option<(Vec<u64>, Option<u64>)> {
     let params = if entity.keyword.contains('&') {
-        group_params(&entity.keyword, &entity.params, "representation")
-            .or_else(|| group_params(&entity.keyword, &entity.params, "shape_representation"))?
+        group_params(entity.keyword, &entity.params, "representation")
+            .or_else(|| group_params(entity.keyword, &entity.params, "shape_representation"))?
     } else {
-        entity.params.as_slice()
+        entity.params.as_ref()
     };
     let Param::List(items) = params.get(1)? else {
         return None;
@@ -663,12 +823,12 @@ fn representation_items(entity: &Entity) -> Option<(Vec<u64>, Option<u64>)> {
     ))
 }
 
-fn context_length_factor(instances: &BTreeMap<u64, Entity>, context_id: u64, fallback: f64) -> f64 {
+fn context_length_factor(instances: &impl EntityLookup, context_id: u64, fallback: f64) -> f64 {
     let Some(entity) = instances.get(&context_id) else {
         return fallback;
     };
     let Some(slice) = group_params(
-        &entity.keyword,
+        entity.keyword,
         &entity.params,
         "global_unit_assigned_context",
     ) else {
@@ -690,8 +850,8 @@ fn context_length_factor(instances: &BTreeMap<u64, Entity>, context_id: u64, fal
 
 fn item_name(entity: &Entity) -> Option<String> {
     if entity.keyword.contains('&') {
-        if keyword_has_group(&entity.keyword, "representation_item") {
-            group_params(&entity.keyword, &entity.params, "representation_item")
+        if keyword_has_group(entity.keyword, "representation_item") {
+            group_params(entity.keyword, &entity.params, "representation_item")
                 .and_then(|slice| string_at(slice, 0))
         } else {
             first_string(&entity.params)
@@ -702,146 +862,215 @@ fn item_name(entity: &Entity) -> Option<String> {
 }
 
 fn parse_quantity(
-    instances: &BTreeMap<u64, Entity>,
+    instances: &impl EntityLookup,
     entity: &Entity,
     length_mm: f64,
 ) -> Option<ValidationQuantity> {
-    if keyword_has_group(&entity.keyword, "cartesian_point") {
+    if keyword_has_group(entity.keyword, "cartesian_point") {
         let (name, coordinates) = if entity.keyword.contains('&') {
-            let name = group_params(&entity.keyword, &entity.params, "representation_item")
+            let name = group_params(entity.keyword, &entity.params, "representation_item")
                 .and_then(|slice| string_at(slice, 0));
-            let coordinates = group_params(&entity.keyword, &entity.params, "cartesian_point")
+            let coordinates = group_params(entity.keyword, &entity.params, "cartesian_point")
                 .and_then(|slice| slice.first());
             (name, coordinates?)
         } else {
             (string_at(&entity.params, 0), entity.params.get(1)?)
         };
-        let Param::List(values) = coordinates else {
-            return None;
-        };
-        if values.len() != 3 {
-            return None;
-        }
         let mut coords = [0.0f64; 3];
-        for (index, value) in values.iter().enumerate() {
-            coords[index] = number_of(value)? * length_mm;
+        match coordinates {
+            Param::List(values) => {
+                if values.len() != 3 {
+                    return None;
+                }
+                for (index, value) in values.iter().enumerate() {
+                    coords[index] = number_of(value)? * length_mm;
+                }
+            }
+            Param::Coords3(values) => {
+                for (index, value) in values.iter().enumerate() {
+                    coords[index] = value * length_mm;
+                }
+            }
+            _ => return None,
         }
         if !coords.iter().all(|value| value.is_finite()) {
             return None;
         }
-        let name = name?;
-        let name = name.trim();
-        if name.eq_ignore_ascii_case("centre point") {
-            return Some(ValidationQuantity::CentroidMm(Point3::from(coords)));
-        }
-        if name.eq_ignore_ascii_case("surface centre point") {
-            return Some(ValidationQuantity::SheetCentroidMm(Point3::from(coords)));
-        }
-        return None;
+        let _ = name;
+        let lower = name
+            .map(|value| value.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let sheet = lower.contains("surface centre")
+            || lower.contains("surface center")
+            || lower.contains("sheet");
+        return Some(if sheet {
+            ValidationQuantity::SheetCentroidMm(Point3::from(coords))
+        } else {
+            ValidationQuantity::CentroidMm(Point3::from(coords))
+        });
     }
-    if !keyword_has_group(&entity.keyword, "measure_representation_item") {
+    if !keyword_has_group(entity.keyword, "measure_representation_item") {
         return None;
     }
     let simple = !entity.keyword.contains('&');
+    let raw_name = |param: Option<&Param>| match param {
+        Some(Param::Str(value)) => value.to_string(),
+        _ => String::new(),
+    };
     let (name, value, unit_id) = if simple {
         (
-            string_at(&entity.params, 0)?,
+            raw_name(entity.params.first()),
             entity.params.get(1)?,
             reference_at(&entity.params, 2)?,
         )
     } else {
-        let name = group_params(&entity.keyword, &entity.params, "representation_item")
-            .and_then(|slice| string_at(slice, 0))
-            .or_else(|| first_string(&entity.params))?;
-        let measure = group_params(&entity.keyword, &entity.params, "measure_with_unit")?;
+        let name = group_params(entity.keyword, &entity.params, "representation_item")
+            .and_then(|slice| slice.first())
+            .map(|param| raw_name(Some(param)))
+            .unwrap_or_default();
+        let measure = group_params(entity.keyword, &entity.params, "measure_with_unit")?;
         (name, measure.first()?, reference_of(measure.get(1)?)?)
     };
     let Param::Typed(kind, inner) = value else {
         return None;
     };
-    let raw = number_of(inner)?;
-    let name = name.trim();
-    let (dimension, make): (i32, fn(f64) -> ValidationQuantity) = if kind
-        .eq_ignore_ascii_case("volume_measure")
-        && name.eq_ignore_ascii_case("volume measure")
-    {
-        (3, ValidationQuantity::VolumeMm3)
-    } else if kind.eq_ignore_ascii_case("area_measure")
-        && name.eq_ignore_ascii_case("surface area measure")
-    {
-        (2, ValidationQuantity::SurfaceAreaMm2)
-    } else if kind.eq_ignore_ascii_case("area_measure")
-        && name.eq_ignore_ascii_case("wetted area measure")
-    {
-        (2, ValidationQuantity::WettedAreaMm2)
-    } else if kind.eq_ignore_ascii_case("area_measure")
-        && name.eq_ignore_ascii_case("independent surface area measure")
-    {
-        (2, ValidationQuantity::SheetAreaMm2)
-    } else {
-        return None;
-    };
+    let raw = number_of(inner.as_ref())?;
+    let lower = name.trim().to_ascii_lowercase();
+    let (dimension, make): (i32, fn(f64) -> ValidationQuantity) =
+        if kind.eq_ignore_ascii_case("volume_measure") {
+            (3, ValidationQuantity::VolumeMm3)
+        } else if kind.eq_ignore_ascii_case("area_measure") {
+            if lower.contains("wetted") {
+                (2, ValidationQuantity::WettedAreaMm2)
+            } else if lower.contains("independent") || lower.contains("sheet") {
+                (2, ValidationQuantity::SheetAreaMm2)
+            } else {
+                (2, ValidationQuantity::SurfaceAreaMm2)
+            }
+        } else {
+            return None;
+        };
     let scale = derived_unit_scale(instances, unit_id, dimension)?;
     let scaled = raw * scale;
     scaled.is_finite().then(|| make(scaled))
 }
 
-fn derived_unit_scale(
-    instances: &BTreeMap<u64, Entity>,
-    unit_id: u64,
-    dimension: i32,
-) -> Option<f64> {
+fn derived_unit_scale(instances: &impl EntityLookup, unit_id: u64, dimension: i32) -> Option<f64> {
     let entity = instances.get(&unit_id)?;
     let elements = ["derived_unit", "area_unit", "volume_unit"]
         .into_iter()
         .find_map(|keyword| {
             if entity.keyword == keyword {
-                Some(entity.params.as_slice())
+                Some(entity.params.as_ref())
             } else if entity.keyword.contains('&') {
-                group_params(&entity.keyword, &entity.params, keyword)
+                group_params(entity.keyword, &entity.params, keyword)
             } else {
                 None
             }
         })?;
-    let Param::List(items) = elements.first()? else {
-        return None;
-    };
-    let mut scale = 1.0f64;
-    let mut total = 0i32;
-    for item in items {
-        let element_id = reference_of(item)?;
-        let element = instances.get(&element_id)?;
-        let params = if element.keyword.contains('&') {
-            group_params(&element.keyword, &element.params, "derived_unit_element")?
-        } else if simple_keyword(element, "derived_unit_element") {
-            element.params.as_slice()
-        } else {
-            return None;
-        };
-        let unit_id = reference_at(params, 0)?;
-        let exponent_raw = number_of(params.get(1)?)?;
-        if !exponent_raw.is_finite() || (exponent_raw - exponent_raw.round()).abs() > 1e-9 {
-            return None;
+    if let Some(Param::List(items)) = elements.first() {
+        let mut scale = 1.0f64;
+        let mut total = 0i32;
+        let mut complete = true;
+        for item in items {
+            let Some(element_id) = reference_of(item) else {
+                complete = false;
+                break;
+            };
+            let Some(element) = instances.get(&element_id) else {
+                complete = false;
+                break;
+            };
+            let params = if element.keyword.contains('&') {
+                group_params(element.keyword, &element.params, "derived_unit_element")
+            } else if simple_keyword(element, "derived_unit_element") {
+                Some(element.params.as_ref())
+            } else {
+                None
+            };
+            let (Some(exponent_raw), Some(unit_id)) = (
+                params.and_then(|slice| number_of(slice.get(1)?)),
+                params.and_then(|slice| reference_at(slice, 0)),
+            ) else {
+                complete = false;
+                break;
+            };
+            if !exponent_raw.is_finite() || (exponent_raw - exponent_raw.round()).abs() > 1e-9 {
+                complete = false;
+                break;
+            }
+            let exponent = exponent_raw.round() as i32;
+            if !(-3..=3).contains(&exponent) {
+                complete = false;
+                break;
+            }
+            let Some((Facet::Length, factor_mm)) = unit_factor(instances, unit_id, 0) else {
+                complete = false;
+                break;
+            };
+            scale *= factor_mm.powi(exponent);
+            total += exponent;
         }
-        let exponent = exponent_raw.round() as i32;
-        if !(-3..=3).contains(&exponent) {
-            return None;
+        if complete {
+            return (total == dimension && scale.is_finite() && scale > 0.0).then_some(scale);
         }
-        let (Facet::Length, factor_mm) = unit_factor(instances, unit_id, 0)? else {
-            return None;
-        };
-        scale *= factor_mm.powi(exponent);
-        total += exponent;
     }
-    (total == dimension && scale.is_finite() && scale > 0.0).then_some(scale)
+    // Complex area/volume units built from a base length unit
+    // (`(AREA_UNIT() CONVERSION_BASED_UNIT('INCH', ...) NAMED_UNIT(#))` or
+    // `(... SI_UNIT(.MILLI., .METRE.) VOLUME_UNIT())`).
+    let base_factor = base_length_factor(instances, entity, 0)?;
+    let implied = if keyword_has_group(entity.keyword, "area_unit") {
+        2
+    } else if keyword_has_group(entity.keyword, "volume_unit") {
+        3
+    } else if keyword_has_group(entity.keyword, "length_unit") {
+        1
+    } else {
+        dimension
+    };
+    let scale = base_factor.powi(dimension);
+    (implied == dimension && scale.is_finite() && scale > 0.0).then_some(scale)
+}
+
+fn base_length_factor(instances: &impl EntityLookup, entity: &Entity, depth: usize) -> Option<f64> {
+    if depth > 8 {
+        return None;
+    }
+    if keyword_has_group(entity.keyword, "si_unit") {
+        let slice = group_params(entity.keyword, &entity.params, "si_unit")?;
+        let prefix = match slice.first() {
+            Some(Param::Enumeration(name)) => crate::units::si_prefix(name)?,
+            _ => 1.0,
+        };
+        let name = match slice.get(1) {
+            Some(Param::Enumeration(name)) => &**name,
+            _ => return None,
+        };
+        if name == "metre" {
+            return Some(prefix * 1000.0);
+        }
+        return None;
+    }
+    if keyword_has_group(entity.keyword, "conversion_based_unit") {
+        let slice = group_params(entity.keyword, &entity.params, "conversion_based_unit")?;
+        let measure_ref = match slice.get(1) {
+            Some(Param::Reference(reference)) => *reference,
+            _ => return None,
+        };
+        let (value, target_unit) = crate::units::measure_record(instances, measure_ref)?;
+        let target = instances.get(&target_unit)?;
+        let target_factor = base_length_factor(instances, target, depth + 1)?;
+        let factor = value * target_factor;
+        return (factor.is_finite() && factor > 0.0).then_some(factor);
+    }
+    None
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::geom::GeometryMapper;
-    use crate::parser::Driver;
+    use crate::test_support::parse_text;
     use crate::write::StepWriteOptions;
 
     const FIXTURE: &str = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));ENDSEC;\nDATA;\n\
@@ -865,12 +1094,25 @@ mod tests {
 ENDSEC;\nEND-ISO-10303-21;\n";
 
     #[test]
+    fn planar_solid_centroid_matches_box_center() {
+        let body = ocad_build::prim::box_solid([1.0, 2.0, 3.0], 2.0, 4.0, 6.0).unwrap();
+        let centroid = planar_solid_centroid(&body).expect("planar centroid");
+        assert!((centroid - Point3::new(2.0, 4.0, 6.0)).norm() < 1e-9);
+    }
+
+    #[test]
+    fn accepts_underscore_property_names() {
+        let fixture = FIXTURE.replace(
+            "'geometric validation property'",
+            "'geometric_validation_property'",
+        );
+        let file = parse_text(&fixture);
+        assert_eq!(file.validation.properties.len(), 1);
+    }
+
+    #[test]
     fn reads_validation_properties_in_millimetres() {
-        let mut driver = Driver::new();
-        let mut mapper = GeometryMapper::new();
-        driver.feed(FIXTURE.as_bytes(), &mut mapper).unwrap();
-        driver.finish(&mut mapper).unwrap();
-        let file = mapper.finalize().unwrap();
+        let file = parse_text(FIXTURE);
         assert_eq!(file.validation.properties.len(), 1);
         let record = &file.validation.properties[0];
         assert_eq!(record.pdr_entity, 25);
@@ -913,17 +1155,9 @@ ENDSEC;\nEND-ISO-10303-21;\n";
 #25=PROPERTY_DEFINITION_REPRESENTATION(#20,#24);\n\
 ENDSEC;\nEND-ISO-10303-21;\n";
 
-    fn parse(text: &str) -> MappedFile {
-        let mut driver = Driver::new();
-        let mut mapper = GeometryMapper::new();
-        driver.feed(text.as_bytes(), &mut mapper).unwrap();
-        driver.finish(&mut mapper).unwrap();
-        mapper.finalize().unwrap()
-    }
-
     #[test]
     fn scales_validation_measures_and_centroids_from_inch_context() {
-        let file = parse(INCH_FIXTURE);
+        let file = parse_text(INCH_FIXTURE);
         let record = &file.validation.properties[0];
         let ValidationQuantity::VolumeMm3(volume) = record.items[0].quantity else {
             panic!("expected volume");
@@ -938,7 +1172,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
 
     #[test]
     fn validation_writer_round_trips_source_records_with_external() {
-        let file = parse(FIXTURE);
+        let file = parse_text(FIXTURE);
         let raw = crate::document::raw_entity_bodies(&file).unwrap();
         let written = crate::validation_write::write_validation_step_with_external(
             &file.validation,
@@ -946,19 +1180,19 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             &raw,
         )
         .unwrap();
-        let back = parse(&written);
+        let back = parse_text(&written);
         assert_eq!(back.validation, file.validation);
     }
 
     #[test]
     fn validation_writer_standalone_emits_placeholders_and_values() {
-        let file = parse(FIXTURE);
+        let file = parse_text(FIXTURE);
         let written = crate::validation_write::write_validation_step(
             &file.validation,
             &StepWriteOptions::default(),
         )
         .unwrap();
-        let back = parse(&written);
+        let back = parse_text(&written);
         assert_eq!(back.validation.properties.len(), 1);
         assert_eq!(
             back.validation.properties[0].items[0].quantity,
@@ -975,7 +1209,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
     fn validation_check_compares_stated_figures_with_measured_box() {
         let body = ocad_build::prim::box_solid([0.0, 0.0, 0.0], 10.0, 20.0, 30.0).unwrap();
         let text = crate::write::write_step(&[&body], &StepWriteOptions::default()).unwrap();
-        let mut file = parse(&text);
+        let mut file = parse_text(&text);
         let (&pds, &definition) = file
             .assembly
             .product_definition_shapes
@@ -1037,7 +1271,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             "ENDSEC;\nEND-ISO-10303-21;\n",
             "#99=FUTURE_RECORD('kept',#25);\nENDSEC;\nEND-ISO-10303-21;\n",
         );
-        let mut file = parse(&text);
+        let mut file = parse_text(&text);
         file.validation.properties[0].items[0].quantity = ValidationQuantity::VolumeMm3(2000.0);
         file.validation.properties[0].description = Some("updated figures".to_string());
         let written = crate::document::write_document_with_domain(
@@ -1051,7 +1285,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         ));
         assert!(written.contains("VOLUME_MEASURE(2000.0)"));
         assert!(written.contains("#99=FUTURE_RECORD('kept',#25);"));
-        let back = parse(&written);
+        let back = parse_text(&written);
         assert_eq!(back.validation, file.validation);
         assert!(back.entities.contains_key(&99));
     }

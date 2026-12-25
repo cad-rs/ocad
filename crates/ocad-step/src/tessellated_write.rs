@@ -9,23 +9,32 @@
 //! text through [`write_tessellated_step_with_external`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 
-use crate::geom::MappedFile;
-use crate::write::{
-    StepWriteOptions, WriteError, WriterUnits, add_writer_units, real, validate_write_options,
-    write_file_footer, write_file_header,
+use crate::entity_writer::{
+    EntityTable, ReferenceRole, ReferenceRoles, domain_entities, standalone_text, validate_external,
 };
+use crate::geom::MappedFile;
+use crate::write::{StepWriteOptions, WriteError, real, validate_write_options};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefRole {
+    Context,
+    Item,
+}
+
+impl ReferenceRole for RefRole {
+    fn priority(self) -> u8 {
+        match self {
+            Self::Context => 2,
+            Self::Item => 1,
+        }
+    }
+}
 
 struct TessellatedWriter<'a> {
-    options: &'a StepWriteOptions,
-    external: &'a BTreeMap<u64, String>,
+    table: EntityTable<'a>,
+    refs: ReferenceRoles<RefRole>,
     file: &'a MappedFile,
-    rows: BTreeMap<u64, String>,
-    referenced: BTreeSet<u64>,
-    next_extra: u64,
-    units: Option<WriterUnits>,
-    context: Option<u64>,
 }
 
 /// Writes the tessellated shape records of a mapped file as a deterministic
@@ -46,38 +55,52 @@ pub fn write_tessellated_step_with_external(
     options: &StepWriteOptions,
     external: &BTreeMap<u64, String>,
 ) -> Result<String, WriteError> {
-    if file.coordinates_lists.is_empty()
-        && file.tessellated_faces.is_empty()
-        && file.tessellated_edges.is_empty()
-        && file.tessellated_shapes.is_empty()
-    {
+    let (_, rows) = tessellated_rows_with_external(file, options, external)?;
+    Ok(standalone_text(&rows, options, "ocad tessellated export"))
+}
+
+fn tessellated_rows_with_external(
+    file: &MappedFile,
+    options: &StepWriteOptions,
+    external: &BTreeMap<u64, String>,
+) -> Result<(BTreeSet<u64>, BTreeMap<u64, String>), WriteError> {
+    if tessellated_model_is_empty(file) {
         return Err(WriteError::Invalid("empty tessellated model"));
     }
     validate_write_options(options)?;
-    for (id, text) in external {
-        if *id == 0 {
-            return Err(WriteError::Invalid("external entity id must be nonzero"));
-        }
-        if text.contains(['\0', '\n', '\r']) {
-            return Err(WriteError::Invalid(
-                "external entity text contains NUL or line break",
-            ));
-        }
-    }
+    validate_external(external)?;
     validate_model(file)?;
     let base = model_max_id(file).max(external.keys().copied().max().unwrap_or(0));
     let mut writer = TessellatedWriter {
-        options,
-        external,
+        table: EntityTable::new(options, external, base + 1),
+        refs: ReferenceRoles::default(),
         file,
-        rows: BTreeMap::new(),
-        referenced: BTreeSet::new(),
-        next_extra: base + 1,
-        units: None,
-        context: None,
     };
     writer.emit_records()?;
-    writer.finish()
+    let defined = writer.table.rows.keys().copied().collect();
+    let rows = writer.finish_rows()?;
+    Ok((defined, rows))
+}
+
+pub(crate) fn tessellated_entities_with_external(
+    file: &MappedFile,
+    options: &StepWriteOptions,
+    external: &BTreeMap<u64, String>,
+) -> Result<BTreeMap<u64, String>, WriteError> {
+    let (defined, rows) = tessellated_rows_with_external(file, options, external)?;
+    Ok(domain_entities(&defined, rows, external))
+}
+
+pub(crate) fn tessellated_model_is_empty(file: &MappedFile) -> bool {
+    file.coordinates_lists.is_empty()
+        && file.tessellated_faces.is_empty()
+        && file.tessellated_edges.is_empty()
+        && file.tessellated_vertices.is_empty()
+        && file.tessellated_wires.is_empty()
+        && file.tessellated_point_sets.is_empty()
+        && file.triangulated_surface_sets.is_empty()
+        && file.tessellated_accuracy_representations.is_empty()
+        && file.tessellated_shapes.is_empty()
 }
 
 fn validate_model(file: &MappedFile) -> Result<(), WriteError> {
@@ -177,6 +200,107 @@ fn validate_model(file: &MappedFile) -> Result<(), WriteError> {
             return Err(WriteError::Invalid("duplicate tessellated entity id"));
         }
     }
+    let coordinate_count = |id: u64| {
+        file.coordinates_lists
+            .iter()
+            .find(|list| list.id == id)
+            .map(|list| list.points.len())
+    };
+    for vertex in &file.tessellated_vertices {
+        if vertex.id == 0 || vertex.coordinates == 0 {
+            return Err(WriteError::Invalid("tessellated entity id must be nonzero"));
+        }
+        if !ids.insert(vertex.id) {
+            return Err(WriteError::Invalid("duplicate tessellated entity id"));
+        }
+        if let Some(count) = coordinate_count(vertex.coordinates)
+            && vertex.point_index as usize >= count
+        {
+            return Err(WriteError::Invalid("tessellated vertex index out of range"));
+        }
+    }
+    for wire in &file.tessellated_wires {
+        if wire.id == 0 {
+            return Err(WriteError::Invalid("tessellated entity id must be nonzero"));
+        }
+        if !ids.insert(wire.id) {
+            return Err(WriteError::Invalid("duplicate tessellated entity id"));
+        }
+    }
+    for points in &file.tessellated_point_sets {
+        if points.id == 0 || points.coordinates == 0 {
+            return Err(WriteError::Invalid("tessellated entity id must be nonzero"));
+        }
+        if !ids.insert(points.id) {
+            return Err(WriteError::Invalid("duplicate tessellated entity id"));
+        }
+        if let Some(count) = coordinate_count(points.coordinates)
+            && points
+                .point_list
+                .iter()
+                .any(|&index| index as usize >= count)
+        {
+            return Err(WriteError::Invalid("tessellated point index out of range"));
+        }
+    }
+    for surface in &file.triangulated_surface_sets {
+        if surface.id == 0 || surface.coordinates == 0 {
+            return Err(WriteError::Invalid("tessellated entity id must be nonzero"));
+        }
+        if !ids.insert(surface.id) {
+            return Err(WriteError::Invalid("duplicate tessellated entity id"));
+        }
+        if !surface.triangles.is_empty() && (!surface.strips.is_empty() || !surface.fans.is_empty())
+        {
+            return Err(WriteError::Invalid(
+                "triangulated surface set mixes triangle forms",
+            ));
+        }
+        if surface
+            .normals
+            .iter()
+            .flatten()
+            .any(|value| !value.is_finite())
+        {
+            return Err(WriteError::NonFinite("tessellated normal"));
+        }
+        if let Some(count) = coordinate_count(surface.coordinates) {
+            if surface.pnindex.iter().any(|&index| index as usize >= count) {
+                return Err(WriteError::Invalid("tessellated point index out of range"));
+            }
+            if surface
+                .triangles
+                .iter()
+                .flatten()
+                .any(|&index| index as usize >= count)
+                || surface
+                    .strips
+                    .iter()
+                    .chain(surface.fans.iter())
+                    .flatten()
+                    .any(|&index| index as usize >= count)
+            {
+                return Err(WriteError::Invalid(
+                    "tessellated triangle index out of range",
+                ));
+            }
+        }
+    }
+    for representation in &file.tessellated_accuracy_representations {
+        if representation.id == 0 {
+            return Err(WriteError::Invalid("tessellated entity id must be nonzero"));
+        }
+        if !ids.insert(representation.id) {
+            return Err(WriteError::Invalid("duplicate tessellated entity id"));
+        }
+        if representation
+            .parameters
+            .iter()
+            .any(|value| !value.is_finite())
+        {
+            return Err(WriteError::NonFinite("tessellated accuracy parameter"));
+        }
+    }
     for shape in &file.tessellated_shapes {
         if shape.id == 0 {
             return Err(WriteError::Invalid("tessellated entity id must be nonzero"));
@@ -211,6 +335,36 @@ fn model_max_id(file: &MappedFile) -> u64 {
             max = max.max(face);
         }
     }
+    for vertex in &file.tessellated_vertices {
+        max = max.max(vertex.id).max(vertex.coordinates);
+        if let Some(link) = vertex.topological_link {
+            max = max.max(link);
+        }
+    }
+    for wire in &file.tessellated_wires {
+        max = max.max(wire.id);
+        if let Some(link) = wire.geometric_model_link {
+            max = max.max(link);
+        }
+        for &item in &wire.items {
+            max = max.max(item);
+        }
+    }
+    for points in &file.tessellated_point_sets {
+        max = max.max(points.id).max(points.coordinates);
+    }
+    for surface in &file.triangulated_surface_sets {
+        max = max.max(surface.id).max(surface.coordinates);
+    }
+    for representation in &file.tessellated_accuracy_representations {
+        max = max.max(representation.id);
+        for &item in &representation.items {
+            max = max.max(item);
+        }
+        if let Some(context) = representation.context {
+            max = max.max(context);
+        }
+    }
     for shape in &file.tessellated_shapes {
         max = max.max(shape.id);
         for &item in &shape.items {
@@ -225,7 +379,7 @@ fn model_max_id(file: &MappedFile) -> u64 {
 
 impl TessellatedWriter<'_> {
     fn emit_records(&mut self) -> Result<(), WriteError> {
-        let scale = self.options.mm_per_unit();
+        let scale = self.table.options.mm_per_unit();
         for list in &self.file.coordinates_lists {
             let mut rows = Vec::with_capacity(list.points.len());
             for point in &list.points {
@@ -234,8 +388,11 @@ impl TessellatedWriter<'_> {
                 let z = real(point.z / scale)?;
                 rows.push(format!("({x},{y},{z})"));
             }
+            let name = self
+                .table
+                .string_opt(Some(list.name.as_deref().unwrap_or("")));
             let body = format!(
-                "COORDINATES_LIST('',{},({}))",
+                "COORDINATES_LIST({name},{},({}))",
                 list.points.len(),
                 rows.join(",")
             );
@@ -253,6 +410,9 @@ impl TessellatedWriter<'_> {
             let declared_pnmax = face.pnmax.map(|value| value as usize);
             let link = self.optional_ref(face.geometric_link);
             let coordinates = self.reference(face.coordinates);
+            let face_name = self
+                .table
+                .string_opt(Some(face.name.as_deref().unwrap_or("")));
             let body = if !face.cubic_triangles.is_empty() {
                 let rows: Vec<String> = face
                     .cubic_triangles
@@ -269,7 +429,7 @@ impl TessellatedWriter<'_> {
                     })
                     .collect();
                 format!(
-                    "CUBIC_BEZIER_TRIANGULATED_FACE('',{coordinates},{},(),{link},({}))",
+                    "CUBIC_BEZIER_TRIANGULATED_FACE({face_name},{coordinates},{},(),{link},({}))",
                     declared_pnmax.unwrap_or(count),
                     rows.join(",")
                 )
@@ -301,7 +461,7 @@ impl TessellatedWriter<'_> {
                             .join(",")
                     };
                     format!(
-                        "COMPLEX_TRIANGULATED_FACE('',{coordinates},{pnmax},{normals_text},{link},{pnindex},({}),({}))",
+                        "COMPLEX_TRIANGULATED_FACE({face_name},{coordinates},{pnmax},{normals_text},{link},{pnindex},({}),({}))",
                         rows(&face.strips),
                         rows(&face.fans)
                     )
@@ -323,7 +483,7 @@ impl TessellatedWriter<'_> {
                         })
                         .collect();
                     format!(
-                        "TRIANGULATED_FACE('',{coordinates},{pnmax},{normals_text},{link},{pnindex},({}))",
+                        "TRIANGULATED_FACE({face_name},{coordinates},{pnmax},{normals_text},{link},{pnindex},({}))",
                         rows.join(",")
                     )
                 }
@@ -339,6 +499,9 @@ impl TessellatedWriter<'_> {
                 || edge.face2.is_some()
                 || !edge.line_strip_face1.is_empty()
                 || !edge.line_strip_face2.is_empty();
+            let edge_name = self
+                .table
+                .string_opt(Some(edge.name.as_deref().unwrap_or("")));
             let body = if connecting {
                 let smooth = match edge.smooth {
                     Some(true) => ".T.",
@@ -353,16 +516,131 @@ impl TessellatedWriter<'_> {
                     "TESSELLATED_CONNECTING_EDGE"
                 };
                 format!(
-                    "{keyword}('',{coordinates},{link},({strip}),{smooth},{face1},{face2},({}),({}))",
+                    "{keyword}({edge_name},{coordinates},{link},({strip}),{smooth},{face1},{face2},({}),({}))",
                     index_list(&edge.line_strip_face1),
                     index_list(&edge.line_strip_face2)
                 )
             } else if edge.cubic {
-                format!("CUBIC_BEZIER_TESSELLATED_EDGE('',{coordinates},{link},({strip}))")
+                format!("CUBIC_BEZIER_TESSELLATED_EDGE({edge_name},{coordinates},{link},({strip}))")
             } else {
-                format!("TESSELLATED_EDGE('',{coordinates},{link},({strip}))")
+                format!("TESSELLATED_EDGE({edge_name},{coordinates},{link},({strip}))")
             };
             self.add_record(edge.id, body)?;
+        }
+        for vertex in &self.file.tessellated_vertices {
+            let coordinates = self.reference(vertex.coordinates);
+            let link = self.optional_ref(vertex.topological_link);
+            let vertex_name = self
+                .table
+                .string_opt(Some(vertex.name.as_deref().unwrap_or("")));
+            let body = format!(
+                "TESSELLATED_VERTEX({vertex_name},{coordinates},{link},{})",
+                u64::from(vertex.point_index) + 1
+            );
+            self.add_record(vertex.id, body)?;
+        }
+        for wire in &self.file.tessellated_wires {
+            let items: Vec<String> = wire
+                .items
+                .iter()
+                .map(|&item| self.reference(item))
+                .collect();
+            let link = self.optional_ref(wire.geometric_model_link);
+            let wire_name = self
+                .table
+                .string_opt(Some(wire.name.as_deref().unwrap_or("")));
+            let body = format!("TESSELLATED_WIRE({wire_name},({}),{link})", items.join(","));
+            self.add_record(wire.id, body)?;
+        }
+        for points in &self.file.tessellated_point_sets {
+            let coordinates = self.reference(points.coordinates);
+            let point_name = self
+                .table
+                .string_opt(Some(points.name.as_deref().unwrap_or("")));
+            let body = format!(
+                "TESSELLATED_POINT_SET({point_name},{coordinates},({}))",
+                index_list(&points.point_list)
+            );
+            self.add_record(points.id, body)?;
+        }
+        for surface in &self.file.triangulated_surface_sets {
+            let coordinates = self.reference(surface.coordinates);
+            let normals = normal_rows(&surface.normals)?;
+            let normals_text = if normals.is_empty() {
+                "()".to_string()
+            } else {
+                format!("({normals})")
+            };
+            let pnindex = if surface.pnindex.is_empty() {
+                "()".to_string()
+            } else {
+                format!("({})", index_list(&surface.pnindex))
+            };
+            let complex = surface.complex || !surface.strips.is_empty() || !surface.fans.is_empty();
+            let body = if complex {
+                let rows = |primitives: &[Vec<u32>]| -> String {
+                    primitives
+                        .iter()
+                        .map(|row| format!("({})", index_list(row)))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                };
+                format!(
+                    "COMPLEX_TRIANGULATED_SURFACE_SET({},{coordinates},{},{normals_text},{pnindex},({}),({}))",
+                    self.table
+                        .string_opt(Some(surface.name.as_deref().unwrap_or(""))),
+                    surface.pnmax,
+                    rows(&surface.strips),
+                    rows(&surface.fans)
+                )
+            } else {
+                let rows: Vec<String> = surface
+                    .triangles
+                    .iter()
+                    .map(|triangle| {
+                        format!(
+                            "({},{},{})",
+                            u64::from(triangle[0]) + 1,
+                            u64::from(triangle[1]) + 1,
+                            u64::from(triangle[2]) + 1
+                        )
+                    })
+                    .collect();
+                format!(
+                    "TRIANGULATED_SURFACE_SET({},{coordinates},{},{normals_text},{pnindex},({}))",
+                    self.table
+                        .string_opt(Some(surface.name.as_deref().unwrap_or(""))),
+                    surface.pnmax,
+                    rows.join(",")
+                )
+            };
+            self.add_record(surface.id, body)?;
+        }
+        for representation in &self.file.tessellated_accuracy_representations {
+            let name = representation
+                .name
+                .as_deref()
+                .map(|value| format!("'{}'", crate::write::escape_text(value)))
+                .unwrap_or_else(|| "''".to_string());
+            let items: Vec<String> = representation
+                .items
+                .iter()
+                .map(|&item| self.reference(item))
+                .collect();
+            let context = match representation.context {
+                Some(context) => self.refs.remember(context, RefRole::Context),
+                None => "$".to_string(),
+            };
+            let mut parameters = Vec::with_capacity(representation.parameters.len());
+            for value in &representation.parameters {
+                parameters.push(real(*value)?);
+            }
+            let body = format!(
+                "TESSELLATED_SHAPE_REPRESENTATION_WITH_ACCURACY_PARAMETERS({name},({}),{context},({}))",
+                items.join(","),
+                parameters.join(",")
+            );
+            self.add_record(representation.id, body)?;
         }
         for shape in &self.file.tessellated_shapes {
             let items: Vec<String> = shape
@@ -376,15 +654,17 @@ impl TessellatedWriter<'_> {
             } else {
                 "TESSELLATED_SHELL"
             };
-            let body = format!("{keyword}('',({}),{link})", items.join(","));
+            let shape_name = self
+                .table
+                .string_opt(Some(shape.name.as_deref().unwrap_or("")));
+            let body = format!("{keyword}({shape_name},({}),{link})", items.join(","));
             self.add_record(shape.id, body)?;
         }
         Ok(())
     }
 
     fn reference(&mut self, id: u64) -> String {
-        self.referenced.insert(id);
-        format!("#{id}")
+        self.refs.remember(id, RefRole::Item)
     }
 
     fn optional_ref(&mut self, id: Option<u64>) -> String {
@@ -394,77 +674,25 @@ impl TessellatedWriter<'_> {
         }
     }
 
-    fn ensure_units(&mut self) -> Result<WriterUnits, WriteError> {
-        if let Some(units) = self.units {
-            return Ok(units);
-        }
-        let units = add_writer_units(self.options, 1e-6, |text| self.alloc_extra(text))?;
-        self.units = Some(units);
-        Ok(units)
-    }
-
-    fn context_body(&mut self) -> Result<String, WriteError> {
-        let units = self.ensure_units()?;
-        Ok(format!(
-            "(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{})) GLOBAL_UNIT_ASSIGNED_CONTEXT((#{},#{},#{})) REPRESENTATION_CONTEXT('',''))",
-            units.uncertainty, units.length, units.angle, units.solid_angle
-        ))
-    }
-
-    fn ensure_context(&mut self) -> Result<u64, WriteError> {
-        if let Some(id) = self.context {
-            return Ok(id);
-        }
-        let body = self.context_body()?;
-        let id = self.alloc_extra(body);
-        self.context = Some(id);
-        Ok(id)
-    }
-
     fn add_record(&mut self, id: u64, body: String) -> Result<(), WriteError> {
-        if id == 0 {
-            return Err(WriteError::Invalid("tessellated entity id must be nonzero"));
-        }
-        if self.rows.contains_key(&id) {
-            return Err(WriteError::Invalid("duplicate tessellated entity id"));
-        }
-        self.rows.insert(id, body);
-        Ok(())
+        self.table.insert_record(
+            id,
+            body,
+            "tessellated entity id must be nonzero",
+            "duplicate tessellated entity id",
+        )
     }
 
-    fn alloc_extra(&mut self, body: String) -> u64 {
-        let id = self.next_extra;
-        self.next_extra += 1;
-        self.rows.insert(id, body);
-        id
-    }
-
-    fn finish(mut self) -> Result<String, WriteError> {
-        let mut max_id = self.rows.keys().next_back().copied().unwrap_or(0);
-        for &id in self.referenced.iter().chain(self.external.keys()) {
-            max_id = max_id.max(id);
-        }
-        self.next_extra = max_id + 1;
-        let referenced: Vec<u64> = self.referenced.iter().copied().collect();
-        for id in referenced {
-            if self.rows.contains_key(&id) {
-                continue;
-            }
-            if let Some(text) = self.external.get(&id) {
-                self.rows
-                    .insert(id, text.trim().trim_end_matches(';').to_string());
-                continue;
-            }
-            self.rows.insert(id, "REPRESENTATION_ITEM('')".into());
-        }
-        self.ensure_context()?;
-        let mut out = String::new();
-        write_file_header(&mut out, self.options, "ocad tessellated export");
-        for (id, body) in &self.rows {
-            let _ = writeln!(out, "#{id}={body};");
-        }
-        write_file_footer(&mut out);
-        Ok(out)
+    fn finish_rows(self) -> Result<BTreeMap<u64, String>, WriteError> {
+        let TessellatedWriter {
+            mut table, refs, ..
+        } = self;
+        table.resolve_references(&refs.roles, false, |table, _, role| match role {
+            RefRole::Context => table.context_body(),
+            RefRole::Item => Ok("REPRESENTATION_ITEM('')".into()),
+        })?;
+        table.ensure_context()?;
+        Ok(table.rows)
     }
 }
 
@@ -532,6 +760,23 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         }
         assert_eq!(original.tessellated_faces, converted.tessellated_faces);
         assert_eq!(original.tessellated_edges, converted.tessellated_edges);
+        assert_eq!(
+            original.tessellated_vertices,
+            converted.tessellated_vertices
+        );
+        assert_eq!(original.tessellated_wires, converted.tessellated_wires);
+        assert_eq!(
+            original.tessellated_point_sets,
+            converted.tessellated_point_sets
+        );
+        assert_eq!(
+            original.triangulated_surface_sets,
+            converted.triangulated_surface_sets
+        );
+        assert_eq!(
+            original.tessellated_accuracy_representations,
+            converted.tessellated_accuracy_representations
+        );
         assert_eq!(original.tessellated_shapes, converted.tessellated_shapes);
     }
 
@@ -590,5 +835,53 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             write_tessellated_step(&empty, &StepWriteOptions::default()),
             Err(WriteError::Invalid(_))
         ));
+    }
+    #[test]
+    fn tessellated_extended_records_round_trip() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AP242'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#2=( PLANE_ANGLE_UNIT() NAMED_UNIT(*) SI_UNIT($,.RADIAN.) );\n\
+#3=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2)) REPRESENTATION_CONTEXT('C','3D') );\n\
+#10=COORDINATES_LIST('',4,((0.,0.,0.),(1.,0.,0.),(1.,1.,0.),(0.,1.,0.)));\n\
+#11=TESSELLATED_VERTEX('v',#10,$,2);\n\
+#12=TESSELLATED_EDGE('e',#10,$,(1,2));\n\
+#13=TESSELLATED_WIRE('w',(#11,#12),$);\n\
+#14=TESSELLATED_POINT_SET('p',#10,(1,2,4));\n\
+#15=TRIANGULATED_SURFACE_SET('s',#10,4,((0.,0.,1.)),(1,2,3,4),((1,2,3)));\n\
+#16=COMPLEX_TRIANGULATED_SURFACE_SET('c',#10,4,((0.,0.,1.)),(1,2,3,4),((1,2,3,4)),((4,3,2)));\n\
+#17=TESSELLATED_SHAPE_REPRESENTATION_WITH_ACCURACY_PARAMETERS('acc',(#11,#13,#14,#15,#16),#3,(0.1,0.5));\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        let written = write_tessellated_step(&file, &StepWriteOptions::default()).unwrap();
+        assert!(written.contains("TESSELLATED_VERTEX('v',#10,$,2);"));
+        assert!(written.contains("TESSELLATED_WIRE('w',(#11,#12),$);"));
+        assert!(written.contains("TESSELLATED_POINT_SET('p',#10,(1,2,4));"));
+        assert!(
+            written
+                .contains("TRIANGULATED_SURFACE_SET('s',#10,4,((0.,0.,1.0)),(1,2,3,4),((1,2,3)));")
+        );
+        assert!(written.contains(
+            "COMPLEX_TRIANGULATED_SURFACE_SET('c',#10,4,((0.,0.,1.0)),(1,2,3,4),((1,2,3,4)),((4,3,2)));"
+        ));
+        assert!(written.contains(
+            "TESSELLATED_SHAPE_REPRESENTATION_WITH_ACCURACY_PARAMETERS('acc',(#11,#13,#14,#15,#16),#3,(0.1,0.5));"
+        ));
+        let back = parse_text(&written);
+        assert_models_close(&file, &back);
+    }
+
+    #[test]
+    fn tessellated_document_domain_rewrite_preserves_records_and_names() {
+        let file = parse_text(FIXTURE);
+        let written = crate::document::write_document_with_domain(
+            &file,
+            crate::document::DocumentDomain::Tessellated,
+            &StepWriteOptions::default(),
+        )
+        .unwrap();
+        let back = parse_text(&written);
+        assert_models_close(&file, &back);
+        assert_eq!(back.tessellated_edges[0].name.as_deref(), Some("line"));
     }
 }

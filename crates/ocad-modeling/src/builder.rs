@@ -12,11 +12,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use nalgebra::{Point3, Vector3};
 use ocad_brep::{Body, Curve3, Surface};
 use ocad_build::BodyBuilder;
+use ocad_kernel::fast_path::fast_path_enabled;
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, SolidId, VertexId};
 use ocad_topoalgo::{
-    ClassifyCache, PointClass, SplitEngine, SplitTolerance, classify_point_cached, point_in_domain,
-    surface_to_uv,
+    ClassifyCache, PointClass, SplitEngine, SplitTolerance, classify_point_cached, surface_to_uv,
 };
 
 use crate::boolean::{BoolError, BoolOp, Side, all_regions, split_table_to_split};
@@ -160,8 +160,10 @@ pub fn boolean_with_builder(
     if let Some(body) = crate::boolean::same_carrier_solid_containment(op, a, b, t) {
         return Ok(body);
     }
-    if crate::boolean::shares_sphere_carrier(a, b) {
-        return crate::boolean::boolean(op, a, b, t);
+    if crate::boolean::shares_sphere_carrier(a, b)
+        && let Ok(body) = crate::boolean::boolean(op, a, b, t)
+    {
+        return Ok(body);
     }
     let mut engine = SplitEngine::load(
         a,
@@ -209,8 +211,8 @@ fn halfspace_plane(body: &Body) -> Option<(Point3<f64>, Vector3<f64>)> {
     let geometry = body.face(use_.face).ok()?;
     let plane = match &geometry.surface {
         Surface::Plane(plane) => plane.clone(),
-        Surface::Spline(spline) => spline.plane_carrier()?,
-        Surface::Extrusion(extrusion) => extrusion
+        Surface::Spline(spline) if fast_path_enabled() => spline.plane_carrier()?,
+        Surface::Extrusion(extrusion) if fast_path_enabled() => extrusion
             .as_plane()
             .or_else(|| extrusion.as_plane_geometric())?,
         _ => return None,
@@ -363,6 +365,7 @@ struct SectionEdge {
     curve: Curve3,
     range: (f64, f64),
     tolerance: f64,
+    ends: Option<(Point3<f64>, Point3<f64>)>,
 }
 
 /// Whether two section candidates trace the same geometric segment.
@@ -418,153 +421,20 @@ fn push_section_candidate(candidates: &mut Vec<SectionEdge>, edge: SectionEdge, 
     candidates.push(edge);
 }
 
-/// Clips one edge of `source` against `target` face's domain and appends the
-/// inside portions as section candidates.
-fn clip_edge_to_face_domain(
-    source_body: &Body,
-    edge: ocad_topo::EdgeId,
-    target_body: &Body,
-    target_face: FaceId,
-    t: &Tolerances,
-    candidates: &mut Vec<SectionEdge>,
-) {
-    let Ok(geometry) = source_body.edge(edge) else {
-        return;
-    };
-    let Ok(face_geometry) = target_body.face(target_face) else {
-        return;
-    };
-    let surface = &face_geometry.surface;
-    let (mut lo, mut hi) = geometry.range;
-    if hi < lo {
-        std::mem::swap(&mut lo, &mut hi);
-    }
-    if hi.partial_cmp(&lo) != Some(std::cmp::Ordering::Greater) {
-        return;
-    }
-    let inside_at = |param: f64| -> bool {
-        let Ok(point) = geometry.curve.point(param) else {
-            return false;
-        };
-        let Ok((u, v)) = surface_to_uv(surface, point) else {
-            return false;
-        };
-        matches!(
-            point_in_domain(target_body, target_face, u, v, t),
-            Ok(ocad_topoalgo::DomainSide::Inside | ocad_topoalgo::DomainSide::OnBoundary)
-        )
-    };
-    let samples = 64usize;
-    let mut previous_t = lo;
-    let mut previous_in = inside_at(lo);
-    let mut start = previous_in.then_some(lo);
-    for i in 1..=samples {
-        let current_t = lo + (hi - lo) * (i as f64) / (samples as f64);
-        let current_in = inside_at(current_t);
-        if current_in != previous_in {
-            let mut a = previous_t;
-            let mut b = current_t;
-            for _ in 0..50 {
-                let mid = 0.5 * (a + b);
-                if inside_at(mid) == previous_in {
-                    a = mid;
-                } else {
-                    b = mid;
-                }
-            }
-            let crossing = 0.5 * (a + b);
-            if previous_in {
-                if let Some(begin) = start.take() {
-                    let edge_range = (begin.min(crossing), begin.max(crossing));
-                    push_section_candidate(
-                        candidates,
-                        SectionEdge {
-                            curve: geometry.curve.clone(),
-                            range: edge_range,
-                            tolerance: geometry.tolerance.max(t.linear),
-                        },
-                        t.linear.max(1.0e-6),
-                    );
-                }
-            } else {
-                start = Some(crossing);
-            }
-        }
-        previous_t = current_t;
-        previous_in = current_in;
-    }
-    if let Some(begin) = start {
-        let edge_range = (begin.min(hi), begin.max(hi));
-        push_section_candidate(
-            candidates,
-            SectionEdge {
-                curve: geometry.curve.clone(),
-                range: edge_range,
-                tolerance: geometry.tolerance.max(t.linear),
-            },
-            t.linear.max(1.0e-6),
-        );
-    }
-}
-
-/// Boundary pieces of coincident face pairs: the section includes the
-/// boundary of the overlap region.
-fn same_surface_section_edges(a: &Body, b: &Body, t: &Tolerances) -> Vec<SectionEdge> {
-    let mut candidates = Vec::new();
-    let dedup_tol = t.linear.max(1.0e-6);
-    for face_a in 0..a.topo().len_faces() as u32 {
-        let face_a = FaceId(face_a);
-        let Ok(geometry_a) = a.face(face_a) else {
-            continue;
-        };
-        for face_b in 0..b.topo().len_faces() as u32 {
-            let face_b = FaceId(face_b);
-            let Ok(geometry_b) = b.face(face_b) else {
-                continue;
-            };
-            if !same_domain_carrier(&geometry_a.surface, &geometry_b.surface, t) {
-                continue;
-            }
-            for (source, edge_face, target, target_face) in
-                [(a, face_a, b, face_b), (b, face_b, a, face_a)]
-            {
-                let Some(loops) = source.topo().face_loops(edge_face) else {
-                    continue;
-                };
-                let mut seen = BTreeSet::new();
-                for loop_ in loops {
-                    for use_ in &loop_.uses {
-                        if !seen.insert(use_.edge) {
-                            continue;
-                        }
-                        clip_edge_to_face_domain(
-                            source,
-                            use_.edge,
-                            target,
-                            target_face,
-                            t,
-                            &mut candidates,
-                        );
-                    }
-                }
-            }
-        }
-    }
-    let mut unique = Vec::new();
-    for candidate in candidates {
-        if !unique
-            .iter()
-            .any(|existing| same_section_edge(existing, &candidate, dedup_tol))
-        {
-            unique.push(candidate);
-        }
-    }
-    unique
-}
-
 /// Runs the split engine over two solid bodies and returns the section
 /// curves as an edge-and-vertex body (the staged `bopsection` consumer).
 pub fn section_with_builder(a: &Body, b: &Body, t: &Tolerances) -> Result<Body, BoolError> {
+    section_with_builder_ff(a, b, t).map(|(body, _)| body)
+}
+
+/// [`section_with_builder`] that also reports whether any section curve
+/// came from the face/face intersection stage (rather than only boundary
+/// or shared-edge images).
+pub fn section_with_builder_ff(
+    a: &Body,
+    b: &Body,
+    t: &Tolerances,
+) -> Result<(Body, bool), BoolError> {
     let mut engine = SplitEngine::load(
         a,
         b,
@@ -583,40 +453,130 @@ pub fn section_with_builder(a: &Body, b: &Body, t: &Tolerances) -> Result<Body, 
             crate::trace!("engine", "{line}");
         }
     }
-    let split = split_table_to_split(&engine, t)?;
+    let table = &engine.table;
     let mut candidates: Vec<SectionEdge> = Vec::new();
     let dedup_tol = t.linear.max(1.0e-6);
-    if split.section_count() > 0 {
-        for piece in 0..split.section_count() {
-            let edge = SectionEdge {
-                curve: split.piece_curve(piece),
-                range: split.piece_range(piece),
-                tolerance: split.section_tolerance(piece).max(t.linear).max(1.0e-9),
-            };
-            push_section_candidate(&mut candidates, edge, dedup_tol);
+    let mut seen_segments: BTreeSet<ocad_topoalgo::SegmentId> = BTreeSet::new();
+    let mut add_segment = |sid: ocad_topoalgo::SegmentId, candidates: &mut Vec<SectionEdge>| {
+        if !seen_segments.insert(sid) {
+            return;
         }
-    } else {
-        for section in engine.table.section_curves() {
-            let edge = SectionEdge {
-                curve: section.curve.clone(),
-                range: section.t_range,
-                tolerance: section.tolerance.max(t.linear).max(1.0e-9),
-            };
-            push_section_candidate(&mut candidates, edge, dedup_tol);
+        let segment = table.segment(sid);
+        let edge_row = segment.edge.unwrap_or(segment.original_edge);
+        if edge_row.0 == u32::MAX {
+            return;
+        }
+        let Some(curve) = table.edge_curve(edge_row).cloned() else {
+            return;
+        };
+        let mut range = segment.range();
+        let (v0, v1) = segment.indices();
+        let mut ends = (table.vertex_point(v0), table.vertex_point(v1));
+        if range.0 > range.1 {
+            range = (range.1, range.0);
+            ends = (ends.1, ends.0);
+        }
+        if range.1 - range.0 <= 1.0e-14 {
+            return;
+        }
+        candidates.push(SectionEdge {
+            curve,
+            range,
+            tolerance: table.tolerance_of(edge_row).max(t.linear).max(1.0e-9),
+            ends: Some(ends),
+        });
+    };
+    // Section edges from the faces' section block books.
+    for i in 0..table.nb_source() {
+        let face_row = ocad_topoalgo::RowId(i as u32);
+        if table.row(face_row).kind != ocad_topoalgo::RowKind::Face {
+            continue;
+        }
+        if !matches!(table.row(face_row).operand, 0 | 1) {
+            continue;
+        }
+        let Some(sides) = table.sides_of(face_row) else {
+            continue;
+        };
+        for &sid in &sides.blocks_sc {
+            add_segment(sid, &mut candidates);
         }
     }
-    for edge in same_surface_section_edges(a, b, t) {
+    // Common-block representative edges (the reference's edge/face blocks).
+    for gi in 0..table.group_count() {
+        let group = table.group(ocad_topoalgo::GroupId(gi as u32));
+        if group.faces.is_empty() {
+            continue;
+        }
+        if let Some(rep) = group.representative() {
+            add_segment(rep, &mut candidates);
+        }
+    }
+    // Shared argument edges: images of source edges that appear in both
+    // arguments (the reference's argument-boundary image census).
+    let mut operand_images: [BTreeSet<ocad_topoalgo::RowId>; 2] =
+        [BTreeSet::new(), BTreeSet::new()];
+    for i in 0..table.nb_source() {
+        let row_id = ocad_topoalgo::RowId(i as u32);
+        let row = table.row(row_id);
+        if row.kind != ocad_topoalgo::RowKind::Edge || row.operand > 1 {
+            continue;
+        }
+        let segments = table.segments_of(row_id);
+        if segments.is_empty() {
+            operand_images[row.operand as usize].insert(row_id);
+        } else {
+            for &sid in segments {
+                let segment = table.segment(sid);
+                operand_images[row.operand as usize]
+                    .insert(segment.edge.unwrap_or(segment.original_edge));
+            }
+        }
+    }
+    for &row_id in operand_images[0].intersection(&operand_images[1]) {
+        let Some(curve) = table.edge_curve(row_id).cloned() else {
+            continue;
+        };
+        let Some(mut range) = table.row(row_id).edge_range else {
+            continue;
+        };
+        if range.0 > range.1 {
+            range = (range.1, range.0);
+        }
+        if range.1 - range.0 <= 1.0e-14 {
+            continue;
+        }
+        let edge = SectionEdge {
+            curve,
+            range,
+            tolerance: table.tolerance_of(row_id).max(t.linear).max(1.0e-9),
+            ends: None,
+        };
         push_section_candidate(&mut candidates, edge, dedup_tol);
     }
+    let from_ff = table.contacts_ff().iter().any(|contact| {
+        contact.curves.iter().any(|&ci| {
+            table
+                .section_curves()
+                .get(ci)
+                .is_some_and(|sc| !sc.segments.is_empty())
+        })
+    });
     let mut builder = BodyBuilder::new();
     let weld_tol = t.linear.max(1.0e-6);
     let mut vertices: Vec<(Point3<f64>, VertexId)> = Vec::new();
     for edge in candidates {
-        let (Ok(p0), Ok(p1)) = (
-            edge.curve.point(edge.range.0),
-            edge.curve.point(edge.range.1),
-        ) else {
-            continue;
+        let (p0, p1) = match edge.ends {
+            Some(ends) => ends,
+            None => {
+                let (Ok(p0), Ok(p1)) = (
+                    edge.curve.point(edge.range.0),
+                    edge.curve.point(edge.range.1),
+                ) else {
+                    continue;
+                };
+                (p0, p1)
+            }
         };
         let mut vertex_at = |point: Point3<f64>| -> VertexId {
             for &(existing, id) in &vertices {
@@ -635,7 +595,7 @@ pub fn section_with_builder(a: &Body, b: &Body, t: &Tolerances) -> Result<Body, 
             .add_edge_unchecked(edge.curve, edge.range, start, end, tolerance)
             .map_err(|e| BoolError::InvalidResult(format!("section edge: {e}")))?;
     }
-    Ok(builder.build())
+    Ok((builder.build(), from_ff))
 }
 
 /// The result's topology counts `(vertices, edges, faces, shells, solids)`.
@@ -685,6 +645,8 @@ struct FaceImage {
     internal_loops: Vec<Loop>,
     edge_set: Vec<EdgeId>,
     sample: Point3<f64>,
+    tolerance: f64,
+    max_edge_tolerance: f64,
 }
 
 /// One mapped face image: the welded face plus whether its source outward
@@ -693,7 +655,6 @@ struct FaceImageMap {
     side: Side,
     face: FaceId,
     flip: bool,
-    sample: Point3<f64>,
 }
 
 /// One welded result edge and its construction inputs.
@@ -704,15 +665,18 @@ struct EdgeDef {
     p1: usize,
     degenerate: bool,
     section: bool,
+    tolerance: f64,
 }
 
 /// One welded face definition in the general-fuse builder coordinates.
 struct FaceDef {
     surface: Surface,
     sense: bool,
+    forward: bool,
     loops: Vec<Vec<(EdgeId, bool)>>,
     internal_loops: Vec<Vec<(EdgeId, bool)>>,
     sample: Point3<f64>,
+    tolerance: f64,
 }
 
 /// One split solid cell present in the source operands' image sets.
@@ -745,10 +709,8 @@ fn quantize(p: Point3<f64>) -> (i64, i64, i64) {
     )
 }
 
-/// Assembles the general-fuse (all split images) result body: unique
-/// vertices, welded edges, same-domain welded faces, and one solid per
-/// unique closed shell image of the source solids.
-/// Outward normal of one face occurrence at its stored sample point.
+/// Geometric outward normal of one face occurrence at its stored sample
+/// point (used by the shell-orientation point classification).
 fn face_sample_normal(def: &FaceDef, flip: bool) -> Option<Vector3<f64>> {
     let (u, v) = ocad_topoalgo::surface_to_uv(&def.surface, def.sample).ok()?;
     let (du, dv) = def.surface.derivatives(u, v).ok()?;
@@ -766,6 +728,1159 @@ fn face_sample_normal(def: &FaceDef, flip: bool) -> Option<Vector3<f64>> {
     Some(n / len * sign)
 }
 
+const PRECISION_CONFUSION: f64 = 1.0e-7;
+const PRECISION_ANGULAR: f64 = 1.0e-12;
+const PRECISION_SQ_CONFUSION: f64 = 1.0e-14;
+const INTERMEDIATE_PARAM: f64 = 0.43213918;
+
+fn intermediate_point(first: f64, last: f64) -> f64 {
+    (1.0 - INTERMEDIATE_PARAM) * first + INTERMEDIATE_PARAM * last
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FaceOcc {
+    face: FaceId,
+    flip: bool,
+}
+
+fn occurrence_edge_uses(def: &FaceDef, flip: bool) -> Vec<(EdgeId, bool)> {
+    def.loops
+        .iter()
+        .chain(&def.internal_loops)
+        .flat_map(|lp| lp.iter().map(move |&(edge, dir)| (edge, dir ^ flip)))
+        .collect()
+}
+
+fn nearest_uv_to(surface: &Surface, uv: (f64, f64), near: (f64, f64)) -> (f64, f64) {
+    let (pu, pv) = ocad_topoalgo::projection::surface_periods(surface);
+    let mut u = uv.0;
+    let mut v = uv.1;
+    if pu > 0.0 {
+        while u - near.0 > 0.5 * pu {
+            u -= pu;
+        }
+        while near.0 - u > 0.5 * pu {
+            u += pu;
+        }
+    }
+    if pv > 0.0 {
+        while v - near.1 > 0.5 * pv {
+            v -= pv;
+        }
+        while near.1 - v > 0.5 * pv {
+            v += pv;
+        }
+    }
+    (u, v)
+}
+
+fn surface_uv_near(def: &FaceDef, point: Point3<f64>) -> Option<(f64, f64)> {
+    let uv = surface_to_uv(&def.surface, point).ok()?;
+    let near = surface_to_uv(&def.surface, def.sample).ok()?;
+    Some(nearest_uv_to(&def.surface, uv, near))
+}
+
+fn face_normal_at_uv(def: &FaceDef, flip: bool, uv: (f64, f64)) -> Option<Vector3<f64>> {
+    let (du, dv) = def.surface.derivatives(uv.0, uv.1).ok()?;
+    let area = du.cross(&dv);
+    let len = area.norm();
+    if len <= 1.0e-14 {
+        return None;
+    }
+    let area = area / len;
+    let forward = def.forward ^ flip;
+    Some(if forward { area } else { -area })
+}
+
+fn face_normal_at_edge(
+    body: &Body,
+    def: &FaceDef,
+    flip: bool,
+    edge: EdgeId,
+    t: f64,
+) -> Option<Vector3<f64>> {
+    let eg = body.edge(edge).ok()?;
+    let p = eg.curve.point(t).ok()?;
+    let uv = surface_uv_near(def, p)?;
+    face_normal_at_uv(def, flip, uv)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FaceBounds {
+    u: (f64, f64),
+    v: (f64, f64),
+}
+
+fn face_uv_bounds(body: &Body, def: &FaceDef, flip: bool) -> Option<FaceBounds> {
+    let (pu, pv) = ocad_topoalgo::projection::surface_periods(&def.surface);
+    let mut lo_u = f64::INFINITY;
+    let mut hi_u = f64::NEG_INFINITY;
+    let mut lo_v = f64::INFINITY;
+    let mut hi_v = f64::NEG_INFINITY;
+    let mut any = false;
+    for lp in def.loops.iter().chain(&def.internal_loops) {
+        let mut prev: Option<(f64, f64)> = None;
+        for &(edge, dir) in lp {
+            let Ok(eg) = body.edge(edge) else {
+                continue;
+            };
+            if eg.degenerated {
+                continue;
+            }
+            let dir_eff = dir ^ flip;
+            let samples = 16usize;
+            for k in 0..=samples {
+                let mut f = k as f64 / samples as f64;
+                if !dir_eff {
+                    f = 1.0 - f;
+                }
+                let param = eg.range.0 + (eg.range.1 - eg.range.0) * f;
+                let Ok(p) = eg.curve.point(param) else {
+                    continue;
+                };
+                let Ok(raw) = surface_to_uv(&def.surface, p) else {
+                    continue;
+                };
+                let (mut u, mut v) = raw;
+                if let Some((lu, lv)) = prev {
+                    if pu > 0.0 {
+                        while u - lu > 0.5 * pu {
+                            u -= pu;
+                        }
+                        while lu - u > 0.5 * pu {
+                            u += pu;
+                        }
+                    }
+                    if pv > 0.0 {
+                        while v - lv > 0.5 * pv {
+                            v -= pv;
+                        }
+                        while lv - v > 0.5 * pv {
+                            v += pv;
+                        }
+                    }
+                }
+                prev = Some((u, v));
+                any = true;
+                lo_u = lo_u.min(u);
+                hi_u = hi_u.max(u);
+                lo_v = lo_v.min(v);
+                hi_v = hi_v.max(v);
+            }
+        }
+    }
+    if !any {
+        return None;
+    }
+    Some(FaceBounds {
+        u: (lo_u, hi_u),
+        v: (lo_v, hi_v),
+    })
+}
+
+fn surface_resolution(surface: &Surface, bounds: &FaceBounds, r3d: f64, axis_u: bool) -> f64 {
+    let angular_res = |radius: f64| -> f64 {
+        if radius <= PRECISION_CONFUSION {
+            0.0
+        } else {
+            let res = r3d / (2.0 * radius);
+            if res <= 1.0 {
+                2.0 * res.asin()
+            } else {
+                std::f64::consts::TAU
+            }
+        }
+    };
+    match surface {
+        Surface::Plane(_) => r3d,
+        Surface::Cylinder(c) => {
+            if axis_u {
+                angular_res(c.radius())
+            } else {
+                r3d
+            }
+        }
+        Surface::Sphere(s) => angular_res(s.radius()),
+        Surface::Torus(t) => {
+            if axis_u {
+                angular_res(t.major_radius() + t.minor_radius())
+            } else {
+                angular_res(t.minor_radius())
+            }
+        }
+        Surface::Cone(c) => {
+            if axis_u {
+                let span = bounds.v.1 - bounds.v.0;
+                if span > 1.0e10 {
+                    r3d * 0.01
+                } else {
+                    let mut radius = 0.0f64;
+                    for v in [bounds.v.0, bounds.v.1] {
+                        let u = 0.5 * (bounds.u.0 + bounds.u.1);
+                        if let Ok(p) = surface.point(u, v) {
+                            let w = p - c.apex();
+                            let ax = c.axis();
+                            radius = radius.max((w - ax * w.dot(&ax)).norm());
+                        }
+                    }
+                    if radius > PRECISION_CONFUSION {
+                        r3d / radius
+                    } else {
+                        0.0
+                    }
+                }
+            } else {
+                r3d
+            }
+        }
+        Surface::Spline(s) => {
+            let (ru, rv) = s.resolution(r3d);
+            if axis_u { ru } else { rv }
+        }
+        _ => {
+            let u = 0.5 * (bounds.u.0 + bounds.u.1);
+            let v = 0.5 * (bounds.v.0 + bounds.v.1);
+            if let Ok((du, dv)) = surface.derivatives(u, v) {
+                let mag = if axis_u { du.norm() } else { dv.norm() };
+                if mag > PRECISION_ANGULAR {
+                    return r3d / mag;
+                }
+            }
+            r3d * 0.01
+        }
+    }
+}
+
+/// The reference face-off comparison step: the tolerance-scaled 3D step and
+/// whether any participating face is too small to locate an interior point
+/// by projection.
+fn min_step_3d(
+    body: &Body,
+    faces: &BTreeMap<FaceId, FaceDef>,
+    base_face: FaceOcc,
+    base_edge: EdgeId,
+    entries: &[FaceOcc],
+    p: Point3<f64>,
+) -> (f64, bool) {
+    let tol_e = body
+        .edge(base_edge)
+        .map(|g| g.tolerance)
+        .unwrap_or(PRECISION_CONFUSION);
+    let mut dt_max = -1.0f64;
+    let mut dt_min = 5.0e-6f64;
+    let all = entries.iter().copied().chain(std::iter::once(base_face));
+    for occ in all.clone() {
+        let Some(def) = faces.get(&occ.face) else {
+            continue;
+        };
+        let tol_f = def.tolerance;
+        let dt = 2.0 * (tol_e + tol_f);
+        if dt > dt_max {
+            dt_max = dt;
+        }
+        let radius = match &def.surface {
+            Surface::Cylinder(c) => c.radius(),
+            Surface::Cone(c) => {
+                let w = p - c.apex();
+                let ax = c.axis();
+                (w - ax * w.dot(&ax)).norm()
+            }
+            Surface::Sphere(s) => {
+                dt_min = dt_min.max(5.0e-4);
+                s.radius()
+            }
+            Surface::Torus(t) => t.major_radius(),
+            _ => {
+                dt_min = dt_min.max(5.0e-4);
+                0.0
+            }
+        };
+        if radius > 100.0 {
+            let d = 10.0 * 1.0e-9;
+            dt_min = dt_min.max((d * d + 2.0 * d * radius).sqrt());
+        }
+    }
+    if dt_max < dt_min {
+        dt_max = dt_min;
+    }
+    let mut small = false;
+    for occ in all {
+        let Some(def) = faces.get(&occ.face) else {
+            continue;
+        };
+        let Some(bounds) = face_uv_bounds(body, def, occ.flip) else {
+            continue;
+        };
+        let du = bounds.u.1 - bounds.u.0;
+        if du > 0.0 {
+            let ur = surface_resolution(&def.surface, &bounds, dt_max, true);
+            if 2.0 * ur > du {
+                small = true;
+                break;
+            }
+        }
+        let dv = bounds.v.1 - bounds.v.0;
+        if dv > 0.0 {
+            let vr = surface_resolution(&def.surface, &bounds, dt_max, false);
+            if 2.0 * vr > dv {
+                small = true;
+                break;
+            }
+        }
+    }
+    (dt_max, small)
+}
+
+fn project_to_face(
+    def: &FaceDef,
+    bounds: FaceBounds,
+    p: Point3<f64>,
+) -> Option<(Point3<f64>, (f64, f64), f64)> {
+    let (mut u, mut v) = surface_uv_near(def, p)?;
+    if bounds.u.0.is_finite() && bounds.u.1.is_finite() {
+        u = u.clamp(bounds.u.0, bounds.u.1);
+    }
+    if bounds.v.0.is_finite() && bounds.v.1.is_finite() {
+        v = v.clamp(bounds.v.0, bounds.v.1);
+    }
+    let foot = def.surface.point(u, v).ok()?;
+    let dist = (foot - p).norm();
+    Some((foot, (u, v), dist))
+}
+
+fn project_to_plane(p: Point3<f64>, origin: Point3<f64>, normal: Vector3<f64>) -> Point3<f64> {
+    p - normal * (p - origin).dot(&normal)
+}
+
+fn uv_in_on_face(body: &Body, face: FaceId, uv: (f64, f64), face_tol: f64) -> bool {
+    let t = Tolerances {
+        linear: face_tol,
+        angular: 0.0,
+    };
+    matches!(
+        ocad_topoalgo::point_in_domain(body, face, uv.0, uv.1, &t),
+        Ok(side) if side != ocad_topoalgo::DomainSide::Outside
+    )
+}
+
+fn edge_uv_direction(
+    body: &Body,
+    def: &FaceDef,
+    flip: bool,
+    edge: EdgeId,
+    edge_dir: bool,
+    t: f64,
+) -> Option<((f64, f64), (f64, f64))> {
+    let eg = body.edge(edge).ok()?;
+    let p = eg.curve.point(t).ok()?;
+    let uv = surface_uv_near(def, p)?;
+    let (du, dv) = def.surface.derivatives(uv.0, uv.1).ok()?;
+    let tangent = eg.curve.derivative(t).ok()?;
+    let a = du.dot(&du);
+    let b = du.dot(&dv);
+    let c = dv.dot(&dv);
+    let r1 = du.dot(&tangent);
+    let r2 = dv.dot(&tangent);
+    let det = a * c - b * b;
+    let (mut vu, mut vv) = if det.abs() > 1.0e-18 {
+        ((r1 * c - b * r2) / det, (a * r2 - b * r1) / det)
+    } else {
+        (0.0, 0.0)
+    };
+    let mut norm = vu.hypot(vv);
+    if norm <= 1.0e-14 {
+        let delta = (eg.range.1 - eg.range.0).abs().max(1.0) * 1.0e-6;
+        let p0 = eg.curve.point((t - delta).max(eg.range.0)).ok()?;
+        let p1 = eg.curve.point((t + delta).min(eg.range.1)).ok()?;
+        let _uv0 = surface_uv_near(def, p0)?;
+        let uv1 = surface_uv_near(def, p1)?;
+        let (u1, v1) = nearest_uv_to(&def.surface, uv1, uv);
+        vu = u1 - uv.0;
+        vv = v1 - uv.1;
+        norm = vu.hypot(vv);
+        if norm <= 1.0e-14 {
+            return None;
+        }
+    }
+    vu /= norm;
+    vv /= norm;
+    let mut dp_u = -vv;
+    let mut dp_v = vu;
+    if !edge_dir {
+        dp_u = -dp_u;
+        dp_v = -dp_v;
+    }
+    let face_reversed = !(def.forward ^ flip);
+    if face_reversed {
+        dp_u = -dp_u;
+        dp_v = -dp_v;
+    }
+    Some((uv, (dp_u, dp_v)))
+}
+
+fn point_near_edge_base(
+    body: &Body,
+    def: &FaceDef,
+    flip: bool,
+    edge: EdgeId,
+    edge_dir: bool,
+    t: f64,
+    step: f64,
+) -> Option<((f64, f64), Point3<f64>)> {
+    let (uv, (dp_u, dp_v)) = edge_uv_direction(body, def, flip, edge, edge_dir, t)?;
+    let edge_tol = body
+        .edge(edge)
+        .map(|g| g.tolerance)
+        .unwrap_or(PRECISION_CONFUSION);
+    let mut face_tol = def.tolerance;
+    let is_bspline = matches!(def.surface, Surface::Spline(_));
+    if is_bspline && edge_tol > 1.0e-5 {
+        face_tol = edge_tol;
+    }
+    let mut u = uv.0;
+    let mut v = uv.1;
+    if edge_tol > 1.0e-5 || face_tol > 1.0e-5 {
+        if matches!(def.surface, Surface::Sphere(_)) {
+            u += step * dp_u;
+            v += step * dp_v;
+        } else {
+            let mut trans = step + edge_tol + face_tol;
+            if let Surface::Cylinder(c) = &def.surface {
+                let r = c.radius();
+                if r > 0.0 {
+                    let dt = 1.0 - trans / r;
+                    if (-1.0..=1.0).contains(&dt) {
+                        trans = dt.acos();
+                    }
+                }
+            }
+            u += dp_u * trans;
+            v += dp_v * trans;
+        }
+    } else {
+        u += step * dp_u;
+        v += step * dp_v;
+    }
+    let p3 = def.surface.point(u, v).ok()?;
+    Some(((u, v), p3))
+}
+
+fn edge_uv_polyline(
+    body: &Body,
+    surface: &Surface,
+    edge: EdgeId,
+    dir: bool,
+    near: (f64, f64),
+) -> Option<Vec<(f64, f64)>> {
+    let eg = body.edge(edge).ok()?;
+    if eg.degenerated {
+        return None;
+    }
+    let samples = 64usize;
+    let mut out = Vec::with_capacity(samples + 1);
+    let mut prev = near;
+    for k in 0..=samples {
+        let mut f = k as f64 / samples as f64;
+        if !dir {
+            f = 1.0 - f;
+        }
+        let param = eg.range.0 + (eg.range.1 - eg.range.0) * f;
+        let p = eg.curve.point(param).ok()?;
+        let uv = surface_to_uv(surface, p).ok()?;
+        let next = nearest_uv_to(surface, uv, prev);
+        out.push(next);
+        prev = next;
+    }
+    Some(out)
+}
+
+fn face_boundary_polylines(
+    body: &Body,
+    def: &FaceDef,
+    flip: bool,
+    near: (f64, f64),
+) -> Vec<Vec<(f64, f64)>> {
+    let mut out = Vec::new();
+    for lp in def.loops.iter().chain(&def.internal_loops) {
+        let mut chain: Vec<(f64, f64)> = Vec::new();
+        for &(edge, dir) in lp {
+            let dir_eff = dir ^ flip;
+            let anchor = chain.last().copied().unwrap_or(near);
+            if let Some(mut pts) = edge_uv_polyline(body, &def.surface, edge, dir_eff, anchor) {
+                if !chain.is_empty() {
+                    pts.remove(0);
+                }
+                chain.extend(pts);
+            }
+        }
+        if chain.len() >= 2 {
+            out.push(chain);
+        }
+    }
+    out
+}
+
+/// Whether the face's outer wire winds counter-clockwise in the surface
+/// parameter plane (the reference forward-face convention); spheres keep
+/// their source sense because pole meridians jump parameter branches.
+fn face_loop_forward(body: &Body, def: &FaceDef) -> bool {
+    if matches!(def.surface, Surface::Sphere(_)) {
+        return def.sense;
+    }
+    let mut best_area = 0.0f64;
+    let mut best_forward = def.sense;
+    for lp in &def.loops {
+        let mut chain: Vec<(f64, f64)> = Vec::new();
+        for &(edge, dir) in lp {
+            let anchor = chain.last().copied().unwrap_or((0.0, 0.0));
+            if let Some(mut pts) = edge_uv_polyline(body, &def.surface, edge, dir, anchor) {
+                if !chain.is_empty() {
+                    pts.remove(0);
+                }
+                chain.extend(pts);
+            }
+        }
+        if chain.len() < 3 {
+            continue;
+        }
+        let mut twice = 0.0f64;
+        for pair in chain.windows(2) {
+            twice += pair[0].0 * pair[1].1 - pair[1].0 * pair[0].1;
+        }
+        let first = chain[0];
+        let last = chain[chain.len() - 1];
+        twice += last.0 * first.1 - first.0 * last.1;
+        let area = 0.5 * twice;
+        if area.abs() > best_area.abs() {
+            best_area = area;
+            best_forward = area > 0.0;
+        }
+    }
+    best_forward
+}
+
+fn loop_uv_shifts(surface: &Surface, poly: &[(f64, f64)], near: (f64, f64)) -> Vec<(f64, f64)> {
+    let (pu, pv) = ocad_topoalgo::projection::surface_periods(surface);
+    let base_u = if pu > 0.0 && !poly.is_empty() {
+        ((near.0 - poly[0].0) / pu).round() * pu
+    } else {
+        0.0
+    };
+    let base_v = if pv > 0.0 && !poly.is_empty() {
+        ((near.1 - poly[0].1) / pv).round() * pv
+    } else {
+        0.0
+    };
+    let us: Vec<f64> = if pu > 0.0 {
+        vec![base_u - pu, base_u, base_u + pu]
+    } else {
+        vec![0.0]
+    };
+    let vs: Vec<f64> = if pv > 0.0 {
+        vec![base_v - pv, base_v, base_v + pv]
+    } else {
+        vec![0.0]
+    };
+    let mut out = Vec::with_capacity(us.len() * vs.len());
+    for &du in &us {
+        for &dv in &vs {
+            out.push((du, dv));
+        }
+    }
+    out
+}
+
+/// The reference hatch fallback: walk the face boundary along the boundary
+/// edge's inward normal to the first exit and return an interior sample.
+fn point_in_face_by_edge(
+    body: &Body,
+    def: &FaceDef,
+    flip: bool,
+    edge: EdgeId,
+    edge_dir: bool,
+    t: f64,
+    step: f64,
+) -> Option<((f64, f64), Point3<f64>)> {
+    let ((u0, v0), (du_dir, dv_dir)) = edge_uv_direction(body, def, flip, edge, edge_dir, t)?;
+    let polylines = face_boundary_polylines(body, def, flip, (u0, v0));
+    let mut exit: Option<f64> = None;
+    for poly in &polylines {
+        for (shift_u, shift_v) in loop_uv_shifts(&def.surface, poly, (u0, v0)) {
+            for pair in poly.windows(2) {
+                let a = (pair[0].0 + shift_u, pair[0].1 + shift_v);
+                let b = (pair[1].0 + shift_u, pair[1].1 + shift_v);
+                let wx = a.0 - u0;
+                let wy = a.1 - v0;
+                let rx = b.0 - a.0;
+                let ry = b.1 - a.1;
+                let denom = du_dir * ry - dv_dir * rx;
+                if denom.abs() <= 1.0e-18 {
+                    continue;
+                }
+                let s = (wx * ry - wy * rx) / denom;
+                let seg = (wx * dv_dir - wy * du_dir) / denom;
+                if seg < -1.0e-9 || seg > 1.0 + 1.0e-9 {
+                    continue;
+                }
+                if s <= 1.0e-9 {
+                    continue;
+                }
+                if exit.is_none_or(|e| s < e) {
+                    exit = Some(s);
+                }
+            }
+        }
+    }
+    let exit = exit?;
+    let v1 = 0.0;
+    let v2 = exit;
+    let vx = if step > 0.0 && (v2 - v1) > step {
+        v1 + step
+    } else {
+        intermediate_point(v1, v2)
+    };
+    let uv = (u0 + vx * du_dir, v0 + vx * dv_dir);
+    let p3 = def.surface.point(uv.0, uv.1).ok()?;
+    Some((uv, p3))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn get_approx_normal_to_face_on_edge(
+    body: &Body,
+    def: &FaceDef,
+    face: FaceId,
+    flip: bool,
+    edge: EdgeId,
+    edge_dir: bool,
+    t: f64,
+    step: f64,
+) -> (bool, Point3<f64>, Vector3<f64>) {
+    let near_res = point_near_edge_base(body, def, flip, edge, edge_dir, t, step);
+    let Some((base_uv, base_p)) = near_res else {
+        let dn =
+            face_normal_at_edge(body, def, flip, edge, t).unwrap_or(Vector3::new(0.0, 0.0, 1.0));
+        return (false, Point3::origin(), dn);
+    };
+    let mut uv = base_uv;
+    let mut p3 = base_p;
+    let mut ok = true;
+    if !uv_in_on_face(body, face, uv, def.tolerance) {
+        if let Some((uv2, p2)) = point_in_face_by_edge(body, def, flip, edge, edge_dir, t, step) {
+            uv = uv2;
+            p3 = p2;
+        } else {
+            ok = false;
+        }
+    }
+    let dn = face_normal_at_uv(def, flip, uv)
+        .or_else(|| face_normal_at_edge(body, def, flip, edge, t))
+        .unwrap_or(Vector3::new(0.0, 0.0, 1.0));
+    (ok, p3, dn)
+}
+
+#[allow(clippy::approx_constant)]
+fn angle_with_ref(a: Vector3<f64>, b: Vector3<f64>, vref: Vector3<f64>) -> f64 {
+    let xyz = a.cross(&b);
+    let cosinus = a.dot(&b);
+    let sinus = xyz.norm();
+    let mut ang = if cosinus > -0.70710678118655 && cosinus < 0.70710678118655 {
+        cosinus.acos()
+    } else if cosinus < 0.0 {
+        std::f64::consts::PI - sinus.asin()
+    } else {
+        sinus.asin()
+    };
+    if xyz.dot(&vref) < 0.0 {
+        ang = -ang;
+    }
+    ang
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_point_in_face(
+    def: &FaceDef,
+    bounds: FaceBounds,
+    p: Point3<f64>,
+    db: &mut Vector3<f64>,
+    p_out: &mut Point3<f64>,
+    dt: f64,
+    tol_e: f64,
+) -> bool {
+    let mut p_s = p;
+    let Some((foot, _, _)) = project_to_face(def, bounds, p_s) else {
+        return false;
+    };
+    p_s = foot;
+    p_s = project_to_plane(p_s, p, *db);
+    p_s += 2.0 * tol_e * (*db);
+    let Some((foot, _, _)) = project_to_face(def, bounds, p_s) else {
+        return false;
+    };
+    p_s = foot;
+    p_s = project_to_plane(p_s, p, *db);
+    let norm = p.coords.norm();
+    let dtol = if norm > 1000.0 {
+        5.0e-16 * norm
+    } else {
+        PRECISION_ANGULAR
+    };
+    let eps_sq = PRECISION_SQ_CONFUSION;
+    let mut iterations = 15usize;
+    let mut dist: f64;
+    loop {
+        let p1 = p_s + dt * (*db);
+        let Some((foot, _, d)) = project_to_face(def, bounds, p1) else {
+            return false;
+        };
+        *p_out = project_to_plane(foot, p, *db);
+        dist = d;
+        let v = *p_out - p_s;
+        if v.norm_squared() < eps_sq {
+            return false;
+        }
+        *db = v.normalize();
+        if !(dist > dtol && {
+            iterations -= 1;
+            iterations > 0
+        }) {
+            break;
+        }
+    }
+    dist < dtol
+}
+
+struct FaceDirResult {
+    computed: bool,
+    dn: Vector3<f64>,
+    dbf: Vector3<f64>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn get_face_dir(
+    body: &Body,
+    def: &FaceDef,
+    face: FaceId,
+    flip: bool,
+    edge: EdgeId,
+    edge_dir: bool,
+    edge_tol: f64,
+    p: Point3<f64>,
+    t_param: f64,
+    tangent: Vector3<f64>,
+    small_faces: bool,
+    dt: f64,
+    bounds: FaceBounds,
+) -> FaceDirResult {
+    let mut dn =
+        face_normal_at_edge(body, def, flip, edge, t_param).unwrap_or(Vector3::new(0.0, 0.0, 1.0));
+    let db_cross = dn.cross(&tangent);
+    let mut db = if db_cross.norm() > 1.0e-14 {
+        db_cross.normalize()
+    } else {
+        Vector3::zeros()
+    };
+    let mut px = p;
+    let mut found = false;
+    if !small_faces {
+        found = find_point_in_face(def, bounds, p, &mut db, &mut px, dt, edge_tol);
+    }
+    if !found {
+        let (ok, px_approx, dn_approx) =
+            get_approx_normal_to_face_on_edge(body, def, face, flip, edge, edge_dir, t_param, dt);
+        dn = dn_approx;
+        px = project_to_plane(px_approx, p, tangent);
+        let v = px - p;
+        if v.norm() > 1.0e-14 {
+            db = v.normalize();
+        }
+        found = ok;
+    }
+    FaceDirResult {
+        computed: found,
+        dn,
+        dbf: db,
+    }
+}
+
+fn edge_occurrence_dirs(def: &FaceDef, flip: bool, edge: EdgeId) -> Vec<bool> {
+    occurrence_edge_uses(def, flip)
+        .into_iter()
+        .filter(|&(e, _)| e == edge)
+        .map(|(_, d)| d)
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+/// The reference face-off angle test around one shared edge: the face whose
+/// interior direction is minimal relative to the anchor face; ties are
+/// ambiguous (unknown) so the point classifier decides.
+fn is_internal_face_edge(
+    body: &Body,
+    faces: &BTreeMap<FaceId, FaceDef>,
+    candidate: FaceOcc,
+    edge: EdgeId,
+    cand_dir: bool,
+    f1: FaceOcc,
+    f1_dir: bool,
+    f2: FaceOcc,
+    f2_dir: bool,
+) -> u8 {
+    let (Some(def_cand), Some(def_f1), Some(def_f2)) = (
+        faces.get(&candidate.face),
+        faces.get(&f1.face),
+        faces.get(&f2.face),
+    ) else {
+        return 2;
+    };
+    let Ok(eg) = body.edge(edge) else {
+        return 2;
+    };
+    let t_param = intermediate_point(eg.range.0, eg.range.1);
+    let Ok(p) = eg.curve.point(t_param) else {
+        return 2;
+    };
+    let Ok(deriv) = eg.curve.derivative(t_param) else {
+        return 2;
+    };
+    let len = deriv.norm();
+    if len <= 1.0e-14 {
+        return 2;
+    }
+    let tangent = deriv / len;
+    let tangent_for = |dir: bool| if dir { tangent } else { -tangent };
+    let base_tangent = tangent_for(f1_dir);
+    let entries = [(candidate, def_cand, cand_dir), (f2, def_f2, f2_dir)];
+    let (dt3d, small_faces) = min_step_3d(body, faces, f1, edge, &[candidate, f2], p);
+    let bounds_f1 = match face_uv_bounds(body, def_f1, f1.flip) {
+        Some(b) => b,
+        None => return 2,
+    };
+    let edge_tol = eg.tolerance;
+    let dir1 = get_face_dir(
+        body,
+        def_f1,
+        f1.face,
+        f1.flip,
+        edge,
+        f1_dir,
+        edge_tol,
+        p,
+        t_param,
+        base_tangent,
+        small_faces,
+        dt3d,
+        bounds_f1,
+    );
+    let dtf_vec = dir1.dn.cross(&dir1.dbf);
+    let dtf_len = dtf_vec.norm();
+    if dtf_len <= 1.0e-14 {
+        return 2;
+    }
+    let dtf = dtf_vec / dtf_len;
+    let mut angle_min = 100.0f64;
+    let mut ret = true;
+    let mut f_off: Option<FaceOcc> = None;
+    for (occ, def, dir) in entries {
+        let bounds = match face_uv_bounds(body, def, occ.flip) {
+            Some(b) => b,
+            None => {
+                ret = false;
+                continue;
+            }
+        };
+        let entry_tangent = tangent_for(dir);
+        let res = get_face_dir(
+            body,
+            def,
+            occ.face,
+            occ.flip,
+            edge,
+            dir,
+            edge_tol,
+            p,
+            t_param,
+            entry_tangent,
+            small_faces,
+            dt3d,
+            bounds,
+        );
+        let mut angle = angle_with_ref(dir1.dbf, res.dbf, dtf);
+        if angle.abs() < PRECISION_ANGULAR {
+            if occ.face == f1.face && occ.flip == f1.flip {
+                angle = std::f64::consts::PI;
+            } else if occ.face == f1.face || !res.computed {
+                angle = std::f64::consts::TAU;
+            }
+        }
+        if angle.abs() < PRECISION_CONFUSION || (angle - angle_min).abs() < PRECISION_CONFUSION {
+            ret = false;
+        }
+        if angle < 0.0 {
+            angle += std::f64::consts::TAU;
+        }
+        if angle < angle_min {
+            angle_min = angle;
+            f_off = Some(occ);
+        }
+    }
+    if !ret {
+        return 2;
+    }
+    match f_off {
+        Some(occ) if occ.face == candidate.face && occ.flip == candidate.flip => 1,
+        _ => 0,
+    }
+}
+
+fn point_in_face_center(
+    body: &Body,
+    def: &FaceDef,
+    face: FaceId,
+    flip: bool,
+) -> Option<Point3<f64>> {
+    let bounds = face_uv_bounds(body, def, flip)?;
+    let ux = intermediate_point(bounds.u.0, bounds.u.1);
+    let polylines = face_boundary_polylines(body, def, flip, (ux, 0.0));
+    for attempt in 0..2 {
+        let u = if attempt == 0 {
+            ux
+        } else {
+            bounds.u.1 - (ux - bounds.u.0)
+        };
+        let mut crossings: Vec<f64> = Vec::new();
+        for poly in &polylines {
+            for pair in poly.windows(2) {
+                let a = pair[0];
+                let b = pair[1];
+                if (a.0 - u) * (b.0 - u) > 0.0 {
+                    continue;
+                }
+                let du = b.0 - a.0;
+                if du.abs() <= 1.0e-18 {
+                    continue;
+                }
+                let frac = (u - a.0) / du;
+                if (-1.0e-9..=1.0 + 1.00e-9).contains(&frac) {
+                    crossings.push(a.1 + frac * (b.1 - a.1));
+                }
+            }
+        }
+        crossings.sort_by(|a, b| a.total_cmp(b));
+        crossings.dedup_by(|a, b| (*a - *b).abs() <= 1.0e-9);
+        for pair in crossings.windows(2) {
+            let v1 = pair[0];
+            let v2 = pair[1];
+            if v2 <= v1 {
+                continue;
+            }
+            let t = Tolerances {
+                linear: def.tolerance,
+                angular: 0.0,
+            };
+            let mid = 0.5 * (v1 + v2);
+            if matches!(
+                ocad_topoalgo::point_in_domain(body, face, u, mid, &t),
+                Ok(side) if side != ocad_topoalgo::DomainSide::Outside
+            ) {
+                let v = intermediate_point(v1, v2);
+                if let Ok(p) = def.surface.point(u, v) {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn compute_state_face(
+    body: &Body,
+    faces: &BTreeMap<FaceId, FaceDef>,
+    candidate: FaceOcc,
+    solid_faces: &[FaceOcc],
+    draft_body: Option<&Body>,
+) -> bool {
+    let Some(def) = faces.get(&candidate.face) else {
+        return false;
+    };
+    let mut solid_edges: BTreeSet<EdgeId> = BTreeSet::new();
+    for occ in solid_faces {
+        let Some(df) = faces.get(&occ.face) else {
+            continue;
+        };
+        for (edge, _) in occurrence_edge_uses(df, occ.flip) {
+            solid_edges.insert(edge);
+        }
+    }
+    let classify = |p: Point3<f64>| -> Option<PointClass> {
+        let draft = draft_body?;
+        let tol = Tolerances {
+            linear: PRECISION_CONFUSION,
+            angular: 0.0,
+        };
+        let mut cache = ClassifyCache::new();
+        classify_point_cached(draft, SolidId(0), p, &tol, &mut cache).ok()
+    };
+    for (edge, _) in occurrence_edge_uses(def, candidate.flip) {
+        if body.edge(edge).is_ok_and(|g| g.degenerated) {
+            continue;
+        }
+        if solid_edges.contains(&edge) {
+            continue;
+        }
+        let Ok(eg) = body.edge(edge) else {
+            continue;
+        };
+        let t = intermediate_point(eg.range.0, eg.range.1);
+        if let Ok(p) = eg.curve.point(t)
+            && classify(p) == Some(PointClass::Inside)
+        {
+            return true;
+        }
+        return false;
+    }
+    if let Some(p) = point_in_face_center(body, def, candidate.face, candidate.flip) {
+        return classify(p) == Some(PointClass::Inside);
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+/// The reference internal-face test: try shared-edge angle tests, then fall
+/// back to classifying a point of the face against the draft solid.
+fn is_internal_face(
+    body: &Body,
+    faces: &BTreeMap<FaceId, FaceDef>,
+    candidate: FaceOcc,
+    solid_faces: &[FaceOcc],
+    draft_body: Option<&Body>,
+) -> bool {
+    let Some(def) = faces.get(&candidate.face) else {
+        return false;
+    };
+    let mut edge_map: BTreeMap<EdgeId, Vec<(FaceOcc, bool)>> = BTreeMap::new();
+    for &occ in solid_faces {
+        let Some(df) = faces.get(&occ.face) else {
+            continue;
+        };
+        for (edge, dir) in occurrence_edge_uses(df, occ.flip) {
+            edge_map.entry(edge).or_default().push((occ, dir));
+        }
+    }
+    for (edge, cand_dir) in occurrence_edge_uses(def, candidate.flip) {
+        if body.edge(edge).is_ok_and(|g| g.degenerated) {
+            continue;
+        }
+        let Some(list) = edge_map.get(&edge) else {
+            continue;
+        };
+        let ret = if list.len() == 1 {
+            let (f1, _) = list[0];
+            let Some(df1) = faces.get(&f1.face) else {
+                continue;
+            };
+            if edge_occurrence_dirs(df1, f1.flip, edge).len() <= 1 {
+                continue;
+            }
+            is_internal_face_edge(body, faces, candidate, edge, cand_dir, f1, true, f1, false)
+        } else if list.len() == 2 {
+            let (f1, d1) = list[0];
+            let (f2, d2) = list[1];
+            if f1.face == f2.face && f1.flip == f2.flip {
+                is_internal_face_edge(body, faces, candidate, edge, cand_dir, f1, true, f2, false)
+            } else {
+                is_internal_face_edge(body, faces, candidate, edge, cand_dir, f1, d1, f2, d2)
+            }
+        } else {
+            continue;
+        };
+        match ret {
+            1 => return true,
+            0 => return false,
+            _ => continue,
+        }
+    }
+    compute_state_face(body, faces, candidate, solid_faces, draft_body)
+}
+
+fn classify_point_in_shell(
+    body: &Body,
+    face_list: &[(FaceId, bool)],
+    p: Point3<f64>,
+    tol: f64,
+) -> Option<PointClass> {
+    let mut tmp = body.clone();
+    let uses: Vec<FaceUse> = face_list
+        .iter()
+        .map(|&(face, _)| FaceUse {
+            face,
+            sense: Sense::Forward,
+        })
+        .collect();
+    let shell = tmp.add_shell(uses, tol);
+    tmp.add_solid(shell)?;
+    let t = Tolerances {
+        linear: tol,
+        angular: 0.0,
+    };
+    let mut cache = ClassifyCache::new();
+    classify_point_cached(&tmp, SolidId(0), p, &t, &mut cache).ok()
+}
+
+/// The reference shell-in-solid check: classify one point of the shell
+/// (a midpoint of its first non-degenerate edge not belonging to the solid,
+/// else an interior point of its first face) against the solid shell.
+fn is_inside_hole_shell(
+    body: &Body,
+    faces: &BTreeMap<FaceId, FaceDef>,
+    hole: &[(FaceId, bool)],
+    solid: &[(FaceId, bool)],
+) -> bool {
+    let Some(&(first_face, first_flip)) = hole.first() else {
+        return false;
+    };
+    let Some(def) = faces.get(&first_face) else {
+        return false;
+    };
+    let mut solid_edges: BTreeSet<EdgeId> = BTreeSet::new();
+    for &(face, flip) in solid {
+        let Some(df) = faces.get(&face) else {
+            continue;
+        };
+        for (edge, _) in occurrence_edge_uses(df, flip) {
+            solid_edges.insert(edge);
+        }
+    }
+    for (edge, _) in occurrence_edge_uses(def, first_flip) {
+        if body.edge(edge).is_ok_and(|g| g.degenerated) {
+            continue;
+        }
+        if solid_edges.contains(&edge) {
+            continue;
+        }
+        let Ok(eg) = body.edge(edge) else {
+            continue;
+        };
+        let t = intermediate_point(eg.range.0, eg.range.1);
+        let Ok(p) = eg.curve.point(t) else {
+            continue;
+        };
+        return matches!(
+            classify_point_in_shell(body, solid, p, PRECISION_CONFUSION),
+            Some(PointClass::Inside)
+        );
+    }
+    if let Some(p) = point_in_face_center(body, def, first_face, first_flip) {
+        return matches!(
+            classify_point_in_shell(body, solid, p, PRECISION_CONFUSION),
+            Some(PointClass::Inside)
+        );
+    }
+    false
+}
+
+/// Assembles the general-fuse (all split images) result body: unique
+/// vertices, welded edges, same-domain welded faces, and one solid per
+/// unique closed shell image of the source solids.
 fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild, BoolError> {
     let split = split_table_to_split(engine, t)?;
     let regions = all_regions(&engine.bodies[0], &engine.bodies[1], &split, t)?;
@@ -774,7 +1889,10 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
     let vertex_ids: Vec<ocad_topo::VertexId> = split
         .points
         .iter()
-        .map(|&p| builder.add_vertex(p))
+        .enumerate()
+        .map(|(index, &p)| {
+            builder.add_vertex_with_tolerance(p, split.point_tolerance(index).max(t.linear))
+        })
         .collect();
 
     // Collect the pieces used by any region boundary.
@@ -805,6 +1923,7 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
         p1: usize,
         degenerate: bool,
         section: bool,
+        tolerance: f64,
     }
     let mut sub_pieces: Vec<SubPiece> = Vec::new();
     let mut piece_subs: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
@@ -815,6 +1934,7 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
         let degenerate =
             p0 == p1 && ((range.1 - range.0).abs() <= 1.0e-12 || matches!(curve, Curve3::Line(_)));
         let section = piece < split.sections.len();
+        let piece_tolerance = split.piece_tolerance(piece).max(t.linear);
         let mut cuts: Vec<(f64, usize)> = Vec::new();
         if !degenerate && (range.1 - range.0).abs() > 1.0e-12 {
             let lo = range.0.min(range.1);
@@ -854,6 +1974,7 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
                 p1,
                 degenerate,
                 section,
+                tolerance: piece_tolerance,
             });
             subs.push(idx);
         } else {
@@ -871,6 +1992,7 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
                     p1: v1,
                     degenerate: false,
                     section,
+                    tolerance: piece_tolerance,
                 });
                 subs.push(idx);
             }
@@ -908,6 +2030,12 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
         if !key.is_empty()
             && let Some(&(edge, master_ends)) = edge_keys.get(&key)
         {
+            if sp.tolerance > edge_defs.get(&edge).map_or(0.0, |def| def.tolerance) {
+                if let Some(def) = edge_defs.get_mut(&edge) {
+                    def.tolerance = sp.tolerance;
+                }
+                builder.set_edge_tolerance(edge, sp.tolerance);
+            }
             let mut flip = false;
             if !degenerate {
                 let (m0, m1) = master_ends;
@@ -935,9 +2063,16 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
             sub_edges[si] = (edge, flip);
             continue;
         }
+        let edge_tolerance = sp.tolerance.max(t.linear);
         let edge = if degenerate {
             let e = builder
-                .add_degenerated_edge(vertex_ids[p0], t)
+                .add_degenerated_edge(
+                    vertex_ids[p0],
+                    &Tolerances {
+                        linear: edge_tolerance,
+                        ..*t
+                    },
+                )
                 .map_err(|e| BoolError::InvalidResult(format!("degenerate edge rejected: {e}")))?;
             degenerate_edges.insert(e);
             e
@@ -948,7 +2083,7 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
                     range,
                     vertex_ids[p0],
                     vertex_ids[p1],
-                    t.linear,
+                    edge_tolerance,
                 )
                 .map_err(|e| BoolError::InvalidResult(format!("piece edge rejected: {e}")))?
         };
@@ -961,6 +2096,7 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
                 p1,
                 degenerate,
                 section: sp.section,
+                tolerance: edge_tolerance,
             },
         );
         edge_keys.insert(key, (edge, (p0, p1)));
@@ -1057,14 +2193,21 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
         // original extrusion carrier for DRAW-level fidelity).
         let effective_sense = crate::boolean::effective_face_sense(body, region.face);
         let (surface, sense) = canonical_face_surface(&geometry.surface, effective_sense);
+        let edge_set: Vec<EdgeId> = edges_used.into_iter().collect();
+        let max_edge_tolerance = edge_set
+            .iter()
+            .filter_map(|edge| edge_defs.get(edge).map(|def| def.tolerance))
+            .fold(t.linear, f64::max);
         images.push(FaceImage {
             side: region.side,
             surface,
             sense,
             loops,
             internal_loops,
-            edge_set: edges_used.into_iter().collect(),
+            edge_set,
             sample,
+            tolerance: geometry.tolerance.max(t.linear),
+            max_edge_tolerance,
         });
     }
 
@@ -1082,8 +2225,10 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
             // and coincident edge sets on different carriers are distinct
             // faces (a disk and its spherical cap share a rim).
             let existing = local_reps.iter().copied().find(|&r| {
-                images[r].side != images[i].side
-                    && same_domain_carrier(&images[r].surface, &images[i].surface, t)
+                if images[r].side == images[i].side {
+                    return false;
+                }
+                same_domain_pair(&images[r], &images[i], t)
             });
             match existing {
                 Some(r) => {
@@ -1133,7 +2278,15 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
     let mut rep_face_ids: BTreeMap<usize, FaceId> = BTreeMap::new();
     for &r in &reps {
         let img = &images[r];
-        let face = builder.add_face_unchecked(img.surface.clone(), img.sense, img.loops.clone(), t);
+        let face = builder.add_face_unchecked(
+            img.surface.clone(),
+            img.sense,
+            img.loops.clone(),
+            &Tolerances {
+                linear: img.tolerance,
+                ..*t
+            },
+        );
         if let Some(loops) = rep_internal.get(&r) {
             for loop_ in loops {
                 builder
@@ -1157,11 +2310,10 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
             side: img.side,
             face,
             flip,
-            sample: img.sample,
         });
     }
 
-    let rep_faces: BTreeMap<FaceId, FaceDef> = rep_face_ids
+    let mut rep_faces: BTreeMap<FaceId, FaceDef> = rep_face_ids
         .iter()
         .map(|(rep, face)| {
             let loops = images[*rep]
@@ -1193,13 +2345,22 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
                 FaceDef {
                     surface: img.surface.clone(),
                     sense: img.sense,
+                    forward: img.sense,
                     loops,
                     internal_loops,
                     sample: img.sample,
+                    tolerance: img.tolerance,
                 },
             )
         })
         .collect();
+
+    {
+        let body_for_orientation = builder.peek();
+        for def in rep_faces.values_mut() {
+            def.forward = face_loop_forward(body_for_orientation, def);
+        }
+    }
 
     // Build split solids per source operand: pair oriented face
     // occurrences into closed shells by edge adjacency, then attach
@@ -1208,13 +2369,9 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
         faces: Vec<(FaceId, bool)>,
         key: Vec<u32>,
         extent: f64,
-        point: Point3<f64>,
-        normal: Vector3<f64>,
-        in_other: bool,
     }
     let face_geometry = builder.peek().clone();
     let mut geometry_cache = ClassifyCache::new();
-    let mut own_caches = [ClassifyCache::new(), ClassifyCache::new()];
     let section_edges: BTreeSet<EdgeId> = edge_defs
         .iter()
         .filter(|(_, def)| def.section)
@@ -1222,13 +2379,14 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
         .collect();
     let mut cells_map: BTreeMap<Vec<u32>, CellData> = BTreeMap::new();
     for side in [Side::A, Side::B] {
-        let own_body = &engine.bodies[side as usize];
         let other_side = match side {
             Side::A => Side::B,
             Side::B => Side::A,
         };
         let mut occurrence_set: BTreeSet<(FaceId, bool)> = BTreeSet::new();
         let mut occurrences: Vec<(FaceId, bool)> = Vec::new();
+        let mut self_occurrences: Vec<FaceOcc> = Vec::new();
+        let mut self_faces: BTreeSet<FaceId> = BTreeSet::new();
         let mut occurrence_sides: BTreeMap<(FaceId, bool), BTreeSet<Side>> = BTreeMap::new();
         let mut push_occurrence = |occ: (FaceId, bool), occurrences: &mut Vec<(FaceId, bool)>| {
             if occurrence_set.insert(occ) {
@@ -1237,6 +2395,11 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
         };
         for img in mapped.iter().filter(|img| img.side == side) {
             push_occurrence((img.face, img.flip), &mut occurrences);
+            self_occurrences.push(FaceOcc {
+                face: img.face,
+                flip: img.flip,
+            });
+            self_faces.insert(img.face);
             occurrence_sides
                 .entry((img.face, img.flip))
                 .or_default()
@@ -1253,16 +2416,41 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
                     .insert(other_side);
             }
         }
-        // Internal faces: images of the other operand inside this solid.
+        let draft_body = {
+            let mut tmp = face_geometry.clone();
+            let uses: Vec<FaceUse> = self_occurrences
+                .iter()
+                .map(|occ| FaceUse {
+                    face: occ.face,
+                    sense: Sense::Forward,
+                })
+                .collect();
+            let shell = tmp.add_shell(uses, t.linear);
+            if tmp.add_solid(shell).is_some() {
+                Some(tmp)
+            } else {
+                None
+            }
+        };
+        // Internal faces: images of the other operand inside this draft solid
+        // (the reference ClassifyFaces / IsInternalFace test). Faces already
+        // present in the draft solid (same-domain welds) are skipped by the
+        // face-set filter of the reference.
         for img in mapped.iter().filter(|img| img.side == other_side) {
-            let cls = classify_point_cached(
-                own_body,
-                SolidId(0),
-                img.sample,
-                t,
-                &mut own_caches[side as usize],
-            );
-            if cls == Ok(PointClass::Inside) {
+            if self_faces.contains(&img.face) {
+                continue;
+            }
+            let candidate = FaceOcc {
+                face: img.face,
+                flip: img.flip,
+            };
+            if is_internal_face(
+                &face_geometry,
+                &rep_faces,
+                candidate,
+                &self_occurrences,
+                draft_body.as_ref(),
+            ) {
                 push_occurrence((img.face, false), &mut occurrences);
                 push_occurrence((img.face, true), &mut occurrences);
                 occurrence_sides
@@ -1367,40 +2555,9 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
                 std::cmp::Ordering::Less => false,
                 std::cmp::Ordering::Equal => first_inward,
             };
-            // Probe the cell interior from its face sample, halving the
-            // inward step until the point is inside this cell. Thin shells
-            // need a step below their wall thickness, and the adaptive
-            // halving lands inside them while staying clear of the other
-            // body's boundary tolerance.
-            let mut in_other = false;
-            if !inward {
-                let other_body = &engine.bodies[other_side as usize];
-                let mut step = eps;
-                for _ in 0..24 {
-                    let p_in = sample - step * normal;
-                    if point_in_faces(&shell, p_in) {
-                        match classify_point_cached(
-                            other_body,
-                            SolidId(0),
-                            p_in,
-                            t,
-                            &mut own_caches[other_side as usize],
-                        ) {
-                            Ok(PointClass::Inside) => {
-                                in_other = true;
-                                break;
-                            }
-                            Ok(PointClass::Outside) => break,
-                            Ok(PointClass::OnBoundary) => {}
-                            Err(_) => break,
-                        }
-                    }
-                    step *= 0.5;
-                }
-            }
             crate::trace!(
                 "cells",
-                "{side:?} shell faces={} inward={inward} in_other={in_other}",
+                "{side:?} shell faces={} inward={inward}",
                 shell.len()
             );
 
@@ -1408,9 +2565,6 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
                 faces: shell,
                 key: key_u32,
                 extent,
-                point: sample,
-                normal,
-                in_other,
             };
             if inward {
                 negatives.push(rec);
@@ -1429,13 +2583,8 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
                     sides: BTreeSet::new(),
                 });
             entry.sides.insert(side);
-            if pos.in_other {
-                entry.sides.insert(other_side);
-            }
         }
         for neg in &negatives {
-            let eps = (neg.extent * 1.0e-3).max(t.linear * 100.0);
-            let p_in = neg.point + eps * neg.normal;
             let mut best: Option<usize> = None;
             for (i, pos) in positives.iter().enumerate() {
                 if pos.key == neg.key {
@@ -1444,7 +2593,7 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
                 if best.is_some_and(|b| positives[b].extent <= pos.extent) {
                     continue;
                 }
-                if point_in_faces(&pos.faces, p_in) {
+                if is_inside_hole_shell(&face_geometry, &rep_faces, &neg.faces, &pos.faces) {
                     best = Some(i);
                 }
             }
@@ -1665,7 +2814,13 @@ fn build_boolean_result(fuse: &FuseBuild, op: BoolOp, t: &Tolerances) -> Result<
                 .map_err(|e| BoolError::InvalidResult(format!("degenerate edge rejected: {e}")))?
         } else {
             builder
-                .add_edge_unchecked(def.curve.clone(), def.range, v0, v1, t.linear)
+                .add_edge_unchecked(
+                    def.curve.clone(),
+                    def.range,
+                    v0,
+                    v1,
+                    def.tolerance.max(t.linear),
+                )
                 .map_err(|e| BoolError::InvalidResult(format!("result edge rejected: {e}")))?
         };
         new_edges.insert(edge, built);
@@ -1694,7 +2849,15 @@ fn build_boolean_result(fuse: &FuseBuild, op: BoolOp, t: &Tolerances) -> Result<
             }
             loops.push(Loop { uses });
         }
-        let built = builder.add_face_unchecked(def.surface.clone(), def.sense ^ flip, loops, t);
+        let built = builder.add_face_unchecked(
+            def.surface.clone(),
+            def.sense ^ flip,
+            loops,
+            &Tolerances {
+                linear: def.tolerance.max(t.linear),
+                ..*t
+            },
+        );
         for lp in &def.internal_loops {
             let entries: Vec<(EdgeId, bool)> = if flip {
                 lp.iter().rev().map(|&(edge, dir)| (edge, !dir)).collect()
@@ -1763,10 +2926,40 @@ fn build_boolean_result(fuse: &FuseBuild, op: BoolOp, t: &Tolerances) -> Result<
     Ok(builder.build())
 }
 
+/// Whether two face images with equal edge sets are the same domain. The
+/// reference groups same-edge-set faces and checks that a point inside the
+/// first lies on the second within the sum of the face tolerances (grown by
+/// the largest boundary edge tolerance), plus geometric confusion; bounded
+/// planar faces sharing an edge set are accepted without the carrier check.
+fn same_domain_pair(a: &FaceImage, b: &FaceImage, t: &Tolerances) -> bool {
+    let bounded_planar = |img: &FaceImage| -> bool {
+        matches!(img.surface, Surface::Plane(_))
+            && !img.loops.is_empty()
+            && img.loops.iter().all(|lp| !lp.uses.is_empty())
+    };
+    if bounded_planar(a) && bounded_planar(b) {
+        return true;
+    }
+    let edge_max = a.max_edge_tolerance;
+    let tol_a = a.tolerance.max(edge_max);
+    let tol_b = b.tolerance.max(edge_max);
+    let tolerance = tol_a + tol_b + t.linear.max(1.0e-7);
+    same_domain_carrier(&a.surface, &b.surface, a.sample, tolerance)
+}
+
 /// Whether two carriers define the same geometric surface for the
 /// purpose of same-domain face welding.
-fn same_domain_carrier(a: &Surface, b: &Surface, t: &Tolerances) -> bool {
-    let tol = t.linear.max(1.0e-7);
+fn same_domain_carrier(a: &Surface, b: &Surface, sample: Point3<f64>, tolerance: f64) -> bool {
+    if !fast_path_enabled() {
+        let Ok((u, v)) = surface_to_uv(b, sample) else {
+            return false;
+        };
+        let Ok(foot) = b.point(u, v) else {
+            return false;
+        };
+        return (foot - sample).norm() <= tolerance;
+    }
+    let tol = tolerance.max(1.0e-7);
     let plane_of = |s: &Surface| -> Option<ocad_geom::Plane> {
         match s {
             Surface::Plane(p) => Some(p.clone()),

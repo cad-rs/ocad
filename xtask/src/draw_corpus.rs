@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use ocad_draw::corpus::tests_root;
 use ocad_draw::suite::{
     CaseFilter, CaseOutcome, CaseRecord, OverrideSet, Profile, RuleSet, SuiteReport, Verdict,
-    default_manifest_path, diff_reports, list_cases, list_grids, list_groups, run_suite_case,
+    default_manifest_path, diff_reports, list_cases, list_grids, list_groups, run_suite_cases,
 };
 use rayon::prelude::*;
 
@@ -230,22 +230,44 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             .entry(key)
             .or_insert_with(|| RuleSet::load(&root, group, grid));
     }
+    let mut runs: Vec<(String, String, Vec<String>)> = Vec::new();
+    for (group, grid, case) in &tasks {
+        if let Some(last) = runs.last_mut()
+            && last.0 == *group
+            && last.1 == *grid
+        {
+            last.2.push(case.clone());
+        } else {
+            runs.push((group.clone(), grid.clone(), vec![case.clone()]));
+        }
+    }
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(jobs)
         .build()
         .map_err(|error| format!("draw-corpus run: cannot create worker pool: {error}"))?;
-    let records = pool.install(|| {
-        tasks
-            .par_iter()
-            .map(|(group, grid, case)| {
+    let per_run = pool.install(|| {
+        runs.par_iter()
+            .map(|(group, grid, cases)| {
                 let key = format!("{group}/{grid}");
                 let rules = rules_by_grid
                     .get(&key)
                     .ok_or_else(|| format!("draw-corpus run: missing rules for {key}"))?;
-                run_suite_case(&root, group, grid, case, rules, profile, overrides.as_ref())
+                Ok(run_suite_cases(
+                    &root,
+                    group,
+                    grid,
+                    cases,
+                    rules,
+                    profile,
+                    overrides.as_ref(),
+                ))
             })
             .collect::<Result<Vec<_>, String>>()
     })?;
+    let records = per_run
+        .into_iter()
+        .flatten()
+        .collect::<Result<Vec<_>, String>>()?;
     for record in &records {
         let mut notes = Vec::new();
         if let Some(skip) = &record.skip_kind {

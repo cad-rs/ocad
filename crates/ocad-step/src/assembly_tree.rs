@@ -6,7 +6,7 @@
 //! with one node per definition and one child edge per occurrence. Every
 //! node carries its definition id as the share key, so the writer emits a
 //! shared definition's product chain and geometry once and lets each
-//! occurrence place it — the reuse contract of the reference writer.
+//! occurrence place it under its own transform.
 //!
 //! Definitions are local-frame geometry only: occurrence placements are not
 //! baked into bodies, they stay on [`StepOccurrence::transform`]. Cyclic
@@ -44,7 +44,8 @@ pub fn assembly_product_tree(
         .product_of_definition(root)
         .map(|p| p.name.clone())
         .unwrap_or_default();
-    build_definition(file, root, &label, t, &mut stack).map(Some)
+    let face_styles = crate::assembly_build::FaceStyleTables::from_file(file);
+    build_definition(file, root, &label, t, &mut stack, &face_styles).map(Some)
 }
 
 fn build_definition(
@@ -53,22 +54,35 @@ fn build_definition(
     fallback_label: &str,
     t: &Tolerances,
     stack: &mut BTreeSet<u64>,
+    face_styles: &crate::assembly_build::FaceStyleTables,
 ) -> Result<StepProduct, BrepError> {
     let name = file
         .product_of_definition(definition)
         .map(|p| p.name.clone())
         .unwrap_or_else(|| fallback_label.to_string());
+    let colour = crate::assembly_build::definition_colour(file, definition);
     let parts: Vec<StepPart> = file
         .definition_bodies_with_sources(definition, t)?
         .into_iter()
-        .map(|mapped| StepPart {
-            labels: file.body_labels(&mapped.source),
-            groups: file.body_groups(&mapped.source),
-            source: Some(mapped.source),
-            body: mapped.body,
-            name: String::new(),
-            colour: None,
-            transparency: None,
+        .map(|mapped| {
+            let (face_colours, hidden_faces) =
+                crate::assembly_build::source_face_metadata(file, &mapped.source);
+            let (edge_colours, hidden_edges) =
+                crate::assembly_build::source_edge_metadata(file, &mapped.source);
+            StepPart {
+                labels: file.body_labels(&mapped.source),
+                groups: file.body_groups(&mapped.source),
+                source: Some(mapped.source),
+                body: mapped.body,
+                name: String::new(),
+                colour,
+                transparency: None,
+                face_colours,
+                hidden_faces,
+                edge_colours,
+                hidden_edges,
+                hidden: !crate::assembly_build::definition_visible(file, definition),
+            }
         })
         .collect();
     let mut children = Vec::new();
@@ -99,7 +113,22 @@ fn build_definition(
         } else {
             &occurrence.name
         };
-        let child = build_definition(file, occurrence.child_definition, label, t, stack)?;
+        let child = build_definition(
+            file,
+            occurrence.child_definition,
+            label,
+            t,
+            stack,
+            face_styles,
+        )?;
+        let maps = face_styles.occurrence_face_maps(
+            occurrence.id,
+            child.parts.iter().filter_map(|part| part.source.as_ref()),
+        );
+        let edge_maps = face_styles.occurrence_edge_maps(
+            occurrence.id,
+            child.parts.iter().filter_map(|part| part.source.as_ref()),
+        );
         let similarity = file
             .occurrence_transform(occurrence)
             .unwrap_or_else(crate::assembly::Similarity3::identity);
@@ -108,6 +137,15 @@ fn build_definition(
             transform: ocad_math::Rigid3::new(similarity.rotation, similarity.translation),
             scale: similarity.scale,
             name: occurrence.name.clone(),
+            source_id: Some(occurrence.id),
+            colour: file
+                .colour_of(occurrence.id)
+                .map(|colour| [colour.red, colour.green, colour.blue]),
+            face_colours: maps.colours,
+            hidden_faces: maps.hidden,
+            edge_colours: edge_maps.colours,
+            hidden_edges: edge_maps.hidden,
+            hidden: !crate::assembly_build::occurrence_visible(file, occurrence),
         });
     }
     stack.remove(&definition);

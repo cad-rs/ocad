@@ -21,6 +21,8 @@ pub mod assembly_tree;
 pub mod brep;
 pub mod csg_write;
 pub mod document;
+mod entity_table;
+mod entity_writer;
 pub mod error;
 pub mod fea;
 pub mod fea_mesh;
@@ -38,6 +40,7 @@ pub mod lexer;
 pub mod mapping;
 pub mod mapping_write;
 pub mod metadata;
+mod ordered_table;
 pub mod parser;
 pub mod pmi;
 pub mod pmi_write;
@@ -56,12 +59,12 @@ pub mod wireframe2d;
 pub mod write;
 
 pub use annotation::{
-    AnnotationAssociationRecord, AnnotationFontRecord, AnnotationGeometry, AnnotationModel,
-    AnnotationOccurrenceRecord, AnnotationPlacement, AnnotationSymbolGeometry,
-    AnnotationSymbolRecord, AnnotationTextGeometry, AnnotationTextRecord, AssociationKind,
-    CalloutKind, CalloutRecord, CalloutRelationshipRecord, CameraModelRecord,
-    ComplexTriangulatedSurfaceSetRecord, CompositeTextRecord, DraughtingModelRecord,
-    DraughtingTitleRecord, DrawingDefinitionRecord, DrawingRevisionRecord,
+    AnnotationAssociationRecord, AnnotationFillAreaOccurrenceRecord, AnnotationFillAreaRecord,
+    AnnotationFontRecord, AnnotationGeometry, AnnotationModel, AnnotationOccurrenceRecord,
+    AnnotationPlacement, AnnotationSymbolGeometry, AnnotationSymbolRecord, AnnotationTextGeometry,
+    AnnotationTextRecord, AssociationKind, CalloutKind, CalloutRecord, CalloutRelationshipRecord,
+    CameraModelRecord, ComplexTriangulatedSurfaceSetRecord, CompositeTextRecord,
+    DraughtingModelRecord, DraughtingTitleRecord, DrawingDefinitionRecord, DrawingRevisionRecord,
     DrawingSheetRevisionRecord, DrawingSheetRevisionUsageRecord, LeaderKind, LeaderLineRecord,
     ModelViewRecord, OccurrenceKind, PlanarBoxRecord, SymbolColourRecord, SymbolKind,
     SymbolStyleRecord, SymbolTargetRecord, TessellatedCurveSetRecord,
@@ -69,7 +72,8 @@ pub use annotation::{
 };
 pub use annotation_write::{write_annotation_step, write_annotation_step_with_external};
 pub use assembly::{
-    AssemblyModel, InstancePlacement, OccurrenceRecord, ProductRecord, Rigid3, Similarity3,
+    AssemblyModel, ComponentUsageRecord, ComponentUsageSubstituteRecord, InstancePlacement,
+    OccurrenceRecord, ProductRecord, Rigid3, Similarity3,
 };
 pub use assembly_build::{AssemblyBuildOptions, StepAssembly, build_step_assembly};
 pub use assembly_stream::{
@@ -89,21 +93,26 @@ pub use document::{
     DocumentDomain, raw_entity_bodies, raw_entity_body, stream_document, write_document,
     write_document_with_domain, write_document_with_domains, write_document_with_entities,
 };
+pub use entity_table::EntityTable;
 pub use error::StepError;
 pub use fea::{
-    FeaAnalysisItemRecord, FeaArbitraryCoordinateSystemRecord, FeaBoundaryVariableValueRecord,
-    FeaConstraintValuesRecord, FeaControlRecord, FeaControlResultRelationshipRecord,
-    FeaControlStepRecord, FeaCoordinateSystemRecord, FeaDataEnvironmentRecord,
-    FeaElementDescriptorRecord, FeaElementGeometricRelationshipRecord, FeaElementGroupRecord,
-    FeaElementMaterialRecord, FeaElementRecord, FeaFieldValueRecord, FeaFieldVariableKind,
-    FeaFieldVariableValueRecord, FeaFreedomCoefficientRecord, FeaFreedomsListRecord,
-    FeaLoadProcessRecord, FeaMassMeasureRecord, FeaMaterialPropertyKind, FeaMaterialPropertyRecord,
+    FeaAnalysisItemRecord, FeaArbitraryCoordinateSystemRecord, FeaAuxRecord,
+    FeaBoundaryVariableValueRecord, FeaConstraintValuesRecord, FeaControlRecord,
+    FeaControlResultRelationshipRecord, FeaControlStepRecord, FeaCoordinateSystemRecord,
+    FeaCurveElementEndOffsetRecord, FeaCurveElementEndReleaseRecord, FeaCurveElementIntervalRecord,
+    FeaCurveElementLocationRecord, FeaCurveElementPropertyRecord, FeaDataEnvironmentRecord,
+    FeaElementCoordinateSystemRecord, FeaElementDescriptorRecord,
+    FeaElementGeometricRelationshipRecord, FeaElementGroupRecord, FeaElementMaterialRecord,
+    FeaElementRecord, FeaFieldValueRecord, FeaFieldVariableKind, FeaFieldVariableValueRecord,
+    FeaFreedomCoefficientRecord, FeaFreedomsListRecord, FeaGroupRecord, FeaLoadProcessRecord,
+    FeaMassMeasureRecord, FeaMaterialPropertyKind, FeaMaterialPropertyRecord,
     FeaMaterialPropertyRepresentationRecord, FeaModel, FeaModelDefinitionRecord, FeaModelRecord,
-    FeaNodalFreedomActionRecord, FeaNodalFreedomValuesRecord, FeaNodeGroupRecord, FeaNodeRecord,
-    FeaNodeSetRecord, FeaOutputRequestRecord, FeaParametricPointRecord, FeaResultRecord,
-    FeaResultSubStepRecord, FeaSinglePointConstraintRecord, FeaStateKind, FeaStateRecord,
+    FeaNodalFreedomActionRecord, FeaNodalFreedomValuesRecord, FeaNodeDefinitionRecord,
+    FeaNodeGroupRecord, FeaNodeRecord, FeaNodeSetRecord, FeaOutputRequestRecord,
+    FeaParametricPointRecord, FeaResultRecord, FeaResultSubStepRecord,
+    FeaSectionRelationshipRecord, FeaSinglePointConstraintRecord, FeaStateKind, FeaStateRecord,
     FeaStateRelationshipRecord, FeaStructuralResponsePropertyRecord,
-    FeaStructuralResponseRepresentationRecord, FeaVolumeElementLocationRecord,
+    FeaStructuralResponseRepresentationRecord, FeaValue, FeaVolumeElementLocationRecord,
     FeaVolumeValueAndLocationRecord, FeaVolumeVariableValuesRecord,
 };
 pub use fea_mesh::{
@@ -165,25 +174,26 @@ pub use mapping::{
 };
 pub use mapping_write::{write_mapping_step, write_mapping_step_with_external};
 pub use metadata::{
-    AppliedGroupAssignmentRecord, AppliedPresentedItemRecord, ColourRgb,
-    CurveStyleFontPatternRecord, CurveStyleFontRecord, CurveStyleRecord,
-    ExternallyDefinedTextFontRecord, GroupRecord, LayerRecord, MetadataModel, PointStyleRecord,
-    PresentationRelationshipRecord, PresentationRepresentationRecord,
-    PresentationStyleAssignmentRecord, PresentationViewRecord, PresentedItemRepresentationRecord,
-    StyleColour, StyledItemRecord, SurfaceSide, SurfaceStyleRecord,
-    SurfaceTextureRepresentationRecord, TextStyleRecord, pre_defined_colour_rgb,
+    AppliedGroupAssignmentRecord, AppliedPresentedItemRecord, AreaInSetRecord, ColourRgb,
+    ContextDependentInvisibilityRecord, CurveStyleFontPatternRecord, CurveStyleFontRecord,
+    CurveStyleRecord, ExternallyDefinedTextFontRecord, GroupRecord, LayerRecord, MetadataModel,
+    PointStyleRecord, PreDefinedItemRecord, PresentationRelationshipRecord,
+    PresentationRepresentationRecord, PresentationStyleAssignmentRecord, PresentationViewRecord,
+    PresentedItemRepresentationRecord, StyleColour, StyledItemRecord, SurfaceSide,
+    SurfaceStyleRecord, SurfaceTextureRepresentationRecord, TextStyleRecord,
+    pre_defined_colour_rgb,
 };
 pub use parser::{Driver, Entity, EntitySink, Param};
 pub use pmi::{
     AngularSelection, MaterialRequirement, PmiAnnotationPlane, PmiAttachment, PmiAttachmentAnchor,
-    PmiAttachmentTarget, PmiCharacterizedItem, PmiDatum, PmiDatumReference, PmiDatumTarget,
-    PmiDimension, PmiFrame, PmiGeometricTolerance, PmiGeometricToleranceRelationship,
-    PmiGeometryAnchor, PmiItemUsage, PmiLimitsAndFits, PmiMeasureQualification, PmiModel,
-    PmiQualifier, PmiShapeAspect, PmiShapeAspectRelationship, PmiValueFormat, PmiValueRange,
-    ShapeAspectKind, ToleranceKind, ZoneDefinition, ZoneShape,
+    PmiAttachmentTarget, PmiCharacterizedItem, PmiDatum, PmiDatumModifier, PmiDatumReference,
+    PmiDatumTarget, PmiDimension, PmiFrame, PmiGeometricTolerance,
+    PmiGeometricToleranceRelationship, PmiGeometryAnchor, PmiItemUsage, PmiLimitsAndFits,
+    PmiMeasureQualification, PmiModel, PmiQualifier, PmiShapeAspect, PmiShapeAspectRelationship,
+    PmiValueFormat, PmiValueRange, ShapeAspectKind, ToleranceKind, ZoneDefinition, ZoneShape,
 };
 pub use pmi_write::{write_pmi_step, write_pmi_step_with_external, write_pmi_step_with_file};
-pub use read_ledger::{classify, classify_simple, Status, WRITE};
+pub use read_ledger::{Status, WRITE, classify, classify_simple};
 pub use schema::{
     Schema, SchemaAttribute, SchemaEntity, SchemaSelectAlternative, SchemaType, SimpleType, ap214,
     ap242, schema_for_file,

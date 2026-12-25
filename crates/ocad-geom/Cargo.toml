@@ -7,6 +7,7 @@ license.workspace = true
 description = "Geometry: curves, surfaces, evaluation, geometric hashing."
 
 [dependencies]
+ocad-kernel = { path = "../ocad-kernel" }
 ocad-math = { path = "../ocad-math" }
 nalgebra.workspace = true
 thiserror.workspace = true

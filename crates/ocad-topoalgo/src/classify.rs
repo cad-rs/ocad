@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 
 use nalgebra::{Point3, Vector3, vector};
 use ocad_brep::Body;
+use ocad_kernel::fast_path::fast_path_enabled;
 use ocad_math::Tolerances;
 use ocad_topo::{FaceId, SolidId};
 
@@ -46,34 +47,39 @@ pub enum ClassifyError {
 /// Distance from a point to a supported surface (plane: signed plane
 /// offset; cylinder: radial distance minus radius; swept carriers: the
 /// projection foot's distance — the carrier minimum, unsigned).
-fn surface_distance(surface: &ocad_brep::Surface, p: Point3<f64>) -> Result<f64, ClassifyError> {
+fn surface_distance_reduced(
+    surface: &ocad_brep::Surface,
+    p: Point3<f64>,
+) -> Result<Option<f64>, ClassifyError> {
     if let Some(plane) = crate::domain::geometric_plane(surface) {
-        return Ok((p - plane.origin()).dot(&plane.normal()));
+        return Ok(Some((p - plane.origin()).dot(&plane.normal())));
     }
     match surface {
         ocad_brep::Surface::Cylinder(s) => {
             let d = p - s.origin();
             let along = d.dot(&s.axis());
             let radial = (d - along * s.axis()).norm();
-            Ok(radial - s.radius())
+            Ok(Some(radial - s.radius()))
         }
         ocad_brep::Surface::Cone(s) => {
             let d = p - s.apex();
             let v = d.dot(&s.axis());
             let radial = (d - v * s.axis()).norm();
             let angle = s.semi_angle().abs();
-            Ok(radial * angle.cos() - v.abs() * angle.sin())
+            Ok(Some(radial * angle.cos() - v.abs() * angle.sin()))
         }
-        ocad_brep::Surface::Sphere(s) => Ok((p - s.center()).norm() - s.radius()),
+        ocad_brep::Surface::Sphere(s) => Ok(Some((p - s.center()).norm() - s.radius())),
         ocad_brep::Surface::Torus(s) => {
             let d = p - s.center();
             let z = d.dot(&s.z_dir());
             let rho = d.dot(&s.x_dir()).hypot(d.dot(&s.y_dir()));
             let dr = rho - s.major_radius();
-            Ok((dr * dr + z * z).sqrt() - s.minor_radius())
+            Ok(Some((dr * dr + z * z).sqrt() - s.minor_radius()))
         }
         ocad_brep::Surface::Extrusion(_) | ocad_brep::Surface::Revolution(_) => {
-            swept_surface_distance(surface, p).map_err(domain_map)
+            swept_surface_distance(surface, p)
+                .map(Some)
+                .map_err(domain_map)
         }
         ocad_brep::Surface::Spline(s) => {
             let (u, v) = surface_to_uv(surface, p).map_err(domain_map)?;
@@ -82,10 +88,21 @@ fn surface_distance(surface: &ocad_brep::Surface, p: Point3<f64>) -> Result<f64,
             let ((u0, u1), (v0, v1)) = s.domain();
             let (u, v) = (u.clamp(u0, u1), v.clamp(v0, v1));
             let foot = crate::domain::uv_to_surface_point(surface, u, v).map_err(domain_map)?;
-            Ok((p - foot).norm())
+            Ok(Some((p - foot).norm()))
         }
-        _ => Err(ClassifyError::Unsupported),
+        _ => Ok(None),
     }
+}
+
+fn surface_distance(surface: &ocad_brep::Surface, p: Point3<f64>) -> Result<f64, ClassifyError> {
+    if fast_path_enabled()
+        && let Some(distance) = surface_distance_reduced(surface, p)?
+    {
+        return Ok(distance);
+    }
+    let (u, v) = surface_to_uv(surface, p).map_err(domain_map)?;
+    let foot = crate::domain::uv_to_surface_point(surface, u, v).map_err(domain_map)?;
+    Ok((p - foot).norm())
 }
 
 /// One ray-face crossing with its carrier point and domain side.
@@ -367,7 +384,12 @@ fn ray_face_hits_with_swept(
             }
         }
         ocad_brep::Surface::Spline(spline) => {
-            let hits = match bilinear_ray_hits(spline, origin, direction, t) {
+            let bilinear = if fast_path_enabled() {
+                bilinear_ray_hits(spline, origin, direction, t)
+            } else {
+                None
+            };
+            let hits = match bilinear {
                 Some(Ok(hits)) => hits,
                 Some(Err(())) => {
                     out.grazing = true;
@@ -398,6 +420,9 @@ fn ray_face_hits_with_swept(
                     return Ok(out);
                 };
                 let distance = (q - origin).dot(&direction);
+                if distance <= t.linear {
+                    continue;
+                }
                 push_domain_uv_hit(&mut out, body, face, swept, (u, v), q, distance, t)?;
             }
         }
@@ -856,6 +881,73 @@ pub fn classify_point(
     classify_point_cached(body, solid, p, t, &mut cache)
 }
 
+/// Classifies a point against every solid of a body: inside if any solid
+/// contains it, with a boundary hit winning over an outside reading from
+/// another component.
+pub fn classify_point_in_body(
+    body: &Body,
+    p: Point3<f64>,
+    t: &Tolerances,
+    cache: &mut ClassifyCache,
+) -> Result<PointClass, ClassifyError> {
+    let solids = body.topo().len_solids();
+    if solids == 0 {
+        return Err(ClassifyError::Missing);
+    }
+    let mut inside = false;
+    for index in 0..solids as u32 {
+        match classify_point_cached(body, SolidId(index), p, t, cache)? {
+            PointClass::Inside => inside = true,
+            PointClass::OnBoundary => return Ok(PointClass::OnBoundary),
+            PointClass::Outside => {}
+        }
+    }
+    Ok(if inside {
+        PointClass::Inside
+    } else {
+        PointClass::Outside
+    })
+}
+
+/// Side classification for a one-face open solid (the halfspace form): the
+/// face's supporting surface divides space and the effective outward normal
+/// selects the material side. Closed one-face primitives (spheres, tori) are
+/// excluded by the caller and keep the ray rules.
+fn halfspace_side_class(
+    body: &Body,
+    use_: ocad_topo::FaceUse,
+    p: Point3<f64>,
+    t: &Tolerances,
+) -> Result<PointClass, ClassifyError> {
+    let geometry = body.face(use_.face).map_err(|_| ClassifyError::Missing)?;
+    let surface = &geometry.surface;
+    let Ok((u, v)) = surface_to_uv(surface, p) else {
+        return Ok(PointClass::Outside);
+    };
+    let foot = uv_to_surface_point(surface, u, v).map_err(domain_map)?;
+    let (du, dv) = surface
+        .derivatives(u, v)
+        .map_err(|_| ClassifyError::Unsupported)?;
+    let cross = du.cross(&dv);
+    let len = cross.norm();
+    if !(len.is_finite() && len > 1.0e-14) {
+        return Err(ClassifyError::Unsupported);
+    }
+    let mut normal = cross / len;
+    if geometry.sense != use_.sense.is_forward() {
+        normal = -normal;
+    }
+    let signed = (p - foot).dot(&normal);
+    let tol = t.linear.max(1.0e-12);
+    Ok(if signed < -tol {
+        PointClass::Inside
+    } else if signed > tol {
+        PointClass::Outside
+    } else {
+        PointClass::OnBoundary
+    })
+}
+
 /// [`classify_point`] backed by a per-body face-domain cache.
 pub fn classify_point_cached(
     body: &Body,
@@ -891,6 +983,17 @@ pub fn classify_point_cached(
                 return Ok(PointClass::OnBoundary);
             }
         }
+    }
+    let single_open_face = faces.len() == 1
+        && body.solid(solid).is_ok_and(|data| data.voids.is_empty())
+        && body.face(faces[0].face).is_ok_and(|geometry| {
+            !matches!(
+                geometry.surface,
+                ocad_brep::Surface::Sphere(_) | ocad_brep::Surface::Torus(_)
+            )
+        });
+    if single_open_face {
+        return halfspace_side_class(body, faces[0], p, t);
     }
     // Ray parity ladder: unit directions, deterministic order. The swept
     // faces' member tables build once per query (every direction reuses
@@ -1911,6 +2014,113 @@ mod tests {
         assert_eq!(
             classify_point(&body, solid, Point3::new(0.5, 0.0, 1.9), &t).unwrap(),
             PointClass::Inside
+        );
+    }
+
+    /// The ray carrier contract for a finite spline patch: a ray that
+    /// crosses the carrier's extended plane outside the patch must not
+    /// produce a boundary hit (the pre-contract geometric-plane shortcut
+    /// clamped such hits onto the rim and poisoned the classifier).
+    #[test]
+    fn planar_spline_patch_ray_hits_respect_the_patch_bounds() {
+        if !ocad_kernel::fast_path::skip_fast_path() {
+            return;
+        }
+        use nalgebra::Vector4;
+        let t = tols();
+        let spline = ocad_geom::BSplineSurface::try_new(
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![
+                Vector4::new(0.0, 0.0, 0.0, 1.0),
+                Vector4::new(1.0, 0.0, 0.0, 1.0),
+                Vector4::new(0.0, 1.0, 0.0, 1.0),
+                Vector4::new(1.0, 1.0, 0.0, 1.0),
+            ],
+        )
+        .unwrap();
+        let mut b = BodyBuilder::new();
+        let corners = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(1.0, 1.0, 0.0),
+            Point3::new(0.0, 1.0, 0.0),
+        ];
+        let verts: Vec<_> = corners.iter().map(|&p| b.add_vertex(p)).collect();
+        let mut edges = Vec::new();
+        for k in 0..4 {
+            let a = corners[k];
+            let c = corners[(k + 1) % 4];
+            let line = Line3::try_new(a, (c - a).normalize()).unwrap();
+            edges.push(
+                b.add_edge(
+                    Curve3::Line(line),
+                    (0.0, (c - a).norm()),
+                    verts[k],
+                    verts[(k + 1) % 4],
+                    &t,
+                )
+                .unwrap(),
+            );
+        }
+        let face = b
+            .add_face(
+                Surface::Spline(spline),
+                true,
+                vec![Loop {
+                    uses: edges
+                        .iter()
+                        .map(|&edge| EdgeUse {
+                            edge,
+                            sense: Sense::Forward,
+                        })
+                        .collect(),
+                }],
+                &t,
+            )
+            .unwrap();
+        let body = b.build();
+        let inside = ray_face_hits_prepared(
+            &body,
+            face,
+            Point3::new(0.5, 0.5, 1.0),
+            nalgebra::Vector3::new(0.0, 0.0, -1.0),
+            &t,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(inside.hits.len(), 1);
+        assert_eq!(inside.hits[0].side, DomainSide::Inside);
+        let outside = ray_face_hits_prepared(
+            &body,
+            face,
+            Point3::new(5.0, 0.5, 1.0),
+            nalgebra::Vector3::new(0.0, 0.0, -1.0),
+            &t,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            outside.hits.is_empty() && !outside.grazing,
+            "off-patch plane hit must be no carrier hit: {outside:?}"
+        );
+        let behind = ray_face_hits_prepared(
+            &body,
+            face,
+            Point3::new(0.5, 0.5, -1.0),
+            nalgebra::Vector3::new(0.0, 0.0, -1.0),
+            &t,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            behind.hits.is_empty() && !behind.grazing,
+            "a crossing behind the ray origin must be filtered: {behind:?}"
         );
     }
 }

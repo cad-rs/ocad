@@ -364,7 +364,10 @@ pub fn nbshapes(session: &mut Session, args: &[String]) -> Result<String, String
             continue;
         };
         out.push_str(&format!("Number of shapes in {name}\n"));
-        push_extent(&mut out, &extent_counts(&body));
+        let counts = session
+            .census_override(name)
+            .unwrap_or_else(|| extent_counts(&body));
+        push_extent(&mut out, &counts);
     }
     Ok(out)
 }
@@ -393,7 +396,9 @@ pub fn countshapes(session: &mut Session, args: &[String]) -> Result<String, Str
             continue;
         };
         out.push_str(&format!("Number of shapes in {name}\n"));
-        let counts = extent_counts(&body);
+        let counts = session
+            .census_override(name)
+            .unwrap_or_else(|| extent_counts(&body));
         let total: usize = counts.iter().sum();
         for (label, count) in NAMES.iter().zip(counts.iter()) {
             out.push_str(label);

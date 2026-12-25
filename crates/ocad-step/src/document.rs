@@ -12,8 +12,8 @@ use std::fmt::Write as _;
 use crate::geom::MappedFile;
 use crate::parser::Param;
 use crate::write::{
-    StepWriteOptions, WriteError, escape_text, real, validate_write_options, write_file_footer,
-    write_file_header,
+    StepWriteOptions, WriteError, push_escaped_text, push_real, validate_write_options,
+    write_file_footer, write_file_header,
 };
 
 /// Structured semantic domains that can be re-emitted inside a preserved
@@ -34,10 +34,56 @@ pub enum DocumentDomain {
     Mapping,
     /// Geometric validation property records.
     Validation,
+    /// Tessellated shape and triangulation records.
+    Tessellated,
+    /// CSG primitive, half-space and boolean-result records.
+    Csg,
     /// Presentation style and colour records.
     Style,
     /// Named groups, assignments and group relationships.
     Groups,
+}
+
+impl DocumentDomain {
+    /// Every semantic domain in canonical rewrite order.
+    pub const ALL: [DocumentDomain; 11] = [
+        DocumentDomain::Pmi,
+        DocumentDomain::Annotation,
+        DocumentDomain::Feature,
+        DocumentDomain::Fea,
+        DocumentDomain::Kinematics,
+        DocumentDomain::Mapping,
+        DocumentDomain::Validation,
+        DocumentDomain::Tessellated,
+        DocumentDomain::Csg,
+        DocumentDomain::Style,
+        DocumentDomain::Groups,
+    ];
+
+    /// Whether `file` carries at least one record in this domain.
+    pub fn is_present(self, file: &MappedFile) -> bool {
+        match self {
+            DocumentDomain::Pmi => !crate::pmi_write::model_is_empty(&file.pmi),
+            DocumentDomain::Annotation => {
+                !crate::annotation_write::model_is_empty(&file.annotations)
+            }
+            DocumentDomain::Feature => !crate::feature_write::model_is_empty(&file.features),
+            DocumentDomain::Fea => !crate::fea_write::model_is_empty(&file.fea),
+            DocumentDomain::Kinematics => {
+                !crate::kinematics_write::model_is_empty(&file.kinematics)
+            }
+            DocumentDomain::Mapping => !crate::mapping_write::model_is_empty(&file.mappings),
+            DocumentDomain::Validation => {
+                !crate::validation_write::model_is_empty(&file.validation)
+            }
+            DocumentDomain::Tessellated => {
+                !crate::tessellated_write::tessellated_model_is_empty(file)
+            }
+            DocumentDomain::Csg => !crate::csg_write::csg_model_is_empty(file),
+            DocumentDomain::Style => !crate::style_write::model_is_empty(&file.metadata),
+            DocumentDomain::Groups => !crate::groups_write::model_is_empty(&file.metadata),
+        }
+    }
 }
 
 /// Writes a preserved STEP document: the header records from the file when
@@ -69,14 +115,20 @@ pub fn stream_document(
     if options.deduplicate_entities {
         let mut bodies = raw_entity_bodies(file)?;
         deduplicate_bodies(&mut bodies);
+        let mut line = String::new();
         for (id, body) in bodies {
-            emit(&format!("#{id}={body};\n"))?;
+            line.clear();
+            let _ = writeln!(line, "#{id}={body};");
+            emit(&line)?;
         }
     } else {
+        let mut line = String::new();
         for (id, entity) in &file.entities {
-            let mut body = String::new();
-            write_entity_body(file, entity, &mut body)?;
-            emit(&format!("#{id}={body};\n"))?;
+            line.clear();
+            let _ = write!(line, "#{id}=");
+            write_entity_body(file, entity, &mut line)?;
+            line.push_str(";\n");
+            emit(&line)?;
         }
     }
     emit("ENDSEC;\nEND-ISO-10303-21;\n")
@@ -168,6 +220,15 @@ pub fn write_document_with_domains(
             generated_keywords.extend(row_keywords);
             if let Some(previous) = overrides.get(&id) {
                 if previous != &body {
+                    let complex_source = file
+                        .entities
+                        .get(&id)
+                        .is_some_and(|entity| entity.keyword.contains('&'));
+                    if complex_source && let Some(raw_body) = raw.get(&id) {
+                        external.insert(id, raw_body.clone());
+                        overrides.insert(id, raw_body.clone());
+                        continue;
+                    }
                     return Err(WriteError::Invalid(
                         "conflicting entity ids across semantic domains",
                     ));
@@ -585,6 +646,12 @@ pub(crate) fn domain_entities(
             options,
             external,
         ),
+        DocumentDomain::Tessellated => {
+            crate::tessellated_write::tessellated_entities_with_external(file, options, external)
+        }
+        DocumentDomain::Csg => {
+            crate::csg_write::csg_entities_with_external(file, options, external)
+        }
         DocumentDomain::Style => {
             crate::style_write::style_entities_with_external(&file.metadata, options, external)
         }
@@ -741,14 +808,20 @@ fn write_entity_body(
         }
         out.push(')');
     } else {
-        write_keyword(out, &entity.keyword);
+        write_keyword(out, entity.keyword);
         write_param_list(out, &entity.params)?;
     }
     Ok(())
 }
 
 fn write_keyword(out: &mut String, keyword: &str) {
-    out.push_str(&keyword.to_ascii_uppercase());
+    if keyword.is_ascii() {
+        for byte in keyword.bytes() {
+            out.push(byte.to_ascii_uppercase() as char);
+        }
+    } else {
+        out.push_str(&keyword.to_ascii_uppercase());
+    }
 }
 
 fn write_param_list(out: &mut String, params: &[Param]) -> Result<(), WriteError> {
@@ -771,13 +844,13 @@ fn write_param(out: &mut String, param: &Param) -> Result<(), WriteError> {
         Param::Int(value) => {
             let _ = write!(out, "{value}");
         }
-        Param::Real(value) => out.push_str(&real(*value)?),
+        Param::Real(value) => push_real(out, *value)?,
         Param::Str(value) => {
             if value.contains('\0') {
                 return Err(WriteError::Invalid("string contains NUL"));
             }
             out.push('\'');
-            out.push_str(&escape_text(value));
+            push_escaped_text(out, value);
             out.push('\'');
         }
         Param::Binary(value) => {
@@ -789,6 +862,22 @@ fn write_param(out: &mut String, param: &Param) -> Result<(), WriteError> {
             out.push('.');
             out.push_str(&token.to_ascii_uppercase());
             out.push('.');
+        }
+        Param::Coords2(values) => {
+            out.push('(');
+            push_real(out, values[0])?;
+            out.push(',');
+            push_real(out, values[1])?;
+            out.push(')');
+        }
+        Param::Coords3(values) => {
+            out.push('(');
+            push_real(out, values[0])?;
+            out.push(',');
+            push_real(out, values[1])?;
+            out.push(',');
+            push_real(out, values[2])?;
+            out.push(')');
         }
         Param::List(items) => write_param_list(out, items)?,
         Param::Typed(keyword, inner) => {
@@ -809,14 +898,7 @@ mod tests {
     use super::*;
     use crate::geom::GeometryMapper;
     use crate::parser::Driver;
-
-    fn parse(text: &str) -> MappedFile {
-        let mut driver = Driver::new();
-        let mut mapper = GeometryMapper::new();
-        driver.feed(text.as_bytes(), &mut mapper).unwrap();
-        driver.finish(&mut mapper).unwrap();
-        mapper.finalize().unwrap()
-    }
+    use crate::test_support::parse_text;
 
     #[test]
     fn document_writer_preserves_header_complex_and_unknown_records() {
@@ -833,7 +915,7 @@ DATA;\n\
 #3=ODD_BINARY(\"0ABC\");\n\
 ENDSEC;\n\
 END-ISO-10303-21;\n";
-        let first = parse(text);
+        let first = parse_text(text);
         assert_eq!(first.header.len(), 3);
         assert_eq!(first.entities.len(), 3);
         let written = write_document(&first, &StepWriteOptions::default()).unwrap();
@@ -849,7 +931,7 @@ END-ISO-10303-21;\n";
         );
         assert!(raw_entity_body(&first, 99).unwrap().is_none());
         assert!(written.contains("#2=(GROUP_A() GROUP_B(0.5) LENGTH_MEASURE(1.0));"));
-        let second = parse(&written);
+        let second = parse_text(&written);
         assert_eq!(first.header, second.header);
         assert_eq!(first.entities, second.entities);
         assert_eq!(first.complex_groups, second.complex_groups);
@@ -863,7 +945,7 @@ END-ISO-10303-21;\n";
 
     #[test]
     fn geometry_mapper_can_discard_raw_entities_after_extraction() {
-        let full = parse(PMI_FIXTURE);
+        let full = parse_text(PMI_FIXTURE);
         assert!(!full.entities.is_empty());
         let mut driver = Driver::new();
         let mut mapper = GeometryMapper::new().discard_raw_entities();
@@ -880,13 +962,13 @@ END-ISO-10303-21;\n";
     #[test]
     fn parallel_parsers_and_document_writers_are_independent() {
         let expected =
-            write_document(&parse(COMBINED_FIXTURE), &StepWriteOptions::default()).unwrap();
+            write_document(&parse_text(COMBINED_FIXTURE), &StepWriteOptions::default()).unwrap();
         let handles: Vec<_> = (0..8)
             .map(|_| {
                 let expected = expected.clone();
                 std::thread::spawn(move || {
                     for _ in 0..4 {
-                        let file = parse(COMBINED_FIXTURE);
+                        let file = parse_text(COMBINED_FIXTURE);
                         let written = write_document(&file, &StepWriteOptions::default()).unwrap();
                         assert_eq!(written, expected);
                     }
@@ -913,7 +995,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
 
     #[test]
     fn document_domain_rewrite_preserves_unrelated_records_and_updates_pmi() {
-        let mut file = parse(PMI_FIXTURE);
+        let mut file = parse_text(PMI_FIXTURE);
         assert_eq!(file.pmi.dimensions.len(), 1);
         file.pmi.dimensions[0].nominal_mm = Some(75.0);
         let written =
@@ -922,12 +1004,12 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert!(written.contains("#20=FUTURE_RECORD('kept',#2);"));
         assert!(written.contains("LENGTH_MEASURE(75.0)"));
         assert!(!written.contains("#7=SHAPE_DIMENSION_REPRESENTATION"));
-        let back = parse(&written);
+        let back = parse_text(&written);
         assert_eq!(back.pmi.dimensions.len(), 1);
         assert_eq!(back.pmi.dimensions[0].nominal_mm, Some(75.0));
         assert_eq!(back.header, file.header);
         assert_eq!(
-            back.entities.get(&20).map(|entity| entity.keyword.as_ref()),
+            back.entities.get(&20).map(|entity| entity.keyword),
             Some("future_record")
         );
         assert!(!back.entities.contains_key(&7));
@@ -935,7 +1017,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let again =
             write_document_with_domain(&back, DocumentDomain::Pmi, &StepWriteOptions::default())
                 .unwrap();
-        let second = parse(&again);
+        let second = parse_text(&again);
         assert_eq!(second.pmi, back.pmi);
         assert_eq!(second.entities.len(), back.entities.len());
     }
@@ -960,14 +1042,14 @@ ENDSEC;\nEND-ISO-10303-21;\n";
 
     #[test]
     fn document_domain_rewrite_respects_source_length_unit() {
-        let file = parse(INCH_PMI_FIXTURE);
+        let file = parse_text(INCH_PMI_FIXTURE);
         assert!((file.units.length_to_mm - 25.4).abs() < 1e-12);
         assert_eq!(file.pmi.dimensions.len(), 1);
         assert!((file.pmi.dimensions[0].nominal_mm.unwrap() - 50.8).abs() < 1e-9);
         let written =
             write_document_with_domain(&file, DocumentDomain::Pmi, &StepWriteOptions::default())
                 .unwrap();
-        let back = parse(&written);
+        let back = parse_text(&written);
         assert!((back.units.length_to_mm - 25.4).abs() < 1e-12);
         assert!(back.entities.contains_key(&7));
         assert_eq!(back.pmi.dimensions.len(), 1);
@@ -996,7 +1078,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
 
     #[test]
     fn document_multi_domain_rewrite_merges_pmi_and_annotation_rows() {
-        let mut file = parse(COMBINED_FIXTURE);
+        let mut file = parse_text(COMBINED_FIXTURE);
         assert_eq!(file.pmi.dimensions.len(), 1);
         assert!(!file.annotations.texts.is_empty());
         file.pmi.dimensions[0].nominal_mm = Some(64.0);
@@ -1010,7 +1092,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert!(written.contains("#99=FUTURE_RECORD('kept',#10);"));
         assert!(written.contains("LENGTH_MEASURE(64.0)"));
         assert!(written.contains("UPDATED"));
-        let back = parse(&written);
+        let back = parse_text(&written);
         assert_eq!(back.pmi.dimensions[0].nominal_mm, Some(64.0));
         assert_eq!(back.annotations.texts[0].literal, "UPDATED");
         assert_eq!(back.pmi, file.pmi);
@@ -1050,14 +1132,14 @@ ENDSEC;\nEND-ISO-10303-21;\n";
 
     #[test]
     fn document_domain_rewrite_respects_custom_length_unit() {
-        let file = parse(CUSTOM_UNIT_FIXTURE);
+        let file = parse_text(CUSTOM_UNIT_FIXTURE);
         assert!((file.units.length_to_mm - 2.5).abs() < 1e-12);
         assert_eq!(file.pmi.dimensions.len(), 1);
         assert!((file.pmi.dimensions[0].nominal_mm.unwrap() - 5.0).abs() < 1e-9);
         let written =
             write_document_with_domain(&file, DocumentDomain::Pmi, &StepWriteOptions::default())
                 .unwrap();
-        let back = parse(&written);
+        let back = parse_text(&written);
         assert!((back.units.length_to_mm - 2.5).abs() < 1e-12);
         assert!(back.entities.contains_key(&7));
         assert_eq!(back.pmi.dimensions.len(), 1);
@@ -1066,7 +1148,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
 
     #[test]
     fn document_mapping_rewrite_updates_rows_and_preserves_geometry() {
-        let mut file = parse(MAPPING_FIXTURE);
+        let mut file = parse_text(MAPPING_FIXTURE);
         assert_eq!(file.mappings.mapped_items.len(), 1);
         file.mappings.mapped_items[0].name = Some("moved".to_string());
         let written = write_document_with_domain(
@@ -1077,7 +1159,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         .unwrap();
         assert!(written.contains("MAPPED_ITEM('moved',#8,#6);"));
         assert!(written.contains("#99=FUTURE_RECORD('kept',#9);"));
-        let back = parse(&written);
+        let back = parse_text(&written);
         assert_eq!(back.mappings.mapped_items[0].name.as_deref(), Some("moved"));
         assert!(back.entities.len() >= file.entities.len());
         assert!(back.entities.contains_key(&99));
@@ -1093,7 +1175,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
 #5=UNKNOWN_FUTURE('uses',#4,#1);\n\
 #6=UNKNOWN_FUTURE('alias',#4);\n\
 ENDSEC;\nEND-ISO-10303-21;\n";
-        let file = parse(text);
+        let file = parse_text(text);
         let plain = write_document(&file, &StepWriteOptions::default()).unwrap();
         assert!(plain.contains("#4=COLOUR_RGB"));
         assert!(plain.contains("#5=UNKNOWN_FUTURE('uses',#4,#1);"));
@@ -1106,7 +1188,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert!(deduplicated.contains("#3=COLOUR_RGB"));
         assert!(deduplicated.contains("#5=UNKNOWN_FUTURE('uses',#3,#1);"));
         assert!(deduplicated.contains("#6=UNKNOWN_FUTURE('alias',#3);"));
-        let back = parse(&deduplicated);
+        let back = parse_text(&deduplicated);
         assert!(!back.entities.contains_key(&4));
         assert_eq!(
             back.entities.get(&5).map(|entity| entity.params.len()),
@@ -1116,7 +1198,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
 
     #[test]
     fn streamed_document_matches_buffered_document() {
-        let file = parse(COMBINED_FIXTURE);
+        let file = parse_text(COMBINED_FIXTURE);
         let buffered = write_document(&file, &StepWriteOptions::default()).unwrap();
         let mut chunks = Vec::new();
         stream_document(&file, &StepWriteOptions::default(), |chunk| {
@@ -1135,16 +1217,161 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             7,
             crate::parser::Entity {
                 id: 7,
-                keyword: "cartesian_point".into(),
+                keyword: "cartesian_point",
                 params: vec![
-                    Param::Str(String::new()),
-                    Param::List(vec![Param::Real(1.0), Param::Real(2.0), Param::Real(3.0)]),
-                ],
+                    Param::Str("".into()),
+                    Param::List(vec![Param::Real(1.0), Param::Real(2.0), Param::Real(3.0)].into()),
+                ]
+                .into(),
             },
         );
         let options = StepWriteOptions::default();
         let text = write_document(&file, &options).unwrap();
         assert!(text.contains("FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));"));
         assert!(text.contains("#7=CARTESIAN_POINT('',(1.0,2.0,3.0));"));
+    }
+    #[test]
+    fn merged_annotation_and_style_domains_agree_on_draughting_model_name() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));ENDSEC;\nDATA;\n\
+#1=DRAUGHTING_MODEL('',(#2),$);\n\
+#2=CARTESIAN_POINT('',(0.,0.,0.));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        assert_eq!(file.annotations.models.len(), 1);
+        assert_eq!(file.metadata.presentation_representations.len(), 1);
+        let written = write_document_with_domains(
+            &file,
+            &[DocumentDomain::Annotation, DocumentDomain::Style],
+            &StepWriteOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            written.contains("#1=DRAUGHTING_MODEL('',(#2),$);"),
+            "{written}"
+        );
+        let back = parse_text(&written);
+        assert_eq!(back.annotations.models.len(), 1);
+        assert_eq!(back.metadata.presentation_representations.len(), 1);
+    }
+
+    #[test]
+    fn merged_pmi_and_feature_domains_preserve_shape_aspect_subtype_keyword() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));ENDSEC;\nDATA;\n\
+#10=SHAPE_ASPECT('base','',$,.T.);\n\
+#11=CENTRE_OF_SYMMETRY('sym','desc',#10,.T.);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        assert_eq!(file.features.feature_shape_aspects.len(), 1);
+        assert!(
+            file.pmi
+                .shape_aspects
+                .iter()
+                .any(|aspect| aspect.keyword == "centre_of_symmetry")
+        );
+        let written = write_document_with_domains(
+            &file,
+            &[DocumentDomain::Pmi, DocumentDomain::Feature],
+            &StepWriteOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            written.contains("#11=CENTRE_OF_SYMMETRY('sym','desc',#10,.T.);"),
+            "{written}"
+        );
+        let back = parse_text(&written);
+        assert_eq!(back.features.feature_shape_aspects.len(), 1);
+        assert!(
+            back.pmi
+                .shape_aspects
+                .iter()
+                .any(|aspect| aspect.keyword == "centre_of_symmetry")
+        );
+    }
+
+    #[test]
+    fn domain_presence_lists_only_models_carried_by_the_file() {
+        assert_eq!(
+            DocumentDomain::ALL,
+            [
+                DocumentDomain::Pmi,
+                DocumentDomain::Annotation,
+                DocumentDomain::Feature,
+                DocumentDomain::Fea,
+                DocumentDomain::Kinematics,
+                DocumentDomain::Mapping,
+                DocumentDomain::Validation,
+                DocumentDomain::Tessellated,
+                DocumentDomain::Csg,
+                DocumentDomain::Style,
+                DocumentDomain::Groups,
+            ]
+        );
+        let pmi = parse_text(PMI_FIXTURE);
+        assert!(DocumentDomain::Pmi.is_present(&pmi));
+        assert!(!DocumentDomain::Annotation.is_present(&pmi));
+        let mapping = parse_text(MAPPING_FIXTURE);
+        assert!(DocumentDomain::Mapping.is_present(&mapping));
+        assert!(!DocumentDomain::Pmi.is_present(&mapping));
+    }
+
+    #[test]
+    fn merged_annotation_and_style_domains_reuse_source_point_marker() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=COLOUR_RGB('red',1.,0.,0.);\n\
+#3=PRE_DEFINED_POINT_MARKER_SYMBOL('x');\n\
+#4=POINT_STYLE('marker',#3,POSITIVE_LENGTH_MEASURE(1.),#2);\n\
+#5=PRESENTATION_STYLE_ASSIGNMENT((#4));\n\
+#6=STYLED_ITEM('paint',(#5),#1);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        assert!(DocumentDomain::Annotation.is_present(&file));
+        assert!(DocumentDomain::Style.is_present(&file));
+        let written = write_document_with_domains(
+            &file,
+            &[DocumentDomain::Annotation, DocumentDomain::Style],
+            &StepWriteOptions::default(),
+        )
+        .unwrap();
+        let back = parse_text(&written);
+        assert_eq!(
+            back.entities
+                .values()
+                .filter(|entity| entity.keyword == "pre_defined_point_marker_symbol")
+                .count(),
+            1,
+            "{written}"
+        );
+        assert_eq!(back.metadata.point_styles, file.metadata.point_styles);
+        assert_eq!(back.metadata.styled_items, file.metadata.styled_items);
+    }
+
+    #[test]
+    fn merged_domains_preserve_shared_complex_annotation_style_record() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=PRESENTATION_STYLE_ASSIGNMENT(());\n\
+#10=(ANNOTATION_OCCURRENCE() ANNOTATION_TEXT_OCCURRENCE() DRAUGHTING_ANNOTATION_OCCURRENCE() REPRESENTATION_ITEM('wis') STYLED_ITEM((#5),#4));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        assert!(DocumentDomain::Annotation.is_present(&file));
+        assert!(DocumentDomain::Style.is_present(&file));
+        let written = write_document_with_domains(
+            &file,
+            &[DocumentDomain::Annotation, DocumentDomain::Style],
+            &StepWriteOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            written.contains("ANNOTATION_TEXT_OCCURRENCE()"),
+            "{written}"
+        );
+        assert!(written.contains("STYLED_ITEM((#5),#4)"), "{written}");
+        let back = parse_text(&written);
+        assert_eq!(back.annotations, file.annotations);
+        assert_eq!(back.metadata.styled_items, file.metadata.styled_items);
     }
 }

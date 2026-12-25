@@ -4,8 +4,7 @@
 //! A mapped item references a representation map whose origin placement and
 //! mapped representation define a local source frame. The target placement
 //! defines where that frame lands in the referring representation, so the
-//! resolved transform is `target * origin^-1` (the same composition the
-//! reference readers apply to mapped items). 3D targets may be an axis
+//! resolved transform is `target * origin^-1`. 3D targets may be an axis
 //! placement or a cartesian transformation operator carrying a positive
 //! uniform scale (simple or split
 //! across complex components, with one, two or three inherited name labels);
@@ -17,9 +16,10 @@ use std::collections::BTreeMap;
 
 use nalgebra::{Matrix2, Matrix3, Point2, Point3, Vector2, Vector3};
 
-use crate::access::{first_string, has_group, top_level_references};
+use crate::access::{entities_matching, first_string, has_group, top_level_references};
+use crate::entity_table::EntityLookup;
 use crate::geom::{MappedDirection, MappedFile, MappedPoint};
-use crate::parser::{Entity, Param};
+use crate::parser::Param;
 
 /// A resolved 2D similarity transform: `p' = translation + scale * rotation * p`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -99,6 +99,9 @@ pub struct MappedItemRecord {
     pub transform: Option<MappingTransform>,
     /// Whether the record is a `CAMERA_IMAGE` complex instance.
     pub camera_image: bool,
+    /// Camera-image subtype keyword (`camera_image`, `camera_image_3d_with_scale`,
+    /// `camera_image_2d_with_scale`) when this is a camera-image record.
+    pub camera_image_kind: Option<String>,
 }
 
 /// All representation-mapping records extracted from one file.
@@ -118,7 +121,7 @@ impl MappedFile {
 }
 
 fn placement_frame(
-    instances: &BTreeMap<u64, Entity>,
+    instances: &impl EntityLookup,
     file: &MappedFile,
     id: u64,
 ) -> Option<MappingTransform3D> {
@@ -157,7 +160,7 @@ fn placement_frame(
 }
 
 fn transform_between(
-    instances: &BTreeMap<u64, Entity>,
+    instances: &impl EntityLookup,
     file: &MappedFile,
     origin: u64,
     target: u64,
@@ -192,7 +195,7 @@ fn transform_between(
 }
 
 fn placement_frame_2d(
-    instances: &BTreeMap<u64, Entity>,
+    instances: &impl EntityLookup,
     file: &MappedFile,
     id: u64,
 ) -> Option<MappingTransform2D> {
@@ -248,10 +251,25 @@ fn placement_frame_2d(
     })
 }
 
-fn extract_model(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> MappingModel {
+fn is_mapping_keyword(keyword: &str) -> bool {
+    if !keyword.contains('&') {
+        return matches!(
+            keyword,
+            "representation_map"
+                | "camera_usage"
+                | "mapped_item"
+                | "camera_image_3d_with_scale"
+                | "camera_image_2d_with_scale"
+        );
+    }
+    keyword.split('&').any(|group| group == "mapped_item")
+}
+
+fn extract_model(instances: &impl EntityLookup, file: &MappedFile) -> MappingModel {
     let mut out = MappingModel::default();
     let mut by_id: BTreeMap<u64, RepresentationMapRecord> = BTreeMap::new();
-    for entity in instances.values() {
+    let candidates = entities_matching(instances, is_mapping_keyword);
+    for entity in candidates.iter().copied() {
         let camera_usage = entity.keyword == "camera_usage";
         if entity.keyword != "representation_map" && !camera_usage {
             continue;
@@ -266,7 +284,7 @@ fn extract_model(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> Mappin
         by_id.insert(entity.id, record.clone());
         out.representation_maps.push(record);
     }
-    for entity in instances.values() {
+    for entity in candidates.iter().copied() {
         let simple = !entity.keyword.contains('&');
         let is_mapped_item = if simple {
             entity.keyword == "mapped_item"
@@ -297,13 +315,18 @@ fn extract_model(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> Mappin
             transform,
             camera_image: has_group(entity, "camera_image")
                 || (simple && entity.keyword.starts_with("camera_image")),
+            camera_image_kind: entity
+                .keyword
+                .split('&')
+                .find(|group| group.starts_with("camera_image"))
+                .map(str::to_string),
         });
     }
     out
 }
 
 /// Extracts representation mapping records from the buffered instances.
-pub(crate) fn extract_mappings(instances: &BTreeMap<u64, Entity>, file: &mut MappedFile) {
+pub(crate) fn extract_mappings(instances: &impl EntityLookup, file: &mut MappedFile) {
     let mappings = extract_model(instances, file);
     file.mappings = mappings;
 }

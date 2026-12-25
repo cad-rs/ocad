@@ -267,39 +267,39 @@ mod tests {
         // (REPRESENTATION_RELATIONSHIP(name,desc,rep_1,rep_2)
         //  REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(transform_1))
         let params = vec![
-            Param::Str(String::new()),
-            Param::Str(String::new()),
+            Param::Str("".into()),
+            Param::Str("".into()),
             Param::Reference(10),
             Param::Reference(11),
             Param::Reference(12),
         ];
         let keyword = "representation_relationship&representation_relationship_with_transformation";
         assert_eq!(
-            named_param(&schema, keyword, &params, "rep_1"),
+            named_param(schema, keyword, &params, "rep_1"),
             Some(&Param::Reference(10))
         );
         assert_eq!(
-            named_param(&schema, keyword, &params, "transformation_operator"),
+            named_param(schema, keyword, &params, "transformation_operator"),
             Some(&Param::Reference(12))
         );
         // The same groups written in the reverse order: named access keeps
         // resolving while positional access would read the wrong slots.
         let reversed = vec![
             Param::Reference(12),
-            Param::Str(String::new()),
-            Param::Str(String::new()),
+            Param::Str("".into()),
+            Param::Str("".into()),
             Param::Reference(10),
             Param::Reference(11),
         ];
         let reversed_keyword =
             "representation_relationship_with_transformation&representation_relationship";
         assert_eq!(
-            named_param(&schema, reversed_keyword, &reversed, "rep_1"),
+            named_param(schema, reversed_keyword, &reversed, "rep_1"),
             Some(&Param::Reference(10))
         );
         assert_eq!(
             named_param(
-                &schema,
+                schema,
                 reversed_keyword,
                 &reversed,
                 "transformation_operator"
@@ -307,6 +307,6 @@ mod tests {
             Some(&Param::Reference(12))
         );
         // A name outside the groups stays unresolved.
-        assert_eq!(named_param(&schema, keyword, &params, "items"), None);
+        assert_eq!(named_param(schema, keyword, &params, "items"), None);
     }
 }

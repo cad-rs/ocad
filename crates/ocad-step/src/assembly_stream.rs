@@ -148,8 +148,9 @@ struct StructurePass {
     complex_groups: BTreeMap<u64, Vec<(String, Vec<Param>)>>,
     frames: Vec<CompactFrame>,
     body_items: BTreeSet<u64>,
-    brep_item_keywords: BTreeMap<u64, std::borrow::Cow<'static, str>>,
+    brep_item_keywords: BTreeMap<u64, &'static str>,
     face_items: Vec<u64>,
+    curve_items: Vec<u64>,
     facts: AssemblyFacts,
 }
 
@@ -200,12 +201,15 @@ impl StructurePass {
         let mut face_items = self.face_items;
         face_items.sort_unstable();
         face_items.dedup();
+        let mut curve_items = self.curve_items;
+        curve_items.sort_unstable();
+        curve_items.dedup();
         let mut entities = self.entities;
         for (id, keyword) in self.brep_item_keywords {
             entities.entry(id).or_insert_with(|| Entity {
                 id,
                 keyword,
-                params: Vec::new(),
+                params: Vec::new().into(),
             });
         }
         PreparedStructure {
@@ -214,6 +218,7 @@ impl StructurePass {
             wanted_geometry,
             body_items: self.body_items,
             face_items,
+            curve_items,
             frames,
             facts: self.facts,
         }
@@ -226,6 +231,7 @@ struct PreparedStructure {
     wanted_geometry: BTreeSet<u64>,
     body_items: BTreeSet<u64>,
     face_items: Vec<u64>,
+    curve_items: Vec<u64>,
     frames: Vec<CompactFrame>,
     facts: AssemblyFacts,
 }
@@ -240,18 +246,25 @@ impl EntitySink for StructurePass {
         {
             self.face_items.push(entity.id);
         }
+        if groups.iter().any(|group| {
+            matches!(
+                *group,
+                "edge_curve" | "oriented_edge" | "subedge" | "seam_edge"
+            )
+        }) {
+            self.curve_items.push(entity.id);
+        }
         if simple && groups[0] == "axis2_placement_3d" {
             if let Some(frame) = compact_frame(&entity) {
                 self.frames.push(frame);
             }
             return Ok(());
         }
-        if simple && keyword_builds_body(&entity.keyword) {
+        if simple && keyword_builds_body(entity.keyword) {
             self.body_items.insert(entity.id);
         }
-        if crate::units::is_brep_item(&entity.keyword) {
-            self.brep_item_keywords
-                .insert(entity.id, entity.keyword.clone());
+        if crate::units::is_brep_item(entity.keyword) {
+            self.brep_item_keywords.insert(entity.id, entity.keyword);
         }
         if self.facts.ingest(&entity) {
             return Ok(());
@@ -512,7 +525,7 @@ fn load_definitions_geometry<S: StepChunkSource + ?Sized>(
     file.assembly.rep_links = rep_links;
     let mut total = 0;
     for (step_definition, shape_rep) in selected {
-        let bodies = file.representation_bodies(shape_rep, t)?;
+        let bodies = file.representation_bodies_with_sources(shape_rep, t)?;
         total += step.attach_stream_bodies(step_definition, bodies)?;
     }
     Ok(total)
@@ -574,6 +587,10 @@ fn keep_keyword(groups: &[&str]) -> bool {
                 | "shape_definition_representation"
                 | "property_definition_representation"
                 | "next_assembly_usage_occurrence"
+                | "assembly_component_usage"
+                | "quantified_assembly_component_usage"
+                | "specified_higher_usage_occurrence"
+                | "assembly_component_usage_substitute"
                 | "item_defined_transformation"
                 | "context_dependent_shape_representation"
                 | "representation_map"
@@ -587,7 +604,7 @@ fn keep_keyword(groups: &[&str]) -> bool {
         || has("mapped_item")
         || (groups
             .iter()
-            .any(|group| group.ends_with("shape_representation"))
+            .any(|group| crate::access::is_shape_representation_name(group))
             && !groups
                 .iter()
                 .any(|group| group.ends_with("representation_context")))
@@ -686,6 +703,7 @@ fn assemble_structure_file(
         complex_groups,
         body_items,
         face_items,
+        curve_items,
         frames,
         facts,
         ..
@@ -729,6 +747,7 @@ fn assemble_structure_file(
     file.complex_groups = complex_groups;
     let mut context = facts.finalize(&entities, &mut file)?;
     context.set_face_items(face_items);
+    context.set_curve_items(curve_items);
     let metadata = crate::metadata::extract_metadata_with_context(
         &entities,
         &file.complex_groups,
@@ -781,14 +800,16 @@ fn number_value(param: &Param) -> Option<f64> {
 }
 
 fn coordinate_values(params: &[Param]) -> Option<Vec<f64>> {
-    let Some(Param::List(items)) = params.get(1) else {
-        return None;
-    };
-    items.iter().map(number_value).collect()
+    match params.get(1)? {
+        Param::List(items) => items.iter().map(number_value).collect(),
+        Param::Coords2(values) => Some(values.to_vec()),
+        Param::Coords3(values) => Some(values.to_vec()),
+        _ => None,
+    }
 }
 
 fn parse_point_leaf(entity: &Entity, units: FileUnits) -> Option<MappedPoint> {
-    let keyword = entity.keyword.as_ref();
+    let keyword = entity.keyword;
     if keyword == "cartesian_point" {
         let values = coordinate_values(&entity.params)?;
         return match values.as_slice() {

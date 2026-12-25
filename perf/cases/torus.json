@@ -1,0 +1,9 @@
+{
+  "id": "primitive/torus",
+  "group": "primitive",
+  "requires": ["torus"],
+  "prepare": [],
+  "timed": {"op": "torus", "args": {"center": [0.0, 0.0, 0.0], "major_radius": 20.0, "minor_radius": 5.0}},
+  "verify": {"expect": {"valid": true, "closed": true, "volume": 9869.604401089358, "volume_rel": 1e-5, "area": 3947.8417604357437, "area_rel": 1e-4}},
+  "timeout_s": 60
+}

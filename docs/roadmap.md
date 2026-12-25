@@ -379,14 +379,16 @@
 
 已确认 (2026-12-11): 前期自研项目 rcad-pro (`/Users/alex/works/rcad-pro`) 以 OCCT 的 Rust 移植为内核的主线放弃 (协议问题, 与 5.7 的结论一致); 渲染一侧接入本项目. 以下是 2026-12-11 只读抽查的结论与处置:
 
+> **2026-12-24 用户指令更新**: rcad-pro/rocct（含 `rocct-algo`、`rocct-draw`、`rocct-step` 等，即原 `rcad-draw`/`rcad-step` 移植线）未完成且存在较多错误，**不再作为参考来源**；下表中涉及该移植线的“只读参照/移植底稿”处置不再生效，仅保留为历史记录。后续参考以 OCCT 源码与 OCCT DRAW 测试语料为准（见 `AGENTS.md` 规则 6 与 `docs/tech-selection.md` 顶部说明）。
+
 | 来源 | 规模 | 许可 | 抽查结论 | 处置 | 去处 |
 |---|---|---|---|---|---|
 | `rcad/libs/rcad-render` | 约 3.37 万行 | MIT OR Apache-2.0 | 6/30 个文件引用移植内核 (集中 tessellate.rs), 1/30 引用 OCCT 源码 (同一文件); 其余是纯 wgpu 渲染: 离屏、相机、裁剪、LOD、拾取、OIT、高亮、阴影、叠加 | 留在 rcad-pro; 摘除 tessellate 与内核类型, **改建在 rcad-core 之上 (内核无关)** — rcad-pro 侧的改造 (2026-12-11 已确认) | 留在 rcad-pro (接缝之上) |
 | `rcad/libs/rcad-scene` | 约 0.74 万行 | MIT OR Apache-2.0 | 1/8 个文件引用 OCCT 源码 (bake.rs, 细分烘焙) | 留在 rcad-pro; bake 换成接缝后端提供的细分输出 | 留在 rcad-pro |
 | `tools/dev-host` | 约 1.29 万行 | Proprietary (自有) | 0/14 引用 OCCT 源码; 多数模块是 sketch 会话 (草图不在本项目范围) | 留在 rcad-pro | 留在 rcad-pro |
-| `rcad/libs/rcad-draw` | 约 3.11 万行 | MIT OR Apache-2.0, **含 OCCT 翻译** | 62/64 个文件引用 OCCT 的 .cxx/.hxx, 逐行 verbatim 标记 | **不复制**, 只读参照 (TS-45): 命令清单、parse.rules 处理、检查语义笔记是 DT-03/DT-04 规格的底稿 | 参照, 不入仓 |
+| `rcad/libs/rcad-draw` | 约 3.11 万行 | MIT OR Apache-2.0, **含 OCCT 翻译** | 62/64 个文件引用 OCCT 的 .cxx/.hxx, 逐行 verbatim 标记 | **不复制，只读参照 (TS-45)** — 2026-12-24 起停止参考（rocct/rcad 移植线未完成且错误较多）；历史记录 | 参照, 不入仓 |
 | `libs/rcad-mesh-wire` | 单文件 | Proprietary (自有) | 0 引用 OCCT 源码; 零依赖的二进制网格线格式 (ODSHM v1) | 候选: T-06 的跨 wasm 边界格式, M0 评估 | `ocad-tess` 输出格式 |
-| `rcad/libs/rcad-step` | 约 2.31 万行 | MIT OR Apache-2.0, **OCCT 对齐** | shape_healing.rs 逐行对照 STEPControl_ActorRead.cxx (L1931-1947 等), 70 处 TKDESTEP 类名锚点; rcad-step-io 称它为 TKDESTEP 引擎 | **2026-12-15 用户指令更新**: 该 crate 为作者自写代码, 可照搬/移植作为 `ocad-step` 的直接底稿 (OCCT 仍为行为兼容真值, 只读不抄); 移植须遵守规则 7 并在 TS-24 记录出处 | `ocad-step` 移植底稿 |
+| `rcad/libs/rcad-step` | 约 2.31 万行 | MIT OR Apache-2.0, **OCCT 对齐** | shape_healing.rs 逐行对照 STEPControl_ActorRead.cxx (L1931-1947 等), 70 处 TKDESTEP 类名锚点; rcad-step-io 称它为 TKDESTEP 引擎 | **2026-12-15 用户指令更新后被 2026-12-24 指令覆盖**: 该移植线未完成且错误较多，不再作为参考/底稿（历史记录；参考以 OCCT 与已核实开源实现为准） | 历史记录 |
 | SolidCore 的 STEP | solidcore-step / solidcore-step-export / solidcore-cadir | Apache-2.0 | 公开仓库 main 在维护 (2026-12-11 核对); 原创 Part 21 解析 + 实体映射 + 校验, 未发布到 crates.io | 参照实现; 与内核无关的部分可按 5.7 移植 (记录 + 署名) | `ocad-step` 的底稿 |
 
 两条红线: (1) rcad 的 OCCT 移植内核 (rcad-kernel/rcad-brep/rcad-tess/rcad-algo 等, 约 187 万行) 一行不进本项目; (2) 凡引用 OCCT 源码的文件不搬, 甄别方法: 按是否引用 .cxx/.hxx 判, 逐文件过, 规则同 5.7.

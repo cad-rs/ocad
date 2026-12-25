@@ -3,6 +3,8 @@
 > 2026-12-20: 初版工具链 (`ocad_draw::suite` + `cargo xtask draw-corpus`)。原版
 > 测试脚本只读、原样执行；Mitcad 修正和本仓已知的 stock 期望差异通过独立的
 > 覆盖清单与 epilogue 检查进入，不修改脚本本身。
+>
+> **参考源变更 (2026-12-24 用户指令)**: 本文历史条目中的 rcad-draw/rocct-draw 引用仅为当时的工作记录；rocct 未完成且错误较多，不再作为参考来源（见 `AGENTS.md` 规则 6 与 `docs/tech-selection.md` 顶部说明）。后续 DRAW 命令语义以 OCCT DRAW 测试语料与 OCCT 源码为准。
 
 ## 1. 三个层次
 
@@ -31,7 +33,9 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
 - `list` 按 `grids.list` 风格的目录结构枚举 `group/grid/case`；`--stats` 输出网格
   计数，`--json` 输出机器可读列表。
 - `run` 默认 official；`--profile corrected` 加载 `crates/ocad-draw/mitcad_overrides.json`
-  或 `--manifest`。`--jobs` 使用独立 `tclsh` 并行运行用例，结果顺序固定。
+  或 `--manifest`。同网格所选用例在单个 `tclsh` 中顺序执行，
+  `--jobs` 并行的是网格段而非单案，结果顺序固定（段内逐案复用解释器并重置会话，
+  输出/退出码按案隔离；脚本异常时缺失结果回退到原有单案路径）。
 - 报告是 JSON：每个用例含 `raw`（原始日志判定）、`outcome`（套件结果）、
   `skip_kind`、`blocking_command`、`override_mode`、`reference`、`checks`；
   `diff` 按 case id 比较 outcome 与 raw。
@@ -90,7 +94,7 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
 本轮修复与参考出处:
 
 - **部分圆柱/圆锥楔体** (`pcone`/`pcylinder` 带 angle 参数):
-  - 参考 rcad-draw 参数分派 (`temp/rocct/libs/rocct-draw/src/primitives.rs:326-465`:
+  - 历史参考 rcad-draw（已弃用，见顶部说明）参数分派 (`temp/rocct/libs/rocct-draw/src/primitives.rs:326-465`:
     带 plane/angle 的 arity 与角度换算), cadrs 部分回转原语
     (`temp/face-window-survey/repos/cadrs/crates/cadrs_kernel/src/native/draw.rs:1207-1245,1473-1505,1622-1645`:
     `pcone_a`/`pcylinder_a` 轮廓点与 `revolve_section`), springrep 部分回转
@@ -104,7 +108,7 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
     `pcone`/`pcylinder`；精确体积/边顺序由
     `partial_primitives_build_exact_wedges_with_reference_edges` 锁定.
 - **3D 椭圆/双曲线半径参数错位**:
-  - 参考 rcad-draw `temp/rocct/libs/rocct-draw/src/curves.rs:1166-1300` 的
+  - 历史参考 rcad-draw（已弃用，见顶部说明）`temp/rocct/libs/rocct-draw/src/curves.rs:1166-1300` 的
     conic arity 表与参数位置 (n=7 半径在 `args[4..6]`).
   - 修正 `crates/ocad-draw/src/curves.rs` 的 `radii_at` 下标越界 panic,
     新增 `ellipse_3d_uses_the_two_trailing_radii`.
@@ -113,7 +117,7 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   - 修正 `crates/ocad-draw/src/revol.rs`：轴线上被跳过的轮廓边仍建立基准边并在
     端盖之间共享，避免 cap 构建索引缺键 panic（H2–H5/H8 等不再崩溃）.
 - **`ttranslate`/`trotate`/`tmirror` 多目标与尾部 copy 标志**:
-  - 参考 rcad-draw `temp/rocct/libs/rocct-draw/src/transform.rs:63-205` 的
+  - 历史参考 rcad-draw（已弃用，见顶部说明）`temp/rocct/libs/rocct-draw/src/transform.rs:63-205` 的
     `last` 参数剥离与多个目标名遍历.
   - 修正 `crates/ocad-draw/src/transform.rs`，新增多目标测试.
 - **凹直角平面棱边圆角**:
@@ -146,7 +150,7 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
 - **`tscale` 与内核相似缩放**: `ocad-brep` 的 `Curve3`/`Surface::scaled` 与
   `parameter_scaling`；`ocad-build::scaled_body`（容差/范围/窗口/pcurve 精确
   映射，不能精确表示时 `UnsupportedCarrier`）；DRAW `tscale` 多目标解析与注册。
-  参考 rcad-draw `transform.rs`、OCCT `BRepTools_TrsfModification` 与各
+  历史参考 rcad-draw（已弃用，见顶部说明）`transform.rs`、OCCT `BRepTools_TrsfModification` 与各
   `Geom_*::TransformParameters`、cadrs `kernel.rs::scale`/`affine.rs`；出处与
   偏离记录在 `docs/tech-selection.md` 0.228。
 - **球/环面参数形式**: 新增 `ocad-draw::revolved_body` 通用一轴回转构造，

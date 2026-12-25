@@ -12,12 +12,11 @@
 //! loops for degenerated pole edges, oriented shell wrappers for reversed
 //! shells, and the presentation chain for item colours.
 //!
-//! Assembly trees follow the reference writer's reuse contract: a child
-//! product whose [`StepProduct::share_key`] was already written keeps its
-//! single product chain and shape representation, and every occurrence
-//! adds only its own usage record, placement shape, frame transform and
-//! context-dependent relationship. Occurrence usage records get unique
-//! sequential id strings, matching the reference's uniqueness rule.
+//! Assembly trees share a child product whose [`StepProduct::share_key`]
+//! was already written: it keeps one product chain and shape representation,
+//! and every occurrence adds only its own usage record, placement shape,
+//! frame transform and context-dependent relationship. Occurrence usage
+//! records get unique sequential id strings.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -28,6 +27,8 @@ use ocad_geom::Curve2;
 use ocad_math::Rigid3;
 use ocad_tess::{TessellationParams, tessellate_body};
 use ocad_topo::{EdgeId, FaceId, ShellId, SolidId, VertexId};
+
+use crate::geom::trimmed_axis_flip;
 
 /// The STEP application protocol the writer targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -81,9 +82,9 @@ impl StepSchema {
 
 /// The linear unit the written file measures in. Kernel values are
 /// millimetres; the writer divides every length by [`Self::mm_per_unit`]
-/// and describes the unit in the representation context the same way the
-/// reference writer does (SI prefixes for metric units, a
-/// conversion-based unit over the millimetre for INCH and FOOT).
+/// and describes the unit in the representation context (SI prefixes for
+/// metric units, a conversion-based unit over the millimetre for INCH and
+/// FOOT).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StepLengthUnit {
     /// Millimetre (the kernel unit; values pass through unchanged).
@@ -204,6 +205,16 @@ pub struct StepPart {
     /// Optional STEP provenance of the body topology; semantic writers use
     /// it to rewrite original entity references to the emitted topology.
     pub source: Option<crate::source::BodySource>,
+    /// Per-face fill colours keyed by kernel face index.
+    pub face_colours: BTreeMap<u32, [f64; 3]>,
+    /// Kernel face indices hidden in the exported file.
+    pub hidden_faces: BTreeSet<u32>,
+    /// Per-edge fill (curve) colours keyed by kernel edge index.
+    pub edge_colours: BTreeMap<u32, [f64; 3]>,
+    /// Kernel edge indices hidden in the exported file.
+    pub hidden_edges: BTreeSet<u32>,
+    /// When true the part's styled items are listed in INVISIBILITY.
+    pub hidden: bool,
 }
 
 impl<'a> From<&'a Body> for StepPart {
@@ -216,6 +227,11 @@ impl<'a> From<&'a Body> for StepPart {
             labels: crate::source::BodyLabels::default(),
             groups: Vec::new(),
             source: None,
+            face_colours: BTreeMap::new(),
+            hidden_faces: BTreeSet::new(),
+            edge_colours: BTreeMap::new(),
+            hidden_edges: BTreeSet::new(),
+            hidden: false,
         }
     }
 }
@@ -236,6 +252,42 @@ impl StepPart {
     /// Attaches the source STEP provenance of the body topology.
     pub fn with_source(mut self, source: crate::source::BodySource) -> Self {
         self.source = Some(source);
+        self
+    }
+
+    /// Attaches a per-face fill colour keyed by kernel face index.
+    pub fn with_face_colour(mut self, face: u32, colour: [f64; 3]) -> Self {
+        self.face_colours.insert(face, colour);
+        self
+    }
+
+    /// Marks one kernel face hidden in the exported file.
+    pub fn with_hidden_face(mut self, face: u32) -> Self {
+        self.hidden_faces.insert(face);
+        self
+    }
+
+    /// Attaches a per-edge curve colour keyed by kernel edge index.
+    pub fn with_edge_colour(mut self, edge: u32, colour: [f64; 3]) -> Self {
+        self.edge_colours.insert(edge, colour);
+        self
+    }
+
+    /// Marks one kernel edge hidden in the exported file.
+    pub fn with_hidden_edge(mut self, edge: u32) -> Self {
+        self.hidden_edges.insert(edge);
+        self
+    }
+
+    /// Attaches a part-level RGB fill colour.
+    pub fn with_colour(mut self, colour: [f64; 3]) -> Self {
+        self.colour = Some(colour);
+        self
+    }
+
+    /// Hides or shows the whole exported part.
+    pub fn with_hidden(mut self, hidden: bool) -> Self {
+        self.hidden = hidden;
         self
     }
 }
@@ -302,6 +354,8 @@ pub struct WrittenStep {
     pub product_shapes: std::collections::BTreeMap<u64, u64>,
     /// Source product-definition/share key -> written shape representation id.
     pub product_representations: std::collections::BTreeMap<u64, u64>,
+    /// Source occurrence id -> written occurrence product-definition shape id.
+    pub occurrence_shapes: std::collections::BTreeMap<u64, u64>,
 }
 
 /// One assembly node: a named product, its own geometry, and the children
@@ -347,6 +401,59 @@ pub struct StepOccurrence {
     /// Occurrence label written as the usage occurrence's name; an empty
     /// label falls back to the child product's name.
     pub name: String,
+    /// Source occurrence id carried through a rebuild so written occurrence
+    /// shapes can be mapped back to their source entities.
+    pub source_id: Option<u64>,
+    /// Optional RGB fill colour for the occurrence's placed geometry.
+    pub colour: Option<[f64; 3]>,
+    /// Per-face fill colours keyed by `(child body index, face index)`.
+    pub face_colours: BTreeMap<(u32, u32), [f64; 3]>,
+    /// Child faces hidden in this occurrence `(body index, face index)`.
+    pub hidden_faces: BTreeSet<(u32, u32)>,
+    /// Per-edge curve colours keyed by `(child body index, edge index)`.
+    pub edge_colours: BTreeMap<(u32, u32), [f64; 3]>,
+    /// Child edges hidden in this occurrence `(body index, edge index)`.
+    pub hidden_edges: BTreeSet<(u32, u32)>,
+    /// When true the placed occurrence is hidden in the exported file.
+    pub hidden: bool,
+}
+
+impl StepOccurrence {
+    /// Attaches an occurrence-level RGB fill colour.
+    pub fn with_colour(mut self, colour: [f64; 3]) -> Self {
+        self.colour = Some(colour);
+        self
+    }
+
+    /// Attaches a per-face RGB fill colour keyed by child body and face index.
+    pub fn with_face_colour(mut self, body: u32, face: u32, colour: [f64; 3]) -> Self {
+        self.face_colours.insert((body, face), colour);
+        self
+    }
+
+    /// Marks one child face hidden in this occurrence.
+    pub fn with_hidden_face(mut self, body: u32, face: u32) -> Self {
+        self.hidden_faces.insert((body, face));
+        self
+    }
+
+    /// Attaches a per-edge curve colour keyed by child body and edge index.
+    pub fn with_edge_colour(mut self, body: u32, edge: u32, colour: [f64; 3]) -> Self {
+        self.edge_colours.insert((body, edge), colour);
+        self
+    }
+
+    /// Marks one child edge hidden in this occurrence.
+    pub fn with_hidden_edge(mut self, body: u32, edge: u32) -> Self {
+        self.hidden_edges.insert((body, edge));
+        self
+    }
+
+    /// Hides or shows the whole placed occurrence.
+    pub fn with_hidden(mut self, hidden: bool) -> Self {
+        self.hidden = hidden;
+        self
+    }
 }
 
 /// Why a body could not be written as STEP.
@@ -401,8 +508,8 @@ pub fn write_step_with_topology(
 
 /// Writes named and coloured bodies as one deterministic STEP file.
 ///
-/// The bodies share one product and one shape representation, matching the
-/// single-part shape every reference writer emits for a non-assembly file.
+/// The bodies share one product and one shape representation: the single-part
+/// shape emitted for a non-assembly file.
 pub fn write_parts(parts: &[StepPart], options: &StepWriteOptions) -> Result<String, WriteError> {
     write_parts_with_topology(parts, options).map(|written| written.text)
 }
@@ -464,7 +571,7 @@ pub fn write_mapped_pmi_step(
     t: &ocad_math::Tolerances,
     options: &StepWriteOptions,
 ) -> Result<String, WriteError> {
-    let build = build_mapped_pmi(file, t, options, false, false, true)?;
+    let build = build_mapped_pmi(file, t, options, false, false, true, true)?;
     crate::pmi_write::write_pmi_step_with_external(
         &build.model,
         &build.options,
@@ -483,7 +590,7 @@ pub fn write_mapped_document_step(
     t: &ocad_math::Tolerances,
     options: &StepWriteOptions,
 ) -> Result<String, WriteError> {
-    let build = build_mapped_pmi(file, t, options, true, true, false)?;
+    let build = build_mapped_pmi(file, t, options, true, true, false, false)?;
     let effective = build.options;
     let (pmi_defined, mut rows) = if crate::pmi_write::model_is_empty(&build.model) {
         (
@@ -547,9 +654,32 @@ pub fn write_mapped_document_step(
         if source.item != 0 && topology.items.len() == 1 {
             remap.entry(source.item).or_insert(topology.items[0]);
         }
+        if source.item != 0
+            && topology.items.len() == 1
+            && let Some(set) = file.geometric_sets.iter().find(|set| set.id == source.item)
+            && let Some(body) = build.geometry.entities.get(&topology.items[0])
+        {
+            let mut emitted = Vec::new();
+            crate::document::body_references(body, &mut emitted);
+            let all_curves = set
+                .elements
+                .iter()
+                .all(|&element| file.model.curve(element).is_some());
+            let all_points = set
+                .elements
+                .iter()
+                .all(|&element| file.model.point(element).is_some());
+            if emitted.len() == set.elements.len() && (all_curves || all_points) {
+                for (&source_id, &written_id) in set.elements.iter().zip(&emitted) {
+                    remap.entry(source_id).or_insert(written_id);
+                }
+            }
+        }
     }
     for (&pds, &definition) in &file.assembly().product_definition_shapes {
         if let Some(&written) = build.geometry.product_shapes.get(&definition) {
+            remap.insert(pds, written);
+        } else if let Some(&written) = build.geometry.occurrence_shapes.get(&definition) {
             remap.insert(pds, written);
         }
     }
@@ -605,6 +735,16 @@ pub fn write_mapped_document_step(
             }
             if let Some(existing) = domain_rows.get(&id) {
                 if existing != &body {
+                    let complex_source = file
+                        .entities
+                        .get(&id)
+                        .is_some_and(|entity| entity.keyword.contains('&'));
+                    if complex_source && let Some(raw_body) = raw.get(&id) {
+                        let body = crate::document::rewrite_references(raw_body, &remap);
+                        domain_rows.insert(id, body.clone());
+                        domain_external.insert(id, body);
+                        continue;
+                    }
                     return Err(WriteError::Invalid(
                         "conflicting entity ids across semantic domains",
                     ));
@@ -637,7 +777,7 @@ pub fn write_mapped_document_step(
     let product_raw: std::collections::BTreeSet<u64> = file
         .entities
         .iter()
-        .filter(|(_, entity)| is_product_structure_keyword(&entity.keyword))
+        .filter(|(_, entity)| is_product_structure_keyword(entity.keyword))
         .map(|(id, _)| *id)
         .collect();
     let mut preserved = std::collections::BTreeMap::new();
@@ -675,7 +815,48 @@ pub fn write_mapped_document_step(
         }
     }
     rows.extend(preserved);
+    restore_missing_raw_dependencies(&mut rows, &raw, &remap);
     crate::document::write_document_bodies(file, &rows, &effective)
+}
+
+/// Copies raw records still referenced by written or preserved rows back into
+/// the output, rewriting their references through `remap`. Rebuilt geometry
+/// and semantic domains can keep references to source records that the
+/// topology replacement classified as raw; without this closure those
+/// references would dangle in the emitted document.
+fn restore_missing_raw_dependencies(
+    rows: &mut std::collections::BTreeMap<u64, String>,
+    raw: &std::collections::BTreeMap<u64, String>,
+    remap: &std::collections::BTreeMap<u64, u64>,
+) {
+    let mut references = Vec::new();
+    let mut stack = Vec::new();
+    for body in rows.values() {
+        references.clear();
+        crate::document::body_references(body, &mut references);
+        for &referenced in &references {
+            if !rows.contains_key(&referenced) && raw.contains_key(&referenced) {
+                stack.push(referenced);
+            }
+        }
+    }
+    while let Some(id) = stack.pop() {
+        if rows.contains_key(&id) {
+            continue;
+        }
+        let Some(body) = raw.get(&id) else {
+            continue;
+        };
+        let body = crate::document::rewrite_references(body, remap);
+        references.clear();
+        crate::document::body_references(&body, &mut references);
+        for &referenced in &references {
+            if !rows.contains_key(&referenced) && raw.contains_key(&referenced) {
+                stack.push(referenced);
+            }
+        }
+        rows.insert(id, body);
+    }
 }
 
 fn raw_reference_closure(
@@ -731,6 +912,8 @@ fn is_empty_domain_error(domain: crate::document::DocumentDomain, message: &'sta
         DocumentDomain::Kinematics => message == "empty kinematics model",
         DocumentDomain::Mapping => message == "empty mapping model",
         DocumentDomain::Validation => message == "empty validation property model",
+        DocumentDomain::Tessellated => message == "empty tessellated model",
+        DocumentDomain::Csg => message == "empty CSG model",
         DocumentDomain::Style => message == "empty presentation style model",
         DocumentDomain::Groups => message == "empty group model",
     }
@@ -749,11 +932,16 @@ fn build_mapped_pmi(
     align_units_always: bool,
     reserve_raw_ids: bool,
     include_part_groups: bool,
+    include_part_styles: bool,
 ) -> Result<MappedPmiBuild, WriteError> {
-    let mut root = if !file.assembly().occurrences.is_empty() {
+    let tree = if !file.assembly().occurrences.is_empty() {
         crate::assembly_tree::assembly_product_tree(file, t)
             .map_err(|error| WriteError::Import(error.to_string()))?
-            .ok_or(WriteError::Invalid("assembly root"))?
+    } else {
+        None
+    };
+    let mut root = if let Some(tree) = tree {
+        tree
     } else {
         let mut chosen = Vec::new();
         for product in &file.assembly().products {
@@ -761,14 +949,28 @@ fn build_mapped_pmi(
                 .definition_bodies_with_sources(product.definition, t)
                 .map_err(|error| WriteError::Import(error.to_string()))?
                 .into_iter()
-                .map(|mapped| StepPart {
-                    labels: file.body_labels(&mapped.source),
-                    groups: file.body_groups(&mapped.source),
-                    source: Some(mapped.source),
-                    body: mapped.body,
-                    name: String::new(),
-                    colour: None,
-                    transparency: None,
+                .map(|mapped| {
+                    let (face_colours, hidden_faces) =
+                        crate::assembly_build::source_face_metadata(file, &mapped.source);
+                    let (edge_colours, hidden_edges) =
+                        crate::assembly_build::source_edge_metadata(file, &mapped.source);
+                    StepPart {
+                        labels: file.body_labels(&mapped.source),
+                        groups: file.body_groups(&mapped.source),
+                        source: Some(mapped.source),
+                        body: mapped.body,
+                        name: String::new(),
+                        colour: crate::assembly_build::definition_colour(file, product.definition),
+                        transparency: None,
+                        face_colours,
+                        hidden_faces,
+                        edge_colours,
+                        hidden_edges,
+                        hidden: !crate::assembly_build::definition_visible(
+                            file,
+                            product.definition,
+                        ),
+                    }
                 })
                 .collect::<Vec<_>>();
             if !parts.is_empty() {
@@ -813,6 +1015,15 @@ fn build_mapped_pmi(
                         ),
                         scale: 1.0,
                         name: String::new(),
+
+                        source_id: None,
+
+                        colour: None,
+                        face_colours: BTreeMap::new(),
+                        hidden_faces: BTreeSet::new(),
+                        edge_colours: BTreeMap::new(),
+                        hidden_edges: BTreeSet::new(),
+                        hidden: false,
                     })
                     .collect(),
             },
@@ -820,6 +1031,9 @@ fn build_mapped_pmi(
     };
     if !include_part_groups {
         clear_product_groups(&mut root);
+    }
+    if !include_part_styles {
+        clear_product_styles(&mut root);
     }
     let mut attached_items = std::collections::BTreeSet::new();
     for dimension in &file.pmi.dimensions {
@@ -887,6 +1101,27 @@ fn build_mapped_pmi(
     })
 }
 
+fn clear_product_styles(product: &mut StepProduct) {
+    for part in &mut product.parts {
+        part.colour = None;
+        part.transparency = None;
+        part.face_colours.clear();
+        part.hidden_faces.clear();
+        part.edge_colours.clear();
+        part.hidden_edges.clear();
+        part.hidden = false;
+    }
+    for child in &mut product.children {
+        child.colour = None;
+        child.face_colours.clear();
+        child.hidden_faces.clear();
+        child.edge_colours.clear();
+        child.hidden_edges.clear();
+        child.hidden = false;
+        clear_product_styles(&mut child.child);
+    }
+}
+
 fn clear_product_groups(product: &mut StepProduct) {
     for part in &mut product.parts {
         part.groups.clear();
@@ -915,12 +1150,17 @@ fn remap_pmi_to_written(
 ) {
     for shape_aspect in &mut model.shape_aspects {
         if let Some(original) = shape_aspect.of_shape {
-            let mapped = pds_map
-                .and_then(|map| map.get(&original))
-                .and_then(|definition| geometry.product_shapes.get(definition))
-                .copied()
-                .unwrap_or(geometry.root_definition_shape);
-            shape_aspect.of_shape = Some(mapped);
+            let mapped = match pds_map.and_then(|map| map.get(&original).copied()) {
+                Some(definition) => geometry
+                    .product_shapes
+                    .get(&definition)
+                    .or_else(|| geometry.occurrence_shapes.get(&definition))
+                    .copied(),
+                None => Some(geometry.root_definition_shape),
+            };
+            if let Some(mapped) = mapped {
+                shape_aspect.of_shape = Some(mapped);
+            }
         }
     }
     let remap = |id: &mut u64| {
@@ -1016,9 +1256,11 @@ fn write_assembly_with_topology_at(
     if !ctx.any_geometry {
         return Err(WriteError::NoBodies);
     }
+    ctx.emit_invisibility();
     let bodies = std::mem::take(&mut ctx.topologies);
     let product_shapes = std::mem::take(&mut ctx.product_shapes);
     let product_representations = std::mem::take(&mut ctx.product_representations);
+    let occurrence_shapes = std::mem::take(&mut ctx.occurrence_shapes);
     let (text, entities) = ctx.finish()?;
     Ok(WrittenStep {
         text,
@@ -1028,6 +1270,7 @@ fn write_assembly_with_topology_at(
         root_definition_shape: written_root.definition_shape,
         product_shapes,
         product_representations,
+        occurrence_shapes,
     })
 }
 
@@ -1077,6 +1320,13 @@ impl PlacementTarget {
     }
 }
 
+/// One occurrence link passed to the writer's occurrence emitter.
+struct OccurrenceLink<'a> {
+    child: &'a WrittenProduct,
+    placement: PlacementTarget,
+    occurrence: &'a StepOccurrence,
+}
+
 /// A product node after its chain, representation and placement axes exist.
 #[derive(Debug, Clone)]
 struct WrittenProduct {
@@ -1090,6 +1340,12 @@ struct WrittenProduct {
     origin_axis: Option<u64>,
     /// Product name, for the occurrence's instance name.
     name: String,
+    /// Geometry representation items an occurrence style can target.
+    geometry_items: Vec<u64>,
+    /// Written face item ids keyed by `(part index, face index)`.
+    face_items: BTreeMap<(u32, u32), u64>,
+    /// Written non-degenerate edge curve item ids keyed by `(part index, edge index)`.
+    edge_items: BTreeMap<(u32, u32), u64>,
 }
 
 /// Shared entity table, header and product/unit context.
@@ -1103,8 +1359,7 @@ struct Context {
     /// Already-written products by share key: one chain, one representation,
     /// referenced by every occurrence of the same definition.
     written: BTreeMap<u64, WrittenProduct>,
-    /// Unique sequential occurrence id strings (the reference writer's
-    /// uniqueness rule for usage records).
+    /// Unique sequential occurrence id strings.
     occurrence_count: usize,
     /// Written topology maps of each part body.
     topologies: Vec<WrittenTopology>,
@@ -1112,6 +1367,10 @@ struct Context {
     product_shapes: std::collections::BTreeMap<u64, u64>,
     /// Source definition/share key -> written shape representation id.
     product_representations: std::collections::BTreeMap<u64, u64>,
+    /// Source occurrence id -> written occurrence product-definition shape id.
+    occurrence_shapes: std::collections::BTreeMap<u64, u64>,
+    /// Styled items whose targets are hidden in the exported file.
+    hidden_styled_items: Vec<u64>,
 }
 
 impl Context {
@@ -1159,6 +1418,8 @@ impl Context {
             topologies: Vec::new(),
             product_shapes: std::collections::BTreeMap::new(),
             product_representations: std::collections::BTreeMap::new(),
+            occurrence_shapes: std::collections::BTreeMap::new(),
+            hidden_styled_items: Vec::new(),
         })
     }
 
@@ -1172,15 +1433,24 @@ impl Context {
         let mut items = Vec::new();
         let mut solid_items = Vec::new();
         let mut surface_items = Vec::new();
+        let mut curve_items = Vec::new();
         let mut styled_items = Vec::new();
-        for part in &product.parts {
+        let mut geometry_items = Vec::new();
+        let mut face_items = BTreeMap::new();
+        let mut edge_items = BTreeMap::new();
+        let mut shape_count = 0usize;
+        for (part_index, part) in product.parts.iter().enumerate() {
+            let curve_only = part.body.topo().len_faces() == 0
+                && part.body.topo().len_shells() == 0
+                && part.body.topo().len_solids() == 0;
             if let Some(colour) = part.colour {
-                if colour
-                    .iter()
-                    .any(|c| !c.is_finite() || !(0.0..=1.0).contains(c))
-                {
-                    return Err(WriteError::NonFinite("colour"));
-                }
+                validate_colour(colour, "colour")?;
+            }
+            for colour in part.face_colours.values() {
+                validate_colour(*colour, "face colour")?;
+            }
+            for colour in part.edge_colours.values() {
+                validate_colour(*colour, "edge colour")?;
             }
             if let Some(transparency) = part.transparency {
                 if !transparency.is_finite() {
@@ -1203,34 +1473,155 @@ impl Context {
                 let topology = writer.written_topology(&items, part.source.as_ref())?;
                 (items, Some(topology))
             };
+            let part_styled_start = styled_items.len();
+            let mut face_styled: BTreeMap<u32, u64> = BTreeMap::new();
+            if !part.face_colours.is_empty() || !part.hidden_faces.is_empty() {
+                let Some(topology) = topology.as_ref() else {
+                    return Err(WriteError::Invalid("face styles require B-rep export"));
+                };
+                let mut assignments: BTreeMap<[u64; 3], u64> = BTreeMap::new();
+                for (&face_index, &colour) in &part.face_colours {
+                    let Some(&item) = topology.faces.get(face_index as usize) else {
+                        return Err(WriteError::Invalid("face index out of range"));
+                    };
+                    let key = colour.map(f64::to_bits);
+                    let assignment = match assignments.get(&key) {
+                        Some(&assignment) => assignment,
+                        None => {
+                            let assignment = self.style_assignment(colour, None)?;
+                            assignments.insert(key, assignment);
+                            assignment
+                        }
+                    };
+                    let styled = self.add_styled_item(assignment, item)?;
+                    face_styled.insert(face_index, styled);
+                    styled_items.push(styled);
+                }
+                for &face_index in &part.hidden_faces {
+                    let Some(&item) = topology.faces.get(face_index as usize) else {
+                        return Err(WriteError::Invalid("face index out of range"));
+                    };
+                    let styled = match face_styled.get(&face_index) {
+                        Some(&styled) => styled,
+                        None => {
+                            let default_colour = [1.0, 1.0, 1.0];
+                            let key = default_colour.map(f64::to_bits);
+                            let assignment = match assignments.get(&key) {
+                                Some(&assignment) => assignment,
+                                None => {
+                                    let assignment = self.style_assignment(default_colour, None)?;
+                                    assignments.insert(key, assignment);
+                                    assignment
+                                }
+                            };
+                            let styled = self.add_styled_item(assignment, item)?;
+                            face_styled.insert(face_index, styled);
+                            styled_items.push(styled);
+                            styled
+                        }
+                    };
+                    self.hidden_styled_items.push(styled);
+                }
+            }
+            let mut edge_styled: BTreeMap<u32, u64> = BTreeMap::new();
+            if !part.edge_colours.is_empty() || !part.hidden_edges.is_empty() {
+                let Some(topology) = topology.as_ref() else {
+                    return Err(WriteError::Invalid("edge styles require B-rep export"));
+                };
+                let mut assignments: BTreeMap<[u64; 3], u64> = BTreeMap::new();
+                for (&edge_index, &colour) in &part.edge_colours {
+                    let Some(item) = topology.edges.get(edge_index as usize).copied().flatten()
+                    else {
+                        return Err(WriteError::Invalid("edge index out of range or degenerate"));
+                    };
+                    let key = colour.map(f64::to_bits);
+                    let assignment = match assignments.get(&key) {
+                        Some(&assignment) => assignment,
+                        None => {
+                            let assignment = self.curve_style_assignment(colour)?;
+                            assignments.insert(key, assignment);
+                            assignment
+                        }
+                    };
+                    let styled = self.add_styled_item(assignment, item)?;
+                    edge_styled.insert(edge_index, styled);
+                    styled_items.push(styled);
+                }
+                for &edge_index in &part.hidden_edges {
+                    let Some(item) = topology.edges.get(edge_index as usize).copied().flatten()
+                    else {
+                        return Err(WriteError::Invalid("edge index out of range or degenerate"));
+                    };
+                    let styled = match edge_styled.get(&edge_index) {
+                        Some(&styled) => styled,
+                        None => {
+                            let default_colour = [1.0, 1.0, 1.0];
+                            let key = default_colour.map(f64::to_bits);
+                            let assignment = match assignments.get(&key) {
+                                Some(&assignment) => assignment,
+                                None => {
+                                    let assignment = self.curve_style_assignment(default_colour)?;
+                                    assignments.insert(key, assignment);
+                                    assignment
+                                }
+                            };
+                            let styled = self.add_styled_item(assignment, item)?;
+                            edge_styled.insert(edge_index, styled);
+                            styled_items.push(styled);
+                            styled
+                        }
+                    };
+                    self.hidden_styled_items.push(styled);
+                }
+            }
+            if let Some(topology) = topology.as_ref() {
+                if let Ok(part_index) = u32::try_from(part_index) {
+                    for (face_index, face_item) in topology.faces.iter().enumerate() {
+                        if let Ok(face_index) = u32::try_from(face_index) {
+                            face_items.insert((part_index, face_index), *face_item);
+                        }
+                    }
+                    for (edge_index, edge_item) in topology.edges.iter().enumerate() {
+                        if let (Ok(edge_index), Some(edge_item)) =
+                            (u32::try_from(edge_index), edge_item)
+                        {
+                            edge_items.insert((part_index, edge_index), *edge_item);
+                        }
+                    }
+                }
+            }
             if let Some(topology) = topology {
                 self.topologies.push(topology);
             }
             let mut part_items = Vec::with_capacity(body_items.len());
+            shape_count += body_items.len();
             for (item, is_solid) in body_items {
                 if is_solid {
                     solid_items.push(item);
+                } else if curve_only {
+                    curve_items.push(item);
                 } else {
                     surface_items.push(item);
                 }
                 part_items.push(item);
+                geometry_items.push(item);
             }
             items.extend(part_items.iter().copied());
             if let Some(colour) = part.colour {
                 styled_items.extend(self.style_items(&part_items, colour, part.transparency)?);
             }
+            if part.hidden {
+                if part.colour.is_none() && !part_items.is_empty() {
+                    let assignment = self.style_assignment([1.0, 1.0, 1.0], None)?;
+                    for &item in &part_items {
+                        let styled = self.add_styled_item(assignment, item)?;
+                        styled_items.push(styled);
+                    }
+                }
+                self.hidden_styled_items
+                    .extend(styled_items[part_styled_start..].iter().copied());
+            }
             self.any_geometry = true;
-        }
-        if !styled_items.is_empty() {
-            let list = styled_items
-                .iter()
-                .map(|id| format!("#{id}"))
-                .collect::<Vec<_>>()
-                .join(",");
-            self.builder.add(format!(
-                "MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',({list}),#{})",
-                self.context
-            ));
         }
         let origin_axis = if is_child {
             let axis = self.builder.axis2(
@@ -1248,27 +1639,42 @@ impl Context {
         // child (equal share key) reuses the written chain; only the
         // occurrence records are written per instance.
         let mut children = Vec::with_capacity(product.children.len());
-        for child in &product.children {
-            let written = match child.child.share_key {
+        for occurrence in &product.children {
+            if let Some(colour) = occurrence.colour {
+                validate_colour(colour, "occurrence colour")?;
+            }
+            for colour in occurrence.face_colours.values() {
+                validate_colour(*colour, "occurrence face colour")?;
+            }
+            for colour in occurrence.edge_colours.values() {
+                validate_colour(*colour, "occurrence edge colour")?;
+            }
+            let written = match occurrence.child.share_key {
                 Some(key) => {
                     if let Some(shared) = self.written.get(&key) {
                         shared.clone()
                     } else {
-                        let fresh = self.write_product(&child.child, true)?;
+                        let fresh = self.write_product(&occurrence.child, true)?;
                         self.written.insert(key, fresh.clone());
                         fresh
                     }
                 }
-                None => self.write_product(&child.child, true)?,
+                None => self.write_product(&occurrence.child, true)?,
             };
-            let placement = self.placement_target(child.transform, child.scale)?;
-            children.push((written, placement, child.name.clone()));
+            let placement = self.placement_target(occurrence.transform, occurrence.scale)?;
+            children.push((written, placement, occurrence));
         }
         let (_, definition) = self.product_chain(&product.name)?;
         for (_, placement, _) in &children {
             items.push(placement.id());
         }
-        let representation = self.representation(&items, &solid_items, &surface_items);
+        let representation = self.representation(
+            &items,
+            &solid_items,
+            &surface_items,
+            &curve_items,
+            shape_count,
+        );
         let shape = self
             .builder
             .add(format!("PRODUCT_DEFINITION_SHAPE('','',#{definition})"));
@@ -1280,8 +1686,20 @@ impl Context {
         self.builder.add(format!(
             "SHAPE_DEFINITION_REPRESENTATION(#{shape},#{representation})"
         ));
-        for (written, placement, label) in children {
-            self.occurrence(definition, representation, &written, placement, &label)?;
+        for (written, placement, occurrence) in children {
+            let link = OccurrenceLink {
+                child: &written,
+                placement,
+                occurrence,
+            };
+            self.occurrence(definition, representation, link, &mut styled_items)?;
+        }
+        if !styled_items.is_empty() {
+            let list = refs(&styled_items);
+            self.builder.add(format!(
+                "MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',({list}),#{})",
+                self.context
+            ));
         }
         Ok(WrittenProduct {
             definition,
@@ -1289,6 +1707,9 @@ impl Context {
             representation,
             origin_axis,
             name: product.name.clone(),
+            geometry_items,
+            face_items,
+            edge_items,
         })
     }
 
@@ -1460,36 +1881,55 @@ impl Context {
 
     fn product_chain(&mut self, name: &str) -> Result<(u64, u64), WriteError> {
         let application = self.application;
-        let product_context = self
-            .builder
-            .add(format!("PRODUCT_CONTEXT('',#{application},'mechanical')"));
+        let ap203 = self.options.schema == StepSchema::Ap203;
+        let product_context = self.builder.add(if ap203 {
+            format!("MECHANICAL_CONTEXT('',#{application},'mechanical')")
+        } else {
+            format!("PRODUCT_CONTEXT('',#{application},'mechanical')")
+        });
         let product = self.builder.add(format!(
             "PRODUCT('{}','{}','',(#{product_context}))",
             escape_text(name),
             escape_text(name)
         ));
+        let category = if ap203 { "detail" } else { "part" };
         self.builder.add(format!(
-            "PRODUCT_RELATED_PRODUCT_CATEGORY('part',$,(#{product}))"
+            "PRODUCT_RELATED_PRODUCT_CATEGORY('{category}',$,(#{product}))"
         ));
-        let formation = self
-            .builder
-            .add(format!("PRODUCT_DEFINITION_FORMATION('','',#{product})"));
-        let definition_context = self.builder.add(format!(
-            "PRODUCT_DEFINITION_CONTEXT('part definition',#{application},'design')"
-        ));
+        let formation = self.builder.add(if ap203 {
+            format!(
+                "PRODUCT_DEFINITION_FORMATION_WITH_SPECIFIED_SOURCE('','',#{product},.NOT_KNOWN.)"
+            )
+        } else {
+            format!("PRODUCT_DEFINITION_FORMATION('','',#{product})")
+        });
+        let definition_context = self.builder.add(if ap203 {
+            format!("DESIGN_CONTEXT('',#{application},'design')")
+        } else {
+            format!("PRODUCT_DEFINITION_CONTEXT('part definition',#{application},'design')")
+        });
         let definition = self.builder.add(format!(
             "PRODUCT_DEFINITION('design','',#{formation},#{definition_context})"
         ));
         Ok((product, definition))
     }
 
-    fn representation(&mut self, items: &[u64], solids: &[u64], surfaces: &[u64]) -> u64 {
-        let keyword = if self.options.tessellated && (!solids.is_empty() || !surfaces.is_empty()) {
+    fn representation(
+        &mut self,
+        items: &[u64],
+        solids: &[u64],
+        surfaces: &[u64],
+        curves: &[u64],
+        shape_count: usize,
+    ) -> u64 {
+        let keyword = if self.options.tessellated && shape_count > 0 {
             "TESSELLATED_SHAPE_REPRESENTATION"
-        } else if !solids.is_empty() && surfaces.is_empty() {
+        } else if shape_count == 1 && !solids.is_empty() {
             "ADVANCED_BREP_SHAPE_REPRESENTATION"
-        } else if solids.is_empty() && !surfaces.is_empty() {
+        } else if shape_count == 1 && !surfaces.is_empty() {
             "MANIFOLD_SURFACE_SHAPE_REPRESENTATION"
+        } else if shape_count == 1 && !curves.is_empty() {
+            "GEOMETRICALLY_BOUNDED_WIREFRAME_SHAPE_REPRESENTATION"
         } else {
             "SHAPE_REPRESENTATION"
         };
@@ -1510,10 +1950,16 @@ impl Context {
         &mut self,
         parent: u64,
         parent_rep: u64,
-        child: &WrittenProduct,
-        placement: PlacementTarget,
-        label: &str,
+        link: OccurrenceLink<'_>,
+        styled_items: &mut Vec<u64>,
     ) -> Result<(), WriteError> {
+        let OccurrenceLink {
+            child,
+            placement,
+            occurrence,
+        } = link;
+        let label = occurrence.name.as_str();
+        let source_id = occurrence.source_id;
         self.occurrence_count += 1;
         let origin = child
             .origin_axis
@@ -1528,6 +1974,13 @@ impl Context {
         let occurrence_shape = self
             .builder
             .add(format!("PRODUCT_DEFINITION_SHAPE('Placement','',#{nauo})"));
+        if let Some(source_id) = source_id {
+            self.occurrence_shapes.insert(source_id, occurrence_shape);
+        }
+        let placement_axis = match placement {
+            PlacementTarget::Axis(axis) => Some(axis),
+            PlacementTarget::Operator(_) => None,
+        };
         let transformation = match placement {
             PlacementTarget::Axis(axis) => self.builder.add(format!(
                 "ITEM_DEFINED_TRANSFORMATION('','',#{origin},#{axis})"
@@ -1541,6 +1994,139 @@ impl Context {
         self.builder.add(format!(
             "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#{relationship},#{occurrence_shape})"
         ));
+        let has_face_styles =
+            !occurrence.face_colours.is_empty() || !occurrence.hidden_faces.is_empty();
+        let has_edge_styles =
+            !occurrence.edge_colours.is_empty() || !occurrence.hidden_edges.is_empty();
+        let styled_start = styled_items.len();
+        let mut geometry_styled = false;
+        if occurrence.colour.is_some() || has_face_styles || has_edge_styles || occurrence.hidden {
+            let Some(axis) = placement_axis else {
+                return Err(WriteError::Invalid(
+                    "occurrence style requires rigid placement",
+                ));
+            };
+            if occurrence.colour.is_some() && child.geometry_items.is_empty() {
+                return Err(WriteError::Invalid(
+                    "occurrence colour requires child geometry",
+                ));
+            }
+            if has_face_styles && child.face_items.is_empty() {
+                return Err(WriteError::Invalid(
+                    "occurrence face style requires child geometry",
+                ));
+            }
+            if has_edge_styles && child.edge_items.is_empty() {
+                return Err(WriteError::Invalid(
+                    "occurrence edge style requires child geometry",
+                ));
+            }
+            let context_rep = self.builder.add(format!(
+                "SHAPE_REPRESENTATION('',(#{axis}),#{})",
+                self.context
+            ));
+            self.builder.add(format!(
+                "SHAPE_DEFINITION_REPRESENTATION(#{occurrence_shape},#{context_rep})"
+            ));
+            let mut assignments: BTreeMap<[u64; 3], u64> = BTreeMap::new();
+            if let Some(colour) = occurrence.colour {
+                let assignment =
+                    self.context_style_assignment(context_rep, colour, &mut assignments)?;
+                for &item in &child.geometry_items {
+                    let styled = self.add_styled_item(assignment, item)?;
+                    styled_items.push(styled);
+                }
+                geometry_styled = true;
+            }
+            let mut face_styled: BTreeMap<(u32, u32), u64> = BTreeMap::new();
+            for (&key, &colour) in &occurrence.face_colours {
+                let Some(&item) = child.face_items.get(&key) else {
+                    return Err(WriteError::Invalid("occurrence face index out of range"));
+                };
+                let assignment =
+                    self.context_style_assignment(context_rep, colour, &mut assignments)?;
+                let styled = self.add_styled_item(assignment, item)?;
+                face_styled.insert(key, styled);
+                styled_items.push(styled);
+            }
+            for &key in &occurrence.hidden_faces {
+                let Some(&item) = child.face_items.get(&key) else {
+                    return Err(WriteError::Invalid("occurrence face index out of range"));
+                };
+                let styled = match face_styled.get(&key) {
+                    Some(&styled) => styled,
+                    None => {
+                        let default_colour = [1.0, 1.0, 1.0];
+                        let assignment = self.context_style_assignment(
+                            context_rep,
+                            default_colour,
+                            &mut assignments,
+                        )?;
+                        let styled = self.add_styled_item(assignment, item)?;
+                        face_styled.insert(key, styled);
+                        styled_items.push(styled);
+                        styled
+                    }
+                };
+                self.hidden_styled_items.push(styled);
+            }
+            let mut curve_assignments: BTreeMap<[u64; 3], u64> = BTreeMap::new();
+            let mut edge_styled: BTreeMap<(u32, u32), u64> = BTreeMap::new();
+            for (&key, &colour) in &occurrence.edge_colours {
+                let Some(&item) = child.edge_items.get(&key) else {
+                    return Err(WriteError::Invalid("occurrence edge index out of range"));
+                };
+                let assignment = self.context_curve_style_assignment(
+                    context_rep,
+                    colour,
+                    &mut curve_assignments,
+                )?;
+                let styled = self.add_styled_item(assignment, item)?;
+                edge_styled.insert(key, styled);
+                styled_items.push(styled);
+            }
+            for &key in &occurrence.hidden_edges {
+                let Some(&item) = child.edge_items.get(&key) else {
+                    return Err(WriteError::Invalid("occurrence edge index out of range"));
+                };
+                let styled = match edge_styled.get(&key) {
+                    Some(&styled) => styled,
+                    None => {
+                        let default_colour = [1.0, 1.0, 1.0];
+                        let assignment = self.context_curve_style_assignment(
+                            context_rep,
+                            default_colour,
+                            &mut curve_assignments,
+                        )?;
+                        let styled = self.add_styled_item(assignment, item)?;
+                        edge_styled.insert(key, styled);
+                        styled_items.push(styled);
+                        styled
+                    }
+                };
+                self.hidden_styled_items.push(styled);
+            }
+            if occurrence.hidden {
+                if !geometry_styled {
+                    if child.geometry_items.is_empty() {
+                        return Err(WriteError::Invalid(
+                            "occurrence visibility requires child geometry",
+                        ));
+                    }
+                    let assignment = self.context_style_assignment(
+                        context_rep,
+                        [1.0, 1.0, 1.0],
+                        &mut assignments,
+                    )?;
+                    for &item in &child.geometry_items {
+                        let styled = self.add_styled_item(assignment, item)?;
+                        styled_items.push(styled);
+                    }
+                }
+                self.hidden_styled_items
+                    .extend(styled_items[styled_start..].iter().copied());
+            }
+        }
         Ok(())
     }
 
@@ -1586,6 +2172,29 @@ impl Context {
         if items.is_empty() {
             return Ok(Vec::new());
         }
+        let assignment = self.style_assignment(colour, transparency)?;
+        items
+            .iter()
+            .map(|item| self.add_styled_item(assignment, *item))
+            .collect()
+    }
+
+    fn style_assignment(
+        &mut self,
+        colour: [f64; 3],
+        transparency: Option<f64>,
+    ) -> Result<u64, WriteError> {
+        let usage = self.surface_style_usage(colour, transparency)?;
+        Ok(self
+            .builder
+            .add(format!("PRESENTATION_STYLE_ASSIGNMENT((#{usage}))")))
+    }
+
+    fn surface_style_usage(
+        &mut self,
+        colour: [f64; 3],
+        transparency: Option<f64>,
+    ) -> Result<u64, WriteError> {
         let red = self.builder.real(colour[0])?;
         let green = self.builder.real(colour[1])?;
         let blue = self.builder.real(colour[2])?;
@@ -1616,20 +2225,83 @@ impl Context {
         let side = self
             .builder
             .add(format!("SURFACE_SIDE_STYLE('',({side_items}))"));
-        let usage = self
+        Ok(self
             .builder
-            .add(format!("SURFACE_STYLE_USAGE(.BOTH.,#{side})"));
-        let assignment = self
+            .add(format!("SURFACE_STYLE_USAGE(.BOTH.,#{side})")))
+    }
+
+    fn add_styled_item(&mut self, assignment: u64, item: u64) -> Result<u64, WriteError> {
+        Ok(self
             .builder
-            .add(format!("PRESENTATION_STYLE_ASSIGNMENT((#{usage}))"));
-        let mut styled = Vec::with_capacity(items.len());
-        for item in items {
-            styled.push(
-                self.builder
-                    .add(format!("STYLED_ITEM('',(#{assignment}),#{item})")),
-            );
+            .add(format!("STYLED_ITEM('',(#{assignment}),#{item})")))
+    }
+
+    fn context_style_assignment(
+        &mut self,
+        context_rep: u64,
+        colour: [f64; 3],
+        assignments: &mut BTreeMap<[u64; 3], u64>,
+    ) -> Result<u64, WriteError> {
+        let key = colour.map(f64::to_bits);
+        if let Some(&assignment) = assignments.get(&key) {
+            return Ok(assignment);
         }
-        Ok(styled)
+        let usage = self.surface_style_usage(colour, None)?;
+        let assignment = self.builder.add(format!(
+            "PRESENTATION_STYLE_BY_CONTEXT((#{usage}),#{context_rep})"
+        ));
+        assignments.insert(key, assignment);
+        Ok(assignment)
+    }
+
+    fn curve_style_usage(&mut self, colour: [f64; 3]) -> Result<u64, WriteError> {
+        let red = self.builder.real(colour[0])?;
+        let green = self.builder.real(colour[1])?;
+        let blue = self.builder.real(colour[2])?;
+        let rgb = self
+            .builder
+            .add(format!("COLOUR_RGB('',{red},{green},{blue})"));
+        let font = self
+            .builder
+            .add("DRAUGHTING_PRE_DEFINED_CURVE_FONT('continuous')".into());
+        Ok(self.builder.add(format!(
+            "CURVE_STYLE('',#{font},POSITIVE_LENGTH_MEASURE(0.1),#{rgb})"
+        )))
+    }
+
+    fn curve_style_assignment(&mut self, colour: [f64; 3]) -> Result<u64, WriteError> {
+        let style = self.curve_style_usage(colour)?;
+        Ok(self
+            .builder
+            .add(format!("PRESENTATION_STYLE_ASSIGNMENT((#{style}))")))
+    }
+
+    fn context_curve_style_assignment(
+        &mut self,
+        context_rep: u64,
+        colour: [f64; 3],
+        assignments: &mut BTreeMap<[u64; 3], u64>,
+    ) -> Result<u64, WriteError> {
+        let key = colour.map(f64::to_bits);
+        if let Some(&assignment) = assignments.get(&key) {
+            return Ok(assignment);
+        }
+        let style = self.curve_style_usage(colour)?;
+        let assignment = self.builder.add(format!(
+            "PRESENTATION_STYLE_BY_CONTEXT((#{style}),#{context_rep})"
+        ));
+        assignments.insert(key, assignment);
+        Ok(assignment)
+    }
+
+    fn emit_invisibility(&mut self) {
+        if self.hidden_styled_items.is_empty() {
+            return;
+        }
+        self.hidden_styled_items.sort_unstable();
+        self.hidden_styled_items.dedup();
+        let list = refs(&self.hidden_styled_items);
+        self.builder.add(format!("INVISIBILITY(({list}))"));
     }
 
     fn finish(self) -> Result<(String, BTreeMap<u64, String>), WriteError> {
@@ -1665,10 +2337,9 @@ struct Builder {
     unit_scale: f64,
     /// Content-level dedup for pure-geometry entities (directions,
     /// vectors, placements, analytic surfaces and curves): a row identical
-    /// to an existing one reuses that entity's id, like the reference
-    /// writers' value-keyed caches. Topology (vertex points, edge curves)
-    /// and product structure stay out of this table — their identity is
-    /// not their text.
+    /// to an existing one reuses that entity's id. Topology (vertex points,
+    /// edge curves) and product structure stay out of this table — their
+    /// identity is not their text.
     dedup: BTreeMap<String, u64>,
 }
 
@@ -1732,8 +2403,8 @@ impl Builder {
         Ok(self.add_dedup(format!("DIRECTION('',({x},{y},{z}))")))
     }
 
-    /// A parameter-space point: exactly two coordinates (the reference
-    /// readers drop a pcurve whose control points carry three).
+    /// A parameter-space point: exactly two coordinates (a pcurve whose
+    /// control points carry three is dropped).
     fn point2(&mut self, point: Point2<f64>) -> Result<u64, WriteError> {
         let key = [canonical_bits(point.x), canonical_bits(point.y)];
         if let Some(&id) = self.point2_ids.get(&key) {
@@ -1805,6 +2476,7 @@ struct BSplineSurfaceGroups {
     v_mults: String,
     u_knots: String,
     v_knots: String,
+    knot_spec: &'static str,
     weights: Option<String>,
 }
 
@@ -1867,13 +2539,17 @@ impl<'a> BodyWriter<'a> {
     ) -> Result<Vec<(u64, bool)>, WriteError> {
         let topo = body.topo();
         self.face_surfaces.clear();
-        if topo.len_solids() == 0 && topo.len_shells() == 0 {
+        let face_only = topo.len_solids() == 0 && topo.len_shells() == 0;
+        if face_only && topo.len_faces() == 0 {
             let loose_name = if name.is_empty() {
                 labels.body.as_deref().unwrap_or("")
             } else {
                 name
             };
             return self.write_loose_body(body, loose_name);
+        }
+        if face_only && has_loose_face_edges(body) {
+            return self.write_loose_geometric_set_body(body, name, labels);
         }
         self.vertex_ids = Vec::with_capacity(topo.len_vertices());
         self.vertex_points.clear();
@@ -2028,6 +2704,18 @@ impl<'a> BodyWriter<'a> {
             ));
             items.push((item, false));
         }
+        if face_only {
+            let shell = self.builder.add(format!(
+                "OPEN_SHELL('{}',({}))",
+                escape_text(name),
+                refs(&self.face_ids)
+            ));
+            let item = self.builder.add(format!(
+                "SHELL_BASED_SURFACE_MODEL('{}',(#{shell}))",
+                escape_text(name)
+            ));
+            items.push((item, false));
+        }
         if items.is_empty() {
             return Err(WriteError::Invalid("body has no solid or shell"));
         }
@@ -2091,10 +2779,9 @@ impl<'a> BodyWriter<'a> {
             .ok_or(WriteError::Missing("vertex"))
     }
 
-    /// Writes a shell- and solid-free body (loose geometric-set geometry):
-    /// bounded faces become `CURVE_BOUNDED_SURFACE` items, free edges
-    /// trimmed curves and isolated vertices points inside one
-    /// `GEOMETRIC_SET` / `GEOMETRIC_CURVE_SET`.
+    /// Writes a face-less, shell-less body (loose curve geometry): edges
+    /// become trimmed curves and isolated vertices points inside one
+    /// `GEOMETRIC_CURVE_SET`.
     fn written_topology(
         &self,
         items: &[(u64, bool)],
@@ -2124,10 +2811,11 @@ impl<'a> BodyWriter<'a> {
         })
     }
 
-    fn write_loose_body(
+    fn write_loose_geometric_set_body(
         &mut self,
         body: &Body,
         name: &str,
+        labels: &crate::source::BodyLabels,
     ) -> Result<Vec<(u64, bool)>, WriteError> {
         let topo = body.topo();
         let mut items = Vec::new();
@@ -2137,104 +2825,21 @@ impl<'a> BodyWriter<'a> {
             let face = body
                 .face(face_id)
                 .map_err(|_| WriteError::Missing("face geometry"))?;
-            let (surface, reverse_u, reverse_v) =
-                self.write_face_surface_with_flip(face, !face.sense)?;
-            let loops = body
-                .topo()
-                .face_loops(face_id)
-                .ok_or(WriteError::Missing("face loops"))?;
-            let mut boundaries = Vec::with_capacity(loops.len());
-            for (loop_index, lp) in loops.iter().enumerate() {
-                let mut segments = Vec::with_capacity(lp.uses.len());
-                for use_ in &lp.uses {
-                    face_edges.insert(use_.edge);
-                    let geometry = body
-                        .edge(use_.edge)
-                        .map_err(|_| WriteError::Missing("edge geometry"))?;
-                    if geometry.degenerated {
-                        continue;
+            let (surface, _, _) = self.write_face_surface_with_flip(face, false)?;
+            items.push(surface);
+            if let Some(loops) = topo.face_loops(face_id) {
+                for lp in loops {
+                    for use_ in &lp.uses {
+                        face_edges.insert(use_.edge);
                     }
-                    let curve = self.write_loose_curve_item(&geometry.curve, geometry.range)?;
-                    let pcurve_refs = match body.face_pcurve_for_use(face_id, use_.edge, use_.sense)
-                    {
-                        Some(pcurve) => {
-                            let curve2 = self.write_pcurve_curve(
-                                pcurve,
-                                &face.surface,
-                                reverse_u,
-                                reverse_v,
-                            )?;
-                            let representation = self.builder.add_dedup(format!(
-                                "DEFINITIONAL_REPRESENTATION('',(#{curve2}),#{})",
-                                self.context_2d
-                            ));
-                            vec![
-                                self.builder
-                                    .add_dedup(format!("PCURVE('',#{surface},#{representation})")),
-                            ]
-                        }
-                        None => Vec::new(),
-                    };
-                    let parent_curve = if pcurve_refs.is_empty() {
-                        curve
-                    } else {
-                        self.builder.add_dedup(format!(
-                            "SURFACE_CURVE('',#{curve},({}),.PCURVE_S1.)",
-                            refs(&pcurve_refs)
-                        ))
-                    };
-                    let start = body
-                        .topo()
-                        .edge_start(use_.edge)
-                        .ok_or(WriteError::Missing("edge start"))?;
-                    let end = body
-                        .topo()
-                        .edge_end(use_.edge)
-                        .ok_or(WriteError::Missing("edge end"))?;
-                    let edge_same_sense = match (
-                        geometry.curve.point(geometry.range.0),
-                        body.point(start),
-                        body.point(end),
-                    ) {
-                        (Ok(q), Ok(ps), Ok(pe)) => (q - ps).norm() <= (q - pe).norm(),
-                        _ => true,
-                    };
-                    let segment_sense = if use_.sense.is_forward() {
-                        edge_same_sense
-                    } else {
-                        !edge_same_sense
-                    };
-                    let segment = self.builder.add_dedup(format!(
-                        "COMPOSITE_CURVE_SEGMENT(.CONTINUOUS.,{},#{parent_curve})",
-                        logical(segment_sense)
-                    ));
-                    segments.push(segment);
                 }
-                if segments.is_empty() {
-                    continue;
-                }
-                let keyword = if is_outer_loop(&face.outer, loop_index) {
-                    "OUTER_BOUNDARY_CURVE"
-                } else {
-                    "BOUNDARY_CURVE"
-                };
-                boundaries.push(
-                    self.builder
-                        .add_dedup(format!("{keyword}('',({}),.F.)", refs(&segments))),
-                );
             }
-            if boundaries.is_empty() {
-                if matches!(face.surface, Surface::Spline(_)) && face.window.is_none() {
-                    items.push(surface);
-                } else {
-                    return Err(WriteError::Invalid("loose face has no boundary"));
-                }
-            } else {
-                let item = self.builder.add_dedup(format!(
-                    "CURVE_BOUNDED_SURFACE('',#{surface},({}),.F.)",
-                    refs(&boundaries)
-                ));
-                items.push(item);
+        }
+        let mut used_vertices: BTreeSet<VertexId> = BTreeSet::new();
+        for &edge_id in &face_edges {
+            if let (Some(start), Some(end)) = (topo.edge_start(edge_id), topo.edge_end(edge_id)) {
+                used_vertices.insert(start);
+                used_vertices.insert(end);
             }
         }
         for edge_index in 0..topo.len_edges() {
@@ -2242,6 +2847,54 @@ impl<'a> BodyWriter<'a> {
             if face_edges.contains(&edge_id) {
                 continue;
             }
+            let geometry = body
+                .edge(edge_id)
+                .map_err(|_| WriteError::Missing("edge geometry"))?;
+            if geometry.degenerated {
+                continue;
+            }
+            let curve = self.write_loose_curve_item(&geometry.curve, geometry.range)?;
+            items.push(curve);
+            if let (Some(start), Some(end)) = (topo.edge_start(edge_id), topo.edge_end(edge_id)) {
+                used_vertices.insert(start);
+                used_vertices.insert(end);
+            }
+        }
+        for vertex_index in 0..topo.len_vertices() {
+            let vertex = VertexId(vertex_index as u32);
+            if used_vertices.contains(&vertex) {
+                continue;
+            }
+            let point = body
+                .point(vertex)
+                .map_err(|_| WriteError::Missing("vertex point"))?;
+            items.push(self.builder.point(point)?);
+        }
+        if items.is_empty() {
+            return Err(WriteError::Invalid("body has no solid or shell"));
+        }
+        let loose_name = if name.is_empty() {
+            labels.body.as_deref().unwrap_or("")
+        } else {
+            name
+        };
+        let id = self.builder.add(format!(
+            "GEOMETRIC_SET('{}',({}))",
+            escape_text(loose_name),
+            refs(&items)
+        ));
+        Ok(vec![(id, false)])
+    }
+
+    fn write_loose_body(
+        &mut self,
+        body: &Body,
+        name: &str,
+    ) -> Result<Vec<(u64, bool)>, WriteError> {
+        let topo = body.topo();
+        let mut items = Vec::new();
+        for edge_index in 0..topo.len_edges() {
+            let edge_id = EdgeId(edge_index as u32);
             let geometry = body
                 .edge(edge_id)
                 .map_err(|_| WriteError::Missing("edge geometry"))?;
@@ -2272,15 +2925,11 @@ impl<'a> BodyWriter<'a> {
         if items.is_empty() {
             return Err(WriteError::Invalid("body has no solid or shell"));
         }
-        let keyword = if topo.len_faces() > 0 {
-            "GEOMETRIC_SET"
-        } else {
-            "GEOMETRIC_CURVE_SET"
-        };
         let loose_name = escape_text(name);
-        let id = self
-            .builder
-            .add(format!("{keyword}('{loose_name}',({}))", refs(&items)));
+        let id = self.builder.add(format!(
+            "GEOMETRIC_CURVE_SET('{loose_name}',({}))",
+            refs(&items)
+        ));
         Ok(vec![(id, false)])
     }
 
@@ -2296,7 +2945,7 @@ impl<'a> BodyWriter<'a> {
             basis = &trimmed.basis;
         }
         let base = self.write_curve(basis)?;
-        let factor = trimmed_parameter_factor(basis, self.builder.unit_scale);
+        let factor = curve_written_parameter_factor(basis, self.builder.unit_scale);
         let u1 = self.builder.real(range.0 / factor)?;
         let u2 = self.builder.real(range.1 / factor)?;
         Ok(self.builder.add_dedup(format!(
@@ -2554,7 +3203,7 @@ impl<'a> BodyWriter<'a> {
         let k0 = self.builder.real(lo)?;
         let k1 = self.builder.real(hi)?;
         Ok(self.builder.add_dedup(format!(
-            "B_SPLINE_CURVE_WITH_KNOTS('',1,(#{pa},#{pb}),.UNSPECIFIED.,.F.,.F.,(2,2),({k0},{k1}),.UNSPECIFIED.)"
+            "B_SPLINE_CURVE_WITH_KNOTS('',1,(#{pa},#{pb}),.UNSPECIFIED.,.F.,.F.,(2,2),({k0},{k1}),.PIECEWISE_BEZIER_KNOTS.)"
         )))
     }
 
@@ -2599,16 +3248,17 @@ impl<'a> BodyWriter<'a> {
         let (distinct, mults) = knot_mults(curve.knots());
         let mults_text = ints(&mults);
         let knots_text = self.reals(&distinct)?;
+        let knot_spec = knot_form(curve.degree(), curve.knots()).token();
         let rational = controls.iter().any(|c| c.w != 1.0);
         if rational {
             let weights = self.reals(&controls.iter().map(|c| c.w).collect::<Vec<_>>())?;
             Ok(self.builder.add_dedup(format!(
-                "(BOUNDED_CURVE() B_SPLINE_CURVE({},({controls_text}),.UNSPECIFIED.,.F.,.F.) B_SPLINE_CURVE_WITH_KNOTS(({mults_text}),({knots_text}),.UNSPECIFIED.) CURVE() GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_CURVE(({weights})) REPRESENTATION_ITEM(''))",
+                "(BOUNDED_CURVE() B_SPLINE_CURVE({},({controls_text}),.UNSPECIFIED.,.F.,.F.) B_SPLINE_CURVE_WITH_KNOTS(({mults_text}),({knots_text}),{knot_spec}) CURVE() GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_CURVE(({weights})) REPRESENTATION_ITEM(''))",
                 curve.degree()
             )))
         } else {
             Ok(self.builder.add_dedup(format!(
-                "B_SPLINE_CURVE_WITH_KNOTS('',{},({controls_text}),.UNSPECIFIED.,.F.,.F.,({mults_text}),({knots_text}),.UNSPECIFIED.)",
+                "B_SPLINE_CURVE_WITH_KNOTS('',{},({controls_text}),.UNSPECIFIED.,.F.,.F.,({mults_text}),({knots_text}),{knot_spec})",
                 curve.degree()
             )))
         }
@@ -2632,8 +3282,8 @@ impl<'a> BodyWriter<'a> {
         let face_sense = geometry.sense;
         // The reader reverses loops on a globally inverted cylinder/cone
         // shell because latitude loops have no signed uv area to renormalize.
-        // Writing those bounds inverted cancels that pass on re-read, matching
-        // the reference writer's bound orientation for a reversed face.
+        // Writing those bounds inverted cancels that pass on re-read, keeping
+        // the bound orientation of a reversed face.
         let parity_flip = all_faces_inverted
             && !face_sense
             && matches!(geometry.surface, Surface::Cylinder(_) | Surface::Cone(_));
@@ -2798,7 +3448,7 @@ impl<'a> BodyWriter<'a> {
             }
             Curve3::Parabola(parabola) => {
                 // The placement origin is the vertex, z the plane normal,
-                // x the focal axis (the reference writes the same frame).
+                // x the focal axis.
                 let placement =
                     self.builder
                         .axis2(parabola.vertex(), parabola.normal(), parabola.x_dir())?;
@@ -2821,7 +3471,8 @@ impl<'a> BodyWriter<'a> {
             Curve3::Spline(spline) => self.write_bspline_curve(spline),
             Curve3::Trimmed(trimmed) => {
                 let basis = self.write_curve(&trimmed.basis)?;
-                let parameter = trimmed_parameter_factor(&trimmed.basis, self.builder.unit_scale);
+                let parameter =
+                    curve_written_parameter_factor(&trimmed.basis, self.builder.unit_scale);
                 let u1 = self.builder.real(trimmed.u1 / parameter)?;
                 let u2 = self.builder.real(trimmed.u2 / parameter)?;
                 Ok(self.builder.add_dedup(format!(
@@ -2860,16 +3511,17 @@ impl<'a> BodyWriter<'a> {
         let (distinct, mults) = knot_mults(curve.knots());
         let mults_text = ints(&mults);
         let knots_text = self.reals(&distinct)?;
+        let knot_spec = knot_form(curve.degree(), curve.knots()).token();
         let rational = controls.iter().any(|c| c.w != 1.0);
         if rational {
             let weights = self.reals(&controls.iter().map(|c| c.w).collect::<Vec<_>>())?;
             Ok(self.builder.add_dedup(format!(
-                "(BOUNDED_CURVE() B_SPLINE_CURVE({},({controls_text}),.UNSPECIFIED.,.F.,.F.) B_SPLINE_CURVE_WITH_KNOTS(({mults_text}),({knots_text}),.UNSPECIFIED.) CURVE() GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_CURVE(({weights})) REPRESENTATION_ITEM(''))",
+                "(BOUNDED_CURVE() B_SPLINE_CURVE({},({controls_text}),.UNSPECIFIED.,.F.,.F.) B_SPLINE_CURVE_WITH_KNOTS(({mults_text}),({knots_text}),{knot_spec}) CURVE() GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_CURVE(({weights})) REPRESENTATION_ITEM(''))",
                 curve.degree()
             )))
         } else {
             Ok(self.builder.add_dedup(format!(
-                "B_SPLINE_CURVE_WITH_KNOTS('',{},({controls_text}),.UNSPECIFIED.,.F.,.F.,({mults_text}),({knots_text}),.UNSPECIFIED.)",
+                "B_SPLINE_CURVE_WITH_KNOTS('',{},({controls_text}),.UNSPECIFIED.,.F.,.F.,({mults_text}),({knots_text}),{knot_spec})",
                 curve.degree()
             )))
         }
@@ -2988,8 +3640,8 @@ impl<'a> BodyWriter<'a> {
             Surface::Offset(offset) => {
                 let basis = self.write_surface(&offset.basis)?;
                 let distance = self.builder.length_real(offset.distance)?;
-                // The flag says nothing the geometry does not carry; the
-                // reference writers emit an unset value here.
+                // The flag says nothing the geometry does not carry, so the
+                // written value is unset.
                 SurfaceParts::Simple {
                     keyword: "OFFSET_SURFACE",
                     attributes: format!("#{basis},{distance},.F."),
@@ -3049,6 +3701,7 @@ impl<'a> BodyWriter<'a> {
         } else {
             None
         };
+        let knot_spec = surface_knot_spec(surface);
         Ok(BSplineSurfaceGroups {
             degree_u: surface.degree_u(),
             degree_v: surface.degree_v(),
@@ -3057,6 +3710,7 @@ impl<'a> BodyWriter<'a> {
             v_mults,
             u_knots,
             v_knots,
+            knot_spec,
             weights,
         })
     }
@@ -3078,25 +3732,27 @@ impl<'a> BodyWriter<'a> {
                 ""
             };
             Ok(self.builder.add_dedup(format!(
-                "(BOUNDED_SURFACE() B_SPLINE_SURFACE({},{},({}),.UNSPECIFIED.,.F.,.F.,.F.) B_SPLINE_SURFACE_WITH_KNOTS(({}),({}),({}),({}),.UNSPECIFIED.) GEOMETRIC_REPRESENTATION_ITEM(){orientation}{rational} REPRESENTATION_ITEM('') SURFACE())",
+                "(BOUNDED_SURFACE() B_SPLINE_SURFACE({},{},({}),.UNSPECIFIED.,.F.,.F.,.F.) B_SPLINE_SURFACE_WITH_KNOTS(({}),({}),({}),({}),{}) GEOMETRIC_REPRESENTATION_ITEM(){orientation}{rational} REPRESENTATION_ITEM('') SURFACE())",
                 parts.degree_u,
                 parts.degree_v,
                 parts.rows,
                 parts.u_mults,
                 parts.v_mults,
                 parts.u_knots,
-                parts.v_knots
+                parts.v_knots,
+                parts.knot_spec
             )))
         } else {
             Ok(self.builder.add_dedup(format!(
-                "B_SPLINE_SURFACE_WITH_KNOTS('',{},{},({}),.UNSPECIFIED.,.F.,.F.,.F.,({}),({}),({}),({}),.UNSPECIFIED.)",
+                "B_SPLINE_SURFACE_WITH_KNOTS('',{},{},({}),.UNSPECIFIED.,.F.,.F.,.F.,({}),({}),({}),({}),{})",
                 parts.degree_u,
                 parts.degree_v,
                 parts.rows,
                 parts.u_mults,
                 parts.v_mults,
                 parts.u_knots,
-                parts.v_knots
+                parts.v_knots,
+                parts.knot_spec
             )))
         }
     }
@@ -3155,13 +3811,6 @@ fn surface_is_negative_cone(surface: &Surface) -> bool {
         Surface::Offset(offset) => surface_is_negative_cone(&offset.basis),
         _ => false,
     }
-}
-
-/// Whether a trimmed-surface axis reverses its basis parameterization,
-/// mirroring the reader's rule for periodic and open axes./// Whether a trimmed-surface axis reverses its basis parameterization,
-/// mirroring the reader's rule for periodic and open axes.
-fn trimmed_axis_flip(periodic: bool, sense: bool, p1: f64, p2: f64) -> bool {
-    if periodic { !sense } else { sense ^ (p2 > p1) }
 }
 
 /// The constant of a kernel curve's reversed-parameter relation
@@ -3235,13 +3884,10 @@ fn surface_reflection_affine(
     (uf, us, vf, vs)
 }
 
-/// The parameter divisor from the kernel surface parameter to the file
-/// parameter for the surface representation `write_surface` emits: planar
-/// axes and cylindrical/axial-conical `v` are lengths, a revolution's `v`
-/// follows the written basis curve's parameterization, an extrusion's `u`
-/// follows its written basis curve and its dimensionless `v` scales with
-/// the unit-carrying extrusion vector, and angular/knot axes stay as they
-/// are. Offset surfaces share their basis parameterization.
+/// The divisor from a curve's kernel parameter values to the parameters a
+/// written surface or trim uses: a line's or parabola's parameter is a
+/// length scaled by the unit, trimmed and offset carriers inherit their
+/// basis, and every other carrier's parameter is dimensionless.
 fn curve_written_parameter_factor(basis: &Curve3, unit_scale: f64) -> f64 {
     match basis {
         Curve3::Line(_) | Curve3::Parabola(_) => unit_scale,
@@ -3303,19 +3949,6 @@ fn polyline_controls(spline: &ocad_geom::BSplineCurve) -> Option<&[Vector4<f64>]
     Some(controls)
 }
 
-/// The factor a trimmed curve's parameter values divide by for the file: a
-/// line's or parabola's parameter is a length (the reference scales those
-/// with the unit), a trimmed wrapper keeps its basis's scale, and every
-/// other carrier's parameter is dimensionless.
-fn trimmed_parameter_factor(basis: &Curve3, unit_scale: f64) -> f64 {
-    match basis {
-        Curve3::Line(_) | Curve3::Parabola(_) => unit_scale,
-        Curve3::Trimmed(trimmed) => trimmed_parameter_factor(&trimmed.basis, unit_scale),
-        Curve3::Offset(offset) => trimmed_parameter_factor(&offset.basis, unit_scale),
-        _ => 1.0,
-    }
-}
-
 /// Whether loop `index` is an outer bound; the first loop is the outer one
 /// when the face's outer table is shorter than the loop list.
 fn is_outer_loop(outer: &[bool], index: usize) -> bool {
@@ -3344,6 +3977,34 @@ fn canonical_bits(value: f64) -> u64 {
 
 fn logical(value: bool) -> &'static str {
     if value { ".T." } else { ".F." }
+}
+
+fn has_loose_face_edges(body: &Body) -> bool {
+    let topo = body.topo();
+    let mut face_edges = BTreeSet::new();
+    for face_index in 0..topo.len_faces() {
+        if let Some(loops) = topo.face_loops(FaceId(face_index as u32)) {
+            for lp in loops {
+                for use_ in &lp.uses {
+                    face_edges.insert(use_.edge);
+                }
+            }
+        }
+    }
+    (0..topo.len_edges()).any(|index| {
+        let edge = EdgeId(index as u32);
+        body.edge(edge).is_ok_and(|geometry| !geometry.degenerated) && !face_edges.contains(&edge)
+    })
+}
+
+fn validate_colour(colour: [f64; 3], field: &'static str) -> Result<(), WriteError> {
+    if colour
+        .iter()
+        .any(|component| !component.is_finite() || !(0.0..=1.0).contains(component))
+    {
+        return Err(WriteError::NonFinite(field));
+    }
+    Ok(())
 }
 
 fn refs(ids: &[u64]) -> String {
@@ -3377,6 +4038,130 @@ fn knot_mults(knots: &[f64]) -> (Vec<f64>, Vec<usize>) {
     (distinct, mults)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KnotForm {
+    NonUniform,
+    Uniform,
+    QuasiUniform,
+    PiecewiseBezier,
+}
+
+impl KnotForm {
+    fn token(self) -> &'static str {
+        match self {
+            Self::NonUniform => ".UNSPECIFIED.",
+            Self::Uniform => ".UNIFORM_KNOTS.",
+            Self::QuasiUniform => ".QUASI_UNIFORM_KNOTS.",
+            Self::PiecewiseBezier => ".PIECEWISE_BEZIER_KNOTS.",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MultiplicityForm {
+    Constant,
+    QuasiConstant,
+    NonConstant,
+}
+
+fn adjacent_epsilon(value: f64) -> f64 {
+    let next = f64::from_bits(value.to_bits() + 1);
+    if value >= 0.0 {
+        next - value
+    } else {
+        value - next
+    }
+}
+
+fn uniform_knots(knots: &[f64]) -> bool {
+    if knots.len() < 2 {
+        return true;
+    }
+    let mut ui = knots[0].abs();
+    let mut uj = knots[1].abs();
+    let mut du0 = (knots[1] - knots[0]).abs();
+    let mut eps = adjacent_epsilon(ui) + adjacent_epsilon(uj) + adjacent_epsilon(du0);
+    for i in 1..knots.len() - 1 {
+        ui = knots[i].abs();
+        uj = knots[i + 1].abs();
+        let du1 = (knots[i + 1] - knots[i]).abs();
+        if (du1 - du0).abs() > eps {
+            return false;
+        }
+        du0 = du1;
+        eps = adjacent_epsilon(ui) + adjacent_epsilon(uj) + adjacent_epsilon(du0);
+    }
+    true
+}
+
+fn multiplicity_form(mults: &[usize]) -> MultiplicityForm {
+    if mults.len() < 2 {
+        return MultiplicityForm::Constant;
+    }
+    let first = mults[0];
+    let mut form = MultiplicityForm::Constant;
+    let mut current = mults[1];
+    let last = mults.len() - 1;
+    for (i, &value) in mults.iter().enumerate().skip(1) {
+        if i == 1 {
+            if current != first {
+                form = MultiplicityForm::QuasiConstant;
+            }
+        } else if i == last {
+            let expected = if form == MultiplicityForm::QuasiConstant {
+                first
+            } else {
+                current
+            };
+            if value != expected {
+                form = MultiplicityForm::NonConstant;
+            }
+        } else {
+            if current != value {
+                return MultiplicityForm::NonConstant;
+            }
+            current = value;
+        }
+    }
+    form
+}
+
+fn knot_form(degree: usize, knots: &[f64]) -> KnotForm {
+    let (distinct, mults) = knot_mults(knots);
+    if uniform_knots(&distinct) {
+        match multiplicity_form(&mults) {
+            MultiplicityForm::Constant if distinct.len() == 2 => {
+                return KnotForm::PiecewiseBezier;
+            }
+            MultiplicityForm::Constant if mults.first() == Some(&1) => {
+                return KnotForm::Uniform;
+            }
+            MultiplicityForm::QuasiConstant if mults.first() == Some(&(degree + 1)) => {
+                if let Some(&inner) = mults.get(1) {
+                    if inner == degree {
+                        return KnotForm::PiecewiseBezier;
+                    }
+                    if inner == 1 {
+                        return KnotForm::QuasiUniform;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    KnotForm::NonUniform
+}
+
+fn surface_knot_spec(surface: &ocad_geom::BSplineSurface) -> &'static str {
+    let u = knot_form(surface.degree_u(), surface.knots_u());
+    let v = knot_form(surface.degree_v(), surface.knots_v());
+    if u == v {
+        u.token()
+    } else {
+        KnotForm::NonUniform.token()
+    }
+}
+
 /// A unit corner normal for the tessellated writer: normalized when finite
 /// and nonzero, else the default +Z direction.
 fn unit_corner_normal(normal: [f64; 3]) -> [f64; 3] {
@@ -3389,29 +4174,57 @@ fn unit_corner_normal(normal: [f64; 3]) -> [f64; 3] {
 }
 
 pub(crate) fn real(value: f64) -> Result<String, WriteError> {
+    let mut out = String::new();
+    push_real(&mut out, value)?;
+    Ok(out)
+}
+
+/// Appends the deterministic STEP real spelling for `value` directly to `out`.
+pub(crate) fn push_real(out: &mut String, value: f64) -> Result<(), WriteError> {
     if !value.is_finite() {
         return Err(WriteError::NonFinite("number"));
     }
     if value == 0.0 {
-        return Ok("0.".to_string());
+        out.push_str("0.");
+        return Ok(());
     }
-    let text = format!("{value:?}");
-    Ok(match text.split_once(['e', 'E']) {
-        Some((mantissa, exponent)) => {
-            let mantissa = if mantissa.contains('.') {
-                mantissa.to_string()
-            } else {
-                format!("{mantissa}.")
-            };
-            format!("{mantissa}E{exponent}")
+    let start = out.len();
+    let _ = write!(out, "{value:?}");
+    let end = out.len();
+    let bytes = out.as_bytes();
+    let mut exponent = None;
+    let mut dot = false;
+    for (offset, &byte) in bytes[start..end].iter().enumerate() {
+        match byte {
+            b'.' => dot = true,
+            b'e' | b'E' => {
+                exponent = Some(start + offset);
+                break;
+            }
+            _ => {}
         }
-        None if text.contains('.') => text,
-        None => format!("{text}."),
-    })
+    }
+    if let Some(exponent) = exponent {
+        if !dot {
+            out.insert(exponent, '.');
+            out.replace_range(exponent + 1..exponent + 2, "E");
+        } else {
+            out.replace_range(exponent..exponent + 1, "E");
+        }
+    } else if !dot {
+        out.push('.');
+    }
+    Ok(())
 }
 
 pub(crate) fn escape_text(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
+    push_escaped_text(&mut out, value);
+    out
+}
+
+/// Appends the escaped STEP string body for `value` directly to `out`.
+pub(crate) fn push_escaped_text(out: &mut String, value: &str) {
     let mut encoded = Vec::new();
     let flush = |out: &mut String, encoded: &mut Vec<u16>| {
         if !encoded.is_empty() {
@@ -3425,23 +4238,23 @@ pub(crate) fn escape_text(value: &str) -> String {
     for ch in value.chars() {
         match ch {
             '\'' => {
-                flush(&mut out, &mut encoded);
+                flush(out, &mut encoded);
                 out.push_str("''");
             }
             '\\' => {
-                flush(&mut out, &mut encoded);
+                flush(out, &mut encoded);
                 out.push_str("\\\\");
             }
             '\n' => {
-                flush(&mut out, &mut encoded);
+                flush(out, &mut encoded);
                 out.push_str("\\N\\");
             }
             '\t' => {
-                flush(&mut out, &mut encoded);
+                flush(out, &mut encoded);
                 out.push_str("\\T\\");
             }
             c if (' '..='~').contains(&c) => {
-                flush(&mut out, &mut encoded);
+                flush(out, &mut encoded);
                 out.push(c);
             }
             _ => {
@@ -3450,8 +4263,7 @@ pub(crate) fn escape_text(value: &str) -> String {
             }
         }
     }
-    flush(&mut out, &mut encoded);
-    out
+    flush(out, &mut encoded);
 }
 
 fn validate_text(value: &str) -> Result<(), WriteError> {
@@ -3571,18 +4383,14 @@ pub(crate) fn add_writer_units(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::geom::GeometryMapper;
     use crate::parser::Driver;
+    use crate::test_support::parse_text;
     use ocad_build::prim::{box_solid, cone_solid, cylinder_solid, sphere_solid};
     use ocad_math::Tolerances;
     use ocad_topo::{Loop, SolidId};
 
     fn read_bodies(text: &str) -> Vec<Body> {
-        let mut driver = Driver::new();
-        let mut mapper = GeometryMapper::new();
-        driver.feed(text.as_bytes(), &mut mapper).unwrap();
-        driver.finish(&mut mapper).unwrap();
-        let file = mapper.finalize().unwrap();
+        let file = parse_text(text);
         assert!(
             file.unsupported.is_empty(),
             "unsupported: {:?}; reasons: {:?}",
@@ -3673,6 +4481,55 @@ mod tests {
             let b = back.face(FaceId(index as u32)).unwrap();
             assert_surfaces_close(&a.surface, &b.surface);
         }
+    }
+
+    #[test]
+    fn round_trips_mixed_loose_face_and_edge_body() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#3=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));\n\
+#4=(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.));\n\
+#5=(NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT());\n\
+#10=APPLICATION_CONTEXT('core data for automotive mechanical design processes');\n\
+#11=APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#10);\n\
+#20=PRODUCT('p','Mixed','',(#10));\n\
+#21=PRODUCT_DEFINITION_FORMATION('','',#20);\n\
+#22=PRODUCT_DEFINITION('design','',#21,#11);\n\
+#23=PRODUCT_DEFINITION_SHAPE('','',#22);\n\
+#30=SHAPE_REPRESENTATION('',(#50),#40);\n\
+#31=SHAPE_DEFINITION_REPRESENTATION(#23,#30);\n\
+#40=(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#3,#4,#5)) REPRESENTATION_CONTEXT('',''));\n\
+#50=GEOMETRIC_SET('mixed',(#60,#80));\n\
+#60=B_SPLINE_SURFACE_WITH_KNOTS('',1,1,((#61,#62),(#63,#64)),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.);\n\
+#61=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#62=CARTESIAN_POINT('',(0.,1.,0.));\n\
+#63=CARTESIAN_POINT('',(1.,0.,0.));\n\
+#64=CARTESIAN_POINT('',(1.,1.,0.));\n\
+#80=B_SPLINE_CURVE_WITH_KNOTS('',1,(#81,#82),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);\n\
+#81=CARTESIAN_POINT('',(2.,0.,0.));\n\
+#82=CARTESIAN_POINT('',(3.,0.,0.));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let bodies = read_bodies(text);
+        assert_eq!(bodies.len(), 1);
+        let body = &bodies[0];
+        assert_eq!(body.topo().len_faces(), 1);
+        assert!(body.topo().len_edges() > 0);
+        assert!(
+            (0..body.topo().len_edges()).any(|index| {
+                let edge = EdgeId(index as u32);
+                body.topo().face_loops(FaceId(0)).is_none_or(|loops| {
+                    loops
+                        .iter()
+                        .all(|lp| lp.uses.iter().all(|use_| use_.edge != edge))
+                })
+            }),
+            "fixture must carry a loose edge"
+        );
+        let out = write_step(&[body], &StepWriteOptions::default()).unwrap();
+        assert!(out.contains("GEOMETRIC_SET("));
+        assert!(!out.contains("SHELL_BASED_SURFACE_MODEL("));
+        let back = read_bodies(&out);
+        assert_eq!(back.len(), 1);
+        assert_bodies_close(body, &back[0]);
     }
 
     #[test]
@@ -4038,8 +4895,12 @@ mod tests {
         let body = builder.build();
         let text = write_step(&[&body], &StepWriteOptions::default()).unwrap();
         assert!(
-            text.contains("ORIENTED_SURFACE(.F.) DEGENERATE_TOROIDAL_SURFACE(#")
-                && text.contains(",2.3,5.1,.T.)"),
+            text.contains("DEGENERATE_TOROIDAL_SURFACE(") && text.contains(",2.3,5.1,.T.)"),
+            "text:\n{text}"
+        );
+        assert!(text.contains("ADVANCED_FACE("), "text:\n{text}");
+        assert!(
+            text.contains("MANIFOLD_SURFACE_SHAPE_REPRESENTATION("),
             "text:\n{text}"
         );
         let bodies = read_bodies(&text);
@@ -4084,9 +4945,67 @@ mod tests {
     }
 
     #[test]
+    fn ap203_writes_the_specified_source_product_chain() {
+        let body = box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
+        let options = StepWriteOptions {
+            schema: StepSchema::Ap203,
+            ..StepWriteOptions::default()
+        };
+        let text = write_step(&[&body], &options).unwrap();
+        assert!(text.contains("MECHANICAL_CONTEXT('',#"), "{text}");
+        assert!(text.contains("DESIGN_CONTEXT('',#"), "{text}");
+        assert!(
+            text.contains("PRODUCT_DEFINITION_FORMATION_WITH_SPECIFIED_SOURCE('','',#"),
+            "{text}"
+        );
+        assert!(text.contains(".NOT_KNOWN.)"), "{text}");
+        assert!(
+            text.contains("PRODUCT_RELATED_PRODUCT_CATEGORY('detail',$,(#"),
+            "{text}"
+        );
+        assert!(!text.contains("PRODUCT_CONTEXT("), "{text}");
+        assert!(!text.contains("PRODUCT_DEFINITION_FORMATION("), "{text}");
+        let back = &read_bodies(&text)[0];
+        assert_eq!(back.topo().len_faces(), 6);
+    }
+
+    #[test]
+    fn wireframe_body_uses_wireframe_shape_representation() {
+        let tols = Tolerances::spike();
+        let mut builder = ocad_build::BodyBuilder::new();
+        let v0 = builder.add_vertex(Point3::origin());
+        let v1 = builder.add_vertex(Point3::new(1.0, 0.0, 0.0));
+        builder
+            .add_edge(
+                Curve3::Line(
+                    ocad_geom::Line3::try_new(Point3::origin(), Vector3::new(1.0, 0.0, 0.0))
+                        .unwrap(),
+                ),
+                (0.0, 1.0),
+                v0,
+                v1,
+                &tols,
+            )
+            .unwrap();
+        let body = builder.build();
+        let text = write_step(&[&body], &StepWriteOptions::default()).unwrap();
+        assert!(text.contains("GEOMETRIC_CURVE_SET("), "{text}");
+        assert!(
+            text.contains("GEOMETRICALLY_BOUNDED_WIREFRAME_SHAPE_REPRESENTATION("),
+            "{text}"
+        );
+        assert!(
+            !text.contains("MANIFOLD_SURFACE_SHAPE_REPRESENTATION("),
+            "{text}"
+        );
+        let back = &read_bodies(&text)[0];
+        assert_eq!(back.topo().len_edges(), 1);
+        assert_eq!(back.topo().len_faces(), 0);
+    }
+
+    #[test]
     fn written_topology_maps_kernel_ids_to_emitted_step_entities() {
         use crate::source::SourceTopology;
-        use crate::test_support::parse_text;
         let body = box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
         let written = write_step_with_topology(&[&body], &StepWriteOptions::default()).unwrap();
         assert_eq!(written.bodies.len(), 1);
@@ -4101,37 +5020,25 @@ mod tests {
         let parsed = parse_text(&written.text);
         for id in &topology.vertices {
             assert_eq!(
-                parsed
-                    .entities
-                    .get(id)
-                    .map(|entity| entity.keyword.as_ref()),
+                parsed.entities.get(id).map(|entity| entity.keyword),
                 Some("vertex_point")
             );
         }
         for id in topology.edges.iter().flatten() {
             assert_eq!(
-                parsed
-                    .entities
-                    .get(id)
-                    .map(|entity| entity.keyword.as_ref()),
+                parsed.entities.get(id).map(|entity| entity.keyword),
                 Some("edge_curve")
             );
         }
         for id in &topology.faces {
             assert_eq!(
-                parsed
-                    .entities
-                    .get(id)
-                    .map(|entity| entity.keyword.as_ref()),
+                parsed.entities.get(id).map(|entity| entity.keyword),
                 Some("advanced_face")
             );
         }
         for id in &topology.solids {
             assert_eq!(
-                parsed
-                    .entities
-                    .get(id)
-                    .map(|entity| entity.keyword.as_ref()),
+                parsed.entities.get(id).map(|entity| entity.keyword),
                 Some("manifold_solid_brep")
             );
         }
@@ -4160,13 +5067,14 @@ mod tests {
             labels: Default::default(),
             groups: Default::default(),
             source: None,
+            face_colours: BTreeMap::new(),
+            hidden_faces: BTreeSet::new(),
+            edge_colours: BTreeMap::new(),
+            hidden_edges: BTreeSet::new(),
+            hidden: false,
         };
         let text = write_parts(&[part], &StepWriteOptions::default()).unwrap();
-        let mut driver = Driver::new();
-        let mut mapper = GeometryMapper::new();
-        driver.feed(text.as_bytes(), &mut mapper).unwrap();
-        driver.finish(&mut mapper).unwrap();
-        let file = mapper.finalize().unwrap();
+        let file = parse_text(&text);
         let solid = file.solids[0].id;
         assert_eq!(file.item_name(solid), Some("plate 'A' Ω"));
         let colour = file.colour_of(solid).unwrap();
@@ -4182,6 +5090,51 @@ mod tests {
             file.metadata().styled_items.len()
         );
         assert!(presentation[0].context.is_some());
+    }
+
+    #[test]
+    fn writes_face_styles_and_hidden_faces() {
+        let body = box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
+        assert!(body.topo().len_faces() >= 3);
+        let part = StepPart::from(&body)
+            .with_face_colour(0, [1.0, 0.0, 0.0])
+            .with_face_colour(1, [0.0, 1.0, 0.0])
+            .with_hidden_face(1)
+            .with_hidden_face(2);
+        let written = write_parts_with_topology(&[part], &StepWriteOptions::default()).unwrap();
+        assert_eq!(written.text.matches("INVISIBILITY((").count(), 1);
+        let faces = &written.bodies[0].faces;
+        let file = parse_text(&written.text);
+        let colour = |face: u64| {
+            file.plain_colour_of(face)
+                .map(|colour| [colour.red, colour.green, colour.blue])
+        };
+        assert_eq!(colour(faces[0]), Some([1.0, 0.0, 0.0]));
+        assert_eq!(colour(faces[1]), Some([0.0, 1.0, 0.0]));
+        assert_eq!(colour(faces[2]), Some([1.0, 1.0, 1.0]));
+        assert!(file.item_visible(faces[0]));
+        assert!(!file.item_visible(faces[1]));
+        assert!(!file.item_visible(faces[2]));
+
+        let out_of_range = StepPart::from(&body).with_face_colour(99, [1.0, 0.0, 0.0]);
+        assert_eq!(
+            write_parts(&[out_of_range], &StepWriteOptions::default()),
+            Err(WriteError::Invalid("face index out of range"))
+        );
+        let hidden_out_of_range = StepPart::from(&body).with_hidden_face(99);
+        assert_eq!(
+            write_parts(&[hidden_out_of_range], &StepWriteOptions::default()),
+            Err(WriteError::Invalid("face index out of range"))
+        );
+        let tessellated = StepWriteOptions {
+            tessellated: true,
+            ..StepWriteOptions::default()
+        };
+        let styled = StepPart::from(&body).with_face_colour(0, [1.0, 0.0, 0.0]);
+        assert_eq!(
+            write_parts(&[styled], &tessellated),
+            Err(WriteError::Invalid("face styles require B-rep export"))
+        );
     }
 
     #[test]
@@ -4209,6 +5162,11 @@ mod tests {
             labels: Default::default(),
             groups: Default::default(),
             source: None,
+            face_colours: BTreeMap::new(),
+            hidden_faces: BTreeSet::new(),
+            edge_colours: BTreeMap::new(),
+            hidden_edges: BTreeSet::new(),
+            hidden: false,
         };
         assert_eq!(
             write_parts(&[part], &StepWriteOptions::default()),
@@ -4223,6 +5181,11 @@ mod tests {
             labels: Default::default(),
             groups: Default::default(),
             source: None,
+            face_colours: BTreeMap::new(),
+            hidden_faces: BTreeSet::new(),
+            edge_colours: BTreeMap::new(),
+            hidden_edges: BTreeSet::new(),
+            hidden: false,
         };
         assert_eq!(
             write_parts(&[part], &StepWriteOptions::default()),
@@ -4237,6 +5200,11 @@ mod tests {
             labels: Default::default(),
             groups: Default::default(),
             source: None,
+            face_colours: BTreeMap::new(),
+            hidden_faces: BTreeSet::new(),
+            edge_colours: BTreeMap::new(),
+            hidden_edges: BTreeSet::new(),
+            hidden: false,
         };
         assert_eq!(
             write_parts(&[part], &StepWriteOptions::default()),
@@ -4255,15 +5223,16 @@ mod tests {
             labels: Default::default(),
             groups: Default::default(),
             source: None,
+            face_colours: BTreeMap::new(),
+            hidden_faces: BTreeSet::new(),
+            edge_colours: BTreeMap::new(),
+            hidden_edges: BTreeSet::new(),
+            hidden: false,
         };
         let text = write_parts(&[part], &StepWriteOptions::default()).unwrap();
         assert!(text.contains("SURFACE_STYLE_TRANSPARENT("));
         assert!(text.contains("SURFACE_STYLE_RENDERING_WITH_PROPERTIES(.NORMAL_SHADING.,"));
-        let mut driver = Driver::new();
-        let mut mapper = GeometryMapper::new();
-        driver.feed(text.as_bytes(), &mut mapper).unwrap();
-        driver.finish(&mut mapper).unwrap();
-        let file = mapper.finalize().unwrap();
+        let file = parse_text(&text);
         let solid = file.solids[0].id;
         let styled = &file.metadata().styled_items[0];
         assert_eq!(styled.item, solid);
@@ -4469,8 +5438,13 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let body = b.build();
         let text = write_step(&[&body], &StepWriteOptions::default()).unwrap();
         assert!(
-            text.contains("RECTANGULAR_TRIMMED_SURFACE('',#") && text.contains(".F.,.T.)"),
+            text.contains("RECTANGULAR_TRIMMED_SURFACE('',#") && text.contains("ADVANCED_FACE("),
             "loose reversed window missing:\n{text}"
+        );
+        assert!(
+            text.contains("SHELL_BASED_SURFACE_MODEL(")
+                && text.contains("MANIFOLD_SURFACE_SHAPE_REPRESENTATION("),
+            "loose face shell model missing:\n{text}"
         );
         let back = &read_bodies(&text)[0];
         let face = FaceId(0);
@@ -4490,7 +5464,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
     }
 
     #[test]
-    fn loose_unwindowed_face_sense_round_trips_through_oriented_surface() {
+    fn loose_unwindowed_face_sense_round_trips_through_advanced_face() {
         use ocad_topo::{EdgeUse, Sense};
         let tols = Tolerances::spike();
         let make_body = |sense: bool| -> Body {
@@ -4564,12 +5538,14 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 .unwrap();
             b.build()
         };
-        for (sense, expect_oriented, outward_z) in [(false, true, -1.0), (true, false, 1.0)] {
+        for (sense, outward_z) in [(false, -1.0), (true, 1.0)] {
             let body = make_body(sense);
             let text = write_step(&[&body], &StepWriteOptions::default()).unwrap();
-            assert_eq!(
-                text.contains("ORIENTED_SURFACE(.F.) PLANE("),
-                expect_oriented,
+            assert!(text.contains("ADVANCED_FACE("), "{text}");
+            assert!(!text.contains("ORIENTED_SURFACE("), "{text}");
+            assert!(
+                text.contains("SHELL_BASED_SURFACE_MODEL(")
+                    && text.contains("MANIFOLD_SURFACE_SHAPE_REPRESENTATION("),
                 "{text}"
             );
             let back = &read_bodies(&text)[0];
@@ -4600,14 +5576,12 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             ..StepWriteOptions::default()
         };
         let body = make_body(false);
-        assert!(matches!(
-            write_step(&[&body], &ap203),
-            Err(WriteError::UnsupportedGeometry(_))
-        ));
+        let text = write_step(&[&body], &ap203).unwrap();
+        assert!(text.contains("ADVANCED_FACE("), "{text}");
     }
 
     #[test]
-    fn loose_unwindowed_spline_face_sense_uses_oriented_complex_surface() {
+    fn loose_unwindowed_spline_face_sense_round_trips_through_advanced_face() {
         let tols = Tolerances::spike();
         for rational in [false, true] {
             let weight = |w: f64| if rational { w } else { 1.0 };
@@ -4631,15 +5605,17 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             let body = b.build();
             let text = write_step(&[&body], &StepWriteOptions::default()).unwrap();
             assert!(
-                text.contains("GEOMETRIC_REPRESENTATION_ITEM() ORIENTED_SURFACE(.F.)")
-                    && text.contains("B_SPLINE_SURFACE(1,1,"),
+                text.contains("ADVANCED_FACE(") && text.contains("B_SPLINE_SURFACE"),
                 "{text}"
             );
+            assert!(
+                text.contains("SHELL_BASED_SURFACE_MODEL(")
+                    && text.contains("MANIFOLD_SURFACE_SHAPE_REPRESENTATION("),
+                "{text}"
+            );
+            assert!(!text.contains("GEOMETRICALLY_BOUNDED_SURFACE"), "{text}");
             if rational {
-                assert!(
-                    text.contains("ORIENTED_SURFACE(.F.) RATIONAL_B_SPLINE_SURFACE("),
-                    "{text}"
-                );
+                assert!(text.contains("RATIONAL_B_SPLINE_SURFACE("), "{text}");
             } else {
                 assert!(!text.contains("RATIONAL_B_SPLINE_SURFACE"), "{text}");
             }
@@ -5095,6 +6071,11 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 labels: Default::default(),
                 groups: Default::default(),
                 source: None,
+                face_colours: BTreeMap::new(),
+                hidden_faces: BTreeSet::new(),
+                edge_colours: BTreeMap::new(),
+                hidden_edges: BTreeSet::new(),
+                hidden: false,
             }],
             children: vec![StepOccurrence {
                 child: StepProduct {
@@ -5108,6 +6089,11 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                         labels: Default::default(),
                         groups: Default::default(),
                         source: None,
+                        face_colours: BTreeMap::new(),
+                        hidden_faces: BTreeSet::new(),
+                        edge_colours: BTreeMap::new(),
+                        hidden_edges: BTreeSet::new(),
+                        hidden: false,
                     }],
                     children: Vec::new(),
                 },
@@ -5117,6 +6103,13 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 ),
                 scale: 1.0,
                 name: String::new(),
+                source_id: None,
+                colour: None,
+                face_colours: BTreeMap::new(),
+                hidden_faces: BTreeSet::new(),
+                edge_colours: BTreeMap::new(),
+                hidden_edges: BTreeSet::new(),
+                hidden: false,
             }],
         };
         let text = write_assembly(&root, &StepWriteOptions::default()).unwrap();
@@ -5124,11 +6117,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert!(text.contains("ITEM_DEFINED_TRANSFORMATION("));
         assert!(text.contains("CONTEXT_DEPENDENT_SHAPE_REPRESENTATION("));
         assert!(text.contains("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION("));
-        let mut driver = Driver::new();
-        let mut mapper = GeometryMapper::new();
-        driver.feed(text.as_bytes(), &mut mapper).unwrap();
-        driver.finish(&mut mapper).unwrap();
-        let file = mapper.finalize().unwrap();
+        let file = parse_text(&text);
         assert_eq!(file.assembly.occurrences.len(), 1);
         let occurrence = &file.assembly.occurrences[0];
         assert_eq!(occurrence.name, "post");
@@ -5178,6 +6167,15 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 ),
                 scale: 1.0,
                 name: String::new(),
+
+                source_id: None,
+
+                colour: None,
+                face_colours: BTreeMap::new(),
+                hidden_faces: BTreeSet::new(),
+                edge_colours: BTreeMap::new(),
+                hidden_edges: BTreeSet::new(),
+                hidden: false,
             }],
         };
         let written = write_assembly_with_topology(&root, &StepWriteOptions::default()).unwrap();
@@ -5190,11 +6188,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             .get(&7)
             .expect("child product definition shape");
         assert_ne!(child_shape, written.root_definition_shape);
-        let mut driver = Driver::new();
-        let mut mapper = GeometryMapper::new();
-        driver.feed(written.text.as_bytes(), &mut mapper).unwrap();
-        driver.finish(&mut mapper).unwrap();
-        let file = mapper.finalize().unwrap();
+        let file = parse_text(&written.text);
         let child_entity = file
             .entities
             .get(&child_shape)
@@ -5226,6 +6220,15 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 ),
                 scale: 2.0,
                 name: String::new(),
+
+                source_id: None,
+
+                colour: None,
+                face_colours: BTreeMap::new(),
+                hidden_faces: BTreeSet::new(),
+                edge_colours: BTreeMap::new(),
+                hidden_edges: BTreeSet::new(),
+                hidden: false,
             }],
         };
         let text = write_assembly(&root, &StepWriteOptions::default()).unwrap();
@@ -5233,7 +6236,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             text.contains("CARTESIAN_TRANSFORMATION_OPERATOR_3D("),
             "scaled occurrence was flattened:\n{text}"
         );
-        let file = parse_step_text(&text);
+        let file = parse_text(&text);
         assert_eq!(file.assembly.occurrences.len(), 1);
         let occurrence = &file.assembly.occurrences[0];
         let transform = file
@@ -5258,19 +6261,11 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(tree.children.len(), 1);
         assert!((tree.children[0].scale - 2.0).abs() < 1e-12);
         let written = write_assembly(&tree, &StepWriteOptions::default()).unwrap();
-        let back = parse_step_text(&written);
+        let back = parse_text(&written);
         let back_transform = back
             .occurrence_transform(&back.assembly.occurrences[0])
             .unwrap();
         assert!((back_transform.scale - 2.0).abs() < 1e-12);
-    }
-
-    fn parse_step_text(text: &str) -> crate::geom::MappedFile {
-        let mut driver = Driver::new();
-        let mut mapper = GeometryMapper::new();
-        driver.feed(text.as_bytes(), &mut mapper).unwrap();
-        driver.finish(&mut mapper).unwrap();
-        mapper.finalize().unwrap()
     }
 
     /// A definition placed twice must keep its single product chain and
@@ -5298,6 +6293,15 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     ),
                     scale: 1.0,
                     name: String::new(),
+
+                    source_id: None,
+
+                    colour: None,
+                    face_colours: BTreeMap::new(),
+                    hidden_faces: BTreeSet::new(),
+                    edge_colours: BTreeMap::new(),
+                    hidden_edges: BTreeSet::new(),
+                    hidden: false,
                 },
                 StepOccurrence {
                     child,
@@ -5307,6 +6311,15 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     ),
                     scale: 1.0,
                     name: String::new(),
+
+                    source_id: None,
+
+                    colour: None,
+                    face_colours: BTreeMap::new(),
+                    hidden_faces: BTreeSet::new(),
+                    edge_colours: BTreeMap::new(),
+                    hidden_edges: BTreeSet::new(),
+                    hidden: false,
                 },
             ],
         };
@@ -5315,7 +6328,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(text.matches("NEXT_ASSEMBLY_USAGE_OCCURRENCE(").count(), 2);
         assert!(text.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','bolt'"));
         assert!(text.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','bolt'"));
-        let file = parse_step_text(&text);
+        let file = parse_text(&text);
         assert_eq!(file.assembly.occurrences.len(), 2);
         let transforms: Vec<_> = file
             .assembly
@@ -5335,6 +6348,352 @@ ENDSEC;\nEND-ISO-10303-21;\n";
     /// A root with no own geometry is a pure assembly: its representation
     /// holds only the placement axes, and the children still resolve.
     #[test]
+    fn writes_edge_styles_and_hidden_edges() {
+        let body = box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
+        assert!(body.topo().len_edges() >= 3);
+        let part = StepPart::from(&body)
+            .with_edge_colour(0, [1.0, 0.0, 0.0])
+            .with_edge_colour(1, [0.0, 1.0, 0.0])
+            .with_hidden_edge(1)
+            .with_hidden_edge(2);
+        let written = write_parts_with_topology(&[part], &StepWriteOptions::default()).unwrap();
+        assert!(written.text.contains("CURVE_STYLE("));
+        assert!(
+            written
+                .text
+                .contains("DRAUGHTING_PRE_DEFINED_CURVE_FONT('continuous')")
+        );
+        let file = parse_text(&written.text);
+        let edges: Vec<u64> = written.bodies[0]
+            .edges
+            .iter()
+            .map(|edge| edge.expect("non-degenerate box edge"))
+            .collect();
+        let curve_colour = |index: usize| {
+            file.plain_curve_colour_of(edges[index])
+                .map(|colour| [colour.red, colour.green, colour.blue])
+        };
+        assert_eq!(curve_colour(0), Some([1.0, 0.0, 0.0]));
+        assert_eq!(curve_colour(1), Some([0.0, 1.0, 0.0]));
+        assert_eq!(curve_colour(2), Some([1.0, 1.0, 1.0]));
+        assert!(file.item_visible(edges[0]));
+        assert!(!file.item_visible(edges[1]));
+        assert!(!file.item_visible(edges[2]));
+
+        let out_of_range = StepPart::from(&body).with_edge_colour(99, [1.0, 0.0, 0.0]);
+        assert_eq!(
+            write_parts(&[out_of_range], &StepWriteOptions::default()),
+            Err(WriteError::Invalid("edge index out of range or degenerate"))
+        );
+        let tessellated = StepWriteOptions {
+            tessellated: true,
+            ..StepWriteOptions::default()
+        };
+        let styled = StepPart::from(&body).with_edge_colour(0, [1.0, 0.0, 0.0]);
+        assert_eq!(
+            write_parts(&[styled], &tessellated),
+            Err(WriteError::Invalid("edge styles require B-rep export"))
+        );
+    }
+
+    #[test]
+    fn writes_occurrence_edge_styles_and_hidden_edges() {
+        let child_body = box_solid([0.0, 0.0, 0.0], 1.0, 2.0, 3.0).unwrap();
+        assert!(child_body.topo().len_edges() >= 3);
+        let child = StepProduct {
+            name: "child".to_string(),
+            share_key: Some(7),
+            parts: vec![StepPart::from(&child_body)],
+            children: Vec::new(),
+        };
+        let root = StepProduct {
+            name: "root".to_string(),
+            share_key: Some(1),
+            parts: Vec::new(),
+            children: vec![StepOccurrence {
+                child,
+                transform: Rigid3::identity(),
+                scale: 1.0,
+                name: "styled".to_string(),
+                source_id: Some(40),
+                colour: None,
+                face_colours: BTreeMap::new(),
+                hidden_faces: BTreeSet::new(),
+                edge_colours: BTreeMap::from([((0, 0), [0.0, 0.0, 1.0])]),
+                hidden_edges: BTreeSet::from([(0, 1)]),
+                hidden: false,
+            }],
+        };
+        let text = write_assembly(&root, &StepWriteOptions::default()).unwrap();
+        assert!(text.contains("CURVE_STYLE("));
+        assert!(text.contains("INVISIBILITY(("));
+        let file = parse_text(&text);
+        let occurrence = file
+            .assembly()
+            .occurrences
+            .iter()
+            .find(|occurrence| occurrence.name == "styled")
+            .unwrap();
+        let child_definition = file
+            .assembly()
+            .products
+            .iter()
+            .find(|product| product.name == "child")
+            .unwrap()
+            .definition;
+        let bodies = file
+            .definition_bodies_with_sources(child_definition, &Tolerances::spike())
+            .unwrap();
+        let source = &bodies[0].source;
+        let edge = |index: usize| source.edges[index].unwrap();
+        let colour = |index: usize| {
+            file.curve_colour_of(edge(index), Some(occurrence.id))
+                .map(|colour| [colour.red, colour.green, colour.blue])
+        };
+        assert_eq!(colour(0), Some([0.0, 0.0, 1.0]));
+        assert_eq!(colour(1), Some([1.0, 1.0, 1.0]));
+        assert!(
+            file.metadata()
+                .contextual_hidden_items
+                .get(&occurrence.id)
+                .is_some_and(|hidden| hidden.contains(&edge(1)))
+        );
+        let tree = crate::assembly_tree::assembly_product_tree(&file, &Tolerances::spike())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            tree.children[0].edge_colours.get(&(0, 0)),
+            Some(&[0.0, 0.0, 1.0])
+        );
+        assert!(tree.children[0].hidden_edges.contains(&(0, 1)));
+    }
+
+    #[test]
+    fn writes_hidden_parts_and_occurrences() {
+        let body = box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
+        let part = StepPart::from(&body).with_hidden(true);
+        let text = write_parts(&[part], &StepWriteOptions::default()).unwrap();
+        assert!(text.contains("INVISIBILITY(("));
+        let file = parse_text(&text);
+        assert_eq!(file.metadata().styled_items.len(), 1);
+        assert!(!file.metadata().styled_items[0].visible);
+        let step = crate::build_step_assembly(
+            &file,
+            &Tolerances::spike(),
+            &crate::AssemblyBuildOptions::structure_only(),
+        )
+        .unwrap();
+        let root = step.root_instance(0).or_else(|| {
+            file.assembly()
+                .products
+                .first()
+                .and_then(|product| step.root_instance(product.definition))
+        });
+        if let Some(root) = root {
+            assert!(!step.assembly().instance(root).unwrap().visible());
+        }
+
+        let coloured = StepPart::from(&body)
+            .with_colour([0.2, 0.4, 0.6])
+            .with_hidden(true);
+        let colour_text = write_parts(&[coloured], &StepWriteOptions::default()).unwrap();
+        let colour_file = parse_text(&colour_text);
+        assert_eq!(colour_file.metadata().styled_items.len(), 1);
+        assert!(!colour_file.metadata().styled_items[0].visible);
+
+        let child = StepProduct {
+            name: "child".to_string(),
+            share_key: Some(7),
+            parts: vec![StepPart::from(&body)],
+            children: Vec::new(),
+        };
+        let root = StepProduct {
+            name: "root".to_string(),
+            share_key: Some(1),
+            parts: Vec::new(),
+            children: vec![StepOccurrence {
+                child,
+                transform: Rigid3::identity(),
+                scale: 1.0,
+                name: "hidden".to_string(),
+                source_id: Some(50),
+                colour: None,
+                face_colours: BTreeMap::new(),
+                hidden_faces: BTreeSet::new(),
+                edge_colours: BTreeMap::new(),
+                hidden_edges: BTreeSet::new(),
+                hidden: true,
+            }],
+        };
+        let text = write_assembly(&root, &StepWriteOptions::default()).unwrap();
+        let file = parse_text(&text);
+        let occurrence = file
+            .assembly()
+            .occurrences
+            .iter()
+            .find(|occurrence| occurrence.name == "hidden")
+            .unwrap();
+        assert!(file.metadata().hidden_items.contains(&occurrence.id));
+        let step = crate::build_step_assembly(
+            &file,
+            &Tolerances::spike(),
+            &crate::AssemblyBuildOptions::with_geometry(),
+        )
+        .unwrap();
+        let instance = step.occurrence_id(occurrence.id).unwrap();
+        assert!(!step.assembly().instance(instance).unwrap().visible());
+        let tree = crate::assembly_tree::assembly_product_tree(&file, &Tolerances::spike())
+            .unwrap()
+            .unwrap();
+        assert!(tree.children[0].hidden);
+    }
+
+    #[test]
+    fn writes_occurrence_colour_with_context_style() {
+        let child_body = box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
+        let child = StepProduct {
+            name: "child".to_string(),
+            share_key: Some(7),
+            parts: vec![StepPart::from(&child_body)],
+            children: Vec::new(),
+        };
+        let root = StepProduct {
+            name: "root".to_string(),
+            share_key: Some(1),
+            parts: Vec::new(),
+            children: vec![
+                StepOccurrence {
+                    child: child.clone(),
+                    transform: Rigid3::identity(),
+                    scale: 1.0,
+                    name: "coloured".to_string(),
+                    source_id: Some(20),
+                    colour: Some([0.2, 0.4, 0.6]),
+                    face_colours: BTreeMap::new(),
+                    hidden_faces: BTreeSet::new(),
+                    edge_colours: BTreeMap::new(),
+                    hidden_edges: BTreeSet::new(),
+                    hidden: false,
+                },
+                StepOccurrence {
+                    child,
+                    transform: Rigid3::new(
+                        nalgebra::Matrix3::identity(),
+                        nalgebra::Vector3::new(5.0, 0.0, 0.0),
+                    ),
+                    scale: 1.0,
+                    name: "plain".to_string(),
+                    source_id: Some(21),
+                    colour: None,
+                    face_colours: BTreeMap::new(),
+                    hidden_faces: BTreeSet::new(),
+                    edge_colours: BTreeMap::new(),
+                    hidden_edges: BTreeSet::new(),
+                    hidden: false,
+                },
+            ],
+        };
+        let text = write_assembly(&root, &StepWriteOptions::default()).unwrap();
+        assert!(text.contains("PRESENTATION_STYLE_BY_CONTEXT("));
+        let file = parse_text(&text);
+        let coloured = file
+            .assembly()
+            .occurrences
+            .iter()
+            .find(|occurrence| occurrence.name == "coloured")
+            .unwrap();
+        let plain = file
+            .assembly()
+            .occurrences
+            .iter()
+            .find(|occurrence| occurrence.name == "plain")
+            .unwrap();
+        let colour = file.colour_of(coloured.id).unwrap();
+        assert_eq!([colour.red, colour.green, colour.blue], [0.2, 0.4, 0.6]);
+        assert!(file.colour_of(plain.id).is_none());
+        let tree = crate::assembly_tree::assembly_product_tree(&file, &Tolerances::spike())
+            .unwrap()
+            .unwrap();
+        assert_eq!(tree.children[0].colour, Some([0.2, 0.4, 0.6]));
+        assert_eq!(tree.children[1].colour, None);
+    }
+
+    #[test]
+    fn writes_occurrence_face_styles_and_hidden_faces() {
+        let child_body = box_solid([0.0, 0.0, 0.0], 1.0, 2.0, 3.0).unwrap();
+        assert!(child_body.topo().len_faces() >= 3);
+        let child = StepProduct {
+            name: "child".to_string(),
+            share_key: Some(7),
+            parts: vec![StepPart::from(&child_body)],
+            children: Vec::new(),
+        };
+        let root = StepProduct {
+            name: "root".to_string(),
+            share_key: Some(1),
+            parts: Vec::new(),
+            children: vec![StepOccurrence {
+                child,
+                transform: Rigid3::identity(),
+                scale: 1.0,
+                name: "styled".to_string(),
+                source_id: Some(30),
+                colour: None,
+                face_colours: BTreeMap::from([
+                    ((0, 0), [1.0, 0.0, 0.0]),
+                    ((0, 1), [0.0, 1.0, 0.0]),
+                ]),
+                hidden_faces: BTreeSet::from([(0, 1), (0, 2)]),
+                edge_colours: BTreeMap::new(),
+                hidden_edges: BTreeSet::new(),
+                hidden: false,
+            }],
+        };
+        let text = write_assembly(&root, &StepWriteOptions::default()).unwrap();
+        assert!(text.contains("INVISIBILITY(("));
+        let file = parse_text(&text);
+        let occurrence = file
+            .assembly()
+            .occurrences
+            .iter()
+            .find(|occurrence| occurrence.name == "styled")
+            .unwrap();
+        let child_definition = file
+            .assembly()
+            .products
+            .iter()
+            .find(|product| product.name == "child")
+            .unwrap()
+            .definition;
+        let bodies = file
+            .definition_bodies_with_sources(child_definition, &Tolerances::spike())
+            .unwrap();
+        let source = &bodies[0].source;
+        let face = |index: usize| source.faces[index].unwrap();
+        let colour = |index: usize| {
+            file.face_colour_of(face(index), Some(occurrence.id))
+                .map(|colour| [colour.red, colour.green, colour.blue])
+        };
+        assert_eq!(colour(0), Some([1.0, 0.0, 0.0]));
+        assert_eq!(colour(1), Some([0.0, 1.0, 0.0]));
+        assert_eq!(colour(2), Some([1.0, 1.0, 1.0]));
+        let visibility = file.face_visibility(source, Some(occurrence.id));
+        assert_eq!(&visibility[..3], &[true, false, false]);
+        let tree = crate::assembly_tree::assembly_product_tree(&file, &Tolerances::spike())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            tree.children[0].face_colours.get(&(0, 0)),
+            Some(&[1.0, 0.0, 0.0])
+        );
+        assert_eq!(
+            tree.children[0].face_colours.get(&(0, 1)),
+            Some(&[0.0, 1.0, 0.0])
+        );
+        assert!(tree.children[0].hidden_faces.contains(&(0, 2)));
+    }
+
+    #[test]
     fn writes_a_pure_assembly_root() {
         let a = box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
         let b = box_solid([0.0, 0.0, 0.0], 2.0, 2.0, 2.0).unwrap();
@@ -5348,6 +6707,15 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     transform: Rigid3::identity(),
                     scale: 1.0,
                     name: String::new(),
+
+                    source_id: None,
+
+                    colour: None,
+                    face_colours: BTreeMap::new(),
+                    hidden_faces: BTreeSet::new(),
+                    edge_colours: BTreeMap::new(),
+                    hidden_edges: BTreeSet::new(),
+                    hidden: false,
                 },
                 StepOccurrence {
                     child: StepProduct::from_parts("upper", vec![StepPart::from(&b)]),
@@ -5357,11 +6725,20 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     ),
                     scale: 1.0,
                     name: String::new(),
+
+                    source_id: None,
+
+                    colour: None,
+                    face_colours: BTreeMap::new(),
+                    hidden_faces: BTreeSet::new(),
+                    edge_colours: BTreeMap::new(),
+                    hidden_edges: BTreeSet::new(),
+                    hidden: false,
                 },
             ],
         };
         let text = write_assembly(&root, &StepWriteOptions::default()).unwrap();
-        let file = parse_step_text(&text);
+        let file = parse_text(&text);
         let root_def = file.assembly_root().expect("pure assembly root");
         let product = file.product_of_definition(root_def).unwrap();
         assert_eq!(product.name, "stack");
@@ -5449,6 +6826,60 @@ ENDSEC;\nEND-ISO-10303-21;\n";
     }
 
     #[test]
+    fn knot_form_follows_reference_classification() {
+        let curve = |degree: usize, knots: &[f64]| knot_form(degree, knots);
+        // A single clamped span is piecewise Bezier (two knots, constant
+        // multiplicity).
+        assert_eq!(
+            curve(2, &[0., 0., 0., 1., 1., 1.]),
+            KnotForm::PiecewiseBezier
+        );
+        assert_eq!(curve(1, &[0., 0., 2., 2.]), KnotForm::PiecewiseBezier);
+        // Uniform spacing with clamped ends (degree + 1, 1, 1, degree + 1).
+        assert_eq!(
+            curve(2, &[0., 0., 0., 1., 2., 3., 3., 3.]),
+            KnotForm::QuasiUniform
+        );
+        // Unequal spacing stays unspecified.
+        assert_eq!(
+            curve(2, &[0., 0., 0., 1., 2., 4., 4., 4.]),
+            KnotForm::NonUniform
+        );
+        assert_eq!(
+            curve(2, &[0., 0., 0., 1., 2., 3., 3., 3.]).token(),
+            ".QUASI_UNIFORM_KNOTS."
+        );
+    }
+
+    #[test]
+    fn spline_writer_emits_the_classified_knot_spec() {
+        let tols = Tolerances::spike();
+        let mut builder = ocad_build::BodyBuilder::new();
+        let start = builder.add_vertex(Point3::new(0.0, 0.0, 0.0));
+        let end = builder.add_vertex(Point3::new(2.0, 0.0, 0.0));
+        let spline = ocad_geom::BSplineCurve::try_new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 3.0, 3.0],
+            vec![
+                Vector4::new(0.0, 0.0, 0.0, 1.0),
+                Vector4::new(0.5, 1.0, 0.0, 1.0),
+                Vector4::new(1.0, 0.0, 0.0, 1.0),
+                Vector4::new(1.5, -1.0, 0.0, 1.0),
+                Vector4::new(2.0, 0.0, 0.0, 1.0),
+            ],
+        )
+        .unwrap();
+        builder
+            .add_edge(Curve3::Spline(spline), (0.0, 3.0), start, end, &tols)
+            .unwrap();
+        let body = builder.build();
+        let text = write_step(&[&body], &StepWriteOptions::default()).unwrap();
+        assert!(text.contains(".QUASI_UNIFORM_KNOTS."), "{text}");
+        let back = &read_bodies(&text)[0];
+        assert_eq!(back.topo().len_edges(), 1);
+    }
+
+    #[test]
     fn polyline_splines_write_native_polyline_entities() {
         let mut builder = Builder {
             unit_scale: 1.0,
@@ -5512,7 +6943,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let body = builder.build();
         let text = write_step(&[&body], &StepWriteOptions::default()).unwrap();
         assert!(text.contains("POLYLINE('',("), "{text}");
-        let file = parse_step_text(&text);
+        let file = parse_text(&text);
         let bodies = file.instantiated_bodies(&Tolerances::spike()).unwrap();
         assert_eq!(bodies.len(), 1);
         let edge = bodies[0].edge(EdgeId(0)).unwrap();
@@ -5651,7 +7082,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     "{unit:?}: orphan millimetre unit:\n{text}"
                 );
             }
-            let file = parse_step_text(&text);
+            let file = parse_text(&text);
             let factor = file.units.length_to_mm;
             assert!(
                 (factor - unit.mm_per_unit()).abs() < 1e-9,
@@ -5682,7 +7113,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 "#37=EDGE_CURVE('',#29,#29,#26,.T.);\n",
                 "#37=EDGE_CURVE('',#29,#29,#86,.T.);\n",
             );
-        let file = parse_step_text(&fixture);
+        let file = parse_text(&fixture);
         let body = crate::brep::solid_body(&file, 58, &Tolerances::spike()).unwrap();
         let expected_points = sorted_points(&body);
         let options = StepWriteOptions {
@@ -5691,7 +7122,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         };
         let text = write_step(&[&body], &options).unwrap();
         assert!(text.contains("CONVERSION_BASED_UNIT('INCH',#"));
-        let back = parse_step_text(&text);
+        let back = parse_text(&text);
         assert!((back.units.length_to_mm - 25.4).abs() < 1e-9);
         assert!(back.unsupported.is_empty(), "{:?}", back.unsupported);
         let bodies = back.instantiated_bodies(&Tolerances::spike()).unwrap();
@@ -5741,7 +7172,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert!(text.contains("TESSELLATED_SHAPE_REPRESENTATION("));
         assert!(text.contains("TRIANGULATED_FACE("));
         assert!(text.contains("COORDINATES_LIST("));
-        let file = parse_step_text(&text);
+        let file = parse_text(&text);
         assert!(
             file.unsupported.is_empty(),
             "unsupported: {:?}; reasons: {:?}",
@@ -5835,7 +7266,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let sheet = builder.build();
         let text = write_step(&[&sheet], &options).unwrap();
         assert!(text.contains("TESSELLATED_SHELL("));
-        let file = parse_step_text(&text);
+        let file = parse_text(&text);
         assert_eq!(file.tessellated_shapes.len(), 1);
         assert!(!file.tessellated_shapes[0].solid);
         let triangles: usize = file
@@ -5859,11 +7290,20 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 ),
                 scale: 1.0,
                 name: String::new(),
+
+                source_id: None,
+
+                colour: None,
+                face_colours: BTreeMap::new(),
+                hidden_faces: BTreeSet::new(),
+                edge_colours: BTreeMap::new(),
+                hidden_edges: BTreeSet::new(),
+                hidden: false,
             }],
         };
         let text = write_assembly(&root, &options).unwrap();
         assert!(text.contains("TESSELLATED_SOLID("));
-        let file = parse_step_text(&text);
+        let file = parse_text(&text);
         assert_eq!(file.assembly.occurrences.len(), 1);
         assert_eq!(file.tessellated_shapes.len(), 1);
         let bodies = file.instantiated_bodies(&Tolerances::spike()).unwrap();
@@ -5884,7 +7324,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         };
         let text = write_step(&[&body], &options).unwrap();
         assert!(text.contains("CONVERSION_BASED_UNIT('USER_UNIT',#"));
-        let file = parse_step_text(&text);
+        let file = parse_text(&text);
         assert!((file.units.length_to_mm - 2.5).abs() < 1e-9);
         let bodies = file
             .instantiated_bodies(&Tolerances::spike())
@@ -5909,7 +7349,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         };
         let text = write_step(&[&body], &inch).unwrap();
         assert!(text.contains("CONVERSION_BASED_UNIT('INCH',#"));
-        let file = parse_step_text(&text);
+        let file = parse_text(&text);
         assert!((file.units.length_to_mm - 25.4).abs() < 1e-9);
         let coordinates = &file.coordinates_lists[0];
         for point in &coordinates.points {
@@ -6074,5 +7514,67 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             tessellated_normals(&entities),
             tessellated_normals(&inch_entities)
         );
+    }
+
+    #[test]
+    fn mapped_document_writer_remaps_loose_geometric_set_styles() {
+        let tols = Tolerances::spike();
+        let mut builder = ocad_build::BodyBuilder::new();
+        let v0 = builder.add_vertex(Point3::origin());
+        let v1 = builder.add_vertex(Point3::new(1.0, 0.0, 0.0));
+        builder
+            .add_edge(
+                Curve3::Line(
+                    ocad_geom::Line3::try_new(Point3::origin(), Vector3::new(1.0, 0.0, 0.0))
+                        .unwrap(),
+                ),
+                (0.0, 1.0),
+                v0,
+                v1,
+                &tols,
+            )
+            .unwrap();
+        let body = builder.build();
+        let base = write_step(&[&body], &StepWriteOptions::default()).unwrap();
+        let parsed = parse_text(&base);
+        let target = parsed.geometric_sets[0].elements[0];
+        let extra = format!(
+            "#900=COLOUR_RGB('red',1.,0.,0.);\n\
+#901=PRE_DEFINED_POINT_MARKER_SYMBOL('x');\n\
+#902=POINT_STYLE('marker',#901,POSITIVE_LENGTH_MEASURE(1.),#900);\n\
+#903=PRESENTATION_STYLE_ASSIGNMENT((#902));\n\
+#904=STYLED_ITEM('paint',(#903),#{target});\n\
+#905=FUTURE_RECORD('keep',#{target});\n"
+        );
+        let text = base.replacen(
+            "ENDSEC;\nEND-ISO-10303-21;\n",
+            &format!("{extra}ENDSEC;\nEND-ISO-10303-21;\n"),
+            1,
+        );
+        let file = parse_text(&text);
+        assert_eq!(file.metadata.styled_items.len(), 1);
+        let written =
+            write_mapped_document_step(&file, &tols, &StepWriteOptions::default()).unwrap();
+        let back = parse_text(&written);
+        assert_eq!(back.metadata.styled_items.len(), 1);
+        let styled = &back.metadata.styled_items[0];
+        assert!(
+            back.entities.contains_key(&styled.item),
+            "styled target {} missing",
+            styled.item
+        );
+        let kept = back
+            .entities
+            .values()
+            .find(|entity| entity.keyword == "future_record")
+            .expect("preserved raw record");
+        let mut references = Vec::new();
+        crate::document::body_references(
+            &crate::document::raw_entity_body(&back, kept.id)
+                .unwrap()
+                .unwrap(),
+            &mut references,
+        );
+        assert_eq!(references, vec![styled.item]);
     }
 }

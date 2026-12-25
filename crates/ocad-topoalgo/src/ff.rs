@@ -12,7 +12,7 @@
 //! classified against both domains. This module reproduces that counting
 //! and records one [`ContactFf`] per face pair with its section curves.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::f64::consts::TAU;
 
 use nalgebra::Point3;
@@ -24,6 +24,7 @@ use crate::domain::{geometric_plane, line_view, plane_view, surface_to_uv, surfa
 use crate::engine::SplitEngine;
 use crate::ledger::{ContactFf, RowId, RowKind, SectionCurve, SegmentId};
 use crate::pairscan;
+use crate::resolution::surface_resolution;
 use crate::shrink::CONFUSION;
 
 /// The rectangular parameter domain of one face.
@@ -36,6 +37,8 @@ struct Domain {
     v0: f64,
     v1: f64,
     u_periodic: bool,
+    v_periodic: bool,
+    boundary_arcs: Vec<Vec<(f64, f64)>>,
 }
 
 impl Domain {
@@ -44,7 +47,26 @@ impl Domain {
     }
 
     fn uv_of_point_seeded(&self, p: Point3<f64>, seed: Option<(f64, f64)>) -> Option<(f64, f64)> {
-        let (mut u, v) = surface_to_uv_seeded(&self.surface, p, seed).ok()?;
+        let (mut u, mut v) = surface_to_uv_seeded(&self.surface, p, seed).ok()?;
+        let wrap = |mut x: f64, lo: f64, hi: f64| -> f64 {
+            if x < lo - 1.0e-9 || x > hi + 1.0e-9 {
+                let mid = 0.5 * (lo + hi);
+                let mut best: Option<f64> = None;
+                for turns in -2..=2 {
+                    let cand = x + f64::from(turns) * TAU;
+                    if cand >= lo - 1.0e-9
+                        && cand <= hi + 1.0e-9
+                        && best.is_none_or(|b| (cand - mid).abs() < (b - mid).abs())
+                    {
+                        best = Some(cand);
+                    }
+                }
+                if let Some(cand) = best {
+                    x = cand;
+                }
+            }
+            x
+        };
         if !self.u_periodic
             && matches!(
                 self.surface,
@@ -53,22 +75,11 @@ impl Domain {
                     | ocad_brep::Surface::Sphere(_)
                     | ocad_brep::Surface::Torus(_)
             )
-            && (u < self.u0 - 1.0e-9 || u > self.u1 + 1.0e-9)
         {
-            let mid = 0.5 * (self.u0 + self.u1);
-            let mut best: Option<f64> = None;
-            for turns in -2..=2 {
-                let cand = u + f64::from(turns) * TAU;
-                if cand >= self.u0 - 1.0e-9
-                    && cand <= self.u1 + 1.0e-9
-                    && best.is_none_or(|b| (cand - mid).abs() < (b - mid).abs())
-                {
-                    best = Some(cand);
-                }
-            }
-            if let Some(cand) = best {
-                u = cand;
-            }
+            u = wrap(u, self.u0, self.u1);
+        }
+        if !self.v_periodic && matches!(self.surface, ocad_brep::Surface::Torus(_)) {
+            v = wrap(v, self.v0, self.v1);
         }
         Some((u, v))
     }
@@ -127,6 +138,7 @@ struct FfPort<'a> {
     win: ((f64, f64), (f64, f64)),
     caller_window: bool,
     eval_cache: Option<&'a SurfaceEvalCache>,
+    boundary_arcs: Vec<Vec<(f64, f64)>>,
 }
 
 impl<'a> FfPort<'a> {
@@ -140,6 +152,7 @@ impl<'a> FfPort<'a> {
             win: ((dom.u0, dom.u1), (dom.v0, dom.v1)),
             caller_window: true,
             eval_cache,
+            boundary_arcs: dom.boundary_arcs.clone(),
         }
     }
 }
@@ -246,6 +259,22 @@ impl ocad_geomalgo::ParamSurface for FfPort<'_> {
 
     fn mesh_counts(&self) -> Option<(usize, usize)> {
         Some((15, 15))
+    }
+
+    fn seed_sample_counts(&self, window: ((f64, f64), (f64, f64))) -> (usize, usize) {
+        self.surface.domain_sample_counts(window)
+    }
+
+    fn boundary_arcs(&self) -> Vec<Vec<(f64, f64)>> {
+        self.boundary_arcs.clone()
+    }
+
+    fn u_resolution(&self, r3d: f64) -> f64 {
+        surface_resolution(self.surface, self.win, r3d).0
+    }
+
+    fn v_resolution(&self, r3d: f64) -> f64 {
+        surface_resolution(self.surface, self.win, r3d).1
     }
 }
 
@@ -400,6 +429,8 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
                 v0: bb.2,
                 v1: bb.3,
                 u_periodic: false,
+                v_periodic: false,
+                boundary_arcs: Vec::new(),
             })
         }
         ocad_brep::Surface::Cylinder(_)
@@ -410,17 +441,23 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
         {
             let mut vmin = f64::INFINITY;
             let mut vmax = f64::NEG_INFINITY;
+            let mut boundary_arcs = Vec::new();
             for u in &uses {
                 let eg = body.edge(u.edge).ok()?;
                 let mut seed = None;
+                let mut arc = Vec::with_capacity(33);
                 for i in 0..=32 {
                     let t = eg.range.0 + (eg.range.1 - eg.range.0) * (i as f64) / 32.0;
                     let p = eg.curve.point(t).ok()?;
                     let uv = surface_to_uv_seeded(&geo.surface, p, seed).ok()?;
                     seed = Some(uv);
+                    arc.push(uv);
                     let (_, v) = uv;
                     vmin = vmin.min(v);
                     vmax = vmax.max(v);
+                }
+                if arc.len() >= 2 {
+                    boundary_arcs.push(arc);
                 }
             }
             if !vmin.is_finite() {
@@ -434,6 +471,23 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
                 v0: vmin,
                 v1: vmax,
                 u_periodic: true,
+                v_periodic: false,
+                boundary_arcs,
+            })
+        }
+        ocad_brep::Surface::Torus(_) => {
+            let (u0, u1, v0, v1, u_periodic, v_periodic) =
+                torus_face_window(body, loops, &geo.surface)?;
+            Some(Domain {
+                surface: geo.surface.clone(),
+                kind,
+                u0,
+                u1,
+                v0,
+                v1,
+                u_periodic,
+                v_periodic,
+                boundary_arcs: Vec::new(),
             })
         }
         _ => {
@@ -454,14 +508,17 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
                 f64::INFINITY,
                 f64::NEG_INFINITY,
             );
+            let mut boundary_arcs = Vec::new();
             for u in &uses {
                 let eg = body.edge(u.edge).ok()?;
                 let mut seed = None;
+                let mut arc = Vec::with_capacity(33);
                 for i in 0..=32 {
                     let t = eg.range.0 + (eg.range.1 - eg.range.0) * (i as f64) / 32.0;
                     let p = eg.curve.point(t).ok()?;
                     let (uu, vv) = surface_to_uv_seeded(&geo.surface, p, seed).ok()?;
                     seed = Some((uu, vv));
+                    arc.push((uu, vv));
                     if u_periodic_surface {
                         us.push(uu);
                         vmin = vmin.min(vv);
@@ -472,6 +529,9 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
                         bb.2 = bb.2.min(vv);
                         bb.3 = bb.3.max(vv);
                     }
+                }
+                if arc.len() >= 2 {
+                    boundary_arcs.push(arc);
                 }
             }
             let (u0, u1, v0, v1) = if u_periodic_surface {
@@ -522,9 +582,181 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
                 v0,
                 v1,
                 u_periodic: false,
+                v_periodic: false,
+                boundary_arcs,
             })
         }
     }
+}
+
+/// The UV window of a torus face: both torus axes are periodic, so the
+/// boundary samples of each loop are unwrapped continuously and the loop
+/// boxes merged in one periodic copy. A repeated seam edge or a closed
+/// sweep marks the full-turn axis periodic.
+fn torus_face_window(
+    body: &ocad_brep::Body,
+    loops: &[ocad_topo::Loop],
+    surface: &ocad_brep::Surface,
+) -> Option<(f64, f64, f64, f64, bool, bool)> {
+    let mut loop_boxes: Vec<((f64, f64), (f64, f64))> = Vec::new();
+    for bound in loops {
+        let mut u_lo = f64::INFINITY;
+        let mut u_hi = f64::NEG_INFINITY;
+        let mut v_lo = f64::INFINITY;
+        let mut v_hi = f64::NEG_INFINITY;
+        let mut prev: Option<(f64, f64)> = None;
+        let mut any = false;
+        let mut seen_edges = BTreeSet::new();
+        let mut full_u = false;
+        let mut full_v = false;
+        for item in &bound.uses {
+            let repeated = !seen_edges.insert(item.edge);
+            let Ok(geom) = body.edge(item.edge) else {
+                continue;
+            };
+            let mut samples: Vec<(f64, f64)> = Vec::new();
+            if geom.degenerated {
+                if let Some(vertex) = body.topo().edge_start(item.edge) {
+                    if let Ok(p) = body.point(vertex) {
+                        if let Ok(uv) = surface_to_uv(surface, p) {
+                            samples.push(uv);
+                        }
+                    }
+                }
+            } else {
+                let (t0, t1) = geom.range;
+                let reversed = !item.sense.is_forward();
+                for k in 0..=32 {
+                    let frac = k as f64 / 32.0;
+                    let t = if reversed {
+                        t1 + (t0 - t1) * frac
+                    } else {
+                        t0 + (t1 - t0) * frac
+                    };
+                    if let Ok(p) = geom.curve.point(t) {
+                        if let Ok((mut u, mut v)) = surface_to_uv(surface, p) {
+                            if TAU - u < 1.0e-9 {
+                                u = 0.0;
+                            }
+                            if TAU - v < 1.0e-9 {
+                                v = 0.0;
+                            }
+                            samples.push((u, v));
+                        }
+                    }
+                }
+            }
+            if samples.is_empty() {
+                continue;
+            }
+            let span = |values: &[f64]| -> f64 {
+                let lo = values.iter().copied().fold(f64::INFINITY, f64::min);
+                let hi = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                hi - lo
+            };
+            let raw_us: Vec<f64> = samples.iter().map(|s| s.0).collect();
+            let raw_vs: Vec<f64> = samples.iter().map(|s| s.1).collect();
+            if repeated {
+                let eps = 1.0e-7;
+                if span(&raw_us) <= eps {
+                    full_u = true;
+                }
+                if span(&raw_vs) <= eps {
+                    full_v = true;
+                }
+            }
+            let unwrap = |vals: &mut [f64], anchor: Option<f64>| {
+                if let Some(anchor) = anchor {
+                    vals[0] += ((anchor - vals[0]) / TAU).round() * TAU;
+                }
+                for k in 1..vals.len() {
+                    let prev = vals[k - 1];
+                    vals[k] += ((prev - vals[k]) / TAU).round() * TAU;
+                }
+            };
+            let (mut us, mut vs) = (raw_us, raw_vs);
+            unwrap(&mut us, prev.map(|q| q.0));
+            unwrap(&mut vs, prev.map(|q| q.1));
+            if span(&us) >= TAU - 1.0e-7 {
+                full_u = true;
+            }
+            if span(&vs) >= TAU - 1.0e-7 {
+                full_v = true;
+            }
+            for &u in &us {
+                u_lo = u_lo.min(u);
+                u_hi = u_hi.max(u);
+            }
+            for &v in &vs {
+                v_lo = v_lo.min(v);
+                v_hi = v_hi.max(v);
+            }
+            prev = Some((*us.last().unwrap_or(&us[0]), *vs.last().unwrap_or(&vs[0])));
+            any = true;
+        }
+        if any {
+            if full_u {
+                u_lo = 0.0;
+                u_hi = TAU;
+            }
+            if full_v {
+                v_lo = 0.0;
+                v_hi = TAU;
+            }
+            loop_boxes.push(((u_lo, u_hi), (v_lo, v_hi)));
+        }
+    }
+    if loop_boxes.is_empty() {
+        return None;
+    }
+    let outer = loop_boxes[0];
+    let align_loop = |range: (f64, f64), outer_range: (f64, f64)| -> (f64, f64) {
+        if range.1 > range.0 {
+            let local_center = 0.5 * (range.0 + range.1);
+            let outer_center = 0.5 * (outer_range.0 + outer_range.1);
+            let shift = ((outer_center - local_center) / TAU).round() * TAU;
+            (range.0 + shift, range.1 + shift)
+        } else {
+            range
+        }
+    };
+    let mut u_lo = f64::INFINITY;
+    let mut u_hi = f64::NEG_INFINITY;
+    let mut v_lo = f64::INFINITY;
+    let mut v_hi = f64::NEG_INFINITY;
+    for (k, &((lu0, lu1), (lv0, lv1))) in loop_boxes.iter().enumerate() {
+        let ((lu0, lu1), (lv0, lv1)) = if k == 0 {
+            ((lu0, lu1), (lv0, lv1))
+        } else {
+            (
+                align_loop((lu0, lu1), outer.0),
+                align_loop((lv0, lv1), outer.1),
+            )
+        };
+        u_lo = u_lo.min(lu0);
+        u_hi = u_hi.max(lu1);
+        v_lo = v_lo.min(lv0);
+        v_hi = v_hi.max(lv1);
+    }
+    let normalize = |lo: &mut f64, hi: &mut f64| -> bool {
+        let eps = 1.0e-9 * TAU;
+        if *hi - *lo >= TAU - eps {
+            *lo = 0.0;
+            *hi = TAU;
+            return true;
+        }
+        let mid = 0.5 * (*lo + *hi);
+        let shift = (mid / TAU).floor() * TAU;
+        *lo -= shift;
+        *hi -= shift;
+        false
+    };
+    let u_periodic = normalize(&mut u_lo, &mut u_hi);
+    let v_periodic = normalize(&mut v_lo, &mut v_hi);
+    if !(u_lo < u_hi && v_lo < v_hi) {
+        return None;
+    }
+    Some((u_lo, u_hi, v_lo, v_hi, u_periodic, v_periodic))
 }
 
 fn expand_plane(d: &mut Domain) {
@@ -814,21 +1046,32 @@ fn boundary_cuts(
             }
             uvs.push(uv);
         }
-        if dom.u_periodic {
+        for (axis, periodic) in [(0usize, dom.u_periodic), (1usize, dom.v_periodic)] {
+            if !periodic {
+                continue;
+            }
+            let seam_value = |uv: (f64, f64)| -> f64 {
+                let x = if axis == 0 { uv.0 } else { uv.1 };
+                if x > std::f64::consts::PI { x - TAU } else { x }
+            };
             let mut seam_seed = None;
             let mut seam = |t: f64| -> Option<f64> {
                 let uv = uv_of_seeded(curve, dom, t, seam_seed);
                 if uv.is_some() {
                     seam_seed = uv;
                 }
-                let (u, _) = uv?;
-                Some(if u > std::f64::consts::PI { u - TAU } else { u })
+                Some(seam_value(uv?))
             };
-            let svals: Vec<Option<f64>> = uvs
-                .iter()
-                .map(|o| o.map(|(u, _)| if u > std::f64::consts::PI { u - TAU } else { u }))
-                .collect();
-            // Seam samples: the seam point at 0 / 2π, including closed
+            let svals: Vec<Option<f64>> = uvs.iter().map(|o| o.map(seam_value)).collect();
+            // A curve lying along the seam keeps its samples within
+            // numerical noise; wrapping samples must not turn into cuts.
+            const SEAM_FLAT: f64 = 1.0e-8;
+            let flat_at = |i: usize| -> bool {
+                let lo = i.saturating_sub(1);
+                let hi = (i + 2).min(n);
+                (lo..=hi).all(|j| svals[j].is_some_and(|v| v.abs() <= SEAM_FLAT))
+            };
+            // Seam samples: the seam point at 0 / 2pi, including closed
             // curve parameter endpoints when the seam lies there.
             for i in 0..=n {
                 let Some(si) = svals[i] else { continue };
@@ -837,44 +1080,54 @@ fn boundary_cuts(
                 }
                 let left = i.checked_sub(1).and_then(|j| svals[j]);
                 let right = if i < n { svals[i + 1] } else { None };
-                let has_other =
-                    left.is_some_and(|v| v.abs() > ZERO) || right.is_some_and(|v| v.abs() > ZERO);
-                let on_flat =
-                    left.is_some_and(|v| v.abs() <= ZERO) && right.is_some_and(|v| v.abs() <= ZERO);
-                if has_other && !on_flat {
+                let has_other = left.is_some_and(|v| v.abs() > SEAM_FLAT)
+                    || right.is_some_and(|v| v.abs() > SEAM_FLAT);
+                if has_other && !flat_at(i) {
                     cuts.push(ts[i]);
                 }
             }
             for i in 0..n {
-                if let (Some((ua, _)), Some((ub, _))) = (uvs[i], uvs[i + 1])
-                    && (ub - ua).abs() > std::f64::consts::PI
-                    && let (Some(fa), Some(fb)) = (seam(ts[i]), seam(ts[i + 1]))
-                    && fa * fb < 0.0
-                {
-                    let mut a = ts[i];
-                    let mut b = ts[i + 1];
-                    let mut fa = fa;
-                    for _ in 0..70 {
-                        let m = 0.5 * (a + b);
-                        let Some(fm) = seam(m) else { break };
-                        if (fm <= 0.0) == (fa <= 0.0) {
-                            a = m;
-                            fa = fm;
-                        } else {
-                            b = m;
+                if let (Some(a_uv), Some(b_uv)) = (uvs[i], uvs[i + 1]) {
+                    let (va, vb) = if axis == 0 {
+                        (a_uv.0, b_uv.0)
+                    } else {
+                        (a_uv.1, b_uv.1)
+                    };
+                    let flat_run = flat_at(i) && flat_at(i + 1);
+                    if (vb - va).abs() > std::f64::consts::PI
+                        && !flat_run
+                        && let (Some(fa), Some(fb)) = (seam(ts[i]), seam(ts[i + 1]))
+                        && fa * fb < 0.0
+                    {
+                        let mut a = ts[i];
+                        let mut b = ts[i + 1];
+                        let mut fa = fa;
+                        for _ in 0..70 {
+                            let m = 0.5 * (a + b);
+                            let Some(fm) = seam(m) else { break };
+                            if (fm <= 0.0) == (fa <= 0.0) {
+                                a = m;
+                                fa = fm;
+                            } else {
+                                b = m;
+                            }
+                            if (b - a).abs() < 1.0e-14 * (1.0 + m.abs()) {
+                                break;
+                            }
                         }
-                        if (b - a).abs() < 1.0e-14 * (1.0 + m.abs()) {
-                            break;
-                        }
+                        cuts.push(0.5 * (a + b));
                     }
-                    cuts.push(0.5 * (a + b));
                 }
             }
         }
-        let mut lines: Vec<(usize, f64)> = vec![(1, dom.v0), (1, dom.v1)];
+        let mut lines: Vec<(usize, f64)> = Vec::new();
         if !dom.u_periodic {
             lines.push((0, dom.u0));
             lines.push((0, dom.u1));
+        }
+        if !dom.v_periodic {
+            lines.push((1, dom.v0));
+            lines.push((1, dom.v1));
         }
         for (axis, bound) in lines {
             let vals: Vec<Option<f64>> = uvs
@@ -1059,6 +1312,26 @@ fn clip_curve(
                 }
             }
         }
+    }
+    if matches!(curve, FfCurve::Spline(_)) {
+        // A closed spline's domain ends at its seam; a piece crossing the
+        // seam wraps to the domain start (the carrier accepts no parameter
+        // outside its clamped domain).
+        let mut split = Vec::with_capacity(pieces.len());
+        for (a, b) in pieces {
+            if b > t1 + 1.0e-12 {
+                if t1 - a > 1.0e-12 {
+                    split.push((a, t1));
+                }
+                let wrapped_end = t0 + (b - t1);
+                if wrapped_end - t0 > 1.0e-12 {
+                    split.push((t0, wrapped_end));
+                }
+            } else {
+                split.push((a, b));
+            }
+        }
+        return split;
     }
     pieces
 }
@@ -1362,7 +1635,8 @@ fn spline_section_curves(
     let tol_f1 = tol1 + fuzzy * 0.5;
     let tol_f2 = tol2 + fuzzy * 0.5;
     let my_tol = tol_f1 + tol_f2;
-    let curve_tol = tol1.max(tol2);
+    // Converted spline patches carry the reference's lifted section tolerance.
+    let curve_tol = tol1.max(tol2).max(5.0e-6);
     let tang_tol = tol_f1.max(tol_f2);
     let (Some(d1), Some(d2)) = (
         domains.get(&f1).and_then(|d| d.as_ref()),
@@ -1381,6 +1655,12 @@ fn spline_section_curves(
         angular: 1.0e-12,
     };
     let primitive = |surface: &ocad_brep::Surface| {
+        // The reference's analytic-side marching arm covers the quadric
+        // family only (plane, cylinder, cone, sphere); a torus against a
+        // parametric partner walks in both parameter planes.
+        if matches!(surface, ocad_brep::Surface::Torus(_)) {
+            return None;
+        }
         surface
             .analytic_primitive()
             .or_else(|| geometric_plane(surface).map(AnalyticSurface::Plane))
@@ -1388,7 +1668,23 @@ fn spline_section_curves(
     let a1 = primitive(surface1);
     let a2 = primitive(surface2);
     let result = match (a1, a2) {
-        (Some(p1), Some(p2)) => ocad_geomalgo::intersect_analytic(&p1, &p2, &tols),
+        (Some(p1), Some(p2)) => {
+            let height_of = |d: &Domain| -> f64 {
+                if matches!(d.kind, SurfaceKind::Cylinder) && d.v0.is_finite() && d.v1.is_finite() {
+                    (d.v1 - d.v0).abs()
+                } else {
+                    0.0
+                }
+            };
+            ocad_geomalgo::intersect_analytic_in_with_heights(
+                &p1,
+                &p2,
+                &tols,
+                None,
+                None,
+                (height_of(d1), height_of(d2)),
+            )
+        }
         (Some(p1), None) => ocad_geomalgo::march_imp_param(&p1, &port2, &tols),
         (None, Some(p2)) => ocad_geomalgo::march_imp_param(&p2, &port1, &tols),
         (None, None) => ocad_geomalgo::march_param_pair(&port1, &port2, &tols),
@@ -1401,18 +1697,12 @@ fn spline_section_curves(
     };
     let world = pair_world_box(engine, f1, f2);
     let eps_uv = 1.0e-7f64.max(my_tol * 0.5);
-    let boundary_tol = (curve_tol * 10.0).max(1.0e-6);
     let mut curves = Vec::new();
     for sc in &source_curves {
         let Some(fc) = ff_curve_of(sc) else {
             continue;
         };
-        let Some(curve_range) = fc.param_range(world) else {
-            continue;
-        };
-        if curve_on_face_boundary(engine, f1, &fc, curve_range, boundary_tol)
-            || curve_on_face_boundary(engine, f2, &fc, curve_range, boundary_tol)
-        {
+        if fc.param_range(world).is_none() {
             continue;
         }
         let pieces = clip_curve(
@@ -1492,56 +1782,6 @@ fn curve_carries_single_edge_boundary(
         }
     }
     true
-}
-
-/// Whether the section curve sampling stays on the face's existing boundary
-/// edges (its intersection with the other face is then carried by those
-/// edges, not by a new section row).
-fn curve_on_face_boundary(
-    engine: &SplitEngine,
-    face_row: RowId,
-    curve: &FfCurve,
-    range: (f64, f64),
-    tol: f64,
-) -> bool {
-    let row = engine.table.row(face_row);
-    let Some(body) = engine.row_body(face_row) else {
-        return false;
-    };
-    let face = ocad_topo::FaceId(row.source);
-    let Some(loops) = body.topo().face_loops(face) else {
-        return false;
-    };
-    let edges: Vec<(Curve3, (f64, f64))> = loops
-        .iter()
-        .flat_map(|lp| lp.uses.iter())
-        .filter_map(|use_| {
-            let g = body.edge(use_.edge).ok()?;
-            (!g.degenerated).then_some((g.curve.clone(), g.range))
-        })
-        .collect();
-    if edges.is_empty() {
-        return false;
-    }
-    let mut checked = 0usize;
-    for k in 0..=16 {
-        let t = range.0 + (range.1 - range.0) * (k as f64) / 16.0;
-        let Some(p) = curve.point(t) else {
-            return false;
-        };
-        if !p.iter().all(|v| v.is_finite()) {
-            return false;
-        }
-        let near = edges.iter().any(|(edge_curve, edge_range)| {
-            ocad_geom::project::curve_closest_point(edge_curve, *edge_range, p)
-                .is_ok_and(|(_, dist)| dist <= tol)
-        });
-        if !near {
-            return false;
-        }
-        checked += 1;
-    }
-    checked > 0
 }
 
 /// Splits section curves of one face pair at their mutual 3D crossings.
@@ -1637,35 +1877,72 @@ fn split_mutual_section_crossings(
         }
         (best.2 <= accept).then_some(best)
     };
-    for i in 0..n {
-        for j in (i + 1)..n {
-            let radius = 1.5 * (pitches[i].max(pitches[j]));
-            let mut found: Vec<(f64, f64, f64)> = Vec::new();
-            let (ra, rb) = (curves[i].t_range, curves[j].t_range);
-            let tol_s = (ra.1 - ra.0).abs() * 1.0e-6;
-            let tol_t = (rb.1 - rb.0).abs() * 1.0e-6;
-            for &(sa, pa) in &samples[i] {
-                let Some(&(tb, pb)) = samples[j]
-                    .iter()
-                    .min_by(|x, y| (x.1 - pa).norm().total_cmp(&(y.1 - pa).norm()))
-                else {
-                    continue;
-                };
-                if (pa - pb).norm() > radius {
-                    continue;
-                }
-                let Some((s, t, d, _p)) =
-                    refine(&curves[i].curve, ra, &curves[j].curve, rb, sa, tb)
-                else {
-                    continue;
-                };
-                if !found
-                    .iter()
-                    .any(|&(s0, t0, _)| (s - s0).abs() <= tol_s && (t - t0).abs() <= tol_t)
-                {
-                    found.push((s, t, d));
+    let max_pitch = pitches.iter().copied().fold(0.0f64, f64::max);
+    let cell = 1.5 * max_pitch;
+    if cell.is_finite() && cell > 1.0e-12 {
+        let cell_key = |p: &Point3<f64>| -> (i64, i64, i64) {
+            (
+                (p.x / cell).floor() as i64,
+                (p.y / cell).floor() as i64,
+                (p.z / cell).floor() as i64,
+            )
+        };
+        let mut grid: HashMap<(i64, i64, i64), Vec<(usize, usize)>> = HashMap::new();
+        for (ci, pts) in samples.iter().enumerate() {
+            for (si, &(_, p)) in pts.iter().enumerate() {
+                grid.entry(cell_key(&p)).or_default().push((ci, si));
+            }
+        }
+        type PairFound = std::collections::BTreeMap<(usize, usize), Vec<(f64, f64, f64)>>;
+        let mut pair_found: PairFound = std::collections::BTreeMap::new();
+        for (ci, pts) in samples.iter().enumerate() {
+            let (ra, rb_len) = (
+                curves[ci].t_range,
+                (curves[ci].t_range.1 - curves[ci].t_range.0).abs() * 1.0e-6,
+            );
+            for &(sa, pa) in pts {
+                let (kx, ky, kz) = cell_key(&pa);
+                for dx in -1..=1 {
+                    for dy in -1..=1 {
+                        for dz in -1..=1 {
+                            let Some(list) = grid.get(&(kx + dx, ky + dy, kz + dz)) else {
+                                continue;
+                            };
+                            for &(cj, sj) in list {
+                                if cj <= ci {
+                                    continue;
+                                }
+                                let (tb, pb) = samples[cj][sj];
+                                let radius = 1.5 * pitches[ci].max(pitches[cj]);
+                                if (pa - pb).norm() > radius {
+                                    continue;
+                                }
+                                let Some((s, t, d, _p)) = refine(
+                                    &curves[ci].curve,
+                                    ra,
+                                    &curves[cj].curve,
+                                    curves[cj].t_range,
+                                    sa,
+                                    tb,
+                                ) else {
+                                    continue;
+                                };
+                                let tol_t =
+                                    (curves[cj].t_range.1 - curves[cj].t_range.0).abs() * 1.0e-6;
+                                let found = pair_found.entry((ci, cj)).or_default();
+                                if !found.iter().any(|&(s0, t0, _)| {
+                                    (s - s0).abs() <= rb_len && (t - t0).abs() <= tol_t
+                                }) {
+                                    found.push((s, t, d));
+                                }
+                            }
+                        }
+                    }
                 }
             }
+        }
+        for ((i, j), found) in pair_found {
+            let (ra, rb) = (curves[i].t_range, curves[j].t_range);
             let (loa, hia) = (ra.0.min(ra.1), ra.0.max(ra.1));
             let (lob, hib) = (rb.0.min(rb.1), rb.0.max(rb.1));
             let margin_a = (hia - loa) * 1.0e-9;
@@ -1934,7 +2211,23 @@ pub(crate) fn run_ff(engine: &mut SplitEngine) {
             linear: my_tol,
             angular: 1.0e-12,
         };
-        let result = ocad_geomalgo::intersect_analytic(&a1, &a2, &tols);
+        let height_of = |d: &Domain| -> f64 {
+            if matches!(d.kind, SurfaceKind::Cylinder) && d.v0.is_finite() && d.v1.is_finite() {
+                (d.v1 - d.v0).abs()
+            } else {
+                0.0
+            }
+        };
+        let win1 = Some((d1.u0, d1.u1, d1.v0, d1.v1));
+        let win2 = Some((d2.u0, d2.u1, d2.v0, d2.v1));
+        let result = ocad_geomalgo::intersect_analytic_in_with_heights(
+            &a1,
+            &a2,
+            &tols,
+            win1,
+            win2,
+            (height_of(&d1), height_of(&d2)),
+        );
         let mut source_curves: Vec<ocad_geomalgo::SectionCurve> = Vec::new();
         match result {
             Ok(ocad_geomalgo::SurfacePairResult::Curves(cs)) => source_curves = cs,
@@ -2040,5 +2333,174 @@ pub(crate) fn run_ff(engine: &mut SplitEngine) {
         }
         record_ff_curves(engine, f1, f2, &mut contact, curves);
         engine.table.contacts_ff_mut().push(contact);
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::excessive_precision,
+    clippy::too_many_arguments
+)]
+mod tests {
+    use super::*;
+    use crate::resolution::curve_resolution_basis;
+    use nalgebra::{point, vector};
+    use ocad_brep::{Curve3, Surface};
+    use ocad_geom::{Circle3, Ellipse3, Line3, Plane};
+
+    const X: nalgebra::Vector3<f64> = vector![1.0, 0.0, 0.0];
+    const Y: nalgebra::Vector3<f64> = vector![0.0, 1.0, 0.0];
+    const Z: nalgebra::Vector3<f64> = vector![0.0, 0.0, 1.0];
+
+    fn close(actual: f64, expected: f64) {
+        assert!(
+            (actual - expected).abs() <= expected.abs() * 1.0e-12,
+            "resolution {actual:e} != reference {expected:e}"
+        );
+    }
+
+    #[test]
+    fn curve_basis_resolution_matches_reference_controls() {
+        let r3d = 1.0e-7;
+        let line = Curve3::Line(Line3::try_new(point![0.0, 0.0, 0.0], X).unwrap());
+        close(
+            curve_resolution_basis(&line, r3d),
+            9.999_999_999_999_999_5e-8,
+        );
+        let circle = Curve3::Circle(Circle3::try_new(point![0.0, 0.0, 0.0], X, Y, 2.0).unwrap());
+        close(
+            curve_resolution_basis(&circle, r3d),
+            5.000_000_000_000_000_4e-8,
+        );
+        let ellipse =
+            Curve3::Ellipse(Ellipse3::try_new(point![0.0, 0.0, 0.0], X, Y, 3.0, 1.0).unwrap());
+        close(
+            curve_resolution_basis(&ellipse, r3d),
+            3.333_333_333_333_333_4e-8,
+        );
+        let spline = ocad_geom::BSplineCurve::try_new(
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0],
+            vec![
+                nalgebra::Vector4::new(0.0, 0.0, 0.0, 1.0),
+                nalgebra::Vector4::new(1.0, 2.0, 0.0, 1.0),
+                nalgebra::Vector4::new(3.0, -1.0, 1.0, 1.0),
+                nalgebra::Vector4::new(4.0, 2.0, 0.0, 1.0),
+                nalgebra::Vector4::new(6.0, 0.0, 0.0, 1.0),
+            ],
+        )
+        .unwrap();
+        close(
+            curve_resolution_basis(&Curve3::Spline(spline), r3d),
+            4.166_666_666_666_665_9e-9,
+        );
+    }
+
+    #[test]
+    fn surface_resolution_matches_reference_controls() {
+        let r3d = 1.0e-7;
+        let window = ((0.0, std::f64::consts::TAU), (0.0, 1.0));
+        let plane = Surface::Plane(Plane::try_new(point![0.0, 0.0, 0.0], X, Y).unwrap());
+        let (u, v) = surface_resolution(&plane, window, r3d);
+        close(u, 9.999_999_999_999_999_5e-8);
+        close(v, 9.999_999_999_999_999_5e-8);
+
+        let cylinder = Surface::Cylinder(
+            ocad_geom::Cylinder::try_new(point![0.0, 0.0, 0.0], Z, X, Y, 2.0).unwrap(),
+        );
+        let (u, v) = surface_resolution(&cylinder, window, r3d);
+        close(u, 5.000_000_000_000_000_4e-8);
+        close(v, 9.999_999_999_999_999_5e-8);
+
+        let sphere = Surface::Sphere(
+            ocad_geom::Sphere::try_new(point![0.0, 0.0, 0.0], X, Y, Z, 3.0).unwrap(),
+        );
+        let (u, v) = surface_resolution(&sphere, window, r3d);
+        close(u, 3.333_333_333_333_333_4e-8);
+        close(v, 3.333_333_333_333_333_4e-8);
+
+        let torus = Surface::Torus(
+            ocad_geom::Torus::try_new(point![0.0, 0.0, 0.0], X, Y, Z, 5.0, 1.5).unwrap(),
+        );
+        let (u, v) = surface_resolution(&torus, window, r3d);
+        close(u, 1.538_461_538_461_538_5e-8);
+        close(v, 6.666_666_666_666_668_1e-8);
+
+        let semi = 0.5_f64;
+        let v_zero = 2.0 / semi.tan();
+        let v0 = v_zero + semi.cos() * 1.0;
+        let v1 = v_zero + semi.cos() * 5.0;
+        let cone =
+            Surface::Cone(ocad_geom::Cone::try_new(point![0.0, 0.0, 0.0], Z, X, Y, semi).unwrap());
+        let (u, v) = surface_resolution(&cone, ((0.0, std::f64::consts::TAU), (v0, v1)), r3d);
+        close(u, 2.274_211_871_506_867_9e-8);
+        close(v, 1.0e-7 * semi.cos().abs());
+
+        let circle_basis =
+            Curve3::Circle(Circle3::try_new(point![0.0, 0.0, 0.0], X, Y, 2.0).unwrap());
+        let extrusion = Surface::Extrusion(
+            ocad_brep::ExtrusionSurface::try_new(circle_basis.clone(), Z).unwrap(),
+        );
+        let (u, v) = surface_resolution(&extrusion, window, r3d);
+        close(u, 5.000_000_000_000_000_4e-8);
+        close(v, 9.999_999_999_999_999_5e-8);
+        let revolution = Surface::Revolution(
+            ocad_brep::RevolutionSurface::try_new(circle_basis, point![0.0, 0.0, 0.0], Z).unwrap(),
+        );
+        let (u, v) = surface_resolution(&revolution, window, r3d);
+        close(u, 1.0e-9);
+        close(v, 5.000_000_000_000_000_4e-8);
+    }
+
+    fn section_line(
+        origin: nalgebra::Point3<f64>,
+        dir: nalgebra::Vector3<f64>,
+        range: (f64, f64),
+    ) -> SectionCurve {
+        SectionCurve {
+            curve: Curve3::Line(Line3::try_new(origin, dir).unwrap()),
+            t_range: range,
+            tolerance: 1.0e-7,
+            tang_tolerance: 1.0e-7,
+            segments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn mutual_section_crossing_splits_both_curves() {
+        let horizontal = section_line(point![0.0, 0.0, 0.0], X, (0.0, 1.0));
+        let vertical = section_line(point![0.5, -1.0, 0.0], Y, (0.0, 2.0));
+        let out = split_mutual_section_crossings(vec![horizontal, vertical], 1.0e-7, 1.0e-7);
+        assert_eq!(out.len(), 4);
+        let mut intervals: Vec<(f64, f64)> = out
+            .iter()
+            .map(|sc| {
+                let lo = sc.t_range.0.min(sc.t_range.1);
+                let hi = sc.t_range.0.max(sc.t_range.1);
+                (lo, hi)
+            })
+            .collect();
+        intervals.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let expected = [(0.0, 0.5), (0.0, 1.0), (0.5, 1.0), (1.0, 2.0)];
+        for (lo, hi) in expected {
+            assert!(
+                intervals
+                    .iter()
+                    .any(|&(a, b)| { (a - lo).abs() < 1.0e-7 && (b - hi).abs() < 1.0e-7 }),
+                "missing interval ({lo}, {hi}) in {intervals:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn far_apart_section_curves_are_not_split() {
+        let mut curves = Vec::new();
+        for k in 0..24 {
+            let origin = point![0.0, f64::from(k) * 10.0, 0.0];
+            curves.push(section_line(origin, X, (0.0, 1.0)));
+        }
+        let out = split_mutual_section_crossings(curves, 1.0e-7, 1.0e-7);
+        assert_eq!(out.len(), 24);
     }
 }

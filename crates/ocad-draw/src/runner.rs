@@ -211,6 +211,15 @@ fn run_inner(opts: RunOptions, capture: bool) -> Result<RunReport, String> {
         eprintln!("--- driver script ---\n{script}\n--- end driver script ---");
     }
 
+    let step_defaults = std::env::var_os("CSF_STEPDefaults")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            resources
+                .parent()
+                .map(|root| root.join("XSTEPResource"))
+                .filter(|dir| dir.join("STEP").is_file())
+        });
     let mut command = Command::new(&tclsh);
     command
         .env("OCAD_DRAW_HOST", "127.0.0.1")
@@ -234,6 +243,9 @@ fn run_inner(opts: RunOptions, capture: bool) -> Result<RunReport, String> {
                 .unwrap_or_else(|| std::env::var("OCCT_DATA_DIR").unwrap_or_default()),
         )
         .stdin(Stdio::piped());
+    if let Some(dir) = &step_defaults {
+        command.env("CSF_STEPDefaults", dir);
+    }
     if capture {
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
     }

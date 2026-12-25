@@ -1,0 +1,25 @@
+[workspace]
+
+[package]
+name = "cadperf-adapter-ocad"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[example]]
+name = "adapter"
+path = "examples/adapter.rs"
+
+[dev-dependencies]
+cadperf-adapter-sdk = { path = "../../crates/cadperf-adapter-sdk" }
+cadperf-protocol = { path = "../../crates/cadperf-protocol" }
+nalgebra = "0.35"
+ocad-brep = { path = "../../../crates/ocad-brep" }
+ocad-build = { path = "../../../crates/ocad-build" }
+ocad-healing = { path = "../../../crates/ocad-healing" }
+ocad-math = { path = "../../../crates/ocad-math" }
+ocad-modeling = { path = "../../../crates/ocad-modeling" }
+ocad-step = { path = "../../../crates/ocad-step" }
+ocad-topo = { path = "../../../crates/ocad-topo" }
+ocad-topoalgo = { path = "../../../crates/ocad-topoalgo" }
+serde_json = "1"

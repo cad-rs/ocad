@@ -12,29 +12,23 @@
 //! [`write_pmi_step_with_external`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 
 use nalgebra::{Point3, Vector3};
 
+use crate::entity_writer::{
+    EntityTable, ReferenceRoles, domain_entities, standalone_text, validate_external,
+};
 use crate::geom::MappedFile;
 use crate::pmi::{
-    AngularSelection, MaterialRequirement, PmiAttachment, PmiDatumReference, PmiFrame, PmiModel,
-    PmiQualifier, ShapeAspectKind, ToleranceKind, ZoneDefinition, ZoneShape,
+    AngularSelection, MaterialRequirement, PmiAttachment, PmiDatumModifier, PmiDatumReference,
+    PmiFrame, PmiModel, PmiQualifier, ShapeAspectKind, ToleranceKind, ZoneDefinition, ZoneShape,
 };
 use crate::source::MappedBody;
-use crate::write::{
-    StepWriteOptions, WriteError, WriterUnits, add_writer_units, escape_text, real,
-    validate_write_options, write_file_footer, write_file_header,
-};
+use crate::write::{StepWriteOptions, WriteError, escape_text, real, validate_write_options};
 
 struct PmiWriter<'a> {
-    options: &'a StepWriteOptions,
-    external: &'a BTreeMap<u64, String>,
-    rows: BTreeMap<u64, String>,
-    roles: BTreeSet<u64>,
-    next_extra: u64,
-    units: Option<WriterUnits>,
-    context: Option<u64>,
+    table: EntityTable<'a>,
+    refs: ReferenceRoles<()>,
     inert_aspect: Option<u64>,
     angle_units: BTreeMap<u64, u64>,
     qualifiers: BTreeMap<u64, (String, Option<String>)>,
@@ -64,13 +58,7 @@ pub fn write_pmi_step_with_external(
     external: &BTreeMap<u64, String>,
 ) -> Result<String, WriteError> {
     let (_, rows) = pmi_rows_with_external(model, options, external)?;
-    let mut out = String::new();
-    write_file_header(&mut out, options, "ocad PMI export");
-    for (id, body) in &rows {
-        let _ = writeln!(out, "#{id}={body};");
-    }
-    write_file_footer(&mut out);
-    Ok(out)
+    Ok(standalone_text(&rows, options, "ocad PMI export"))
 }
 
 /// Writes a PMI model as a standalone STEP file while preserving the
@@ -105,31 +93,17 @@ pub(crate) fn pmi_rows_with_external(
         return Err(WriteError::Invalid("empty PMI model"));
     }
     validate_write_options(options)?;
-    for (id, text) in external {
-        if *id == 0 {
-            return Err(WriteError::Invalid("external entity id must be nonzero"));
-        }
-        if text.contains(['\0', '\n', '\r']) {
-            return Err(WriteError::Invalid(
-                "external entity text contains NUL or line break",
-            ));
-        }
-    }
+    validate_external(external)?;
     let base = model_max_id(model).max(external.keys().copied().max().unwrap_or(0));
     let mut writer = PmiWriter {
-        options,
-        external,
-        rows: BTreeMap::new(),
-        roles: BTreeSet::new(),
-        next_extra: base + 1,
-        units: None,
-        context: None,
+        table: EntityTable::new(options, external, base + 1),
+        refs: ReferenceRoles::default(),
         inert_aspect: None,
         angle_units: BTreeMap::new(),
         qualifiers: BTreeMap::new(),
     };
     writer.emit_records(model)?;
-    let defined = writer.rows.keys().copied().collect::<BTreeSet<u64>>();
+    let defined = writer.table.rows.keys().copied().collect::<BTreeSet<u64>>();
     let rows = writer.finish_rows()?;
     Ok((defined, rows))
 }
@@ -143,13 +117,7 @@ pub(crate) fn pmi_entities_with_external(
     external: &BTreeMap<u64, String>,
 ) -> Result<BTreeMap<u64, String>, WriteError> {
     let (defined, rows) = pmi_rows_with_external(model, options, external)?;
-    let mut out = BTreeMap::new();
-    for (id, body) in rows {
-        if defined.contains(&id) || !external.contains_key(&id) {
-            out.insert(id, body);
-        }
-    }
-    Ok(out)
+    Ok(domain_entities(&defined, rows, external))
 }
 
 pub(crate) fn model_is_empty(model: &PmiModel) -> bool {
@@ -196,6 +164,7 @@ pub(crate) fn model_max_id(model: &PmiModel) -> u64 {
     let mut max = 0u64;
     for dimension in &model.dimensions {
         bump(&mut max, dimension.entity_id);
+        bump_opt(&mut max, dimension.path);
         bump_opt(&mut max, dimension.limits_and_fits);
         bump_qualifiers(&mut max, &dimension.nominal_qualifiers);
         bump_qualifiers(&mut max, &dimension.upper_limit_qualifiers);
@@ -223,6 +192,7 @@ pub(crate) fn model_max_id(model: &PmiModel) -> u64 {
     for plane in &model.annotation_planes {
         bump(&mut max, plane.entity_id);
         bump(&mut max, plane.owner_entity_id);
+        bump_opt(&mut max, plane.placeholder);
     }
     for record in &model.limits_and_fits {
         bump(&mut max, record.entity_id);
@@ -319,14 +289,80 @@ impl PmiWriter<'_> {
 
     fn emit_shape_aspects(&mut self, model: &PmiModel) -> Result<(), WriteError> {
         for record in &model.shape_aspects {
-            let keyword = shape_aspect_keyword(record.kind);
-            let body = format!(
-                "{keyword}({},{},{},{})",
-                self.string_opt(record.name.as_deref()),
-                self.string_opt(record.description.as_deref()),
-                self.reference(record.of_shape),
-                self.bool_opt(record.product_definitional)
-            );
+            let keyword = match record.keyword.as_str() {
+                "shape_aspect" => "SHAPE_ASPECT".to_string(),
+                "composite_shape_aspect" => "COMPOSITE_SHAPE_ASPECT".to_string(),
+                "composite_group_shape_aspect" => "COMPOSITE_GROUP_SHAPE_ASPECT".to_string(),
+                "all_around_shape_aspect" => "ALL_AROUND_SHAPE_ASPECT".to_string(),
+                "datum_feature" => "DATUM_FEATURE".to_string(),
+                "apex" => "APEX".to_string(),
+                "between_shape_aspect" => "BETWEEN_SHAPE_ASPECT".to_string(),
+                "continuos_shape_aspect" => "CONTINUOS_SHAPE_ASPECT".to_string(),
+                "continuous_shape_aspect" => "CONTINUOUS_SHAPE_ASPECT".to_string(),
+                "derived_shape_aspect" => "DERIVED_SHAPE_ASPECT".to_string(),
+                "geometric_alignment" => "GEOMETRIC_ALIGNMENT".to_string(),
+                "geometric_node" => "GEOMETRIC_NODE".to_string(),
+                "perpendicular_to" => "PERPENDICULAR_TO".to_string(),
+                "parallel_offset" => "PARALLEL_OFFSET".to_string(),
+                "general_datum_reference" => "GENERAL_DATUM_REFERENCE".to_string(),
+                "datum_reference_element" => "DATUM_REFERENCE_ELEMENT".to_string(),
+                "common_datum" => "COMMON_DATUM".to_string(),
+                "" => shape_aspect_keyword(record.kind).to_string(),
+                other => other.to_ascii_uppercase(),
+            };
+            let body = if keyword == "PARALLEL_OFFSET" {
+                format!(
+                    "{keyword}({},{},{},{},{})",
+                    self.table.string_opt(record.name.as_deref()),
+                    self.table.string_opt(record.description.as_deref()),
+                    self.reference(record.of_shape),
+                    self.table.bool_opt(record.product_definitional),
+                    self.reference(record.offset)
+                )
+            } else if keyword == "COMMON_DATUM" {
+                format!(
+                    "{keyword}({},{},{},{},{},{},{},{},{})",
+                    self.table.string_opt(record.name.as_deref()),
+                    self.table.string_opt(record.description.as_deref()),
+                    self.reference(record.of_shape),
+                    self.table.bool_opt(record.product_definitional),
+                    self.table.string_opt(record.datum_name.as_deref()),
+                    self.table.string_opt(record.datum_description.as_deref()),
+                    self.reference(record.datum_of_shape),
+                    self.table.bool_opt(record.datum_product_definitional),
+                    self.table
+                        .string_opt(record.datum_identification.as_deref())
+                )
+            } else if keyword == "GENERAL_DATUM_REFERENCE" || keyword == "DATUM_REFERENCE_ELEMENT" {
+                let base = if let Some(base) = record.datum_base {
+                    self.reference(Some(base))
+                } else if !record.datum_base_elements.is_empty() {
+                    let refs: Vec<String> = record
+                        .datum_base_elements
+                        .iter()
+                        .map(|&id| self.reference(Some(id)))
+                        .collect();
+                    format!("({})", refs.join(","))
+                } else {
+                    "$".into()
+                };
+                let modifiers = self.datum_modifier_list(&record.datum_modifiers)?;
+                format!(
+                    "{keyword}({},{},{},{},{base},{modifiers})",
+                    self.table.string_opt(record.name.as_deref()),
+                    self.table.string_opt(record.description.as_deref()),
+                    self.reference(record.of_shape),
+                    self.table.bool_opt(record.product_definitional),
+                )
+            } else {
+                format!(
+                    "{keyword}({},{},{},{})",
+                    self.table.string_opt(record.name.as_deref()),
+                    self.table.string_opt(record.description.as_deref()),
+                    self.reference(record.of_shape),
+                    self.table.bool_opt(record.product_definitional)
+                )
+            };
             self.add_record(record.entity_id, body)?;
         }
         Ok(())
@@ -334,15 +370,15 @@ impl PmiWriter<'_> {
 
     fn emit_shape_aspect_relationships(&mut self, model: &PmiModel) -> Result<(), WriteError> {
         for record in &model.shape_aspect_relationships {
-            let keyword = if record.deriving {
-                "SHAPE_ASPECT_DERIVING_RELATIONSHIP"
-            } else {
-                "SHAPE_ASPECT_RELATIONSHIP"
+            let keyword = match record.keyword.as_str() {
+                "shape_aspect_deriving_relationship" => "SHAPE_ASPECT_DERIVING_RELATIONSHIP",
+                "shape_aspect_transition" => "SHAPE_ASPECT_TRANSITION",
+                _ => "SHAPE_ASPECT_RELATIONSHIP",
             };
             let body = format!(
                 "{keyword}({},{},{},{})",
-                self.string_opt(record.name.as_deref()),
-                self.string_opt(record.description.as_deref()),
+                self.table.string_opt(record.name.as_deref()),
+                self.table.string_opt(record.description.as_deref()),
                 self.reference(record.relating),
                 self.reference(record.related)
             );
@@ -355,10 +391,10 @@ impl PmiWriter<'_> {
         for record in &model.limits_and_fits {
             let body = format!(
                 "LIMITS_AND_FITS({},{},{},{})",
-                self.string_opt(record.form_variance.as_deref()),
-                self.string_opt(record.zone_variance.as_deref()),
-                self.string_opt(record.grade.as_deref()),
-                self.string_opt(record.source.as_deref())
+                self.table.string_opt(record.form_variance.as_deref()),
+                self.table.string_opt(record.zone_variance.as_deref()),
+                self.table.string_opt(record.grade.as_deref()),
+                self.table.string_opt(record.source.as_deref())
             );
             self.add_record(record.entity_id, body)?;
         }
@@ -370,7 +406,7 @@ impl PmiWriter<'_> {
             let refs = self.reference_list(&record.items);
             let body = format!(
                 "VALUE_RANGE({},SET_REPRESENTATION_ITEM(({})))",
-                self.string_opt(record.name.as_deref()),
+                self.table.string_opt(record.name.as_deref()),
                 refs
             );
             self.add_record(record.entity_id, body)?;
@@ -392,8 +428,8 @@ impl PmiWriter<'_> {
             let qualifier_refs = self.qualifier_refs(&record.qualifiers)?;
             let body = format!(
                 "MEASURE_QUALIFICATION({},{},{},({}))",
-                self.string_opt(record.name.as_deref()),
-                self.string_opt(record.description.as_deref()),
+                self.table.string_opt(record.name.as_deref()),
+                self.table.string_opt(record.description.as_deref()),
                 self.reference(record.qualified_measure),
                 qualifier_refs.join(",")
             );
@@ -409,8 +445,8 @@ impl PmiWriter<'_> {
         for record in &model.geometric_tolerance_relationships {
             let body = format!(
                 "GEOMETRIC_TOLERANCE_RELATIONSHIP({},{},{},{})",
-                self.string_opt(record.name.as_deref()),
-                self.string_opt(record.description.as_deref()),
+                self.table.string_opt(record.name.as_deref()),
+                self.table.string_opt(record.description.as_deref()),
                 self.reference(record.relating),
                 self.reference(record.related)
             );
@@ -428,8 +464,8 @@ impl PmiWriter<'_> {
             let identified = self.reference_set(&record.identified_items);
             let body = format!(
                 "ITEM_IDENTIFIED_REPRESENTATION_USAGE({},{},{},{},{})",
-                self.string_opt(record.name.as_deref()),
-                self.string_opt(record.description.as_deref()),
+                self.table.string_opt(record.name.as_deref()),
+                self.table.string_opt(record.description.as_deref()),
                 definition,
                 self.reference(record.used_representation),
                 identified
@@ -443,8 +479,8 @@ impl PmiWriter<'_> {
         for record in &model.characterized_items {
             let body = format!(
                 "CHARACTERIZED_ITEM_WITHIN_REPRESENTATION({},{},{},{})",
-                self.string_opt(record.name.as_deref()),
-                self.string_opt(record.description.as_deref()),
+                self.table.string_opt(record.name.as_deref()),
+                self.table.string_opt(record.description.as_deref()),
                 self.reference(record.item),
                 self.reference(record.representation)
             );
@@ -460,24 +496,93 @@ impl PmiWriter<'_> {
                 .first()
                 .map(|attachment| attachment.shape_aspect);
             let aspect_ref = self.reference(aspect);
-            let name = self.string_opt(dimension.name.as_deref());
-            let body = match (dimension.is_location, dimension.is_angular) {
-                (false, false) => format!("DIMENSIONAL_SIZE({aspect_ref},{name})"),
-                (false, true) => format!(
-                    "ANGULAR_SIZE({aspect_ref},{name},{})",
-                    self.angular_selection_opt(dimension.angle_selection)?
-                ),
-                (true, false) => format!(
-                    "DIMENSIONAL_LOCATION({name},$,{},{})",
-                    self.attachment_aspect_ref(dimension.attachments.first()),
-                    self.attachment_aspect_ref(dimension.attachments.get(1))
-                ),
-                (true, true) => format!(
-                    "ANGULAR_LOCATION({name},$,{},{},{})",
-                    self.attachment_aspect_ref(dimension.attachments.first()),
-                    self.attachment_aspect_ref(dimension.attachments.get(1)),
-                    self.angular_selection_opt(dimension.angle_selection)?
-                ),
+            let name = self.table.string_opt(dimension.name.as_deref());
+            let path = if self.table.options.schema == crate::write::StepSchema::Ap242 {
+                dimension.path
+            } else {
+                None
+            };
+            let body = if dimension.keyword == "dimensional_size_with_datum_feature" {
+                let applies_to = if let Some(aspect) = dimension.shape_aspect_applies_to {
+                    self.reference(Some(aspect))
+                } else {
+                    aspect_ref
+                };
+                format!(
+                    "DIMENSIONAL_SIZE_WITH_DATUM_FEATURE({},{},{},{},{applies_to},{name})",
+                    self.table
+                        .string_opt(dimension.shape_aspect_name.as_deref()),
+                    self.table
+                        .string_opt(dimension.shape_aspect_description.as_deref()),
+                    self.reference(dimension.shape_aspect_of_shape),
+                    self.table
+                        .bool_opt(dimension.shape_aspect_product_definitional),
+                )
+            } else if dimension.keyword == "directed_dimensional_location" {
+                let relating = dimension
+                    .relating_aspect
+                    .or_else(|| dimension.attachments.first().map(|item| item.shape_aspect));
+                let related = dimension
+                    .related_aspect
+                    .or_else(|| dimension.attachments.get(1).map(|item| item.shape_aspect));
+                format!(
+                    "DIRECTED_DIMENSIONAL_LOCATION({name},$,{},{})",
+                    self.reference(relating),
+                    self.reference(related)
+                )
+            } else {
+                match (dimension.is_location, dimension.is_angular, path) {
+                    (false, false, Some(path)) => format!(
+                        "DIMENSIONAL_SIZE_WITH_PATH({aspect_ref},{name},{})",
+                        self.reference(Some(path))
+                    ),
+                    (false, false, None) => format!("DIMENSIONAL_SIZE({aspect_ref},{name})"),
+                    (false, true, _) => format!(
+                        "ANGULAR_SIZE({aspect_ref},{name},{})",
+                        self.angular_selection_opt(dimension.angle_selection)?
+                    ),
+                    (true, false, Some(path)) => {
+                        let relating = dimension.relating_aspect.or_else(|| {
+                            dimension.attachments.first().map(|item| item.shape_aspect)
+                        });
+                        let related = dimension
+                            .related_aspect
+                            .or_else(|| dimension.attachments.get(1).map(|item| item.shape_aspect));
+                        format!(
+                            "DIMENSIONAL_LOCATION_WITH_PATH({name},$,{},{},{})",
+                            self.reference(relating),
+                            self.reference(related),
+                            self.reference(Some(path))
+                        )
+                    }
+                    (true, false, None) => {
+                        let relating = dimension.relating_aspect.or_else(|| {
+                            dimension.attachments.first().map(|item| item.shape_aspect)
+                        });
+                        let related = dimension
+                            .related_aspect
+                            .or_else(|| dimension.attachments.get(1).map(|item| item.shape_aspect));
+                        format!(
+                            "DIMENSIONAL_LOCATION({name},$,{},{})",
+                            self.reference(relating),
+                            self.reference(related)
+                        )
+                    }
+                    (true, true, _) => {
+                        let relating = dimension.relating_aspect.or_else(|| {
+                            dimension.attachments.first().map(|item| item.shape_aspect)
+                        });
+                        let related = dimension
+                            .related_aspect
+                            .or_else(|| dimension.attachments.get(1).map(|item| item.shape_aspect));
+                        format!(
+                            "ANGULAR_LOCATION({name},$,{},{},{})",
+                            self.reference(relating),
+                            self.reference(related),
+                            self.angular_selection_opt(dimension.angle_selection)?
+                        )
+                    }
+                }
             };
             self.add_record(dimension.entity_id, body)?;
 
@@ -528,11 +633,11 @@ impl PmiWriter<'_> {
                 }
             }
             let item_refs: Vec<String> = items.iter().map(|id| format!("#{id}")).collect();
-            let representation = self.alloc_extra(format!(
+            let representation = self.table.alloc_extra(format!(
                 "SHAPE_DIMENSION_REPRESENTATION('',({}),$)",
                 item_refs.join(",")
             ));
-            self.alloc_extra(format!(
+            self.table.alloc_extra(format!(
                 "DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#{},#{representation})",
                 dimension.entity_id
             ));
@@ -552,15 +657,17 @@ impl PmiWriter<'_> {
                     dimension.upper_deviation_deg,
                     &dimension.upper_deviation_qualifiers,
                 )?;
-                let value = self.alloc_extra(format!("TOLERANCE_VALUE({lower},{upper})"));
-                self.alloc_extra(format!(
+                let value = self
+                    .table
+                    .alloc_extra(format!("TOLERANCE_VALUE({lower},{upper})"));
+                self.table.alloc_extra(format!(
                     "PLUS_MINUS_TOLERANCE(#{value},#{})",
                     dimension.entity_id
                 ));
             }
             if let Some(limits) = dimension.limits_and_fits {
                 let limits_ref = self.remember(limits);
-                self.alloc_extra(format!(
+                self.table.alloc_extra(format!(
                     "PLUS_MINUS_TOLERANCE({limits_ref},#{})",
                     dimension.entity_id
                 ));
@@ -586,10 +693,25 @@ impl PmiWriter<'_> {
                 tolerance_keyword(tolerance.kind)
             )];
             if !tolerance.datum_references.is_empty() {
-                let system = self.datum_system(&tolerance.datum_references)?;
-                groups.push(format!(
-                    "GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE((#{system}))"
-                ));
+                if self.table.options.schema == crate::write::StepSchema::Ap242 {
+                    let system = self.datum_system(&tolerance.datum_references)?;
+                    groups.push(format!(
+                        "GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE((#{system}))"
+                    ));
+                } else {
+                    let mut references = Vec::with_capacity(tolerance.datum_references.len());
+                    for (index, reference) in tolerance.datum_references.iter().enumerate() {
+                        let datum = self.reference(Some(reference.datum));
+                        let entry = self
+                            .table
+                            .alloc_extra(format!("DATUM_REFERENCE({},{datum})", index + 1));
+                        references.push(format!("#{entry}"));
+                    }
+                    groups.push(format!(
+                        "GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE(({}))",
+                        references.join(",")
+                    ));
+                }
             }
             let mut modifiers = Vec::new();
             if let Some(requirement) = tolerance.material_requirement {
@@ -612,6 +734,28 @@ impl PmiWriter<'_> {
                     self.length_measure_with_qualifiers(mm, &tolerance.max_value_qualifiers)?;
                 groups.push(format!("GEOMETRIC_TOLERANCE_WITH_MAXIMUM_TOLERANCE({max})"));
             }
+            if let Some(mm) = tolerance.defined_unit_size_mm {
+                let unit = self.length_measure_simple(mm)?;
+                groups.push(format!("GEOMETRIC_TOLERANCE_WITH_DEFINED_UNIT({unit})"));
+            }
+            if let Some(area_type) = &tolerance.area_unit_type {
+                let second = match tolerance.second_unit_size_mm {
+                    Some(mm) => self.length_measure_simple(mm)?,
+                    None => "$".into(),
+                };
+                groups.push(format!(
+                    "GEOMETRIC_TOLERANCE_WITH_DEFINED_AREA_UNIT(.{area_type}.,{second})"
+                ));
+            }
+            if let Some(condition) = &tolerance.limit_condition {
+                groups.push(format!("MODIFIED_GEOMETRIC_TOLERANCE(.{condition}.)"));
+            }
+            if let Some(mm) = tolerance.displacement_mm {
+                let displacement = self.length_measure_simple(mm)?;
+                groups.push(format!(
+                    "UNEQUALLY_DISPOSED_GEOMETRIC_TOLERANCE({displacement})"
+                ));
+            }
             let body = format!("( {} )", groups.join(" "));
             self.add_record(tolerance.entity_id, body)?;
 
@@ -619,42 +763,67 @@ impl PmiWriter<'_> {
                 let form = match tolerance.zone_shape {
                     Some(ZoneShape::Diameter) => {
                         let id = self
+                            .table
                             .alloc_extra("TOLERANCE_ZONE_FORM('cylindrical or circular')".into());
                         format!("#{id}")
                     }
                     Some(ZoneShape::SphericalDiameter) => {
-                        let id = self.alloc_extra("TOLERANCE_ZONE_FORM('spherical')".into());
+                        let id = self
+                            .table
+                            .alloc_extra("TOLERANCE_ZONE_FORM('spherical')".into());
                         format!("#{id}")
                     }
                     None => "$".into(),
                 };
-                let zone = self.alloc_extra(format!(
+                let zone = self.table.alloc_extra(format!(
                     "TOLERANCE_ZONE('',$, $, .F., (#{}),{form})",
                     tolerance.entity_id
                 ));
-                match tolerance.zone_definition {
+                match &tolerance.zone_definition {
                     Some(ZoneDefinition::Projected { length_mm }) => {
                         let length = match length_mm {
-                            Some(mm) => self.length_measure_simple(mm)?,
+                            Some(mm) => self.length_measure_simple(*mm)?,
                             None => "$".into(),
                         };
-                        self.alloc_extra(format!(
+                        self.table.alloc_extra(format!(
                             "PROJECTED_ZONE_DEFINITION(#{zone},(),$,{length})"
                         ));
                     }
                     Some(ZoneDefinition::Runout { angle_deg }) => match angle_deg {
                         Some(deg) => {
-                            let measure = self.angle_measure_simple(deg)?;
-                            let orientation =
-                                self.alloc_extra(format!("RUNOUT_ZONE_ORIENTATION('',{measure})"));
-                            self.alloc_extra(format!(
+                            let measure = self.angle_measure_simple(*deg)?;
+                            let orientation = self
+                                .table
+                                .alloc_extra(format!("RUNOUT_ZONE_ORIENTATION('',{measure})"));
+                            self.table.alloc_extra(format!(
                                 "RUNOUT_ZONE_DEFINITION(#{zone},(),#{orientation})"
                             ));
                         }
                         None => {
-                            self.alloc_extra(format!("RUNOUT_ZONE_DEFINITION(#{zone},(),$)"));
+                            self.table
+                                .alloc_extra(format!("RUNOUT_ZONE_DEFINITION(#{zone},(),$)"));
                         }
                     },
+                    Some(ZoneDefinition::NonUniform { boundaries }) => {
+                        let refs: Vec<String> = boundaries
+                            .iter()
+                            .map(|id| self.reference(Some(*id)))
+                            .collect();
+                        self.table.alloc_extra(format!(
+                            "NON_UNIFORM_ZONE_DEFINITION(#{zone},({}))",
+                            refs.join(",")
+                        ));
+                    }
+                    Some(ZoneDefinition::ToleranceZone { boundaries }) => {
+                        let refs: Vec<String> = boundaries
+                            .iter()
+                            .map(|id| self.reference(Some(*id)))
+                            .collect();
+                        self.table.alloc_extra(format!(
+                            "TOLERANCE_ZONE_DEFINITION(#{zone},({}))",
+                            refs.join(",")
+                        ));
+                    }
                     None => {}
                 }
             }
@@ -665,7 +834,7 @@ impl PmiWriter<'_> {
     fn emit_datums(&mut self, model: &PmiModel) -> Result<(), WriteError> {
         let mut target_cursor: BTreeMap<u64, usize> = BTreeMap::new();
         for datum in &model.datums {
-            let identification = self.string_opt(datum.identification.as_deref());
+            let identification = self.table.string_opt(datum.identification.as_deref());
             self.add_record(
                 datum.entity_id,
                 format!("DATUM('',$, $, .F.,{identification})"),
@@ -675,11 +844,15 @@ impl PmiWriter<'_> {
                     Some(number) => format!("'{number}'"),
                     None => "$".into(),
                 };
+                let target_keyword = match target.keyword.as_str() {
+                    "placed_datum_target_feature" => "PLACED_DATUM_TARGET_FEATURE",
+                    _ => "DATUM_TARGET",
+                };
                 self.add_record(
                     target.feature_entity_id,
                     format!(
-                        "DATUM_TARGET('',{}, $, .T., {number})",
-                        self.string_opt(target.kind_token.as_deref())
+                        "{target_keyword}('',{}, $, .T., {number})",
+                        self.table.string_opt(target.kind_token.as_deref())
                     ),
                 )?;
                 if target.length_mm.is_some() || target.width_mm.is_some() || target.axis.is_some()
@@ -697,15 +870,15 @@ impl PmiWriter<'_> {
                         let id = self.axis_placement_frame(&frame)?;
                         items.push(format!("#{id}"));
                     }
-                    let property = self.alloc_extra(format!(
+                    let property = self.table.alloc_extra(format!(
                         "PROPERTY_DEFINITION('',$,#{})",
                         target.feature_entity_id
                     ));
-                    let representation = self.alloc_extra(format!(
+                    let representation = self.table.alloc_extra(format!(
                         "SHAPE_REPRESENTATION_WITH_PARAMETERS('',({}),$)",
                         items.join(",")
                     ));
-                    self.alloc_extra(format!(
+                    self.table.alloc_extra(format!(
                         "SHAPE_DEFINITION_REPRESENTATION(#{property},#{representation})"
                     ));
                 }
@@ -727,7 +900,7 @@ impl PmiWriter<'_> {
                 *cursor += 1;
                 let aspect_ref = self.reference(Some(aspect));
                 let target_ref = self.reference(Some(target.feature_entity_id));
-                self.alloc_extra(format!(
+                self.table.alloc_extra(format!(
                     "FEATURE_FOR_DATUM_TARGET_RELATIONSHIP('',$, {aspect_ref},{target_ref})"
                 ));
             }
@@ -740,21 +913,27 @@ impl PmiWriter<'_> {
             let point = self.point_row(plane.origin)?;
             let normal = self.direction_row(plane.normal)?;
             let x_direction = self.direction_row(plane.x_direction)?;
-            let placement = self.alloc_extra(format!(
+            let placement = self.table.alloc_extra(format!(
                 "AXIS2_PLACEMENT_3D('',#{point},#{normal},#{x_direction})"
             ));
-            let item = self.alloc_extra(format!("PLANE('',#{placement})"));
-            let callout = self.alloc_extra("REPRESENTATION_ITEM('')".into());
-            let annotation_plane =
-                self.alloc_extra(format!("ANNOTATION_PLANE('',(),#{item},(#{callout}))"));
+            let item = self.table.alloc_extra(format!("PLANE('',#{placement})"));
+            let callout = self.table.alloc_extra("REPRESENTATION_ITEM('')".into());
+            let annotation_plane = self
+                .table
+                .alloc_extra(format!("ANNOTATION_PLANE('',(),#{item},(#{callout}))"));
             let definition = self.reference(Some(plane.owner_entity_id));
             let _ = annotation_plane;
-            self.add_record(
-                plane.entity_id,
+            let body = if let Some(placeholder) = plane.placeholder {
+                let placeholder = self.reference(Some(placeholder));
+                format!(
+                    "DRAUGHTING_MODEL_ITEM_ASSOCIATION_WITH_PLACEHOLDER('PMI representation to presentation link','',{definition},$,(#{callout}),{placeholder})"
+                )
+            } else {
                 format!(
                     "DRAUGHTING_MODEL_ITEM_ASSOCIATION('PMI representation to presentation link','',{definition},$,(#{callout}))"
-                ),
-            )?;
+                )
+            };
+            self.add_record(plane.entity_id, body)?;
         }
         Ok(())
     }
@@ -792,7 +971,7 @@ impl PmiWriter<'_> {
                 }
             } else {
                 shapes.insert(identified, shape);
-                if !self.external.contains_key(&identified) {
+                if !self.table.external.contains_key(&identified) {
                     match shape {
                         AnchorShape::Edge(a, b) => self.emit_edge_anchor(identified, a, b)?,
                         AnchorShape::Face(center) => self.emit_face_anchor(identified, center)?,
@@ -803,7 +982,7 @@ impl PmiWriter<'_> {
             if gisu_pairs.insert((attachment.shape_aspect, identified)) {
                 let aspect = self.reference(Some(attachment.shape_aspect));
                 let identified_ref = self.reference(Some(identified));
-                self.alloc_extra(format!(
+                self.table.alloc_extra(format!(
                     "GEOMETRIC_ITEM_SPECIFIC_USAGE('','',{aspect},$,{identified_ref})"
                 ));
             }
@@ -819,8 +998,8 @@ impl PmiWriter<'_> {
     ) -> Result<(), WriteError> {
         let p0 = self.point_row(start)?;
         let p1 = self.point_row(end)?;
-        let vertex0 = self.alloc_extra(format!("VERTEX_POINT('',#{p0})"));
-        let vertex1 = self.alloc_extra(format!("VERTEX_POINT('',#{p1})"));
+        let vertex0 = self.table.alloc_extra(format!("VERTEX_POINT('',#{p0})"));
+        let vertex1 = self.table.alloc_extra(format!("VERTEX_POINT('',#{p1})"));
         let delta = end - start;
         let direction = if delta.norm() > 1e-12 {
             delta.normalize()
@@ -828,8 +1007,8 @@ impl PmiWriter<'_> {
             Vector3::new(1.0, 0.0, 0.0)
         };
         let d = self.direction_row(direction)?;
-        let vector = self.alloc_extra(format!("VECTOR('',#{d},1.)"));
-        let line = self.alloc_extra(format!("LINE('',#{p0},#{vector})"));
+        let vector = self.table.alloc_extra(format!("VECTOR('',#{d},1.)"));
+        let line = self.table.alloc_extra(format!("LINE('',#{p0},#{vector})"));
         self.add_record(
             id,
             format!("EDGE_CURVE('',#{vertex0},#{vertex1},#{line},.T.)"),
@@ -839,19 +1018,31 @@ impl PmiWriter<'_> {
 
     fn emit_face_anchor(&mut self, id: u64, centroid: Point3<f64>) -> Result<(), WriteError> {
         let point = self.point_row(centroid)?;
-        let vertex = self.alloc_extra(format!("VERTEX_POINT('',#{point})"));
+        let vertex = self.table.alloc_extra(format!("VERTEX_POINT('',#{point})"));
         let x_direction = self.direction_row(Vector3::new(1.0, 0.0, 0.0))?;
         let z_direction = self.direction_row(Vector3::new(0.0, 0.0, 1.0))?;
-        let vector = self.alloc_extra(format!("VECTOR('',#{x_direction},1.)"));
-        let line = self.alloc_extra(format!("LINE('',#{point},#{vector})"));
-        let edge = self.alloc_extra(format!("EDGE_CURVE('',#{vertex},#{vertex},#{line},.T.)"));
-        let oriented = self.alloc_extra(format!("ORIENTED_EDGE('',*,*,#{edge},.T.)"));
-        let lp = self.alloc_extra(format!("EDGE_LOOP('',(#{oriented}))"));
-        let bound = self.alloc_extra(format!("FACE_OUTER_BOUND('',#{lp},.T.)"));
-        let axis = self.alloc_extra(format!(
+        let vector = self
+            .table
+            .alloc_extra(format!("VECTOR('',#{x_direction},1.)"));
+        let line = self
+            .table
+            .alloc_extra(format!("LINE('',#{point},#{vector})"));
+        let edge = self
+            .table
+            .alloc_extra(format!("EDGE_CURVE('',#{vertex},#{vertex},#{line},.T.)"));
+        let oriented = self
+            .table
+            .alloc_extra(format!("ORIENTED_EDGE('',*,*,#{edge},.T.)"));
+        let lp = self
+            .table
+            .alloc_extra(format!("EDGE_LOOP('',(#{oriented}))"));
+        let bound = self
+            .table
+            .alloc_extra(format!("FACE_OUTER_BOUND('',#{lp},.T.)"));
+        let axis = self.table.alloc_extra(format!(
             "AXIS2_PLACEMENT_3D('',#{point},#{z_direction},#{x_direction})"
         ));
-        let plane = self.alloc_extra(format!("PLANE('',#{axis})"));
+        let plane = self.table.alloc_extra(format!("PLANE('',#{axis})"));
         self.add_record(id, format!("ADVANCED_FACE('',(#{bound}),#{plane},.T.)"))?;
         Ok(())
     }
@@ -860,22 +1051,42 @@ impl PmiWriter<'_> {
         let mut compartments = Vec::with_capacity(references.len());
         for reference in references {
             let datum = self.reference(Some(reference.datum));
-            let compartment =
-                self.alloc_extra(format!("DATUM_REFERENCE_COMPARTMENT('',$,$,.F.,{datum},$)"));
+            let modifiers = self.datum_modifier_list(&reference.modifiers)?;
+            let compartment = self.table.alloc_extra(format!(
+                "DATUM_REFERENCE_COMPARTMENT('',$,$,.F.,{datum},{modifiers})"
+            ));
             compartments.push(format!("#{compartment}"));
         }
-        let system = self.alloc_extra(format!(
+        let system = self.table.alloc_extra(format!(
             "DATUM_SYSTEM('',$,$,.F.,({}))",
             compartments.join(",")
         ));
         Ok(system)
     }
 
-    fn attachment_aspect_ref(&mut self, attachment: Option<&PmiAttachment>) -> String {
-        match attachment {
-            Some(attachment) => self.reference(Some(attachment.shape_aspect)),
-            None => "$".into(),
+    fn datum_modifier_list(
+        &mut self,
+        modifiers: &[PmiDatumModifier],
+    ) -> Result<String, WriteError> {
+        if modifiers.is_empty() {
+            return Ok("$".to_string());
         }
+        let mut entries = Vec::with_capacity(modifiers.len());
+        for modifier in modifiers {
+            match modifier {
+                PmiDatumModifier::Simple(token) => {
+                    entries.push(format!(".{token}."));
+                }
+                PmiDatumModifier::WithValue { kind, value_mm } => {
+                    let measure = self.length_measure_simple(*value_mm)?;
+                    let id = self.table.alloc_extra(format!(
+                        "DATUM_REFERENCE_MODIFIER_WITH_VALUE(.{kind}.,{measure})"
+                    ));
+                    entries.push(format!("#{id}"));
+                }
+            }
+        }
+        Ok(format!("({})", entries.join(",")))
     }
 
     fn angular_selection_opt(
@@ -891,9 +1102,9 @@ impl PmiWriter<'_> {
     }
 
     fn length_measure_simple(&mut self, mm: f64) -> Result<String, WriteError> {
-        let units = self.ensure_units()?;
-        let raw = real(mm / self.options.mm_per_unit())?;
-        let id = self.alloc_extra(format!(
+        let units = self.table.ensure_units()?;
+        let raw = real(mm / self.table.options.mm_per_unit())?;
+        let id = self.table.alloc_extra(format!(
             "LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE({raw}),#{})",
             units.length
         ));
@@ -935,9 +1146,9 @@ impl PmiWriter<'_> {
     }
 
     fn angle_measure_simple(&mut self, deg: f64) -> Result<String, WriteError> {
-        let units = self.ensure_units()?;
+        let units = self.table.ensure_units()?;
         let raw = real(deg.to_radians())?;
-        let id = self.alloc_extra(format!(
+        let id = self.table.alloc_extra(format!(
             "PLANE_ANGLE_MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE({raw}),#{})",
             units.angle
         ));
@@ -1001,8 +1212,8 @@ impl PmiWriter<'_> {
                 )?))
             }
             (Some(mm_value), None) => {
-                let units = self.ensure_units()?;
-                let raw = real(mm_value / self.options.mm_per_unit())?;
+                let units = self.table.ensure_units()?;
+                let raw = real(mm_value / self.table.options.mm_per_unit())?;
                 Ok(Some(self.measure_text(
                     "LENGTH_MEASURE_WITH_UNIT",
                     &format!("LENGTH_MEASURE({raw})"),
@@ -1012,7 +1223,7 @@ impl PmiWriter<'_> {
                 )?))
             }
             (None, Some(deg_value)) => {
-                let units = self.ensure_units()?;
+                let units = self.table.ensure_units()?;
                 let raw = real(deg_value.to_radians())?;
                 Ok(Some(self.measure_text(
                     "PLANE_ANGLE_MEASURE_WITH_UNIT",
@@ -1057,7 +1268,7 @@ impl PmiWriter<'_> {
         qualifiers: &[PmiQualifier],
     ) -> Result<Option<u64>, WriteError> {
         if let Some(id) = fixed_id {
-            if self.rows.contains_key(&id) || self.external.contains_key(&id) {
+            if self.table.rows.contains_key(&id) || self.table.external.contains_key(&id) {
                 self.remember(id);
                 return Ok(Some(id));
             }
@@ -1070,7 +1281,7 @@ impl PmiWriter<'_> {
                 self.add_record(id, body)?;
                 id
             }
-            None => self.alloc_extra(body),
+            None => self.table.alloc_extra(body),
         };
         Ok(Some(id))
     }
@@ -1124,19 +1335,19 @@ impl PmiWriter<'_> {
 
     fn angle_unit_for_factor(&mut self, factor: f64) -> Result<u64, WriteError> {
         if (factor - 1.0).abs() <= 1e-15 {
-            return Ok(self.ensure_units()?.angle);
+            return Ok(self.table.ensure_units()?.angle);
         }
         let key = factor.to_bits();
         if let Some(&unit) = self.angle_units.get(&key) {
             return Ok(unit);
         }
-        let units = self.ensure_units()?;
+        let units = self.table.ensure_units()?;
         let factor_text = real(factor)?;
-        let measure = self.alloc_extra(format!(
+        let measure = self.table.alloc_extra(format!(
             "PLANE_ANGLE_MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE({factor_text}),#{})",
             units.angle
         ));
-        let unit = self.alloc_extra(format!(
+        let unit = self.table.alloc_extra(format!(
             "( CONVERSION_BASED_UNIT('CUSTOM',#{measure}) NAMED_UNIT(*) PLANE_ANGLE_UNIT() )"
         ));
         self.angle_units.insert(key, unit);
@@ -1147,51 +1358,41 @@ impl PmiWriter<'_> {
         if let Some(id) = self.inert_aspect {
             return Ok(format!("#{id}"));
         }
-        let id = self.alloc_extra("REPRESENTATION_ITEM('')".into());
+        let id = self.table.alloc_extra("REPRESENTATION_ITEM('')".into());
         self.inert_aspect = Some(id);
         Ok(format!("#{id}"))
     }
 
     fn point_row(&mut self, point: Point3<f64>) -> Result<u64, WriteError> {
-        let scale = self.options.mm_per_unit();
+        let scale = self.table.options.mm_per_unit();
         let x = real(point.x / scale)?;
         let y = real(point.y / scale)?;
         let z = real(point.z / scale)?;
-        Ok(self.alloc_extra(format!("CARTESIAN_POINT('',({x},{y},{z}))")))
+        Ok(self
+            .table
+            .alloc_extra(format!("CARTESIAN_POINT('',({x},{y},{z}))")))
     }
 
     fn direction_row(&mut self, vector: Vector3<f64>) -> Result<u64, WriteError> {
         let x = real(vector.x)?;
         let y = real(vector.y)?;
         let z = real(vector.z)?;
-        Ok(self.alloc_extra(format!("DIRECTION('',({x},{y},{z}))")))
+        Ok(self
+            .table
+            .alloc_extra(format!("DIRECTION('',({x},{y},{z}))")))
     }
 
     fn axis_placement_frame(&mut self, frame: &PmiFrame) -> Result<u64, WriteError> {
         let point = self.point_row(frame.origin)?;
         let z = self.direction_row(frame.normal)?;
         let x = self.direction_row(frame.x_direction)?;
-        Ok(self.alloc_extra(format!("AXIS2_PLACEMENT_3D('',#{point},#{z},#{x})")))
-    }
-
-    fn string_opt(&self, value: Option<&str>) -> String {
-        match value {
-            Some(value) => format!("'{}'", escape_text(value)),
-            None => "$".into(),
-        }
-    }
-
-    fn bool_opt(&self, value: Option<bool>) -> String {
-        match value {
-            Some(true) => ".T.".into(),
-            Some(false) => ".F.".into(),
-            None => "$".into(),
-        }
+        Ok(self
+            .table
+            .alloc_extra(format!("AXIS2_PLACEMENT_3D('',#{point},#{z},#{x})")))
     }
 
     fn remember(&mut self, id: u64) -> String {
-        self.roles.insert(id);
-        format!("#{id}")
+        self.refs.remember(id, ())
     }
 
     fn reference(&mut self, id: Option<u64>) -> String {
@@ -1202,7 +1403,10 @@ impl PmiWriter<'_> {
     }
 
     fn reference_list(&mut self, ids: &[u64]) -> String {
-        let refs: Vec<String> = ids.iter().map(|&id| self.remember(id)).collect();
+        let mut refs = Vec::with_capacity(ids.len());
+        for &id in ids {
+            refs.push(self.remember(id));
+        }
         refs.join(",")
     }
 
@@ -1212,78 +1416,21 @@ impl PmiWriter<'_> {
     }
 
     fn add_record(&mut self, id: u64, body: String) -> Result<(), WriteError> {
-        if id == 0 {
-            return Err(WriteError::Invalid("PMI entity id must be nonzero"));
-        }
-        if self.rows.contains_key(&id) {
-            return Err(WriteError::Invalid("duplicate PMI entity id"));
-        }
-        self.rows.insert(id, body);
-        Ok(())
-    }
-
-    fn alloc_extra(&mut self, body: String) -> u64 {
-        let id = self.next_extra;
-        self.next_extra += 1;
-        self.rows.insert(id, body);
-        id
-    }
-
-    fn ensure_units(&mut self) -> Result<WriterUnits, WriteError> {
-        if let Some(units) = self.units {
-            return Ok(units);
-        }
-        let units = add_writer_units(self.options, 1e-6, |text| self.alloc_extra(text))?;
-        self.units = Some(units);
-        Ok(units)
-    }
-
-    fn context_body(&mut self) -> Result<String, WriteError> {
-        let units = self.ensure_units()?;
-        Ok(format!(
-            "(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{})) GLOBAL_UNIT_ASSIGNED_CONTEXT((#{},#{},#{})) REPRESENTATION_CONTEXT('',''))",
-            units.uncertainty, units.length, units.angle, units.solid_angle
-        ))
-    }
-
-    fn ensure_context(&mut self) -> Result<u64, WriteError> {
-        if let Some(id) = self.context {
-            return Ok(id);
-        }
-        let body = self.context_body()?;
-        let id = self.alloc_extra(body);
-        self.context = Some(id);
-        Ok(id)
+        self.table.insert_record(
+            id,
+            body,
+            "PMI entity id must be nonzero",
+            "duplicate PMI entity id",
+        )
     }
 
     fn finish_rows(mut self) -> Result<BTreeMap<u64, String>, WriteError> {
-        let mut max_id = self.rows.keys().next_back().copied().unwrap_or(0);
-        for &id in self.roles.iter().chain(self.external.keys()) {
-            max_id = max_id.max(id);
-        }
-        self.next_extra = max_id + 1;
-        let external_rows: Vec<(u64, String)> = self
-            .external
-            .iter()
-            .map(|(id, text)| (*id, text.trim().trim_end_matches(';').to_string()))
-            .collect();
-        for (id, text) in external_rows {
-            self.rows.entry(id).or_insert(text);
-        }
-        let roles: Vec<u64> = self.roles.iter().copied().collect();
-        for id in roles {
-            if self.rows.contains_key(&id) {
-                continue;
-            }
-            if let Some(text) = self.external.get(&id) {
-                self.rows
-                    .insert(id, text.trim().trim_end_matches(';').to_string());
-                continue;
-            }
-            self.rows.insert(id, "REPRESENTATION_ITEM('')".into());
-        }
-        self.ensure_context()?;
-        Ok(self.rows)
+        self.table
+            .resolve_references(&self.refs.roles, true, |_, _, _| {
+                Ok("REPRESENTATION_ITEM('')".into())
+            })?;
+        self.table.ensure_context()?;
+        Ok(self.table.rows)
     }
 }
 
@@ -1341,8 +1488,20 @@ mod tests {
             assert_eq!(a.entity_id, b.entity_id);
             assert_eq!(a.name, b.name);
             assert_eq!(a.is_location, b.is_location);
+            assert_eq!(a.keyword, b.keyword);
+            assert_eq!(a.shape_aspect_name, b.shape_aspect_name);
+            assert_eq!(a.shape_aspect_description, b.shape_aspect_description);
+            assert_eq!(a.shape_aspect_of_shape, b.shape_aspect_of_shape);
+            assert_eq!(
+                a.shape_aspect_product_definitional,
+                b.shape_aspect_product_definitional
+            );
+            assert_eq!(a.shape_aspect_applies_to, b.shape_aspect_applies_to);
+            assert_eq!(a.relating_aspect, b.relating_aspect);
+            assert_eq!(a.related_aspect, b.related_aspect);
             assert_eq!(a.is_angular, b.is_angular);
             assert_eq!(a.angle_selection, b.angle_selection);
+            assert_eq!(a.path, b.path);
             assert_close(a.nominal_mm, b.nominal_mm);
             assert_close(a.upper_deviation_mm, b.upper_deviation_mm);
             assert_close(a.lower_deviation_mm, b.lower_deviation_mm);
@@ -1376,6 +1535,11 @@ mod tests {
             assert_eq!(a.material_requirement, b.material_requirement);
             assert_eq!(a.other_modifiers, b.other_modifiers);
             assert_close(a.max_value_mm, b.max_value_mm);
+            assert_close(a.defined_unit_size_mm, b.defined_unit_size_mm);
+            assert_eq!(a.area_unit_type, b.area_unit_type);
+            assert_close(a.second_unit_size_mm, b.second_unit_size_mm);
+            assert_eq!(a.limit_condition, b.limit_condition);
+            assert_close(a.displacement_mm, b.displacement_mm);
             assert_eq!(a.magnitude_qualifiers, b.magnitude_qualifiers);
             assert_eq!(a.max_value_qualifiers, b.max_value_qualifiers);
             assert_eq!(a.zone_shape, b.zone_shape);
@@ -1389,6 +1553,22 @@ mod tests {
                     Some(ZoneDefinition::Runout { angle_deg: a_deg }),
                     Some(ZoneDefinition::Runout { angle_deg: b_deg }),
                 ) => assert_close(*a_deg, *b_deg),
+                (
+                    Some(ZoneDefinition::NonUniform {
+                        boundaries: a_boundaries,
+                    }),
+                    Some(ZoneDefinition::NonUniform {
+                        boundaries: b_boundaries,
+                    }),
+                ) => assert_eq!(a_boundaries, b_boundaries),
+                (
+                    Some(ZoneDefinition::ToleranceZone {
+                        boundaries: a_boundaries,
+                    }),
+                    Some(ZoneDefinition::ToleranceZone {
+                        boundaries: b_boundaries,
+                    }),
+                ) => assert_eq!(a_boundaries, b_boundaries),
                 (left, right) => panic!("zone mismatch: {left:?} vs {right:?}"),
             }
             assert_eq!(a.datum_references, b.datum_references);
@@ -1402,6 +1582,7 @@ mod tests {
             assert_eq!(a.targets.len(), b.targets.len());
             for (ta, tb) in a.targets.iter().zip(&b.targets) {
                 assert_eq!(ta.feature_entity_id, tb.feature_entity_id);
+                assert_eq!(ta.keyword, tb.keyword);
                 assert_eq!(ta.kind_token, tb.kind_token);
                 assert_eq!(ta.number, tb.number);
                 assert_close(ta.length_mm, tb.length_mm);
@@ -1423,6 +1604,7 @@ mod tests {
             .zip(&converted.annotation_planes)
         {
             assert_eq!(a.owner_entity_id, b.owner_entity_id);
+            assert_eq!(a.placeholder, b.placeholder);
             assert_points_close(a.origin, b.origin);
             assert_vectors_close(a.normal, b.normal);
             assert_vectors_close(a.x_direction, b.x_direction);
@@ -1595,8 +1777,176 @@ ENDSEC;\nEND-ISO-10303-21;\n";
 
     #[test]
     fn pmi_zone_definitions_and_modifiers_round_trip() {
-        let (original, converted, _) = roundtrip(ZONE_FIXTURE, &StepWriteOptions::default());
+        let (original, converted, written) = roundtrip(ZONE_FIXTURE, &StepWriteOptions::default());
+        assert!(written.contains("DATUM_REFERENCE(1,#"), "{written}");
+        assert!(written.contains("DATUM_REFERENCE(2,#"), "{written}");
+        assert!(
+            written.contains("GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE((#"),
+            "{written}"
+        );
+        assert!(!written.contains("DATUM_SYSTEM("), "{written}");
         assert_models_close(&original, &converted);
+    }
+
+    #[test]
+    fn pmi_datum_references_follow_the_schema_branch() {
+        let ap242 = StepWriteOptions {
+            schema: crate::write::StepSchema::Ap242,
+            ..StepWriteOptions::default()
+        };
+        let (original, converted, written) = roundtrip(ZONE_FIXTURE, &ap242);
+        assert!(
+            written.contains("DATUM_REFERENCE_COMPARTMENT(")
+                && written.contains("DATUM_SYSTEM(")
+                && written.contains("GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE((#"),
+            "{written}"
+        );
+        assert!(!written.contains("DATUM_REFERENCE(1,#"), "{written}");
+        assert_models_close(&original, &converted);
+    }
+
+    #[test]
+    fn pmi_non_uniform_and_generic_zone_definitions_round_trip() {
+        let fixture = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#2=( PLANE_ANGLE_UNIT() NAMED_UNIT(*) SI_UNIT($,.RADIAN.) );\n\
+#20=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#21=SHAPE_ASPECT('','',#20,.T.);\n\
+#30=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.2),#1);\n\
+#40=( GEOMETRIC_TOLERANCE('t','',#30,#21) FLATNESS_TOLERANCE() );\n\
+#42=TOLERANCE_ZONE('',$,#21,.F.,(#40),$);\n\
+#43=NON_UNIFORM_ZONE_DEFINITION(#42,(#21));\n\
+#50=( GEOMETRIC_TOLERANCE('t2','',#30,#21) FLATNESS_TOLERANCE() );\n\
+#52=TOLERANCE_ZONE('',$,#21,.F.,(#50),$);\n\
+#53=TOLERANCE_ZONE_DEFINITION(#52,(#21));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let parsed = parse_text(fixture);
+        let pmi = parsed.pmi();
+        assert_eq!(pmi.geometric_tolerances.len(), 2);
+        assert_eq!(
+            pmi.geometric_tolerances[0].zone_definition,
+            Some(ZoneDefinition::NonUniform {
+                boundaries: vec![21],
+            })
+        );
+        assert_eq!(
+            pmi.geometric_tolerances[1].zone_definition,
+            Some(ZoneDefinition::ToleranceZone {
+                boundaries: vec![21],
+            })
+        );
+        let (original, converted, written) = roundtrip(fixture, &StepWriteOptions::default());
+        assert!(
+            written.contains("NON_UNIFORM_ZONE_DEFINITION(")
+                && written.contains("TOLERANCE_ZONE_DEFINITION("),
+            "{written}"
+        );
+        assert_models_close(&original, &converted);
+    }
+
+    #[test]
+    fn pmi_datum_reference_modifiers_round_trip() {
+        let fixture = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#2=( PLANE_ANGLE_UNIT() NAMED_UNIT(*) SI_UNIT($,.RADIAN.) );\n\
+#20=SHAPE_ASPECT('','',$,.T.);\n\
+#21=SHAPE_ASPECT('','',$,.T.);\n\
+#30=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.2),#1);\n\
+#31=DATUM('',$,#20,.F.,'A');\n\
+#32=DATUM_REFERENCE_COMPARTMENT('',$,#20,.F.,#31,(.FREE_STATE.,#33));\n\
+#33=DATUM_REFERENCE_MODIFIER_WITH_VALUE(.DISTANCE.,#30);\n\
+#34=DATUM_SYSTEM('',$,#20,.F.,(#32));\n\
+#40=( GEOMETRIC_TOLERANCE('t','',#30,#21) GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE((#34)) FLATNESS_TOLERANCE() );\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let parsed = parse_text(fixture);
+        let tolerance = &parsed.pmi().geometric_tolerances[0];
+        assert_eq!(tolerance.datum_references.len(), 1);
+        assert_eq!(
+            tolerance.datum_references[0].modifiers,
+            vec![
+                PmiDatumModifier::Simple("FREE_STATE".into()),
+                PmiDatumModifier::WithValue {
+                    kind: "DISTANCE".into(),
+                    value_mm: 0.2,
+                },
+            ]
+        );
+        let ap242 = StepWriteOptions {
+            schema: crate::write::StepSchema::Ap242,
+            ..StepWriteOptions::default()
+        };
+        let (original, converted, written) = roundtrip(fixture, &ap242);
+        assert!(written.contains(".FREE_STATE."), "{written}");
+        assert!(
+            written.contains("DATUM_REFERENCE_MODIFIER_WITH_VALUE(.DISTANCE.,#"),
+            "{written}"
+        );
+        assert_models_close(&original, &converted);
+        let (_, ap214_back, ap214_written) = roundtrip(fixture, &StepWriteOptions::default());
+        assert!(
+            !ap214_written.contains("DATUM_REFERENCE_MODIFIER_WITH_VALUE"),
+            "{ap214_written}"
+        );
+        assert!(
+            ap214_back.geometric_tolerances[0].datum_references[0]
+                .modifiers
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn pmi_with_path_dimensions_round_trip() {
+        let fixture = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#2=( PLANE_ANGLE_UNIT() NAMED_UNIT(*) SI_UNIT($,.RADIAN.) );\n\
+#3=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2)) REPRESENTATION_CONTEXT('C','3D') );\n\
+#4=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#5=CARTESIAN_POINT('',(0.,0.,10.));\n\
+#6=DIRECTION('',(0.,0.,1.));\n\
+#7=VECTOR('',#6,1.);\n\
+#8=LINE('',#4,#7);\n\
+#9=VERTEX_POINT('',#4);\n\
+#10=VERTEX_POINT('',#5);\n\
+#11=EDGE_CURVE('',#9,#10,#8,.T.);\n\
+#12=SHAPE_ASPECT('','',#4,.T.);\n\
+#13=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#12,#4,#11);\n\
+#14=( LENGTH_MEASURE_WITH_UNIT() MEASURE_REPRESENTATION_ITEM() MEASURE_WITH_UNIT(POSITIVE_LENGTH_MEASURE(50.),#1) REPRESENTATION_ITEM('nominal value') );\n\
+#15=SHAPE_DIMENSION_REPRESENTATION('',(#14),#3);\n\
+#16=DIMENSIONAL_SIZE_WITH_PATH(#12,'path size',#21);\n\
+#17=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#16,#15);\n\
+#18=DIMENSIONAL_LOCATION_WITH_PATH('path location',$,#12,#22,#21);\n\
+#19=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#18,#15);\n\
+#21=SHAPE_ASPECT('path','',#4,.T.);\n\
+#22=SHAPE_ASPECT('','',#4,.T.);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let ap242 = StepWriteOptions {
+            schema: crate::write::StepSchema::Ap242,
+            ..StepWriteOptions::default()
+        };
+        let (original, converted, written) = roundtrip(fixture, &ap242);
+        assert!(written.contains("DIMENSIONAL_SIZE_WITH_PATH("), "{written}");
+        assert!(
+            written.contains("DIMENSIONAL_LOCATION_WITH_PATH("),
+            "{written}"
+        );
+        assert_eq!(original.dimensions.len(), 2);
+        assert!(
+            original
+                .dimensions
+                .iter()
+                .any(|dimension| dimension.path == Some(21))
+        );
+        assert_models_close(&original, &converted);
+        // The non-AP242 path writes the plain dimension classes and drops
+        // the path attribute.
+        let (_, ap214_back, ap214_written) = roundtrip(fixture, &StepWriteOptions::default());
+        assert!(!ap214_written.contains("_WITH_PATH("), "{ap214_written}");
+        assert!(
+            ap214_back
+                .dimensions
+                .iter()
+                .all(|dimension| dimension.path.is_none())
+        );
     }
 
     const TARGET_ATTACHMENT_FIXTURE: &str = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
@@ -1855,5 +2205,277 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert!(written.contains("PRECISION_QUALIFIER(4)"));
         assert!(written.contains("QUALIFIED_REPRESENTATION_ITEM((#6))"));
         assert_models_close(&original, &converted);
+    }
+    const ADVANCED_TOLERANCE_FIXTURE: &str = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#20=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#21=SHAPE_ASPECT('','',#20,.T.);\n\
+#30=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.2),#1);\n\
+#31=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.05),#1);\n\
+#32=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.01),#1);\n\
+#40=( GEOMETRIC_TOLERANCE('t','',#30,#21) GEOMETRIC_TOLERANCE_WITH_DEFINED_UNIT(#31) FLATNESS_TOLERANCE() );\n\
+#41=( GEOMETRIC_TOLERANCE('a','',#30,#21) GEOMETRIC_TOLERANCE_WITH_DEFINED_UNIT(#31) GEOMETRIC_TOLERANCE_WITH_DEFINED_AREA_UNIT(.CIRCULAR.,#32) FLATNESS_TOLERANCE() );\n\
+#42=( GEOMETRIC_TOLERANCE('m','',#30,#21) MODIFIED_GEOMETRIC_TOLERANCE(.MAXIMUM_MATERIAL_CONDITION.) FLATNESS_TOLERANCE() );\n\
+#43=( GEOMETRIC_TOLERANCE('u','',#30,#21) UNEQUALLY_DISPOSED_GEOMETRIC_TOLERANCE(#31) FLATNESS_TOLERANCE() );\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+
+    #[test]
+    fn pmi_advanced_tolerance_subtypes_round_trip() {
+        let options = StepWriteOptions {
+            schema: crate::write::StepSchema::Ap242,
+            ..StepWriteOptions::default()
+        };
+        let file = parse_text(ADVANCED_TOLERANCE_FIXTURE);
+        let tolerance = &file.pmi().geometric_tolerances[0];
+        assert_eq!(tolerance.defined_unit_size_mm, Some(0.05));
+        assert_eq!(
+            file.pmi().geometric_tolerances[1].area_unit_type.as_deref(),
+            Some("CIRCULAR")
+        );
+        assert_eq!(
+            file.pmi().geometric_tolerances[1].second_unit_size_mm,
+            Some(0.01)
+        );
+        assert_eq!(
+            file.pmi().geometric_tolerances[2]
+                .limit_condition
+                .as_deref(),
+            Some("MAXIMUM_MATERIAL_CONDITION")
+        );
+        assert_eq!(
+            file.pmi().geometric_tolerances[3].displacement_mm,
+            Some(0.05)
+        );
+        let written = write_pmi_step(file.pmi(), &options).unwrap();
+        assert!(
+            written.contains("GEOMETRIC_TOLERANCE_WITH_DEFINED_UNIT(#"),
+            "{written}"
+        );
+        assert!(
+            written.contains("GEOMETRIC_TOLERANCE_WITH_DEFINED_AREA_UNIT(.CIRCULAR.,#"),
+            "{written}"
+        );
+        assert!(
+            written.contains("MODIFIED_GEOMETRIC_TOLERANCE(.MAXIMUM_MATERIAL_CONDITION.)"),
+            "{written}"
+        );
+        assert!(
+            written.contains("UNEQUALLY_DISPOSED_GEOMETRIC_TOLERANCE(#"),
+            "{written}"
+        );
+        let back = parse_text(&written);
+        assert_models_close(file.pmi(), back.pmi());
+    }
+    #[test]
+    fn pmi_shape_aspect_subtypes_and_placed_target_round_trip() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#20=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#21=SHAPE_ASPECT('base','',#20,.T.);\n\
+#22=DERIVED_SHAPE_ASPECT('derived','',#20,.T.);\n\
+#23=APEX('apex','',#20,.T.);\n\
+#24=BETWEEN_SHAPE_ASPECT('between','',#20,.T.);\n\
+#25=GEOMETRIC_ALIGNMENT('align','',#20,.T.);\n\
+#26=PERPENDICULAR_TO('perp','',#20,.T.);\n\
+#27=SHAPE_ASPECT_TRANSITION('trans','',#21,#22);\n\
+#30=DATUM('',$,#20,.F.,'A');\n\
+#31=PLACED_DATUM_TARGET_FEATURE('A','point',#20,.T.,'1');\n\
+#32=SHAPE_ASPECT_RELATIONSHIP('',$,#31,#30);\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        let pmi = file.pmi();
+        let aspect = |id| {
+            pmi.shape_aspects
+                .iter()
+                .find(|item| item.entity_id == id)
+                .unwrap()
+        };
+        assert_eq!(aspect(22).keyword, "derived_shape_aspect");
+        assert_eq!(aspect(23).keyword, "apex");
+        assert_eq!(aspect(24).keyword, "between_shape_aspect");
+        assert_eq!(aspect(25).keyword, "geometric_alignment");
+        assert_eq!(aspect(26).keyword, "perpendicular_to");
+        let relationship = &pmi.shape_aspect_relationships[0];
+        assert_eq!(relationship.keyword, "shape_aspect_transition");
+        assert_eq!(
+            pmi.datums[0].targets[0].keyword,
+            "placed_datum_target_feature"
+        );
+        let text = write_pmi_step(pmi, &StepWriteOptions::default()).unwrap();
+        for keyword in [
+            "DERIVED_SHAPE_ASPECT(",
+            "APEX(",
+            "BETWEEN_SHAPE_ASPECT(",
+            "GEOMETRIC_ALIGNMENT(",
+            "PERPENDICULAR_TO(",
+            "SHAPE_ASPECT_TRANSITION(",
+            "PLACED_DATUM_TARGET_FEATURE(",
+        ] {
+            assert!(text.contains(keyword), "missing {keyword}\n{text}");
+        }
+        let back = parse_text(&text);
+        assert_models_close(pmi, back.pmi());
+    }
+    #[test]
+    fn pmi_common_datum_compartment_elements_round_trip() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#20=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#21=SHAPE_ASPECT('','',#20,.T.);\n\
+#30=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.2),#1);\n\
+#31=DATUM('',$,#20,.F.,'A');\n\
+#32=DATUM('',$,#20,.F.,'B');\n\
+#33=DATUM_REFERENCE_ELEMENT('','',#20,.T.,#31,(.FREE_STATE.));\n\
+#34=DATUM_REFERENCE_ELEMENT('','',#20,.T.,#32,(#35));\n\
+#35=DATUM_REFERENCE_MODIFIER_WITH_VALUE(.DISTANCE.,#36);\n\
+#36=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.1),#1);\n\
+#37=DATUM_SYSTEM('',$,#20,.F.,(#38));\n\
+#38=DATUM_REFERENCE_COMPARTMENT('','',#20,.F.,(#33,#34),$);\n\
+#40=( GEOMETRIC_TOLERANCE('t','',#30,#21) GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE((#37)) FLATNESS_TOLERANCE() );\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        let pmi = file.pmi();
+        let tolerance = &pmi.geometric_tolerances[0];
+        assert_eq!(tolerance.datum_references.len(), 2);
+        assert_eq!(tolerance.datum_references[0].datum, 31);
+        assert_eq!(
+            tolerance.datum_references[0].identification.as_deref(),
+            Some("A")
+        );
+        assert_eq!(
+            tolerance.datum_references[0].modifiers,
+            vec![crate::pmi::PmiDatumModifier::Simple("FREE_STATE".into())]
+        );
+        assert_eq!(tolerance.datum_references[1].datum, 32);
+        assert_eq!(
+            tolerance.datum_references[1].identification.as_deref(),
+            Some("B")
+        );
+        assert_eq!(
+            tolerance.datum_references[1].modifiers,
+            vec![crate::pmi::PmiDatumModifier::WithValue {
+                kind: "DISTANCE".into(),
+                value_mm: 0.1,
+            }]
+        );
+        let options = StepWriteOptions {
+            schema: crate::write::StepSchema::Ap242,
+            ..StepWriteOptions::default()
+        };
+        let text = write_pmi_step(pmi, &options).unwrap();
+        assert!(text.contains("DATUM_REFERENCE_COMPARTMENT("), "{text}");
+        let back = parse_text(&text);
+        assert_models_close(pmi, back.pmi());
+    }
+    #[test]
+    fn pmi_parallel_offset_and_general_datum_reference_round_trip() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#2=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.2),#1);\n\
+#20=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#21=SHAPE_ASPECT('base','',#20,.T.);\n\
+#22=PARALLEL_OFFSET('po',$,#21,.T.,#2);\n\
+#23=DATUM('',$,#20,.F.,'A');\n\
+#24=GENERAL_DATUM_REFERENCE('gdr',$,#20,.T.,#23,(.FREE_STATE.));\n\
+#25=DATUM_REFERENCE_ELEMENT('dre',$,#20,.T.,#23,(#26));\n\
+#26=DATUM_REFERENCE_MODIFIER_WITH_VALUE(.DISTANCE.,#2);\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        let pmi = file.pmi();
+        let aspect = |id| {
+            pmi.shape_aspects
+                .iter()
+                .find(|item| item.entity_id == id)
+                .unwrap()
+        };
+        assert_eq!(aspect(22).keyword, "parallel_offset");
+        assert_eq!(aspect(22).offset, Some(2));
+        let general = aspect(24);
+        assert_eq!(general.keyword, "general_datum_reference");
+        assert_eq!(general.datum_base, Some(23));
+        assert_eq!(
+            general.datum_modifiers,
+            vec![crate::pmi::PmiDatumModifier::Simple("FREE_STATE".into())]
+        );
+        let element = aspect(25);
+        assert_eq!(element.keyword, "datum_reference_element");
+        assert_eq!(element.datum_base, Some(23));
+        assert_eq!(
+            element.datum_modifiers,
+            vec![crate::pmi::PmiDatumModifier::WithValue {
+                kind: "DISTANCE".into(),
+                value_mm: 0.2,
+            }]
+        );
+        let text = write_pmi_step(pmi, &StepWriteOptions::default()).unwrap();
+        assert!(
+            text.contains("PARALLEL_OFFSET('po',$,#21,.T.,#2);"),
+            "{text}"
+        );
+        assert!(
+            text.contains("GENERAL_DATUM_REFERENCE('gdr',$,#20,.T.,#23,(.FREE_STATE.));"),
+            "{text}"
+        );
+        assert!(
+            text.contains("DATUM_REFERENCE_ELEMENT('dre',$,#20,.T.,#23,(#"),
+            "{text}"
+        );
+        let back = parse_text(&text);
+        assert_models_close(pmi, back.pmi());
+    }
+    #[test]
+    fn pmi_common_datum_and_dimension_subtypes_round_trip() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#20=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#21=SHAPE_ASPECT('sa','',#20,.T.);\n\
+#22=SHAPE_ASPECT('sa2','',#20,.T.);\n\
+#23=COMMON_DATUM('cd','desc',#20,.T.,'cdn','cdn-desc',#20,.F.,'C');\n\
+#24=DIMENSIONAL_SIZE_WITH_DATUM_FEATURE('sa','desc',#21,.T.,#22,'dim');\n\
+#25=DIRECTED_DIMENSIONAL_LOCATION('loc','',#21,#22);\n\
+#26=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#24,#27);\n\
+#27=SHAPE_DIMENSION_REPRESENTATION('',(#28),$);\n\
+#29=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#25,#27);\n\
+#28=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.2),#1);\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        let pmi = file.pmi();
+        let common = pmi
+            .shape_aspects
+            .iter()
+            .find(|item| item.entity_id == 23)
+            .unwrap();
+        assert_eq!(common.keyword, "common_datum");
+        assert_eq!(common.datum_name.as_deref(), Some("cdn"));
+        assert_eq!(common.datum_identification.as_deref(), Some("C"));
+        assert_eq!(common.datum_product_definitional, Some(false));
+        let size = pmi
+            .dimensions
+            .iter()
+            .find(|item| item.entity_id == 24)
+            .unwrap();
+        assert_eq!(size.keyword, "dimensional_size_with_datum_feature");
+        assert_eq!(size.shape_aspect_name.as_deref(), Some("sa"));
+        assert_eq!(size.shape_aspect_product_definitional, Some(true));
+        assert_eq!(size.name.as_deref(), Some("dim"));
+        let text = write_pmi_step(pmi, &StepWriteOptions::default()).unwrap();
+        assert!(
+            text.contains("COMMON_DATUM('cd','desc',#20,.T.,'cdn','cdn-desc',#20,.F.,'C');"),
+            "{text}"
+        );
+        assert!(
+            text.contains("DIMENSIONAL_SIZE_WITH_DATUM_FEATURE('sa','desc',#21,.T.,#22,'dim');"),
+            "{text}"
+        );
+        assert!(
+            text.contains("DIRECTED_DIMENSIONAL_LOCATION('loc',$,#21,#22);"),
+            "{text}"
+        );
+        let back = parse_text(&text);
+        assert_models_close(pmi, back.pmi());
     }
 }

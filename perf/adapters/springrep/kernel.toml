@@ -1,0 +1,12 @@
+id = "springrep"
+name = "springrep"
+upstream = "https://github.com/springcraft-ai/springrep"
+pin = "8d83a7c4c439da43a594cc2c40150588430a01b6"
+license = "MIT OR Apache-2.0"
+enabled = true
+workspace = "perf/adapters/springrep"
+toolchain = ""
+profile = "release"
+features = []
+rustflags = []
+sparse = ["/Cargo.toml", "/README.md", "/build.rs", "/src/**"]

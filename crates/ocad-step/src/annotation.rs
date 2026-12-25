@@ -2,21 +2,20 @@
 //! callouts, annotation occurrences, text, symbols, leader lines and
 //! associative links.
 //!
-//! The extraction follows the presentation chains the reference readers use:
-//! views resolve from `CAMERA_MODEL_D3` through `VIEW_VOLUME` and
+//! The extraction follows the presentation chains: views resolve from
+//! `CAMERA_MODEL_D3` through `VIEW_VOLUME` and
 //! `PLANAR_BOX`; callouts decompose into annotation occurrences and their
 //! styled items; text literals and composite text keep placement, alignment,
 //! path and optional planar extent; symbols resolve their definition and
 //! target placement; leader lines keep their point chains.
 
-use std::collections::BTreeMap;
-
 use nalgebra::{Point2, Point3, Vector2, Vector3};
 
 use crate::access::{
-    boolean_param, deep_list_references, enumeration_param, first_string, has_group, number_param,
-    raw_string_param, reference_param, string_param, top_level_references,
+    boolean_param, deep_list_references, entities_matching, enumeration_param, first_string,
+    has_group, number_param, raw_string_param, reference_param, string_param, top_level_references,
 };
+use crate::entity_table::EntityLookup;
 use crate::geom::{MappedFile, tessellated_triangle_is_degenerate, triangle_strip_indices};
 use crate::parser::{Entity, Param};
 
@@ -121,6 +120,8 @@ pub enum CalloutKind {
 pub struct CalloutRecord {
     /// Entity id.
     pub entity_id: u64,
+    /// Source keyword.
+    pub keyword: String,
     /// Callout name.
     pub name: Option<String>,
     /// Callout subtype.
@@ -170,6 +171,8 @@ pub enum OccurrenceKind {
 pub struct AnnotationOccurrenceRecord {
     /// Entity id.
     pub entity_id: u64,
+    /// Source keyword.
+    pub keyword: String,
     /// Occurrence name.
     pub name: Option<String>,
     /// Occurrence subtype.
@@ -186,6 +189,32 @@ pub struct AnnotationOccurrenceRecord {
     pub role: Option<String>,
     /// Placeholder scale value, when present.
     pub scale: Option<f64>,
+}
+
+/// One annotation fill area (`ANNOTATION_FILL_AREA`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnotationFillAreaRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Fill area name.
+    pub name: Option<String>,
+    /// Boundary curve/element references in written order.
+    pub boundaries: Vec<u64>,
+}
+
+/// One annotation fill area occurrence (`ANNOTATION_FILL_AREA_OCCURRENCE`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnotationFillAreaOccurrenceRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Occurrence name.
+    pub name: Option<String>,
+    /// Presentation style assignment references.
+    pub styles: Vec<u64>,
+    /// Styled fill area item reference.
+    pub item: Option<u64>,
+    /// Fill style target geometric item reference.
+    pub fill_style_target: Option<u64>,
 }
 
 /// One text literal.
@@ -492,6 +521,8 @@ pub struct AnnotationAssociationRecord {
 pub struct AnnotationFontRecord {
     /// Entity id.
     pub entity_id: u64,
+    /// Lowercase source keyword.
+    pub keyword: String,
     /// Font name.
     pub name: Option<String>,
     /// Whether this is a text font (curve font otherwise).
@@ -576,6 +607,10 @@ pub struct AnnotationModel {
     pub view_volumes: Vec<ViewVolumeRecord>,
     /// Planar boxes in entity-id order.
     pub planar_boxes: Vec<PlanarBoxRecord>,
+    /// Annotation fill areas in entity-id order.
+    pub fill_areas: Vec<AnnotationFillAreaRecord>,
+    /// Annotation fill area occurrences in entity-id order.
+    pub fill_area_occurrences: Vec<AnnotationFillAreaOccurrenceRecord>,
     /// Callouts in entity-id order.
     pub callouts: Vec<CalloutRecord>,
     /// Callout relationships in entity-id order.
@@ -1204,7 +1239,7 @@ fn first_direct_enumeration(params: &[Param]) -> Option<String> {
     })
 }
 
-fn planar_extent(instances: &BTreeMap<u64, Entity>, id: Option<u64>) -> Option<(f64, f64)> {
+fn planar_extent(instances: &impl EntityLookup, id: Option<u64>) -> Option<(f64, f64)> {
     let entity = instances.get(&id?)?;
     if entity.keyword != "planar_extent" {
         return None;
@@ -1341,10 +1376,12 @@ fn parse_complex_triangulated_surface_set(
 fn parse_callout(entity: &Entity) -> Option<CalloutRecord> {
     let simple = !entity.keyword.contains('&');
     if simple {
-        let kind = match entity.keyword.as_ref() {
-            "draughting_callout" => CalloutKind::Draughting,
+        let kind = match entity.keyword {
+            "draughting_callout" | "draughting_elements" => CalloutKind::Draughting,
             "leader_directed_callout" => CalloutKind::LeaderDirected,
-            "dimension_curve_directed_callout" => CalloutKind::DimensionCurveDirected,
+            "dimension_curve_directed_callout" | "linear_dimension" | "angular_dimension" => {
+                CalloutKind::DimensionCurveDirected
+            }
             "structured_dimension_callout" => CalloutKind::StructuredDimension,
             _ => return None,
         };
@@ -1352,6 +1389,7 @@ fn parse_callout(entity: &Entity) -> Option<CalloutRecord> {
         let contents = deep_list_references(entity.params.get(1));
         return Some(CalloutRecord {
             entity_id: entity.id,
+            keyword: entity.keyword.to_string(),
             name,
             kind,
             contents,
@@ -1374,8 +1412,24 @@ fn parse_callout(entity: &Entity) -> Option<CalloutRecord> {
     };
     let name = first_string(&entity.params);
     let contents = first_list_refs(&entity.params);
+    let keyword = if has_group(entity, "linear_dimension") {
+        "linear_dimension"
+    } else if has_group(entity, "angular_dimension") {
+        "angular_dimension"
+    } else if has_group(entity, "leader_directed_callout") {
+        "leader_directed_callout"
+    } else if has_group(entity, "structured_dimension_callout") {
+        "structured_dimension_callout"
+    } else if has_group(entity, "dimension_curve_directed_callout") {
+        "dimension_curve_directed_callout"
+    } else if has_group(entity, "draughting_elements") {
+        "draughting_elements"
+    } else {
+        "draughting_callout"
+    };
     Some(CalloutRecord {
         entity_id: entity.id,
+        keyword: keyword.to_string(),
         name,
         kind,
         contents,
@@ -1443,8 +1497,25 @@ fn parse_occurrence(entity: &Entity, kind: OccurrenceKind) -> AnnotationOccurren
             }
         }
     }
+    let keyword = if simple {
+        entity.keyword.to_string()
+    } else {
+        match kind {
+            OccurrenceKind::Annotation => "annotation_occurrence",
+            OccurrenceKind::Text => "annotation_text_occurrence",
+            OccurrenceKind::Curve => "annotation_curve_occurrence",
+            OccurrenceKind::Symbol => "annotation_symbol_occurrence",
+            OccurrenceKind::Placeholder => "annotation_placeholder_occurrence",
+            OccurrenceKind::PlaceholderWithLeaderLine => {
+                "annotation_placeholder_occurrence_with_leader_line"
+            }
+            OccurrenceKind::Tessellated => "tessellated_annotation_occurrence",
+        }
+        .to_string()
+    };
     AnnotationOccurrenceRecord {
         entity_id: entity.id,
+        keyword,
         name,
         kind,
         styles,
@@ -1458,7 +1529,7 @@ fn parse_occurrence(entity: &Entity, kind: OccurrenceKind) -> AnnotationOccurren
 
 fn parse_text_record(
     entity: &Entity,
-    instances: &BTreeMap<u64, Entity>,
+    instances: &impl EntityLookup,
     with_extent: bool,
 ) -> AnnotationTextRecord {
     let params = &entity.params;
@@ -1486,40 +1557,40 @@ fn parse_text_record(
 }
 
 fn parse_symbol(entity: &Entity) -> Option<AnnotationSymbolRecord> {
-    let (kind, name, definition, target) = match entity.keyword.as_ref() {
+    let (kind, name, definition, target) = match entity.keyword {
         "defined_symbol" => (
             SymbolKind::Defined,
-            string_param(entity.params.first()),
+            raw_string_param(entity.params.first()),
             reference_param(entity.params.get(1)),
             reference_param(entity.params.get(2)),
         ),
         "pre_defined_symbol" => (
             SymbolKind::PreDefined,
-            string_param(entity.params.first()),
+            raw_string_param(entity.params.first()),
             None,
             None,
         ),
         "pre_defined_marker" => (
             SymbolKind::PreDefinedMarker,
-            string_param(entity.params.first()),
+            raw_string_param(entity.params.first()),
             None,
             None,
         ),
         "pre_defined_point_marker_symbol" => (
             SymbolKind::PreDefinedPointMarker,
-            string_param(entity.params.first()),
+            raw_string_param(entity.params.first()),
             None,
             None,
         ),
         "pre_defined_dimension_symbol" => (
             SymbolKind::PreDefinedDimension,
-            string_param(entity.params.first()),
+            raw_string_param(entity.params.first()),
             None,
             None,
         ),
         "pre_defined_terminator_symbol" => (
             SymbolKind::PreDefinedTerminator,
-            string_param(entity.params.first()),
+            raw_string_param(entity.params.first()),
             None,
             None,
         ),
@@ -1535,7 +1606,7 @@ fn parse_symbol(entity: &Entity) -> Option<AnnotationSymbolRecord> {
 }
 
 fn parse_leader(entity: &Entity) -> Option<LeaderLineRecord> {
-    let (kind, points_index, target_index) = match entity.keyword.as_ref() {
+    let (kind, points_index, target_index) = match entity.keyword {
         "annotation_to_model_leader_line" => (LeaderKind::AnnotationToModel, 1, None),
         "auxiliary_leader_line" => (LeaderKind::Auxiliary, 1, Some(2)),
         _ => return None,
@@ -1552,7 +1623,7 @@ fn parse_leader(entity: &Entity) -> Option<LeaderLineRecord> {
 }
 
 fn parse_association(entity: &Entity) -> Option<AnnotationAssociationRecord> {
-    match entity.keyword.as_ref() {
+    match entity.keyword {
         "annotation_occurrence_associativity" => Some(AnnotationAssociationRecord {
             entity_id: entity.id,
             kind: AssociationKind::OccurrenceAssociativity,
@@ -1607,9 +1678,85 @@ fn parse_draughting_model(entity: &Entity) -> Option<DraughtingModelRecord> {
     })
 }
 
-fn extract_model(instances: &BTreeMap<u64, Entity>) -> AnnotationModel {
+fn is_annotation_keyword(keyword: &str) -> bool {
+    if !keyword.contains('&') {
+        return matches!(
+            keyword,
+            "draughting_model"
+                | "model_geometric_view"
+                | "default_model_geometric_view"
+                | "camera_model_d3"
+                | "view_volume"
+                | "planar_box"
+                | "annotation_fill_area"
+                | "annotation_fill_area_occurrence"
+                | "draughting_callout"
+                | "draughting_elements"
+                | "leader_directed_callout"
+                | "dimension_curve_directed_callout"
+                | "structured_dimension_callout"
+                | "linear_dimension"
+                | "angular_dimension"
+                | "draughting_callout_relationship"
+                | "dimension_callout_relationship"
+                | "annotation_occurrence"
+                | "draughting_annotation_occurrence"
+                | "annotation_text_occurrence"
+                | "annotation_curve_occurrence"
+                | "dimension_curve"
+                | "leader_curve"
+                | "projection_curve"
+                | "annotation_symbol_occurrence"
+                | "terminator_symbol"
+                | "leader_terminator"
+                | "dimension_curve_terminator"
+                | "annotation_placeholder_occurrence"
+                | "annotation_placeholder_occurrence_with_leader_line"
+                | "tessellated_annotation_occurrence"
+                | "text_literal"
+                | "text_literal_with_extent"
+                | "composite_text"
+                | "composite_text_with_extent"
+                | "tessellated_curve_set"
+                | "tessellated_geometric_set"
+                | "complex_triangulated_surface_set"
+                | "defined_symbol"
+                | "pre_defined_symbol"
+                | "pre_defined_marker"
+                | "pre_defined_point_marker_symbol"
+                | "pre_defined_dimension_symbol"
+                | "pre_defined_terminator_symbol"
+                | "symbol_target"
+                | "symbol_colour"
+                | "symbol_style"
+                | "annotation_to_model_leader_line"
+                | "auxiliary_leader_line"
+                | "annotation_occurrence_associativity"
+                | "dimension_text_associativity"
+                | "draughting_pre_defined_curve_font"
+                | "draughting_pre_defined_text_font"
+                | "pre_defined_curve_font"
+                | "drawing_definition"
+                | "drawing_revision"
+                | "drawing_sheet_revision"
+                | "drawing_sheet_revision_usage"
+                | "draughting_title"
+        );
+    }
+    keyword.split('&').any(|group| {
+        matches!(
+            group,
+            "draughting_model"
+                | "tessellated_geometric_set"
+                | "draughting_callout"
+                | "annotation_occurrence"
+        )
+    })
+}
+
+fn extract_model(instances: &impl EntityLookup) -> AnnotationModel {
     let mut out = AnnotationModel::default();
-    for entity in instances.values() {
+    for entity in entities_matching(instances, is_annotation_keyword) {
         let id = entity.id;
         if let Some(record) = parse_draughting_model(entity) {
             out.models.push(record);
@@ -1652,6 +1799,21 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> AnnotationModel {
                 height: number_param(entity.params.get(2)),
                 placement: reference_param(entity.params.get(3)),
             });
+        } else if entity.keyword == "annotation_fill_area" {
+            out.fill_areas.push(AnnotationFillAreaRecord {
+                entity_id: id,
+                name: string_param(entity.params.first()),
+                boundaries: deep_list_references(entity.params.get(1)),
+            });
+        } else if entity.keyword == "annotation_fill_area_occurrence" {
+            out.fill_area_occurrences
+                .push(AnnotationFillAreaOccurrenceRecord {
+                    entity_id: id,
+                    name: string_param(entity.params.first()),
+                    styles: deep_list_references(entity.params.get(1)),
+                    item: reference_param(entity.params.get(2)),
+                    fill_style_target: reference_param(entity.params.get(3)),
+                });
         } else if let Some(callout) = parse_callout(entity) {
             out.callouts.push(callout);
         } else if entity.keyword == "draughting_callout_relationship"
@@ -1719,9 +1881,11 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> AnnotationModel {
             out.associations.push(association);
         } else if entity.keyword == "draughting_pre_defined_curve_font"
             || entity.keyword == "draughting_pre_defined_text_font"
+            || entity.keyword == "pre_defined_curve_font"
         {
             out.fonts.push(AnnotationFontRecord {
                 entity_id: id,
+                keyword: entity.keyword.to_string(),
                 name: string_param(entity.params.first()),
                 text: entity.keyword == "draughting_pre_defined_text_font",
             });
@@ -1769,13 +1933,17 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> AnnotationModel {
 
 fn simple_occurrence_kind(entity: &Entity) -> Option<OccurrenceKind> {
     if !entity.keyword.contains('&') {
-        return match entity.keyword.as_ref() {
+        return match entity.keyword {
             "annotation_occurrence" | "draughting_annotation_occurrence" => {
                 Some(OccurrenceKind::Annotation)
             }
             "annotation_text_occurrence" => Some(OccurrenceKind::Text),
             "annotation_curve_occurrence" => Some(OccurrenceKind::Curve),
-            "annotation_symbol_occurrence" => Some(OccurrenceKind::Symbol),
+            "dimension_curve" | "leader_curve" | "projection_curve" => Some(OccurrenceKind::Curve),
+            "annotation_symbol_occurrence"
+            | "terminator_symbol"
+            | "leader_terminator"
+            | "dimension_curve_terminator" => Some(OccurrenceKind::Symbol),
             "annotation_placeholder_occurrence" => Some(OccurrenceKind::Placeholder),
             "annotation_placeholder_occurrence_with_leader_line" => {
                 Some(OccurrenceKind::PlaceholderWithLeaderLine)
@@ -1799,7 +1967,7 @@ fn simple_occurrence_kind(entity: &Entity) -> Option<OccurrenceKind> {
 }
 
 /// Extracts annotation presentation records from the buffered instances.
-pub(crate) fn extract_annotation(instances: &BTreeMap<u64, Entity>, file: &mut MappedFile) {
+pub(crate) fn extract_annotation(instances: &impl EntityLookup, file: &mut MappedFile) {
     let annotation = extract_model(instances);
     file.annotations = annotation;
 }

@@ -55,20 +55,50 @@ pub struct Lexer {
 }
 
 /// Interns a lowercased keyword or enumeration spelling to a leaked static
-/// string. The vocabulary of STEP keywords is bounded, so the table stops
-/// growing after the first occurrences; tokens therefore never allocate.
-pub(crate) fn intern_keyword(text: &str) -> &'static str {
+/// string. Lookups hash the lowered bytes directly, avoiding UTF-8 validation
+/// on every repeated spelling; the vocabulary is bounded, so tokens stop
+/// allocating after the first occurrence.
+pub(crate) fn intern_lowercase_bytes(bytes: &[u8]) -> &'static str {
     use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static TABLE: OnceLock<Mutex<HashMap<&'static str, &'static str>>> = OnceLock::new();
-    let table = TABLE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut table = table.lock().expect("intern table poisoned");
-    if let Some(interned) = table.get(text) {
+    use std::sync::{OnceLock, RwLock};
+    static TABLE: OnceLock<RwLock<HashMap<Vec<u8>, &'static str>>> = OnceLock::new();
+    let table = TABLE.get_or_init(|| RwLock::new(HashMap::new()));
+    {
+        let guard = match table.read() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(interned) = guard.get(bytes).copied() {
+            return interned;
+        }
+    }
+    let mut guard = match table.write() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(interned) = guard.get(bytes).copied() {
         return interned;
     }
-    let leaked: &'static str = Box::leak(text.to_string().into_boxed_str());
-    table.insert(leaked, leaked);
+    let leaked: &'static str = match std::str::from_utf8(bytes) {
+        Ok(text) => Box::leak(text.to_owned().into_boxed_str()),
+        Err(_) => Box::leak(String::from_utf8_lossy(bytes).into_owned().into_boxed_str()),
+    };
+    guard.insert(leaked.as_bytes().to_vec(), leaked);
     leaked
+}
+
+/// Lowercases and interns an ASCII keyword token without a heap allocation
+/// for the common short spellings.
+fn intern_ascii_keyword(bytes: &[u8]) -> &'static str {
+    let mut stack = [0u8; 64];
+    if bytes.len() <= stack.len() {
+        for (slot, byte) in stack.iter_mut().zip(bytes) {
+            *slot = byte.to_ascii_lowercase();
+        }
+        return intern_lowercase_bytes(&stack[..bytes.len()]);
+    }
+    let lowered: Vec<u8> = bytes.iter().map(u8::to_ascii_lowercase).collect();
+    intern_lowercase_bytes(&lowered)
 }
 
 impl Lexer {
@@ -85,7 +115,7 @@ impl Lexer {
     /// Feeds a chunk and returns every token completed by it.
     pub fn feed(&mut self, chunk: &[u8]) -> Result<Vec<Token>, StepError> {
         self.buf.extend_from_slice(chunk);
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(chunk.len() / 3);
         while let Some(token) = self.lex_one()? {
             out.push(token);
         }
@@ -224,10 +254,14 @@ impl Lexer {
         if self.need_more(end) {
             return Ok(None);
         }
-        let id = std::str::from_utf8(&self.buf[start..end])
-            .ok()
-            .and_then(|text| text.parse::<u64>().ok())
-            .ok_or(StepError::BadEntityReference(self.offset()))?;
+        let mut id = 0u64;
+        for &byte in &self.buf[start..end] {
+            let digit = u64::from(byte - b'0');
+            id = id
+                .checked_mul(10)
+                .and_then(|value| value.checked_add(digit))
+                .ok_or(StepError::BadEntityReference(self.offset()))?;
+        }
         self.pos = end;
         Ok(Some(Token::EntityId(id)))
     }
@@ -312,12 +346,9 @@ impl Lexer {
         if self.need_more(end) {
             return Ok(None);
         }
-        let text = std::str::from_utf8(&self.buf[start..end])
-            .map_err(|_| StepError::UnexpectedByte(self.buf[start], self.offset()))?;
+        let token = intern_ascii_keyword(&self.buf[start..end]);
         self.pos = end;
-        Ok(Some(Token::Keyword(intern_keyword(
-            &text.to_ascii_lowercase(),
-        ))))
+        Ok(Some(Token::Keyword(token)))
     }
 
     fn lex_enumeration(&mut self) -> Result<Option<Token>, StepError> {
@@ -337,12 +368,9 @@ impl Lexer {
                 self.offset(),
             ));
         }
-        let text = std::str::from_utf8(&self.buf[start..end])
-            .map_err(|_| StepError::UnexpectedByte(b'.', self.offset()))?;
+        let token = intern_ascii_keyword(&self.buf[start..end]);
         self.pos = end + 1;
-        Ok(Some(Token::Enumeration(intern_keyword(
-            &text.to_ascii_lowercase(),
-        ))))
+        Ok(Some(Token::Enumeration(token)))
     }
 
     fn lex_binary(&mut self) -> Result<Option<Token>, StepError> {
@@ -369,6 +397,47 @@ impl Lexer {
     fn lex_string(&mut self) -> Result<Option<Token>, StepError> {
         let entry = self.pos;
         let error_at = |lexer: &Lexer| StepError::UnterminatedString(lexer.base + entry as u64);
+        let start = entry + 1;
+        let mut scan = start;
+        while scan < self.buf.len() {
+            match self.buf[scan] {
+                b'\\' => break,
+                b'\'' => {
+                    if self.need_more(scan + 1) {
+                        self.pos = entry;
+                        return Ok(None);
+                    }
+                    if scan + 1 < self.buf.len() && self.buf[scan + 1] == b'\'' {
+                        break;
+                    }
+                    let mut next = scan + 1;
+                    while next < self.buf.len()
+                        && matches!(self.buf[next], b' ' | b'\t' | b'\r' | b'\n')
+                    {
+                        next += 1;
+                    }
+                    if next >= self.buf.len() || self.buf[next] == b')' || self.buf[next] == b',' {
+                        let bytes = &self.buf[start..scan];
+                        let text = match std::str::from_utf8(bytes) {
+                            Ok(text) => text.to_owned(),
+                            Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+                        };
+                        self.pos = scan + 1;
+                        return Ok(Some(Token::Str(text)));
+                    }
+                    break;
+                }
+                _ => scan += 1,
+            }
+        }
+        if scan >= self.buf.len() {
+            self.pos = entry;
+            return if self.eof {
+                Err(error_at(self))
+            } else {
+                Ok(None)
+            };
+        }
         self.pos += 1; // opening quote
         let mut out: Vec<u8> = Vec::new();
         let mut code_page = 0u8;
@@ -384,8 +453,8 @@ impl Lexer {
             let b = self.buf[self.pos];
             match b {
                 b'\'' => {
-                    // Close rule (aligned with the reference scanner): the
-                    // string ends here when the blanks after this apostrophe
+                    // Close rule: the string ends here when the blanks after
+                    // this apostrophe
                     // are followed by `)` or `,` (or input ends); a doubled
                     // apostrophe is one content quote; anything else is an
                     // undoubled content apostrophe (files carry those inside
@@ -415,8 +484,8 @@ impl Lexer {
                     // Escape dispatch. Every branch either rewinds to `entry`
                     // and returns "need more input" on truncation, or falls
                     // back to keeping the backslash as literal data when the
-                    // form is unknown or malformed — the reference
-                    // implementations never fail a file on a bad escape.
+                    // form is unknown or malformed: a bad escape never fails
+                    // a file.
                     self.pos += 1;
                     if self.need_more(self.pos) {
                         self.pos = entry;
@@ -579,7 +648,7 @@ impl Lexer {
 
     /// Scans a `\X2\/\X4\ ... \X0\` segment of hexadecimal code units:
     /// UTF-16BE groups of four digits (three-digit groups occur in files and
-    /// are accepted like the reference decode does) or UTF-32 groups of
+    /// are accepted) or UTF-32 groups of
     /// eight. A non-hex byte ends the segment where the content stops (files
     /// occur without the `\X0\` terminator before the closing quote),
     /// leaving the rest for ordinary processing. Returns `false` (with the
@@ -844,7 +913,7 @@ mod tests {
             vec![
                 EntityId(12),
                 Assign,
-                Keyword("cylinder".into()),
+                Keyword("cylinder"),
                 ListOpen,
                 Str("a".into()),
                 Comma,
@@ -852,7 +921,7 @@ mod tests {
                 Comma,
                 Int(42),
                 Comma,
-                Enumeration("t".into()),
+                Enumeration("t"),
                 Comma,
                 Dollar,
                 Comma,

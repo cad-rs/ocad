@@ -64,7 +64,7 @@ impl Frame {
 #[derive(Clone)]
 struct Record {
     kind: String,
-    params: Vec<Param>,
+    params: Box<[Param]>,
     groups: Vec<(String, Vec<Param>)>,
 }
 
@@ -115,11 +115,11 @@ impl EntitySink for Collector {
         let groups = self
             .pending
             .take()
-            .unwrap_or_else(|| vec![(entity.keyword.clone().into_owned(), entity.params.clone())]);
+            .unwrap_or_else(|| vec![(entity.keyword.to_owned(), entity.params.to_vec())]);
         self.records.insert(
             entity.id,
             Record {
-                kind: entity.keyword.clone().into_owned(),
+                kind: entity.keyword.to_owned(),
                 params: entity.params,
                 groups,
             },
@@ -166,6 +166,8 @@ fn flatten_numbers(params: &[Param], out: &mut Vec<f64>) {
         match p {
             Param::Int(v) => out.push(*v as f64),
             Param::Real(v) => out.push(*v),
+            Param::Coords2(values) => out.extend_from_slice(values),
+            Param::Coords3(values) => out.extend_from_slice(values.as_slice()),
             Param::List(items) => flatten_numbers(items, out),
             Param::Typed(_, inner) => flatten_numbers(std::slice::from_ref(inner), out),
             _ => {}
@@ -183,6 +185,9 @@ fn numbers(rec: &Record) -> Vec<f64> {
 /// `DIRECTION`): the last three-number list among its parameters.
 fn point_like(rec: &Record) -> Option<Point3<f64>> {
     for p in rec.params.iter().rev() {
+        if let Param::Coords3(values) = p {
+            return Some(Point3::new(values[0], values[1], values[2]));
+        }
         if let Param::List(items) = p {
             let mut v = Vec::with_capacity(3);
             let mut ok = true;
@@ -646,12 +651,12 @@ fn resolve_unit(
     if rec.has("si_unit") {
         let params = rec.group_params("si_unit").unwrap_or(&[]);
         let prefix = match params.first() {
-            Some(Param::Enumeration(e)) => e.as_str(),
+            Some(Param::Enumeration(e)) => &**e,
             Some(Param::Unset) | None => "",
             _ => return Err(format!("unrecognised length unit in entity #{id}")),
         };
         let name = match params.get(1) {
-            Some(Param::Enumeration(e)) => e.as_str(),
+            Some(Param::Enumeration(e)) => &**e,
             _ => return Err(format!("unrecognised length unit in entity #{id}")),
         };
         if name != "metre" {

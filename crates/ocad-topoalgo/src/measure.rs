@@ -11,12 +11,13 @@
 //! checkable to machine precision.
 
 use ocad_brep::{Body, Curve3, Surface};
+use ocad_kernel::fast_path::fast_path_enabled;
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeUse, FaceUse, SolidId};
 
 use crate::domain::{
     DomainError, loop_uv_signed_area, loop_uv_signed_area_sampled, planar_loop_area_along,
-    project_surface_uv, surface_to_uv, surface_to_uv_seeded,
+    surface_to_uv, surface_to_uv_seeded,
 };
 
 impl From<DomainError> for MeasureError {
@@ -73,14 +74,7 @@ pub fn face_volume(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, 
     let canonical = crate::domain::canonical_surface(&geometry.surface);
     let surface = canonical.as_ref().unwrap_or(&geometry.surface);
     if let Surface::Offset(_) = surface {
-        return offset_face_volume(
-            body,
-            use_.face,
-            surface,
-            geometry.window,
-            loops,
-            geometry.sense,
-        );
+        return offset_face_volume(body, surface, geometry.window, loops, geometry.sense);
     }
     // The geometric plane covers the oblique planar patches too: the
     // integral runs along the loop in space, not in the carrier's own
@@ -213,6 +207,9 @@ pub fn face_volume(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, 
             if is_bilinear_patch(spline) {
                 return bilinear_face_volume(body, use_, spline);
             }
+            if spline_face_covers_domain(body, use_.face, spline)? {
+                return spline_full_face_volume(spline, geometry.sense);
+            }
             if spline.u_period().is_some() && cancelled_loops_ignoring_degenerate(body, loops)? {
                 return spline_full_face_volume(spline, geometry.sense);
             }
@@ -302,11 +299,15 @@ fn extrusion_face_volume(
     surface: &ocad_brep::ExtrusionSurface,
 ) -> Result<f64, MeasureError> {
     let parameterized = Surface::Extrusion(surface.clone());
-    let (domain_lo, domain_hi) = surface.u_domain();
-    if !(domain_lo.is_finite() && domain_hi.is_finite() && domain_hi > domain_lo) {
+    let (raw_lo, raw_hi) = surface.u_domain();
+    let period = extrusion_period(&surface.basis);
+    if period.is_some() && !(raw_lo.is_finite() && raw_hi.is_finite() && raw_hi > raw_lo) {
         return Err(MeasureError::Unsupported);
     }
-    let period = extrusion_period(&surface.basis);
+    // An unbounded non-periodic basis (a parabola or hyperbola) has no
+    // natural left end; any finite anchor works because only potential
+    // differences around a closed loop enter the integral.
+    let domain_lo = if raw_lo.is_finite() { raw_lo } else { 0.0 };
     let period_integral = match period {
         Some(p) => Some(extrusion_integral(
             &surface.basis,
@@ -723,7 +724,7 @@ fn spline_full_face_volume(
     {
         return Err(MeasureError::Unsupported);
     }
-    let order = 8usize;
+    let order = 24usize;
     let xs = ocad_math::gauss_points::gauss_points(order);
     let ws = ocad_math::gauss_points::gauss_weights(order);
     let spans = |knots: &[f64], lo: f64, hi: f64| -> Vec<(f64, f64)> {
@@ -763,6 +764,115 @@ fn spline_full_face_volume(
     }
     let sign = if sense { 1.0 } else { -1.0 };
     Ok(sign * total / 3.0)
+}
+
+/// Whether every boundary edge of a spline face runs along the natural
+/// parameter domain border, so the face spans the whole surface domain with
+/// only collapsed-pole borders omitted from the topological loops.
+fn spline_face_covers_domain(
+    body: &Body,
+    face: ocad_topo::FaceId,
+    spline: &ocad_geom::BSplineSurface,
+) -> Result<bool, MeasureError> {
+    if !fast_path_enabled() {
+        return Ok(false);
+    }
+    let ((u0, u1), (v0, v1)) = spline.domain();
+    if !(u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite() && u1 > u0 && v1 > v0)
+    {
+        return Ok(false);
+    }
+    let loops = body.topo().face_loops(face).ok_or(MeasureError::Missing)?;
+    let surface = Surface::Spline(spline.clone());
+    let tol_u = 1.0e-5 * (u1 - u0).max(1.0);
+    let tol_v = 1.0e-5 * (v1 - v0).max(1.0);
+    let u_period = spline.u_period();
+    let v_period = spline.v_period();
+    let on_border = |x: f64, lo: f64, hi: f64, period: Option<f64>, tol: f64| -> bool {
+        match period {
+            Some(p) if p > 0.0 => {
+                let r = (x - lo).rem_euclid(p);
+                r <= tol || p - r <= tol
+            }
+            _ => (x - lo).abs() <= tol || (hi - x).abs() <= tol,
+        }
+    };
+    let mut any_edge = false;
+    for loop_ in loops {
+        for use_ in &loop_.uses {
+            let edge = body.edge(use_.edge).map_err(|_| MeasureError::Missing)?;
+            if edge.degenerated {
+                continue;
+            }
+            any_edge = true;
+            let (lo, hi) = if edge.range.0 <= edge.range.1 {
+                (edge.range.0, edge.range.1)
+            } else {
+                (edge.range.1, edge.range.0)
+            };
+            for fraction in [0.2, 0.5, 0.8] {
+                let t = lo + (hi - lo) * fraction;
+                let point = edge.curve.point(t).map_err(|_| MeasureError::Missing)?;
+                let Ok((u, v)) = surface_to_uv_seeded(&surface, point, None) else {
+                    return Ok(false);
+                };
+                if !on_border(u, u0, u1, u_period, tol_u) && !on_border(v, v0, v1, v_period, tol_v)
+                {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(any_edge)
+}
+
+/// Full-domain area of a spline face spanning the natural domain:
+/// tensor-product Gauss quadrature over the knot spans of `|Su x Sv|`.
+fn spline_full_face_area(spline: &ocad_geom::BSplineSurface) -> Result<f64, MeasureError> {
+    let ((u0, u1), (v0, v1)) = spline.domain();
+    if !(u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite() && u1 > u0 && v1 > v0)
+    {
+        return Err(MeasureError::Unsupported);
+    }
+    let order = ocad_math::gauss_points::GAUSS_POINTS_MAX;
+    let xs = ocad_math::gauss_points::gauss_points(order);
+    let ws = ocad_math::gauss_points::gauss_weights(order);
+    let spans = |knots: &[f64], lo: f64, hi: f64| -> Vec<(f64, f64)> {
+        let mut out = Vec::new();
+        for pair in knots.windows(2) {
+            if pair[1] > pair[0] && pair[0] >= lo && pair[1] <= hi {
+                out.push((pair[0], pair[1]));
+            }
+        }
+        if out.is_empty() {
+            out.push((lo, hi));
+        }
+        out
+    };
+    let u_spans = spans(spline.knots_u(), u0, u1);
+    let v_spans = spans(spline.knots_v(), v0, v1);
+    let mut total = 0.0;
+    for &(ua, ub) in &u_spans {
+        let half_u = 0.5 * (ub - ua);
+        let mut inner = 0.0;
+        for &(va, vb) in &v_spans {
+            let half_v = 0.5 * (vb - va);
+            let mut span_sum = 0.0;
+            for (iu, &xu) in xs.iter().enumerate() {
+                let u = ua + half_u * (xu + 1.0);
+                for (iv, &xv) in xs.iter().enumerate() {
+                    let v = va + half_v * (xv + 1.0);
+                    let (_, du, dv) = spline
+                        .point_and_derivatives(u, v)
+                        .map_err(|_| MeasureError::Unsupported)?;
+                    span_sum += ws[iu] * ws[iv] * du.cross(&dv).norm();
+                }
+            }
+            inner += span_sum * half_v;
+        }
+        total += inner * half_u;
+    }
+    Ok(total.abs())
 }
 
 /// Divergence volume of a trimmed non-planar B-spline face: the boundary
@@ -938,7 +1048,8 @@ fn spline_boundary_integral(
                 let (g00, g01, g11) = (su.dot(&su), su.dot(&sv), sv.dot(&sv));
                 let det = g00 * g11 - g01 * g01;
                 if !det.is_finite() || det <= 1.0e-30 {
-                    return Err(MeasureError::Unsupported);
+                    // Singular boundary nodes carry no defined parameter rates.
+                    continue;
                 }
                 let (a, b) = (su.dot(&dp), sv.dot(&dp));
                 let integrand = if use_v_primitive {
@@ -964,6 +1075,9 @@ fn spline_boundary_integral(
 /// both directions over four unit-weight poles, where the point and the
 /// first partials are polynomial in the parameters.
 fn is_bilinear_patch(spline: &ocad_geom::BSplineSurface) -> bool {
+    if !fast_path_enabled() {
+        return false;
+    }
     spline.degree_u() == 1
         && spline.degree_v() == 1
         && spline.n_u() == 2
@@ -1051,7 +1165,8 @@ fn bilinear_face_volume(
                 let (g00, g01, g11) = (su.dot(&su), su.dot(&sv), sv.dot(&sv));
                 let det = g00 * g11 - g01 * g01;
                 if !det.is_finite() || det <= 1.0e-30 {
-                    return Err(MeasureError::Unsupported);
+                    // Singular boundary nodes carry no defined parameter rates.
+                    continue;
                 }
                 let (a, b) = (su.dot(&dp), sv.dot(&dp));
                 let u_speed = (g11 * a - g01 * b) / det;
@@ -1301,10 +1416,21 @@ pub fn face_area(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, Me
     if loops.is_empty() {
         return natural_area(surface);
     }
-    if crate::domain::plane_view(surface).is_some() {
+    if fast_path_enabled() && crate::domain::plane_view(surface).is_some() {
         let mut area = 0.0;
         for loop_index in 0..loops.len() {
             area += signed_uv_area(body, use_.face, loop_index)?;
+        }
+        return Ok(area.abs());
+    }
+    // A planar spline (or other geometric-plane carrier) whose
+    // parameterization is not the plane's own: integrate the loop in space.
+    if let Some(plane) = crate::domain::geometric_plane(surface) {
+        let n_out = body.face_outward_normal(use_.face, plane.normal());
+        let mut area = 0.0;
+        for loop_index in 0..loops.len() {
+            area +=
+                planar_loop_area_along(body, use_.face, loop_index, n_out).map_err(domain_map)?;
         }
         return Ok(area.abs());
     }
@@ -1328,10 +1454,16 @@ pub fn face_area(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, Me
         return Ok(s.radius() * uv_area.abs());
     }
     if let Surface::Spline(s) = surface {
+        if spline_face_covers_domain(body, use_.face, s)? {
+            return spline_full_face_area(s);
+        }
+        if s.u_period().is_some() && cancelled_loops_ignoring_degenerate(body, loops)? {
+            return spline_full_face_area(s);
+        }
         return spline_face_area(body, use_.face, s);
     }
     if let Surface::Offset(_) = surface {
-        return offset_face_area(body, use_.face, surface, geometry.window, loops);
+        return offset_face_area(body, surface, geometry.window, loops);
     }
     let mut uv_area = 0.0;
     for loop_index in 0..loops.len() {
@@ -1488,7 +1620,7 @@ fn edge_quadrature(curve: &Curve3, start: f64, end: f64) -> Vec<(f64, f64)> {
 /// Boundary quadrature for volume/area loop integrals; a spline edge with
 /// many knot spans (a converted boolean curve) uses one Gauss rule over the
 /// whole window rather than a rule per span.
-fn boundary_edge_quadrature(curve: &Curve3, start: f64, end: f64) -> Vec<(f64, f64)> {
+pub(crate) fn boundary_edge_quadrature(curve: &Curve3, start: f64, end: f64) -> Vec<(f64, f64)> {
     if let Curve3::Spline(spline) = curve {
         let (lo, hi) = if start <= end {
             (start, end)
@@ -1645,49 +1777,6 @@ fn spline_face_area(
     Ok(spline_boundary_integral(body, face, spline, &density)?.abs())
 }
 
-/// The uv bounding box of a face's boundary loops, sampled from their
-/// attached pcurves: the loop-projected reach of faces whose carrier's
-/// natural domain is unbounded or narrower than the mitre network's
-/// reach (a small pad keeps the boundary walk inside the box).
-fn loop_uv_bounds(
-    body: &Body,
-    face: ocad_topo::FaceId,
-    loops: &[ocad_topo::Loop],
-) -> Option<(f64, f64, f64, f64)> {
-    let mut u_lo = f64::INFINITY;
-    let mut u_hi = f64::NEG_INFINITY;
-    let mut v_lo = f64::INFINITY;
-    let mut v_hi = f64::NEG_INFINITY;
-    for loop_ in loops {
-        for use_ in &loop_.uses {
-            let pcurve = body
-                .face_pcurve_for_use(face, use_.edge, use_.sense)
-                .or_else(|| body.face_pcurve(face, use_.edge))?;
-            let range = body.edge(use_.edge).ok()?.range;
-            for index in 0..=32 {
-                let t = range.0 + (range.1 - range.0) * (index as f64 / 32.0);
-                let uv = pcurve.curve.point(t);
-                u_lo = u_lo.min(uv.x);
-                u_hi = u_hi.max(uv.x);
-                v_lo = v_lo.min(uv.y);
-                v_hi = v_hi.max(uv.y);
-            }
-        }
-    }
-    if !(u_lo.is_finite()
-        && u_hi.is_finite()
-        && v_lo.is_finite()
-        && v_hi.is_finite()
-        && u_hi > u_lo
-        && v_hi > v_lo)
-    {
-        return None;
-    }
-    let pad_u = 0.01 * (u_hi - u_lo);
-    let pad_v = 0.01 * (v_hi - v_lo);
-    Some((u_lo - pad_u, u_hi + pad_u, v_lo - pad_v, v_hi + pad_v))
-}
-
 /// Area of a face on a non-canonical offset surface. The analytic and
 /// planar-spline bases reduce to canonical carriers above; the remaining
 /// bases (a surface of revolution or a general spline) keep the offset
@@ -1698,20 +1787,17 @@ fn loop_uv_bounds(
 /// projection bounded by the face window (or the finite natural domain).
 fn offset_face_area(
     body: &Body,
-    face: ocad_topo::FaceId,
     surface: &Surface,
     window: Option<(f64, f64, f64, f64)>,
     loops: &[ocad_topo::Loop],
 ) -> Result<f64, MeasureError> {
     let integrand = |u: f64, v: f64| -> Result<f64, MeasureError> {
-        // Extended evaluation: the mitre network's uv reach sits past the
-        // source trimming, and the box comes from the loops' own reach.
         let (_, du, dv) = surface
-            .point_and_derivatives_extended(u, v)
+            .point_and_derivatives(u, v)
             .map_err(|_| MeasureError::Unsupported)?;
         Ok(du.cross(&dv).norm())
     };
-    Ok(offset_face_integral(body, face, surface, window, loops, integrand)?.abs())
+    Ok(offset_face_integral(body, surface, window, loops, integrand)?.abs())
 }
 
 /// Divergence volume contribution of a face on a non-canonical offset
@@ -1721,21 +1807,18 @@ fn offset_face_area(
 /// relative to the offset carrier's parametrization.
 fn offset_face_volume(
     body: &Body,
-    face: ocad_topo::FaceId,
     surface: &Surface,
     window: Option<(f64, f64, f64, f64)>,
     loops: &[ocad_topo::Loop],
     sense: bool,
 ) -> Result<f64, MeasureError> {
     let integrand = |u: f64, v: f64| -> Result<f64, MeasureError> {
-        // Extended evaluation, for the same loop-box reach as the area
-        // integrand above.
         let (point, du, dv) = surface
-            .point_and_derivatives_extended(u, v)
+            .point_and_derivatives(u, v)
             .map_err(|_| MeasureError::Unsupported)?;
         Ok(point.coords.dot(&du.cross(&dv)))
     };
-    let integral = offset_face_integral(body, face, surface, window, loops, integrand)?;
+    let integral = offset_face_integral(body, surface, window, loops, integrand)?;
     let sign = if sense { 1.0 } else { -1.0 };
     Ok(sign * integral / 3.0)
 }
@@ -1746,7 +1829,6 @@ fn offset_face_volume(
 /// Gauss-Green boundary integration along the uv-projected loops otherwise.
 fn offset_face_integral<F>(
     body: &Body,
-    face: ocad_topo::FaceId,
     surface: &Surface,
     window: Option<(f64, f64, f64, f64)>,
     loops: &[ocad_topo::Loop],
@@ -1763,10 +1845,52 @@ where
             let (a, b, c, d) = surface.uv_bounds();
             if [a, b, c, d].iter().all(|value| value.is_finite()) && b > a && d > c {
                 (a, b, c, d)
-            } else if let Some(bounds) = loop_uv_bounds(body, face, loops) {
-                bounds
             } else {
-                return Err(MeasureError::Unsupported);
+                let (pu, pv) = crate::projection::surface_periods(surface);
+                let unwrap = |raw: f64, previous: Option<f64>, period: f64| -> f64 {
+                    match previous {
+                        Some(prev) if period > 0.0 => {
+                            raw + ((prev - raw) / period).round() * period
+                        }
+                        _ => raw,
+                    }
+                };
+                let mut lo_u = f64::INFINITY;
+                let mut hi_u = f64::NEG_INFINITY;
+                let mut lo_v = f64::INFINITY;
+                let mut hi_v = f64::NEG_INFINITY;
+                for loop_ in loops {
+                    let mut prev_uv: Option<(f64, f64)> = None;
+                    for use_ in &loop_.uses {
+                        let edge = body.edge(use_.edge).map_err(|_| MeasureError::Missing)?;
+                        if edge.degenerated {
+                            continue;
+                        }
+                        let (t0, t1) = edge.range;
+                        let (start, end) = if use_.sense.is_forward() {
+                            (t0, t1)
+                        } else {
+                            (t1, t0)
+                        };
+                        for k in 0..=32 {
+                            let t = start + (end - start) * k as f64 / 32.0;
+                            let p = edge.curve.point(t).map_err(|_| MeasureError::Missing)?;
+                            let (raw_u, raw_v) =
+                                crate::domain::surface_to_uv(surface, p).map_err(domain_map)?;
+                            let u = unwrap(raw_u, prev_uv.map(|q| q.0), pu);
+                            let v = unwrap(raw_v, prev_uv.map(|q| q.1), pv);
+                            prev_uv = Some((u, v));
+                            lo_u = lo_u.min(u);
+                            hi_u = hi_u.max(u);
+                            lo_v = lo_v.min(v);
+                            hi_v = hi_v.max(v);
+                        }
+                    }
+                }
+                if !(lo_u.is_finite() && lo_v.is_finite() && hi_u > lo_u && hi_v > lo_v) {
+                    return Err(MeasureError::Unsupported);
+                }
+                (lo_u, hi_u, lo_v, hi_v)
             }
         }
     };
@@ -1776,13 +1900,11 @@ where
     let value = |u: f64, v: f64| -> Result<f64, MeasureError> {
         integrand(u.clamp(u0, u1), v.clamp(v0, v1))
     };
-    let order = 8usize;
+    let order = 24usize;
     let xs = ocad_math::gauss_points::gauss_points(order);
     let ws = ocad_math::gauss_points::gauss_weights(order);
-    let seg_order = 3usize;
-    let seg_xs = ocad_math::gauss_points::gauss_points(seg_order);
-    let seg_ws = ocad_math::gauss_points::gauss_weights(seg_order);
-    if loops.is_empty() {
+    let full_domain = loops.is_empty() || cancelled_loops_ignoring_degenerate(body, loops)?;
+    if full_domain {
         let half_u = 0.5 * (u1 - u0);
         let half_v = 0.5 * (v1 - v0);
         let mut total = 0.0;
@@ -1808,10 +1930,15 @@ where
         }
         Ok(half * total)
     };
-    let bounds = (u0, u1, v0, v1);
+    let (period_u, period_v) = crate::projection::surface_periods(surface);
+    let unwrap_near = |raw: f64, prev: Option<f64>, period: f64| -> f64 {
+        match prev {
+            Some(value) if period > 0.0 => raw + ((value - raw) / period).round() * period,
+            _ => raw,
+        }
+    };
     let mut integral = 0.0;
     for loop_ in loops {
-        let mut first: Option<(f64, f64)> = None;
         let mut prev: Option<(f64, f64)> = None;
         for use_ in &loop_.uses {
             let edge = body.edge(use_.edge).map_err(|_| MeasureError::Missing)?;
@@ -1827,56 +1954,35 @@ where
             if (end - start).abs() <= 1.0e-15 {
                 continue;
             }
-            let samples = match &edge.curve {
-                Curve3::Line(_) => 8usize,
-                Curve3::Circle(_) => 16usize,
-                _ => 16usize,
-            };
-            for k in 0..=samples {
-                let t = start + (end - start) * (k as f64) / (samples as f64);
-                let p = edge.curve.point(t).map_err(|_| MeasureError::Missing)?;
-                // The face's own pcurve is the exact uv image of the edge;
-                // the Newton projection stays the fallback for faces
-                // without attached curves.
-                let q = match body
-                    .face_pcurve_for_use(face, use_.edge, use_.sense)
-                    .or_else(|| body.face_pcurve(face, use_.edge))
-                {
-                    Some(pcurve) => {
-                        let uv = pcurve.curve.point(t);
-                        (uv.x, uv.y)
-                    }
-                    None => project_surface_uv(surface, p, bounds, prev)?,
-                };
-                if let Some(p0) = prev {
-                    let (du, dv) = (q.0 - p0.0, q.1 - p0.1);
-                    if du.abs() + dv.abs() > 1.0e-14 {
-                        let mut seg = 0.0;
-                        for (&x, &w) in seg_xs.iter().zip(seg_ws.iter()) {
-                            let s = 0.5 * (x + 1.0);
-                            let u = p0.0 + s * du;
-                            let v = p0.1 + s * dv;
-                            seg += w * potential(u, v)?;
-                        }
-                        integral += 0.5 * dv * seg;
-                    }
-                } else {
-                    first = Some(q);
-                }
-                prev = Some(q);
+            let mut nodes = boundary_edge_quadrature(&edge.curve, start, end);
+            if end >= start {
+                nodes.sort_by(|a, b| a.0.total_cmp(&b.0));
+            } else {
+                nodes.sort_by(|a, b| b.0.total_cmp(&a.0));
             }
-        }
-        if let (Some(p0), Some(p1)) = (prev, first) {
-            let (du, dv) = (p1.0 - p0.0, p1.1 - p0.1);
-            if du.abs() + dv.abs() > 1.0e-14 {
-                let mut seg = 0.0;
-                for (&x, &w) in seg_xs.iter().zip(seg_ws.iter()) {
-                    let s = 0.5 * (x + 1.0);
-                    let u = p0.0 + s * du;
-                    let v = p0.1 + s * dv;
-                    seg += w * potential(u, v)?;
+            for (t, weight) in nodes {
+                let p = edge.curve.point(t).map_err(|_| MeasureError::Missing)?;
+                let dp = edge
+                    .curve
+                    .derivative(t)
+                    .map_err(|_| MeasureError::Missing)?;
+                let (raw_u, raw_v) =
+                    crate::domain::surface_to_uv_seeded(surface, p, prev).map_err(domain_map)?;
+                let u = unwrap_near(raw_u, prev.map(|q| q.0), period_u);
+                let v = unwrap_near(raw_v, prev.map(|q| q.1), period_v);
+                prev = Some((u, v));
+                let (_, su, sv) = surface
+                    .point_and_derivatives(u, v)
+                    .map_err(|_| MeasureError::Unsupported)?;
+                let (g00, g01, g11) = (su.dot(&su), su.dot(&sv), sv.dot(&sv));
+                let det = g00 * g11 - g01 * g01;
+                if !det.is_finite() || det <= 1.0e-30 {
+                    // Singular boundary nodes carry no defined parameter rates.
+                    continue;
                 }
-                integral += 0.5 * dv * seg;
+                let (a, b) = (su.dot(&dp), sv.dot(&dp));
+                let dv_dt = (g00 * b - g01 * a) / det;
+                integral += potential(u, v)? * dv_dt * weight;
             }
         }
     }
@@ -2009,6 +2115,23 @@ fn torus_loop_integral(
         for use_ in &loop_.uses {
             let edge_geometry = body.edge(use_.edge).map_err(|_| MeasureError::Missing)?;
             if edge_geometry.degenerated {
+                // A collapsed pole edge on the torus still traverses one
+                // whole parameter period in u along its face loop.
+                let p = edge_geometry
+                    .curve
+                    .point(edge_geometry.range.0)
+                    .map_err(|_| MeasureError::Missing)?;
+                let (_, v) = surface_to_uv(surface, p).map_err(domain_map)?;
+                let delta = if use_.sense.is_forward() { tau } else { -tau };
+                let (pu, pv) = match prev {
+                    Some(value) => value,
+                    None => {
+                        start = Some((0.0, v));
+                        (0.0, v)
+                    }
+                };
+                total += 0.5 * (pot(pv) + pot(v)) * delta;
+                prev = Some((pu + delta, v));
                 continue;
             }
             let (t0, t1) = edge_geometry.range;
@@ -2718,15 +2841,17 @@ mod tests {
                     }
                     Surface::Cone(cone) => {
                         let distance = 0.5;
-                        let shift = distance / ocad_math::deterministic::sin(cone.semi_angle());
-                        let base = ocad_geom::Cone::try_new(
-                            cone.apex() + cone.axis() * shift,
-                            cone.axis(),
-                            cone.x_dir(),
-                            cone.y_dir(),
-                            cone.semi_angle(),
+                        let base = match ocad_geom::offset_analytic(
+                            &ocad_geom::AnalyticSurface::Cone(cone),
+                            -distance,
                         )
-                        .unwrap();
+                        .unwrap()
+                        .into_surface()
+                        .unwrap()
+                        {
+                            ocad_geom::AnalyticSurface::Cone(base) => base,
+                            _ => unreachable!(),
+                        };
                         Surface::Offset(Box::new(OffsetSurface {
                             basis: Surface::Cone(base),
                             distance,
@@ -3171,6 +3296,41 @@ mod tests {
         assert!(
             (area - expected).abs() < 1e-7,
             "spline cylinder wall area {area}"
+        );
+    }
+
+    #[test]
+    fn whole_spline_sphere_measures_area_and_volume() {
+        use ocad_geom::convert_surface::sphere_to_bspline;
+        let radius = 5.0;
+        let mut body = ocad_build::prim::sphere_solid(radius).unwrap();
+        let face = FaceId(0);
+        let Surface::Sphere(sphere) = body.face(face).unwrap().surface.clone() else {
+            panic!("sphere face");
+        };
+        let spline = sphere_to_bspline(&sphere).unwrap();
+        body.set_face_surface(face, Surface::Spline(spline))
+            .unwrap();
+        let pi = std::f64::consts::PI;
+        let volume = solid_volume(&body, SolidId(0), &tols()).unwrap();
+        let expected_volume = 500.0 * pi / 3.0;
+        assert!(
+            (volume - expected_volume).abs() < 1e-6,
+            "spline sphere volume {volume}"
+        );
+        let area = face_area(
+            &body,
+            &FaceUse {
+                face,
+                sense: Sense::Forward,
+            },
+            &tols(),
+        )
+        .unwrap();
+        let expected_area = 100.0 * pi;
+        assert!(
+            (area - expected_area).abs() < 1e-6,
+            "spline sphere area {area}"
         );
     }
 

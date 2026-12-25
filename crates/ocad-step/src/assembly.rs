@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use nalgebra::{Matrix3, Point3, Vector2, Vector3};
 use ocad_brep::Curve3;
 
+use crate::entity_table::EntityLookup;
 use crate::error::StepError;
 use crate::geom::{
     AxisFrame, BooleanOperator, CsgPrimitivePlacement, CsgPrimitiveRecord, CsgPrimitiveShape,
@@ -38,7 +39,7 @@ pub struct ProductRecord {
     /// Product identifier (first attribute).
     pub identifier: String,
     /// Product name (second attribute, falling back to the identifier when
-    /// empty, matching the reference reader's label naming).
+    /// empty).
     pub name: String,
     /// Product description (third attribute).
     pub description: String,
@@ -54,7 +55,7 @@ pub struct OccurrenceRecord {
     /// `NAUO` entity id.
     pub id: u64,
     /// Occurrence name: the description when present, else the name, else
-    /// the identifier (the reference reader's label precedence).
+    /// the identifier.
     pub name: String,
     /// Parent `PRODUCT_DEFINITION`.
     pub parent_definition: u64,
@@ -63,6 +64,52 @@ pub struct OccurrenceRecord {
     pub child_definition: u64,
     /// Placement from the linked `CONTEXT_DEPENDENT_SHAPE_REPRESENTATION`.
     pub placement: Option<InstancePlacement>,
+}
+
+/// One `ASSEMBLY_COMPONENT_USAGE` subtype record other than a plain
+/// `NEXT_ASSEMBLY_USAGE_OCCURRENCE`: quantified usage, higher usage and the
+/// bare base class.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComponentUsageRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Lowercase source keyword.
+    pub keyword: String,
+    /// Product-definition relationship identifier.
+    pub identifier: Option<String>,
+    /// Relationship name.
+    pub name: Option<String>,
+    /// Relationship description.
+    pub description: Option<String>,
+    /// Relating product-definition reference.
+    pub relating_definition: Option<u64>,
+    /// Related product-definition reference.
+    pub related_definition: Option<u64>,
+    /// Reference designator when present.
+    pub reference_designator: Option<String>,
+    /// Quantified-usage quantity reference or numeric value kind.
+    pub quantity: Option<u64>,
+    /// Quantified-usage quantity type keyword when present.
+    pub quantity_kind: Option<String>,
+    /// Specified-higher-usage upper usage reference.
+    pub upper_usage: Option<u64>,
+    /// Specified-higher-usage next usage reference.
+    pub next_usage: Option<u64>,
+}
+
+/// One `ASSEMBLY_COMPONENT_USAGE_SUBSTITUTE` record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComponentUsageSubstituteRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Substitute name.
+    pub name: Option<String>,
+    /// Substitute definition text.
+    pub definition: Option<String>,
+    /// Base component-usage reference.
+    pub base: Option<u64>,
+    /// Substitute component-usage reference.
+    pub substitute: Option<u64>,
 }
 
 /// Where and how an occurrence sits inside the parent's representation.
@@ -103,9 +150,8 @@ impl Rigid3 {
         }
     }
 
-    /// The transform from the `item1` frame to the `item2` frame, matching
-    /// the reference's set-transformation-from-frames behavior (target
-    /// frame, origin frame).
+    /// The transform from the `item1` frame to the `item2` frame: `item2`
+    /// is the target frame and `item1` the origin frame.
     pub fn from_placements(item1: &AxisFrame, item2: &AxisFrame) -> Self {
         let r1 = Matrix3::from_columns(&[item1.x, item1.y, item1.z]);
         let r2 = Matrix3::from_columns(&[item2.x, item2.y, item2.z]);
@@ -220,6 +266,10 @@ pub struct AssemblyModel {
     pub products: Vec<ProductRecord>,
     /// Occurrences in entity-id order.
     pub occurrences: Vec<OccurrenceRecord>,
+    /// Non-NAUO assembly component usage records in entity-id order.
+    pub component_usages: Vec<ComponentUsageRecord>,
+    /// Component usage substitute records in entity-id order.
+    pub component_usage_substitutes: Vec<ComponentUsageSubstituteRecord>,
     /// Shape-representation items (`SHAPE_REPRESENTATION` and subtypes),
     /// keyed by representation id — the geometry anchors for the walkers.
     pub rep_items: BTreeMap<u64, Vec<u64>>,
@@ -1850,7 +1900,10 @@ pub(crate) struct AssemblyFacts {
     cdsr_relationship: BTreeMap<u64, u64>,
     cdsr_pds: BTreeMap<u64, u64>,
     occurrences: Vec<OccurrenceRecord>,
+    component_usages: Vec<ComponentUsageRecord>,
+    component_usage_substitutes: Vec<ComponentUsageSubstituteRecord>,
     rep_links: Vec<(u64, u64, u64)>,
+    style_context_needed: bool,
 }
 
 impl Default for AssemblyFacts {
@@ -1874,14 +1927,17 @@ impl Default for AssemblyFacts {
             cdsr_relationship: BTreeMap::new(),
             cdsr_pds: BTreeMap::new(),
             occurrences: Vec::new(),
+            component_usages: Vec::new(),
+            component_usage_substitutes: Vec::new(),
             rep_links: Vec::new(),
+            style_context_needed: false,
         }
     }
 }
 
 fn text_at(params: &[Param], at: usize) -> String {
     match params.get(at) {
-        Some(Param::Str(value)) => value.clone(),
+        Some(Param::Str(value)) => value.to_string(),
         _ => String::new(),
     }
 }
@@ -1902,10 +1958,12 @@ impl AssemblyFacts {
     /// Parses one entity into the compact assembly facts, returning whether
     /// the entity was consumed (so streaming passes do not retain it).
     pub(crate) fn ingest(&mut self, entity: &Entity) -> bool {
-        let groups: Vec<&str> = entity.keyword.split('&').collect();
-        let has = |name: &str| groups.contains(&name);
         let params = &entity.params;
-        let simple = groups.len() == 1;
+        let keyword = entity.keyword;
+        let simple = !keyword.contains('&');
+        if keyword.contains("styled_item") || keyword.contains("context_dependent_invisibility") {
+            self.style_context_needed = true;
+        }
         if simple && entity.keyword == "product" {
             let identifier = text_at(params, 0);
             let name = first_non_empty([text_at(params, 1), identifier.clone()]);
@@ -1967,7 +2025,7 @@ impl AssemblyFacts {
             // Named access: rep_1/rep_2 resolve through the schema so an
             // edition adding or reordering attributes cannot shift them.
             let named =
-                |name| crate::schema::named_param(self.schema, &entity.keyword, params, name);
+                |name| crate::schema::named_param(self.schema, entity.keyword, params, name);
             if let (Ok(rep1), Ok(rep2)) = (ref_id(named("rep_1")), ref_id(named("rep_2"))) {
                 self.rep_links.push((entity.id, rep1, rep2));
             }
@@ -1980,7 +2038,7 @@ impl AssemblyFacts {
             // AP203 writers emit the leaf spelling; its serialization
             // matches the with-transformation layout (the leaf adds no
             // attributes), and the tables carry only the latter.
-            let layout = match entity.keyword.as_ref() {
+            let layout = match entity.keyword {
                 "shape_representation_relationship_with_transformation" => {
                     "representation_relationship_with_transformation"
                 }
@@ -2009,21 +2067,102 @@ impl AssemblyFacts {
             });
             return true;
         }
+        if simple
+            && (entity.keyword == "assembly_component_usage"
+                || entity.keyword == "quantified_assembly_component_usage"
+                || entity.keyword == "specified_higher_usage_occurrence")
+        {
+            let text = |index: usize| {
+                params.get(index).and_then(|param| match param {
+                    Param::Str(value) if !value.is_empty() => Some(value.to_string()),
+                    _ => None,
+                })
+            };
+            let quantity_param = if entity.keyword == "quantified_assembly_component_usage" {
+                params.get(6)
+            } else {
+                None
+            };
+            let (quantity, quantity_kind) = match quantity_param {
+                Some(Param::Reference(id)) => (Some(*id), None),
+                Some(Param::Int(value)) => (None, Some(format!("INTEGER={value}"))),
+                Some(Param::Real(value)) => (None, Some(format!("REAL={value}"))),
+                Some(Param::Enumeration(token)) => (None, Some(token.to_ascii_uppercase())),
+                Some(Param::Typed(name, inner)) => {
+                    let inner = match inner.as_ref() {
+                        Param::Reference(id) => format!("#{id}"),
+                        Param::Int(value) => value.to_string(),
+                        Param::Real(value) => value.to_string(),
+                        Param::Str(value) => format!("'{value}'"),
+                        Param::Enumeration(token) => format!(".{}.", token.to_ascii_uppercase()),
+                        _ => "$".to_string(),
+                    };
+                    (
+                        None,
+                        Some(format!("{}({inner})", name.to_ascii_uppercase())),
+                    )
+                }
+                _ => (None, None),
+            };
+            let (upper_usage, next_usage) = if entity.keyword == "specified_higher_usage_occurrence"
+            {
+                (ref_id(params.get(6)).ok(), ref_id(params.get(7)).ok())
+            } else {
+                (None, None)
+            };
+            self.component_usages.push(ComponentUsageRecord {
+                entity_id: entity.id,
+                keyword: entity.keyword.to_string(),
+                identifier: text(0),
+                name: text(1),
+                description: text(2),
+                relating_definition: ref_id(params.get(3)).ok(),
+                related_definition: ref_id(params.get(4)).ok(),
+                reference_designator: text(5),
+                quantity,
+                quantity_kind,
+                upper_usage,
+                next_usage,
+            });
+            return true;
+        }
+        if simple && entity.keyword == "assembly_component_usage_substitute" {
+            let text = |index: usize| {
+                params.get(index).and_then(|param| match param {
+                    Param::Str(value) if !value.is_empty() => Some(value.to_string()),
+                    _ => None,
+                })
+            };
+            self.component_usage_substitutes
+                .push(ComponentUsageSubstituteRecord {
+                    entity_id: entity.id,
+                    name: text(0),
+                    definition: text(1),
+                    base: ref_id(params.get(2)).ok(),
+                    substitute: ref_id(params.get(3)).ok(),
+                });
+            return true;
+        }
         if simple && entity.keyword == "item_defined_transformation" {
             if let (Ok(item1), Ok(item2)) = (ref_id(params.get(2)), ref_id(params.get(3))) {
                 self.transformation_items.insert(entity.id, (item1, item2));
             }
             return true;
         }
-        if has("representation_relationship")
-            && (has("representation_relationship_with_transformation")
-                || has("shape_representation_relationship_with_transformation"))
-            && !simple
+        if !simple
+            && crate::access::keyword_has_group(keyword, "representation_relationship")
+            && (crate::access::keyword_has_group(
+                keyword,
+                "representation_relationship_with_transformation",
+            ) || crate::access::keyword_has_group(
+                keyword,
+                "shape_representation_relationship_with_transformation",
+            ))
         {
             // Complex groups concatenate their own parameters, so named
             // access walks the groups instead of trusting fixed offsets.
             let named =
-                |name| crate::schema::named_param(self.schema, &entity.keyword, params, name);
+                |name| crate::schema::named_param(self.schema, entity.keyword, params, name);
             if let (Ok(rep1), Ok(rep2), Ok(operator)) = (
                 ref_id(named("rep_1")),
                 ref_id(named("rep_2")),
@@ -2046,10 +2185,20 @@ impl AssemblyFacts {
 
     pub(crate) fn finalize(
         mut self,
-        instances: &BTreeMap<u64, Entity>,
+        instances: &impl EntityLookup,
         file: &mut MappedFile,
     ) -> Result<crate::metadata::StyleContextData, StepError> {
-        let mut assembly = AssemblyModel::default();
+        let mut assembly = AssemblyModel {
+            component_usages: std::mem::take(&mut self.component_usages),
+            component_usage_substitutes: std::mem::take(&mut self.component_usage_substitutes),
+            ..AssemblyModel::default()
+        };
+        assembly
+            .component_usages
+            .sort_by_key(|record| record.entity_id);
+        assembly
+            .component_usage_substitutes
+            .sort_by_key(|record| record.entity_id);
         self.occurrences.sort_by_key(|occurrence| occurrence.id);
         for occurrence in &mut self.occurrences {
             if let Some(&definition) = self.pds_definition.get(&occurrence.parent_definition) {
@@ -2148,11 +2297,8 @@ impl AssemblyFacts {
         }
         assembly.products = products;
 
-        for (&id, entity) in instances {
-            let groups: Vec<&str> = entity.keyword.split('&').collect();
-            let is_shape_rep = groups.iter().any(|g| g.ends_with("shape_representation"))
-                && !groups.iter().any(|g| g.ends_with("representation_context"));
-            if !is_shape_rep {
+        for (&id, entity) in instances.iter() {
+            if !crate::access::is_shape_representation_keyword(entity.keyword) {
                 continue;
             }
             if let Some(Param::List(items)) = entity.params.get(1) {
@@ -2190,13 +2336,15 @@ impl AssemblyFacts {
             pds_by_relationship,
             pds_by_representation,
         );
-        context.populate_links(instances, &file.complex_groups);
+        if self.style_context_needed {
+            context.populate_links(instances, &file.complex_groups);
+        }
         Ok(context)
     }
 }
 
 pub(crate) fn extract_assembly(
-    instances: &BTreeMap<u64, Entity>,
+    instances: &impl EntityLookup,
     file: &mut MappedFile,
 ) -> Result<crate::metadata::StyleContextData, StepError> {
     let mut facts = AssemblyFacts {
@@ -2214,7 +2362,10 @@ pub(crate) fn extract_assembly(
         cdsr_relationship: BTreeMap::new(),
         cdsr_pds: BTreeMap::new(),
         occurrences: Vec::new(),
+        component_usages: Vec::new(),
+        component_usage_substitutes: Vec::new(),
         rep_links: Vec::new(),
+        style_context_needed: false,
     };
     for entity in instances.values() {
         facts.ingest(entity);
@@ -2706,34 +2857,35 @@ mod tests {
             Entity {
                 id: 91,
                 keyword: "representation_relationship&representation_relationship_with_\
-transformation&shape_representation_relationship"
-                    .into(),
+transformation&shape_representation_relationship",
                 params: vec![
                     Param::Str("".into()),
                     Param::Str("".into()),
                     Param::Reference(70),
                     Param::Reference(71),
                     Param::Reference(92),
-                ],
+                ]
+                .into(),
             },
             Entity {
                 id: 90,
-                keyword: "context_dependent_shape_representation".into(),
-                params: vec![Param::Reference(91), Param::Reference(94)],
+                keyword: "context_dependent_shape_representation",
+                params: vec![Param::Reference(91), Param::Reference(94)].into(),
             },
             Entity {
                 id: 92,
-                keyword: "item_defined_transformation".into(),
+                keyword: "item_defined_transformation",
                 params: vec![
                     Param::Str("".into()),
                     Param::Str("".into()),
                     Param::Reference(104),
                     Param::Reference(55),
-                ],
+                ]
+                .into(),
             },
             Entity {
                 id: 93,
-                keyword: "next_assembly_usage_occurrence".into(),
+                keyword: "next_assembly_usage_occurrence",
                 params: vec![
                     Param::Str("n1".into()),
                     Param::Str("".into()),
@@ -2741,101 +2893,111 @@ transformation&shape_representation_relationship"
                     Param::Reference(62),
                     Param::Reference(82),
                     Param::Unset,
-                ],
+                ]
+                .into(),
             },
             Entity {
                 id: 94,
-                keyword: "product_definition_shape".into(),
+                keyword: "product_definition_shape",
                 params: vec![
                     Param::Str("".into()),
                     Param::Str("".into()),
                     Param::Reference(93),
-                ],
+                ]
+                .into(),
             },
             // Parent and child product chains.
             Entity {
                 id: 60,
-                keyword: "product".into(),
+                keyword: "product",
                 params: vec![
                     Param::Str("parent".into()),
                     Param::Str("".into()),
-                    Param::List(vec![]),
-                ],
+                    Param::List(vec![].into()),
+                ]
+                .into(),
             },
             Entity {
                 id: 61,
-                keyword: "product_definition_formation".into(),
+                keyword: "product_definition_formation",
                 params: vec![
                     Param::Str("".into()),
                     Param::Str("".into()),
                     Param::Reference(60),
-                ],
+                ]
+                .into(),
             },
             Entity {
                 id: 62,
-                keyword: "product_definition".into(),
+                keyword: "product_definition",
                 params: vec![
                     Param::Str("".into()),
                     Param::Str("".into()),
                     Param::Reference(61),
                     Param::Unset,
-                ],
+                ]
+                .into(),
             },
             Entity {
                 id: 63,
-                keyword: "product_definition_shape".into(),
+                keyword: "product_definition_shape",
                 params: vec![
                     Param::Str("".into()),
                     Param::Str("".into()),
                     Param::Reference(62),
-                ],
+                ]
+                .into(),
             },
             Entity {
                 id: 64,
-                keyword: "shape_definition_representation".into(),
-                params: vec![Param::Reference(63), Param::Reference(71)],
+                keyword: "shape_definition_representation",
+                params: vec![Param::Reference(63), Param::Reference(71)].into(),
             },
             Entity {
                 id: 80,
-                keyword: "product".into(),
+                keyword: "product",
                 params: vec![
                     Param::Str("child".into()),
                     Param::Str("".into()),
-                    Param::List(vec![]),
-                ],
+                    Param::List(vec![].into()),
+                ]
+                .into(),
             },
             Entity {
                 id: 81,
-                keyword: "product_definition_formation".into(),
+                keyword: "product_definition_formation",
                 params: vec![
                     Param::Str("".into()),
                     Param::Str("".into()),
                     Param::Reference(80),
-                ],
+                ]
+                .into(),
             },
             Entity {
                 id: 82,
-                keyword: "product_definition".into(),
+                keyword: "product_definition",
                 params: vec![
                     Param::Str("".into()),
                     Param::Str("".into()),
                     Param::Reference(81),
                     Param::Unset,
-                ],
+                ]
+                .into(),
             },
             Entity {
                 id: 83,
-                keyword: "product_definition_shape".into(),
+                keyword: "product_definition_shape",
                 params: vec![
                     Param::Str("".into()),
                     Param::Str("".into()),
                     Param::Reference(82),
-                ],
+                ]
+                .into(),
             },
             Entity {
                 id: 84,
-                keyword: "shape_definition_representation".into(),
-                params: vec![Param::Reference(83), Param::Reference(70)],
+                keyword: "shape_definition_representation",
+                params: vec![Param::Reference(83), Param::Reference(70)].into(),
             },
             // Geometry: child frame + one point; parent frames.
             pt(100, 0.0, 0.0, 0.0),
@@ -2853,45 +3015,51 @@ transformation&shape_representation_relationship"
             // solid and a shell model; parent items are the two placements.
             Entity {
                 id: 70,
-                keyword: "shape_representation".into(),
+                keyword: "shape_representation",
                 params: vec![
                     Param::Str("".into()),
-                    Param::List(vec![
-                        Param::Reference(104),
-                        Param::Reference(101),
-                        Param::Reference(100),
-                        Param::Reference(110),
-                        Param::Reference(112),
-                    ]),
+                    Param::List(
+                        vec![
+                            Param::Reference(104),
+                            Param::Reference(101),
+                            Param::Reference(100),
+                            Param::Reference(110),
+                            Param::Reference(112),
+                        ]
+                        .into(),
+                    ),
                     Param::Unset,
-                ],
+                ]
+                .into(),
             },
             Entity {
                 id: 110,
-                keyword: "manifold_solid_brep".into(),
-                params: vec![Param::Str("".into()), Param::Reference(111)],
+                keyword: "manifold_solid_brep",
+                params: vec![Param::Str("".into()), Param::Reference(111)].into(),
             },
             Entity {
                 id: 111,
-                keyword: "closed_shell".into(),
-                params: vec![Param::Str("".into()), Param::List(vec![])],
+                keyword: "closed_shell",
+                params: vec![Param::Str("".into()), Param::List(vec![].into())].into(),
             },
             Entity {
                 id: 112,
-                keyword: "shell_based_surface_model".into(),
+                keyword: "shell_based_surface_model",
                 params: vec![
                     Param::Str("".into()),
-                    Param::List(vec![Param::Reference(111)]),
-                ],
+                    Param::List(vec![Param::Reference(111)].into()),
+                ]
+                .into(),
             },
             Entity {
                 id: 71,
-                keyword: "shape_representation".into(),
+                keyword: "shape_representation",
                 params: vec![
                     Param::Str("".into()),
-                    Param::List(vec![Param::Reference(54), Param::Reference(55)]),
+                    Param::List(vec![Param::Reference(54), Param::Reference(55)].into()),
                     Param::Unset,
-                ],
+                ]
+                .into(),
             },
         ];
         let file = parse(&entities);
@@ -2947,33 +3115,35 @@ transformation&shape_representation_relationship"
         let base = vec![
             Entity {
                 id: 91,
-                keyword: "representation_relationship_with_transformation".into(),
+                keyword: "representation_relationship_with_transformation",
                 params: vec![
                     Param::Str("".into()),
                     Param::Str("".into()),
                     Param::Reference(70),
                     Param::Reference(71),
                     Param::Reference(92),
-                ],
+                ]
+                .into(),
             },
             Entity {
                 id: 90,
-                keyword: "context_dependent_shape_representation".into(),
-                params: vec![Param::Reference(91), Param::Reference(94)],
+                keyword: "context_dependent_shape_representation",
+                params: vec![Param::Reference(91), Param::Reference(94)].into(),
             },
             Entity {
                 id: 92,
-                keyword: "item_defined_transformation".into(),
+                keyword: "item_defined_transformation",
                 params: vec![
                     Param::Str("".into()),
                     Param::Str("".into()),
                     Param::Reference(104),
                     Param::Reference(55),
-                ],
+                ]
+                .into(),
             },
             Entity {
                 id: 93,
-                keyword: "next_assembly_usage_occurrence".into(),
+                keyword: "next_assembly_usage_occurrence",
                 params: vec![
                     Param::Str("n1".into()),
                     Param::Str("".into()),
@@ -2981,16 +3151,18 @@ transformation&shape_representation_relationship"
                     Param::Reference(62),
                     Param::Reference(82),
                     Param::Unset,
-                ],
+                ]
+                .into(),
             },
             Entity {
                 id: 94,
-                keyword: "product_definition_shape".into(),
+                keyword: "product_definition_shape",
                 params: vec![
                     Param::Str("".into()),
                     Param::Str("".into()),
                     Param::Reference(93),
-                ],
+                ]
+                .into(),
             },
             pt(100, 0.0, 0.0, 0.0),
             dir(102, 0.0, 0.0, 1.0),
@@ -3005,7 +3177,7 @@ transformation&shape_representation_relationship"
             "representation_relationship&representation_relationship_with_transformation",
         ] {
             let mut entities = base.clone();
-            entities[0].keyword = keyword.into();
+            entities[0].keyword = keyword;
             let file = parse(&entities);
             assert_eq!(file.assembly().occurrences.len(), 1, "{keyword}");
             let occurrence = &file.assembly().occurrences[0];
@@ -3035,15 +3207,15 @@ transformation&shape_representation_relationship"
         Entity {
             id,
             keyword: "representation_relationship&representation_relationship_with_\
-transformation&shape_representation_relationship"
-                .into(),
+transformation&shape_representation_relationship",
             params: vec![
                 Param::Str("".into()),
                 Param::Str("".into()),
                 Param::Reference(70),
                 Param::Reference(71),
                 Param::Reference(operator),
-            ],
+            ]
+            .into(),
         }
     }
 
@@ -3063,7 +3235,7 @@ transformation&shape_representation_relationship"
         };
         Entity {
             id,
-            keyword: "cartesian_transformation_operator_3d".into(),
+            keyword: "cartesian_transformation_operator_3d",
             params: vec![
                 Param::Str("".into()),
                 slot(axis1),
@@ -3071,7 +3243,8 @@ transformation&shape_representation_relationship"
                 Param::Reference(50),
                 scale_slot,
                 Param::Unset,
-            ],
+            ]
+            .into(),
         }
     }
 
@@ -3082,12 +3255,12 @@ transformation&shape_representation_relationship"
         let mut entities = vec![
             Entity {
                 id: 90,
-                keyword: "context_dependent_shape_representation".into(),
-                params: vec![Param::Reference(91), Param::Reference(94)],
+                keyword: "context_dependent_shape_representation",
+                params: vec![Param::Reference(91), Param::Reference(94)].into(),
             },
             Entity {
                 id: 93,
-                keyword: "next_assembly_usage_occurrence".into(),
+                keyword: "next_assembly_usage_occurrence",
                 params: vec![
                     Param::Str("n1".into()),
                     Param::Str("".into()),
@@ -3095,20 +3268,22 @@ transformation&shape_representation_relationship"
                     Param::Reference(62),
                     Param::Reference(82),
                     Param::Unset,
-                ],
+                ]
+                .into(),
             },
             Entity {
                 id: 94,
-                keyword: "product_definition_shape".into(),
+                keyword: "product_definition_shape",
                 params: vec![
                     Param::Str("".into()),
                     Param::Str("".into()),
                     Param::Reference(93),
-                ],
+                ]
+                .into(),
             },
             Entity {
                 id: 96,
-                keyword: "next_assembly_usage_occurrence".into(),
+                keyword: "next_assembly_usage_occurrence",
                 params: vec![
                     Param::Str("n2".into()),
                     Param::Str("".into()),
@@ -3116,21 +3291,23 @@ transformation&shape_representation_relationship"
                     Param::Reference(62),
                     Param::Reference(82),
                     Param::Unset,
-                ],
+                ]
+                .into(),
             },
             Entity {
                 id: 97,
-                keyword: "product_definition_shape".into(),
+                keyword: "product_definition_shape",
                 params: vec![
                     Param::Str("".into()),
                     Param::Str("".into()),
                     Param::Reference(96),
-                ],
+                ]
+                .into(),
             },
             Entity {
                 id: 105,
-                keyword: "context_dependent_shape_representation".into(),
-                params: vec![Param::Reference(98), Param::Reference(97)],
+                keyword: "context_dependent_shape_representation",
+                params: vec![Param::Reference(98), Param::Reference(97)].into(),
             },
         ];
         // The second relationship reuses the first operator's id slot with
@@ -3141,87 +3318,95 @@ transformation&shape_representation_relationship"
         entities.extend([
             Entity {
                 id: 60,
-                keyword: "product".into(),
+                keyword: "product",
                 params: vec![
                     Param::Str("parent".into()),
                     Param::Str("".into()),
-                    Param::List(vec![]),
-                ],
+                    Param::List(vec![].into()),
+                ]
+                .into(),
             },
             Entity {
                 id: 61,
-                keyword: "product_definition_formation".into(),
+                keyword: "product_definition_formation",
                 params: vec![
                     Param::Str("".into()),
                     Param::Str("".into()),
                     Param::Reference(60),
-                ],
+                ]
+                .into(),
             },
             Entity {
                 id: 62,
-                keyword: "product_definition".into(),
+                keyword: "product_definition",
                 params: vec![
                     Param::Str("".into()),
                     Param::Str("".into()),
                     Param::Reference(61),
                     Param::Unset,
-                ],
+                ]
+                .into(),
             },
             Entity {
                 id: 63,
-                keyword: "product_definition_shape".into(),
+                keyword: "product_definition_shape",
                 params: vec![
                     Param::Str("".into()),
                     Param::Str("".into()),
                     Param::Reference(62),
-                ],
+                ]
+                .into(),
             },
             Entity {
                 id: 64,
-                keyword: "shape_definition_representation".into(),
-                params: vec![Param::Reference(63), Param::Reference(71)],
+                keyword: "shape_definition_representation",
+                params: vec![Param::Reference(63), Param::Reference(71)].into(),
             },
             Entity {
                 id: 80,
-                keyword: "product".into(),
+                keyword: "product",
                 params: vec![
                     Param::Str("child".into()),
                     Param::Str("".into()),
-                    Param::List(vec![]),
-                ],
+                    Param::List(vec![].into()),
+                ]
+                .into(),
             },
             Entity {
                 id: 81,
-                keyword: "product_definition_formation".into(),
+                keyword: "product_definition_formation",
                 params: vec![
                     Param::Str("".into()),
                     Param::Str("".into()),
                     Param::Reference(80),
-                ],
+                ]
+                .into(),
             },
             Entity {
                 id: 82,
-                keyword: "product_definition".into(),
+                keyword: "product_definition",
                 params: vec![
                     Param::Str("".into()),
                     Param::Str("".into()),
                     Param::Reference(81),
                     Param::Unset,
-                ],
+                ]
+                .into(),
             },
             Entity {
                 id: 83,
-                keyword: "product_definition_shape".into(),
+                keyword: "product_definition_shape",
                 params: vec![
                     Param::Str("".into()),
                     Param::Str("".into()),
                     Param::Reference(82),
-                ],
+                ]
+                .into(),
             },
             Entity {
                 id: 84,
-                keyword: "shape_definition_representation".into(),
-                params: vec![Param::Reference(83), Param::Reference(70)],
+                keyword: "shape_definition_representation",
+                params: vec![Param::Reference(83), Param::Reference(70)].into(),
             },
             pt(100, 0.0, 0.0, 0.0),
             pt(101, 1.0, 1.0, 1.0),
@@ -3232,40 +3417,50 @@ transformation&shape_representation_relationship"
             placement(54, 100, 52, 53),
             Entity {
                 id: 70,
-                keyword: "shape_representation".into(),
+                keyword: "shape_representation",
                 params: vec![
                     Param::Str("".into()),
-                    Param::List(vec![
-                        Param::Reference(101),
-                        Param::Reference(102),
-                        Param::Reference(110),
-                        Param::Reference(112),
-                    ]),
+                    Param::List(
+                        vec![
+                            Param::Reference(101),
+                            Param::Reference(102),
+                            Param::Reference(110),
+                            Param::Reference(112),
+                        ]
+                        .into(),
+                    ),
                     Param::Unset,
-                ],
+                ]
+                .into(),
             },
             Entity {
                 id: 110,
-                keyword: "manifold_solid_brep".into(),
-                params: vec![Param::Str("".into()), Param::Reference(111)],
+                keyword: "manifold_solid_brep",
+                params: vec![Param::Str("".into()), Param::Reference(111)].into(),
             },
             Entity {
                 id: 111,
-                keyword: "closed_shell".into(),
-                params: vec![Param::Str("".into()), Param::List(vec![])],
+                keyword: "closed_shell",
+                params: vec![Param::Str("".into()), Param::List(vec![].into())].into(),
             },
             Entity {
                 id: 112,
-                keyword: "shell_based_surface_model".into(),
+                keyword: "shell_based_surface_model",
                 params: vec![
                     Param::Str("".into()),
-                    Param::List(vec![Param::Reference(111)]),
-                ],
+                    Param::List(vec![Param::Reference(111)].into()),
+                ]
+                .into(),
             },
             Entity {
                 id: 71,
-                keyword: "shape_representation".into(),
-                params: vec![Param::Str("".into()), Param::List(vec![]), Param::Unset],
+                keyword: "shape_representation",
+                params: vec![
+                    Param::Str("".into()),
+                    Param::List(vec![].into()),
+                    Param::Unset,
+                ]
+                .into(),
             },
         ]);
         entities
@@ -3467,7 +3662,7 @@ transformation&shape_representation_relationship"
     #[test]
     fn operator_label_prefixes_resolve_to_the_same_placement() {
         fn prefixed_operator(id: u64, labels: usize) -> Entity {
-            let mut params = vec![Param::Str(String::new()); labels];
+            let mut params = vec![Param::Str("".into()); labels];
             params.extend([
                 Param::Unset,
                 Param::Unset,
@@ -3477,8 +3672,8 @@ transformation&shape_representation_relationship"
             ]);
             Entity {
                 id,
-                keyword: "cartesian_transformation_operator_3d".into(),
-                params,
+                keyword: "cartesian_transformation_operator_3d",
+                params: params.into(),
             }
         }
         let entities = operator_assembly(&[prefixed_operator(92, 3), prefixed_operator(99, 2)]);
@@ -3552,35 +3747,36 @@ transformation&shape_representation_relationship"
             // Occurrence links (parent 62 -> child 82) with their CDSR.
             Entity {
                 id: 90,
-                keyword: "context_dependent_shape_representation".into(),
-                params: vec![Param::Reference(91), Param::Reference(94)],
+                keyword: "context_dependent_shape_representation",
+                params: vec![Param::Reference(91), Param::Reference(94)].into(),
             },
             Entity {
                 id: 91,
                 keyword: "representation_relationship&representation_relationship_with_\
-transformation&shape_representation_relationship"
-                    .into(),
+transformation&shape_representation_relationship",
                 params: vec![
                     Param::Str("".into()),
                     Param::Str("".into()),
                     Param::Reference(70),
                     Param::Reference(71),
                     Param::Reference(92),
-                ],
+                ]
+                .into(),
             },
             Entity {
                 id: 92,
-                keyword: "item_defined_transformation".into(),
+                keyword: "item_defined_transformation",
                 params: vec![
                     Param::Str("".into()),
                     Param::Str("".into()),
                     Param::Reference(104),
                     Param::Reference(55),
-                ],
+                ]
+                .into(),
             },
             Entity {
                 id: 93,
-                keyword: "next_assembly_usage_occurrence".into(),
+                keyword: "next_assembly_usage_occurrence",
                 params: vec![
                     Param::Str("n1".into()),
                     Param::Str("".into()),
@@ -3588,115 +3784,126 @@ transformation&shape_representation_relationship"
                     Param::Reference(62),
                     Param::Reference(82),
                     Param::Unset,
-                ],
+                ]
+                .into(),
             },
             Entity {
                 id: 94,
-                keyword: "product_definition_shape".into(),
+                keyword: "product_definition_shape",
                 params: vec![
                     Param::Str("".into()),
                     Param::Str("".into()),
                     Param::Reference(93),
-                ],
+                ]
+                .into(),
             },
             // Parent chain, CC-design spellings.
             Entity {
                 id: 60,
-                keyword: "product".into(),
+                keyword: "product",
                 params: vec![
                     Param::Str("parent".into()),
                     Param::Str("".into()),
-                    Param::List(vec![]),
-                ],
+                    Param::List(vec![].into()),
+                ]
+                .into(),
             },
             Entity {
                 id: 61,
-                keyword: "product_definition_formation_with_specified_source".into(),
+                keyword: "product_definition_formation_with_specified_source",
                 params: vec![
                     Param::Str("".into()),
                     Param::Str("".into()),
                     Param::Reference(60),
-                    Param::Enumeration("made".into()),
-                ],
+                    Param::Enumeration("made"),
+                ]
+                .into(),
             },
             Entity {
                 id: 62,
-                keyword: "product_definition_with_associated_documents".into(),
+                keyword: "product_definition_with_associated_documents",
                 params: vec![
                     Param::Str("".into()),
                     Param::Str("".into()),
                     Param::Reference(61),
                     Param::Unset,
-                    Param::List(vec![Param::Reference(49)]),
-                ],
+                    Param::List(vec![Param::Reference(49)].into()),
+                ]
+                .into(),
             },
             Entity {
                 id: 63,
-                keyword: "product_definition_shape".into(),
+                keyword: "product_definition_shape",
                 params: vec![
                     Param::Str("".into()),
                     Param::Str("".into()),
                     Param::Reference(62),
-                ],
+                ]
+                .into(),
             },
             Entity {
                 id: 64,
-                keyword: "shape_definition_representation".into(),
-                params: vec![Param::Reference(63), Param::Reference(71)],
+                keyword: "shape_definition_representation",
+                params: vec![Param::Reference(63), Param::Reference(71)].into(),
             },
             // Child chain, CC-design spellings.
             Entity {
                 id: 80,
-                keyword: "product".into(),
+                keyword: "product",
                 params: vec![
                     Param::Str("child".into()),
                     Param::Str("".into()),
-                    Param::List(vec![]),
-                ],
+                    Param::List(vec![].into()),
+                ]
+                .into(),
             },
             Entity {
                 id: 81,
-                keyword: "product_definition_formation_with_specified_source".into(),
+                keyword: "product_definition_formation_with_specified_source",
                 params: vec![
                     Param::Str("".into()),
                     Param::Str("".into()),
                     Param::Reference(80),
-                    Param::Enumeration("made".into()),
-                ],
+                    Param::Enumeration("made"),
+                ]
+                .into(),
             },
             Entity {
                 id: 82,
-                keyword: "product_definition_with_associated_documents".into(),
+                keyword: "product_definition_with_associated_documents",
                 params: vec![
                     Param::Str("".into()),
                     Param::Str("".into()),
                     Param::Reference(81),
                     Param::Unset,
-                    Param::List(vec![Param::Reference(49)]),
-                ],
+                    Param::List(vec![Param::Reference(49)].into()),
+                ]
+                .into(),
             },
             Entity {
                 id: 83,
-                keyword: "product_definition_shape".into(),
+                keyword: "product_definition_shape",
                 params: vec![
                     Param::Str("".into()),
                     Param::Str("".into()),
                     Param::Reference(82),
-                ],
+                ]
+                .into(),
             },
             Entity {
                 id: 84,
-                keyword: "shape_definition_representation".into(),
-                params: vec![Param::Reference(83), Param::Reference(70)],
+                keyword: "shape_definition_representation",
+                params: vec![Param::Reference(83), Param::Reference(70)].into(),
             },
             Entity {
                 id: 49,
-                keyword: "document".into(),
+                keyword: "document",
                 params: vec![
                     Param::Str("drawing".into()),
                     Param::Str("".into()),
                     Param::Unset,
-                ],
+                ]
+                .into(),
             },
             // Geometry: child frame + one point; parent frames.
             pt(100, 0.0, 0.0, 0.0),
@@ -3714,35 +3921,40 @@ transformation&shape_representation_relationship"
             // solid; parent items are the two placements.
             Entity {
                 id: 70,
-                keyword: "shape_representation".into(),
+                keyword: "shape_representation",
                 params: vec![
                     Param::Str("".into()),
-                    Param::List(vec![
-                        Param::Reference(104),
-                        Param::Reference(101),
-                        Param::Reference(110),
-                    ]),
+                    Param::List(
+                        vec![
+                            Param::Reference(104),
+                            Param::Reference(101),
+                            Param::Reference(110),
+                        ]
+                        .into(),
+                    ),
                     Param::Unset,
-                ],
+                ]
+                .into(),
             },
             Entity {
                 id: 110,
-                keyword: "manifold_solid_brep".into(),
-                params: vec![Param::Str("".into()), Param::Reference(111)],
+                keyword: "manifold_solid_brep",
+                params: vec![Param::Str("".into()), Param::Reference(111)].into(),
             },
             Entity {
                 id: 111,
-                keyword: "closed_shell".into(),
-                params: vec![Param::Str("".into()), Param::List(vec![])],
+                keyword: "closed_shell",
+                params: vec![Param::Str("".into()), Param::List(vec![].into())].into(),
             },
             Entity {
                 id: 71,
-                keyword: "shape_representation".into(),
+                keyword: "shape_representation",
                 params: vec![
                     Param::Str("".into()),
-                    Param::List(vec![Param::Reference(56), Param::Reference(57)]),
+                    Param::List(vec![Param::Reference(56), Param::Reference(57)].into()),
                     Param::Unset,
-                ],
+                ]
+                .into(),
             },
         ];
         let file = parse(&entities);
@@ -3760,46 +3972,50 @@ transformation&shape_representation_relationship"
 
     /// Some writers point an occurrence's relating side at the
     /// PRODUCT_DEFINITION_SHAPE wrapper instead of the definition itself;
-    /// the reference resolves through the shape record, and so does the
-    /// occurrence tree (the corpus's bug25167).
+    /// resolution goes through the shape record, and so does the occurrence
+    /// tree (the corpus's bug25167).
     #[test]
     fn occurrence_pointing_at_a_shape_record_resolves_its_definition() {
         let product = |id, name: &str| Entity {
             id,
-            keyword: "product".into(),
+            keyword: "product",
             params: vec![
                 Param::Str(name.into()),
                 Param::Str("".into()),
-                Param::List(vec![]),
-            ],
+                Param::List(vec![].into()),
+            ]
+            .into(),
         };
         let formation = |id, product| Entity {
             id,
-            keyword: "product_definition_formation".into(),
+            keyword: "product_definition_formation",
             params: vec![
                 Param::Str("".into()),
                 Param::Str("".into()),
                 Param::Reference(product),
-            ],
+            ]
+            .into(),
         };
         let definition = |id, formation| Entity {
             id,
-            keyword: "product_definition".into(),
+            keyword: "product_definition",
             params: vec![
                 Param::Str("".into()),
                 Param::Str("".into()),
                 Param::Reference(formation),
                 Param::Unset,
-            ],
+            ]
+            .into(),
         };
         let shape = |id, definition| Entity {
             id,
-            keyword: "product_definition_shape".into(),
+            keyword: "product_definition_shape",
             params: vec![
                 Param::Str("".into()),
                 Param::Str("".into()),
                 Param::Reference(definition),
-            ],
+            ]
+            .into(),
         };
         let entities = vec![
             product(60, "parent"),
@@ -3812,7 +4028,7 @@ transformation&shape_representation_relationship"
             shape(83, 82),
             Entity {
                 id: 90,
-                keyword: "next_assembly_usage_occurrence".into(),
+                keyword: "next_assembly_usage_occurrence",
                 params: vec![
                     Param::Str("n1".into()),
                     Param::Str("".into()),
@@ -3820,7 +4036,8 @@ transformation&shape_representation_relationship"
                     Param::Reference(63),
                     Param::Reference(82),
                     Param::Unset,
-                ],
+                ]
+                .into(),
             },
         ];
         let file = parse(&entities);
@@ -3834,7 +4051,7 @@ transformation&shape_representation_relationship"
     /// Two product definitions can share one formation and product; the
     /// second definition keeps its own shape representation instead of
     /// overwriting the first, and a product without any definition is
-    /// ignored like the reference readers ignore it.
+    /// ignored.
     #[test]
     fn shared_formation_definitions_and_dangling_products() {
         let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
@@ -3898,5 +4115,50 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             moved.transform_bounds(&Point3::new(1.0, 2.0, 3.0), &Point3::new(2.0, 4.0, 5.0));
         assert!((lo - Point3::new(11.0, 1.0, 5.0)).norm() < 1e-12);
         assert!((hi - Point3::new(12.0, 3.0, 7.0)).norm() < 1e-12);
+    }
+    #[test]
+    fn assembly_component_usage_records_extract() {
+        let file = crate::test_support::parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));ENDSEC;\nDATA;\n\
+#1=PRODUCT_DEFINITION('p','',#2,#3);\n\
+#2=PRODUCT_DEFINITION_FORMATION('','',#4);\n\
+#4=PRODUCT('p','p','',(#3));\n\
+#3=APPLICATION_CONTEXT('x');\n\
+#5=PRODUCT_DEFINITION('c','',#6,#3);\n\
+#6=PRODUCT_DEFINITION_FORMATION('','',#7);\n\
+#7=PRODUCT('c','c','',(#3));\n\
+#10=ASSEMBLY_COMPONENT_USAGE('id','name','desc',#1,#5,'designator');\n\
+#11=QUANTIFIED_ASSEMBLY_COMPONENT_USAGE('qid','qname','qdesc',#1,#5,'qref',#15);\n\
+#15=MEASURE_WITH_UNIT(2.,#9);\n\
+#12=SPECIFIED_HIGHER_USAGE_OCCURRENCE('hid','hname','hdesc',#1,#5,'href',#10,#13);\n\
+#13=NEXT_ASSEMBLY_USAGE_OCCURRENCE('nid','nname','ndesc',#1,#5,'nref');\n\
+#14=ASSEMBLY_COMPONENT_USAGE_SUBSTITUTE('sub','def',#10,#12);\n\
+#9=PLANE_ANGLE_UNIT();\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        let assembly = file.assembly();
+        assert_eq!(assembly.component_usages.len(), 3);
+        let usage = &assembly.component_usages[0];
+        assert_eq!(usage.keyword, "assembly_component_usage");
+        assert_eq!(usage.identifier.as_deref(), Some("id"));
+        assert_eq!(usage.name.as_deref(), Some("name"));
+        assert_eq!(usage.description.as_deref(), Some("desc"));
+        assert_eq!(usage.relating_definition, Some(1));
+        assert_eq!(usage.related_definition, Some(5));
+        assert_eq!(usage.reference_designator.as_deref(), Some("designator"));
+        let quantified = &assembly.component_usages[1];
+        assert_eq!(quantified.keyword, "quantified_assembly_component_usage");
+        assert_eq!(quantified.quantity, Some(15));
+        assert_eq!(quantified.quantity_kind, None);
+        let higher = &assembly.component_usages[2];
+        assert_eq!(higher.keyword, "specified_higher_usage_occurrence");
+        assert_eq!(higher.upper_usage, Some(10));
+        assert_eq!(higher.next_usage, Some(13));
+        assert_eq!(assembly.component_usage_substitutes.len(), 1);
+        let substitute = &assembly.component_usage_substitutes[0];
+        assert_eq!(substitute.name.as_deref(), Some("sub"));
+        assert_eq!(substitute.definition.as_deref(), Some("def"));
+        assert_eq!(substitute.base, Some(10));
+        assert_eq!(substitute.substitute, Some(12));
     }
 }

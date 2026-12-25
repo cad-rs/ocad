@@ -1,0 +1,11 @@
+[package]
+name = "cadperf-adapter-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Reusable JSON-line serve loop and handle table for cadperf kernel adapters."
+
+[dependencies]
+cadperf-protocol.workspace = true
+serde_json.workspace = true

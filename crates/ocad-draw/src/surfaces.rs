@@ -893,6 +893,22 @@ fn iso(session: &mut Session, args: &[String], dir: IsoDir) -> Result<String, St
                 ocad_geom::Line3::try_new(origin, direction).map_err(|e| format!("iso: {e}"))?,
             )
         }
+        Surface::Cylinder(c) => match dir {
+            IsoDir::U => {
+                let radial = ocad_math::deterministic::cos(par) * c.x_dir()
+                    + ocad_math::deterministic::sin(par) * c.y_dir();
+                let origin = c.origin() + radial * c.radius();
+                Curve3::Line(
+                    ocad_geom::Line3::try_new(origin, c.axis()).map_err(|e| format!("iso: {e}"))?,
+                )
+            }
+            IsoDir::V => {
+                let center = c.origin() + c.axis() * par;
+                let circle = ocad_geom::Circle3::try_new(center, c.x_dir(), c.y_dir(), c.radius())
+                    .map_err(|e| format!("iso: {e}"))?;
+                Curve3::Circle(circle)
+            }
+        },
         _ => {
             return Err("iso: this surface kind is not carried yet".to_string());
         }

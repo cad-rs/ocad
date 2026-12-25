@@ -1,0 +1,49 @@
+{
+  "id": "blend/fillet-box-edge",
+  "group": "blend",
+  "requires": [
+    "box",
+    "fillet"
+  ],
+  "prepare": [
+    {
+      "let": "body",
+      "op": "box",
+      "args": {
+        "origin": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "size": [
+          40.0,
+          30.0,
+          20.0
+        ]
+      }
+    }
+  ],
+  "timed": {
+    "op": "fillet",
+    "args": {
+      "body": "$body",
+      "through": [
+        20.0,
+        0.0,
+        20.0
+      ],
+      "radius": 2.0
+    }
+  },
+  "verify": {
+    "expect": {
+      "valid": true,
+      "closed": true,
+      "volume": 23965.66370614359,
+      "volume_rel": 1e-05,
+      "area": 5163.946891450771,
+      "area_rel": 1e-06
+    }
+  },
+  "timeout_s": 60
+}

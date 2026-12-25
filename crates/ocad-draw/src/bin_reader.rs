@@ -338,6 +338,7 @@ impl TopoRead for BinSource<'_> {
                 break;
             }
             let reversed = ch == 1;
+            let internal = matches!(ch, 2 | 3);
             let n = self.integer()?;
             if n <= 0 || n as usize > count {
                 return Err(format!("shape reference {n} out of range"));
@@ -346,6 +347,7 @@ impl TopoRead for BinSource<'_> {
             let location = self.integer()? as usize;
             refs.push(ShapeRef {
                 reversed,
+                internal,
                 record,
                 location,
             });
@@ -370,6 +372,7 @@ impl TopoRead for BinSource<'_> {
         let location = self.integer()? as usize;
         Ok(ShapeRef {
             reversed,
+            internal: false,
             record,
             location,
         })

@@ -8,9 +8,10 @@ use nalgebra::{Matrix3, Vector3};
 use ocad_math::Rigid3;
 
 use crate::access::{
-    boolean_at, collect_references, number_at, number_of, reference_at, references_at,
-    simple_keyword, string_at,
+    boolean_at, collect_references, entities_matching, number_at, number_of, reference_at,
+    references_at, simple_keyword, string_at,
 };
+use crate::entity_table::EntityLookup;
 use crate::geom::{AxisFrame, MappedDirection, MappedFile};
 use crate::parser::{Entity, Param};
 use crate::units::FileUnits;
@@ -533,7 +534,7 @@ impl MappedFile {
                 let yaw = axis_rotation(Vector3::z(), yaw)?;
                 let pitch = axis_rotation(Vector3::y(), pitch)?;
                 let roll = axis_rotation(Vector3::x(), roll)?;
-                Some(compose(yaw, compose(pitch, roll)))
+                Some(yaw.compose(&pitch.compose(&roll)))
             }
         }
     }
@@ -583,18 +584,12 @@ impl MappedFile {
             "PRISMATIC_PAIR_VALUE" => translation(0.0, 0.0, first),
             "CYLINDRICAL_PAIR_VALUE" => {
                 let angle = *value.values.get(1)?;
-                compose(
-                    translation(0.0, 0.0, first),
-                    axis_rotation(Vector3::z(), angle)?,
-                )
+                translation(0.0, 0.0, first).compose(&axis_rotation(Vector3::z(), angle)?)
             }
             "PLANAR_PAIR_VALUE" => {
                 let tx = *value.values.get(1)?;
                 let ty = *value.values.get(2)?;
-                compose(
-                    translation(tx, ty, 0.0),
-                    axis_rotation(Vector3::z(), first)?,
-                )
+                translation(tx, ty, 0.0).compose(&axis_rotation(Vector3::z(), first)?)
             }
             "LOW_ORDER_KINEMATIC_PAIR_VALUE" => {
                 let tx = first;
@@ -603,30 +598,20 @@ impl MappedFile {
                 let rx = *value.values.get(3)?;
                 let ry = *value.values.get(4)?;
                 let rz = *value.values.get(5)?;
-                let rotation = compose(
-                    axis_rotation(Vector3::z(), rz)?,
-                    compose(
-                        axis_rotation(Vector3::y(), ry)?,
-                        axis_rotation(Vector3::x(), rx)?,
-                    ),
+                let rotation = axis_rotation(Vector3::z(), rz)?.compose(
+                    &axis_rotation(Vector3::y(), ry)?.compose(&axis_rotation(Vector3::x(), rx)?),
                 );
-                compose(translation(tx, ty, tz), rotation)
+                translation(tx, ty, tz).compose(&rotation)
             }
             "UNIVERSAL_PAIR_VALUE" => {
                 let second = *value.values.get(1)?;
-                compose(
-                    axis_rotation(Vector3::x(), first)?,
-                    axis_rotation(Vector3::y(), second)?,
-                )
+                axis_rotation(Vector3::x(), first)?.compose(&axis_rotation(Vector3::y(), second)?)
             }
             "GEAR_PAIR_VALUE" => axis_rotation(Vector3::z(), first)?,
             "SCREW_PAIR_VALUE" => {
                 let pitch = pair.values.first().copied().unwrap_or(0.0);
                 let distance = pitch * first / (2.0 * std::f64::consts::PI);
-                compose(
-                    translation(0.0, 0.0, distance),
-                    axis_rotation(Vector3::z(), first)?,
-                )
+                translation(0.0, 0.0, distance).compose(&axis_rotation(Vector3::z(), first)?)
             }
             "ROLLING_SURFACE_PAIR_VALUE" | "SLIDING_SURFACE_PAIR_VALUE" => {
                 axis_rotation(Vector3::z(), first)?
@@ -657,20 +642,12 @@ impl MappedFile {
             .and_then(|id| self.resolve_rigid_placement(id))
             .unwrap_or_else(Rigid3::identity);
         let local = self.evaluate_kinematic_pair_motion(value)?;
-        Some(compose(base, local))
+        Some(base.compose(&local))
     }
 }
 
 fn rigid_from_frame(frame: &AxisFrame) -> Rigid3 {
     crate::assembly::Rigid3::from_frame(frame).to_math()
-}
-
-/// Returns `first` applied after `second`.
-fn compose(first: Rigid3, second: Rigid3) -> Rigid3 {
-    Rigid3::new(
-        first.rotation * second.rotation,
-        first.translation + first.rotation * second.translation,
-    )
 }
 
 fn translation(x: f64, y: f64, z: f64) -> Rigid3 {
@@ -1119,7 +1096,7 @@ fn collect_tail_param(
         Param::Int(value) => values.push(*value as f64),
         Param::Reference(id) => items.push(*id),
         Param::Enumeration(token) => tokens.push(token.to_ascii_uppercase()),
-        Param::Str(value) if !value.trim().is_empty() => tokens.push(value.clone()),
+        Param::Str(value) if !value.trim().is_empty() => tokens.push(value.to_string()),
         Param::List(parts) => {
             for part in parts {
                 collect_tail_param(part, values, items, tokens);
@@ -1179,7 +1156,7 @@ fn is_pair_keyword(keyword: &str) -> bool {
 fn pair_has_flags(params: &[Param]) -> bool {
     params.len() >= 12
         && params[6..12].iter().all(|param| {
-            matches!(param, Param::Enumeration(token) if token == "t" || token == "f")
+            matches!(param, Param::Enumeration(token) if &**token == "t" || &**token == "f")
                 || matches!(param, Param::Unset)
         })
 }
@@ -1301,7 +1278,7 @@ pub(crate) fn pair_value_tail_layout(kind: &str) -> Option<&'static [FieldKind]>
 
 fn parse_actuation(param: &Param) -> Option<KinematicActuation> {
     match param {
-        Param::Enumeration(token) => match token.as_str() {
+        Param::Enumeration(token) => match &**token {
             "bidirectional" => Some(KinematicActuation::Bidirectional),
             "positive_only" => Some(KinematicActuation::PositiveOnly),
             "negative_only" => Some(KinematicActuation::NegativeOnly),
@@ -1330,7 +1307,7 @@ fn parse_orientation(param: &Param, units: &FileUnits) -> Option<KinematicOrient
 fn record_unexpected_token(param: &Param, tokens: &mut Vec<String>) {
     match param {
         Param::Enumeration(token) => tokens.push(token.to_ascii_uppercase()),
-        Param::Str(value) if !value.trim().is_empty() => tokens.push(value.clone()),
+        Param::Str(value) if !value.trim().is_empty() => tokens.push(value.to_string()),
         _ => {}
     }
 }
@@ -1405,7 +1382,7 @@ fn parse_pair(entity: &Entity, units: &FileUnits) -> KinematicPairRecord {
     } else {
         (None, None, None, None, None, None, 6)
     };
-    if let Some(layout) = pair_tail_layout(&entity.keyword)
+    if let Some(layout) = pair_tail_layout(entity.keyword)
         && params.len() == tail_start + layout.len()
     {
         let (flag, _) = parse_typed_fields(
@@ -1451,7 +1428,7 @@ fn parse_pair_value(entity: &Entity, units: &FileUnits) -> KinematicPairValueRec
     let mut items = Vec::new();
     let mut tokens = Vec::new();
     let mut orientation = None;
-    if let Some(layout) = pair_value_tail_layout(&entity.keyword)
+    if let Some(layout) = pair_value_tail_layout(entity.keyword)
         && params.len() == 2 + layout.len()
     {
         let (_, select) = parse_typed_fields(
@@ -1693,16 +1670,52 @@ fn parse_complex_pair_value(
     })
 }
 
+fn is_kinematics_keyword(keyword: &str) -> bool {
+    if !keyword.contains('&') {
+        return matches!(
+            keyword,
+            "kinematic_link"
+                | "kinematic_joint"
+                | "oriented_joint"
+                | "kinematic_link_representation"
+                | "rigid_link_representation"
+                | "linear_flexible_link_representation"
+                | "kinematic_link_representation_association"
+                | "context_dependent_kinematic_link_representation"
+                | "mechanism_representation"
+                | "mechanism_state_representation"
+                | "kinematic_topology_structure"
+                | "kinematic_topology_directed_structure"
+                | "kinematic_topology_network_structure"
+                | "product_definition_kinematics"
+                | "product_definition_relationship_kinematics"
+                | "kinematic_property_definition_representation"
+                | "kinematic_property_mechanism_representation"
+                | "pair_representation_relationship"
+                | "rotation_about_direction"
+                | "pair_value"
+        ) || keyword.ends_with("_pair_value")
+            || is_pair_keyword(keyword);
+    }
+    keyword.split('&').any(|group| {
+        matches!(
+            group,
+            "kinematic_pair" | "pair_value" | "oriented_joint" | "rotation_about_direction"
+        ) || group.ends_with("_pair_value")
+            || is_pair_keyword(group)
+    })
+}
+
 fn extract_model(
-    instances: &BTreeMap<u64, Entity>,
+    instances: &impl EntityLookup,
     complex_groups: &BTreeMap<u64, Vec<(String, Vec<Param>)>>,
     units: &FileUnits,
 ) -> KinematicsModel {
     let mut out = KinematicsModel::default();
-    for entity in instances.values() {
+    for entity in entities_matching(instances, is_kinematics_keyword) {
         let id = entity.id;
         let params = &entity.params;
-        let keyword = entity.keyword.as_ref();
+        let keyword = entity.keyword;
         if let Some(groups) = complex_groups.get(&id) {
             extract_complex_entity(entity, groups, units, &mut out);
             continue;
@@ -1850,7 +1863,7 @@ fn extract_model(
 
 /// Extracts kinematics records from the buffered instances using the file's
 /// length and plane-angle units.
-pub(crate) fn extract_kinematics(instances: &BTreeMap<u64, Entity>, file: &mut MappedFile) {
+pub(crate) fn extract_kinematics(instances: &impl EntityLookup, file: &mut MappedFile) {
     let units = file.units;
     let kinematics = extract_model(instances, &file.complex_groups, &units);
     file.kinematics = kinematics;
@@ -2089,15 +2102,15 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             1,
             Entity {
                 id: 1,
-                keyword: "revolute_pair_value".into(),
-                params: vec![string("rv"), Param::Reference(2), Param::Real(90.0)],
+                keyword: "revolute_pair_value",
+                params: vec![string("rv"), Param::Reference(2), Param::Real(90.0)].into(),
             },
         );
         instances.insert(
             2,
             Entity {
                 id: 2,
-                keyword: "low_order_kinematic_pair_value".into(),
+                keyword: "low_order_kinematic_pair_value",
                 params: vec![
                     string("lv"),
                     Param::Reference(2),
@@ -2107,14 +2120,15 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     Param::Real(30.0),
                     Param::Real(90.0),
                     Param::Real(180.0),
-                ],
+                ]
+                .into(),
             },
         );
         instances.insert(
             3,
             Entity {
                 id: 3,
-                keyword: "gear_pair".into(),
+                keyword: "gear_pair",
                 params: vec![
                     string("g"),
                     string("t"),
@@ -2127,7 +2141,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     Param::Real(0.5),
                     Param::Real(30.0),
                     Param::Real(4.0),
-                ],
+                ]
+                .into(),
             },
         );
         let mut range_params = vec![
@@ -2139,7 +2154,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             Param::Reference(5),
         ];
         for token in ["f", "f", "f", "t", "f", "f"] {
-            range_params.push(Param::Enumeration(token.into()));
+            range_params.push(Param::Enumeration(token));
         }
         range_params.push(Param::Real(-90.0));
         range_params.push(Param::Real(90.0));
@@ -2147,38 +2162,38 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             4,
             Entity {
                 id: 4,
-                keyword: "revolute_pair_with_range".into(),
-                params: range_params,
+                keyword: "revolute_pair_with_range",
+                params: range_params.into(),
             },
         );
         instances.insert(
             5,
             Entity {
                 id: 5,
-                keyword: "point_on_surface_pair_value".into(),
+                keyword: "point_on_surface_pair_value",
                 params: vec![
                     string("psv"),
                     Param::Reference(3),
                     Param::Reference(6),
-                    Param::List(vec![
-                        Param::Real(0.0),
-                        Param::Real(90.0),
-                        Param::Real(180.0),
-                    ]),
-                ],
+                    Param::List(
+                        vec![Param::Real(0.0), Param::Real(90.0), Param::Real(180.0)].into(),
+                    ),
+                ]
+                .into(),
             },
         );
         instances.insert(
             6,
             Entity {
                 id: 6,
-                keyword: "rotation_about_direction".into(),
-                params: vec![string("rot"), Param::Reference(7), Param::Real(180.0)],
+                keyword: "rotation_about_direction",
+                params: vec![string("rot"), Param::Reference(7), Param::Real(180.0)].into(),
             },
         );
         let units = FileUnits {
             length_to_mm: 25.4,
             angle_to_rad: std::f64::consts::PI / 180.0,
+            ..FileUnits::default()
         };
         let model = extract_model(&instances, &BTreeMap::new(), &units);
         let close = |actual: f64, expected: f64| {

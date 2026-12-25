@@ -8,26 +8,20 @@
 //! supplies their entity text through [`write_csg_step_with_external`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 
+use crate::entity_writer::{
+    EntityTable, ReferenceRoles, domain_entities, standalone_text, validate_external,
+};
 use crate::geom::{
     BooleanOperator, CsgBoxDomain, CsgPrimitivePlacement, CsgPrimitiveShape, MappedFile,
     MappedPoint, MappedSurface,
 };
-use crate::write::{
-    StepWriteOptions, WriteError, WriterUnits, add_writer_units, escape_text, real,
-    validate_write_options, write_file_footer, write_file_header,
-};
+use crate::write::{StepWriteOptions, WriteError, real, validate_write_options};
 
 struct CsgWriter<'a> {
-    options: &'a StepWriteOptions,
-    external: &'a BTreeMap<u64, String>,
+    table: EntityTable<'a>,
+    refs: ReferenceRoles<()>,
     file: &'a MappedFile,
-    rows: BTreeMap<u64, String>,
-    references: BTreeSet<u64>,
-    next_extra: u64,
-    units: Option<WriterUnits>,
-    context: Option<u64>,
 }
 
 /// Writes the CSG primitive and boolean-result records of a mapped file as a
@@ -46,34 +40,44 @@ pub fn write_csg_step_with_external(
     options: &StepWriteOptions,
     external: &BTreeMap<u64, String>,
 ) -> Result<String, WriteError> {
-    if file.csg_primitives.is_empty() && file.boolean_results.is_empty() {
+    let (_, rows) = csg_rows_with_external(file, options, external)?;
+    Ok(standalone_text(&rows, options, "ocad CSG export"))
+}
+
+fn csg_rows_with_external(
+    file: &MappedFile,
+    options: &StepWriteOptions,
+    external: &BTreeMap<u64, String>,
+) -> Result<(BTreeSet<u64>, BTreeMap<u64, String>), WriteError> {
+    if csg_model_is_empty(file) {
         return Err(WriteError::Invalid("empty CSG model"));
     }
     validate_write_options(options)?;
-    for (id, text) in external {
-        if *id == 0 {
-            return Err(WriteError::Invalid("external entity id must be nonzero"));
-        }
-        if text.contains(['\0', '\n', '\r']) {
-            return Err(WriteError::Invalid(
-                "external entity text contains NUL or line break",
-            ));
-        }
-    }
+    validate_external(external)?;
     validate_model(file)?;
     let base = model_max_id(file).max(external.keys().copied().max().unwrap_or(0));
     let mut writer = CsgWriter {
-        options,
-        external,
+        table: EntityTable::new(options, external, base + 1),
+        refs: ReferenceRoles::default(),
         file,
-        rows: BTreeMap::new(),
-        references: BTreeSet::new(),
-        next_extra: base + 1,
-        units: None,
-        context: None,
     };
     writer.emit_records()?;
-    writer.finish()
+    let defined = writer.table.rows.keys().copied().collect();
+    let rows = writer.finish_rows()?;
+    Ok((defined, rows))
+}
+
+pub(crate) fn csg_entities_with_external(
+    file: &MappedFile,
+    options: &StepWriteOptions,
+    external: &BTreeMap<u64, String>,
+) -> Result<BTreeMap<u64, String>, WriteError> {
+    let (defined, rows) = csg_rows_with_external(file, options, external)?;
+    Ok(domain_entities(&defined, rows, external))
+}
+
+pub(crate) fn csg_model_is_empty(file: &MappedFile) -> bool {
+    file.csg_primitives.is_empty() && file.boolean_results.is_empty()
 }
 
 fn validate_model(file: &MappedFile) -> Result<(), WriteError> {
@@ -143,9 +147,9 @@ fn model_max_id(file: &MappedFile) -> u64 {
 
 impl CsgWriter<'_> {
     fn emit_records(&mut self) -> Result<(), WriteError> {
-        let scale = self.options.mm_per_unit();
+        let scale = self.table.options.mm_per_unit();
         for primitive in &self.file.csg_primitives {
-            let name = self.string_opt(primitive.name.as_deref());
+            let name = self.table.string_opt(primitive.name.as_deref());
             let body = match (&primitive.placement, &primitive.shape) {
                 (
                     CsgPrimitivePlacement::Axis1(position),
@@ -310,7 +314,7 @@ impl CsgWriter<'_> {
             };
             let first = self.operand_ref(result.first_operand);
             let second = self.operand_ref(result.second_operand);
-            let name = self.string_opt(result.name.as_deref());
+            let name = self.table.string_opt(result.name.as_deref());
             let body = format!("BOOLEAN_RESULT({name},{operator},{first},{second})");
             self.add_record(result.id, body)?;
         }
@@ -318,15 +322,15 @@ impl CsgWriter<'_> {
     }
 
     fn axis1_ref(&mut self, position: u64) -> Result<String, WriteError> {
-        if self.rows.contains_key(&position) {
+        if self.table.rows.contains_key(&position) {
             return Ok(format!("#{position}"));
         }
-        if self.external.contains_key(&position) {
-            self.references.insert(position);
+        if self.table.external.contains_key(&position) {
+            self.refs.roles.insert(position, ());
             return Ok(format!("#{position}"));
         }
         let Some(frame) = self.file.model.axis1(position).copied() else {
-            self.references.insert(position);
+            self.refs.roles.insert(position, ());
             return Ok(format!("#{position}"));
         };
         let body = self.axis1_body(frame.origin, frame.dir)?;
@@ -335,15 +339,15 @@ impl CsgWriter<'_> {
     }
 
     fn axis2_ref(&mut self, position: u64) -> Result<String, WriteError> {
-        if self.rows.contains_key(&position) {
+        if self.table.rows.contains_key(&position) {
             return Ok(format!("#{position}"));
         }
-        if self.external.contains_key(&position) {
-            self.references.insert(position);
+        if self.table.external.contains_key(&position) {
+            self.refs.roles.insert(position, ());
             return Ok(format!("#{position}"));
         }
         let Some(frame) = self.file.model.frame(position).copied() else {
-            self.references.insert(position);
+            self.refs.roles.insert(position, ());
             return Ok(format!("#{position}"));
         };
         let body = self.axis2_body(frame.origin, frame.z, frame.x)?;
@@ -352,18 +356,18 @@ impl CsgWriter<'_> {
     }
 
     fn point_ref(&mut self, point: u64) -> Result<String, WriteError> {
-        if self.rows.contains_key(&point) {
+        if self.table.rows.contains_key(&point) {
             return Ok(format!("#{point}"));
         }
-        if self.external.contains_key(&point) {
-            self.references.insert(point);
+        if self.table.external.contains_key(&point) {
+            self.refs.roles.insert(point, ());
             return Ok(format!("#{point}"));
         }
         let Some(MappedPoint::P3(coords)) = self.file.model.point(point) else {
-            self.references.insert(point);
+            self.refs.roles.insert(point, ());
             return Ok(format!("#{point}"));
         };
-        let scale = self.options.mm_per_unit();
+        let scale = self.table.options.mm_per_unit();
         let x = real(coords.x / scale)?;
         let y = real(coords.y / scale)?;
         let z = real(coords.z / scale)?;
@@ -375,47 +379,49 @@ impl CsgWriter<'_> {
         &mut self,
         points_mm: &[nalgebra::Point3<f64>],
     ) -> Result<String, WriteError> {
-        let scale = self.options.mm_per_unit();
+        let scale = self.table.options.mm_per_unit();
         let mut refs = Vec::with_capacity(points_mm.len());
         for point in points_mm {
             let x = real(point.x / scale)?;
             let y = real(point.y / scale)?;
             let z = real(point.z / scale)?;
-            let id = self.alloc_extra(format!("CARTESIAN_POINT('',({x},{y},{z}))"));
+            let id = self
+                .table
+                .alloc_extra(format!("CARTESIAN_POINT('',({x},{y},{z}))"));
             refs.push(format!("#{id}"));
         }
         Ok(format!("({})", refs.join(",")))
     }
 
     fn surface_ref(&mut self, surface: u64) -> Result<String, WriteError> {
-        if self.rows.contains_key(&surface) {
+        if self.table.rows.contains_key(&surface) {
             return Ok(format!("#{surface}"));
         }
-        if self.external.contains_key(&surface) {
-            self.references.insert(surface);
+        if self.table.external.contains_key(&surface) {
+            self.refs.roles.insert(surface, ());
             return Ok(format!("#{surface}"));
         }
         let Some(MappedSurface::Plane(plane)) = self.file.model.surface(surface) else {
-            self.references.insert(surface);
+            self.refs.roles.insert(surface, ());
             return Ok(format!("#{surface}"));
         };
         let plane = plane.clone();
         let placement = self.axis2_body(plane.origin(), plane.normal(), plane.u_dir())?;
-        let placement = self.alloc_extra(placement);
+        let placement = self.table.alloc_extra(placement);
         self.add_record(surface, format!("PLANE('',#{placement})"))?;
         Ok(format!("#{surface}"))
     }
 
     fn box_domain_ref(&mut self, domain: &CsgBoxDomain) -> Result<String, WriteError> {
-        if self.rows.contains_key(&domain.id) {
+        if self.table.rows.contains_key(&domain.id) {
             return Ok(format!("#{}", domain.id));
         }
-        if self.external.contains_key(&domain.id) {
-            self.references.insert(domain.id);
+        if self.table.external.contains_key(&domain.id) {
+            self.refs.roles.insert(domain.id, ());
             return Ok(format!("#{}", domain.id));
         }
         let corner = self.point_ref(domain.corner)?;
-        let scale = self.options.mm_per_unit();
+        let scale = self.table.options.mm_per_unit();
         let x = real(domain.x_mm / scale)?;
         let y = real(domain.y_mm / scale)?;
         let z = real(domain.z_mm / scale)?;
@@ -428,15 +434,19 @@ impl CsgWriter<'_> {
         origin: nalgebra::Point3<f64>,
         direction: nalgebra::Vector3<f64>,
     ) -> Result<String, WriteError> {
-        let scale = self.options.mm_per_unit();
+        let scale = self.table.options.mm_per_unit();
         let ox = real(origin.x / scale)?;
         let oy = real(origin.y / scale)?;
         let oz = real(origin.z / scale)?;
         let dx = real(direction.x)?;
         let dy = real(direction.y)?;
         let dz = real(direction.z)?;
-        let point = self.alloc_extra(format!("CARTESIAN_POINT('',({ox},{oy},{oz}))"));
-        let direction = self.alloc_extra(format!("DIRECTION('',({dx},{dy},{dz}))"));
+        let point = self
+            .table
+            .alloc_extra(format!("CARTESIAN_POINT('',({ox},{oy},{oz}))"));
+        let direction = self
+            .table
+            .alloc_extra(format!("DIRECTION('',({dx},{dy},{dz}))"));
         Ok(format!("AXIS1_PLACEMENT('',#{point},#{direction})"))
     }
 
@@ -446,7 +456,7 @@ impl CsgWriter<'_> {
         axis: nalgebra::Vector3<f64>,
         ref_dir: nalgebra::Vector3<f64>,
     ) -> Result<String, WriteError> {
-        let scale = self.options.mm_per_unit();
+        let scale = self.table.options.mm_per_unit();
         let ox = real(origin.x / scale)?;
         let oy = real(origin.y / scale)?;
         let oz = real(origin.z / scale)?;
@@ -456,9 +466,15 @@ impl CsgWriter<'_> {
         let rx = real(ref_dir.x)?;
         let ry = real(ref_dir.y)?;
         let rz = real(ref_dir.z)?;
-        let point = self.alloc_extra(format!("CARTESIAN_POINT('',({ox},{oy},{oz}))"));
-        let axis = self.alloc_extra(format!("DIRECTION('',({ax},{ay},{az}))"));
-        let ref_dir = self.alloc_extra(format!("DIRECTION('',({rx},{ry},{rz}))"));
+        let point = self
+            .table
+            .alloc_extra(format!("CARTESIAN_POINT('',({ox},{oy},{oz}))"));
+        let axis = self
+            .table
+            .alloc_extra(format!("DIRECTION('',({ax},{ay},{az}))"));
+        let ref_dir = self
+            .table
+            .alloc_extra(format!("DIRECTION('',({rx},{ry},{rz}))"));
         Ok(format!(
             "AXIS2_PLACEMENT_3D('',#{point},#{axis},#{ref_dir})"
         ))
@@ -476,89 +492,27 @@ impl CsgWriter<'_> {
                 .iter()
                 .any(|result| result.id == operand);
         if !in_model {
-            self.references.insert(operand);
+            self.refs.roles.insert(operand, ());
         }
         format!("#{operand}")
     }
 
-    fn string_opt(&self, value: Option<&str>) -> String {
-        match value {
-            Some(value) => format!("'{}'", escape_text(value)),
-            None => "$".into(),
-        }
-    }
-
-    fn ensure_units(&mut self) -> Result<WriterUnits, WriteError> {
-        if let Some(units) = self.units {
-            return Ok(units);
-        }
-        let units = add_writer_units(self.options, 1e-6, |text| self.alloc_extra(text))?;
-        self.units = Some(units);
-        Ok(units)
-    }
-
-    fn context_body(&mut self) -> Result<String, WriteError> {
-        let units = self.ensure_units()?;
-        Ok(format!(
-            "(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{})) GLOBAL_UNIT_ASSIGNED_CONTEXT((#{},#{},#{})) REPRESENTATION_CONTEXT('',''))",
-            units.uncertainty, units.length, units.angle, units.solid_angle
-        ))
-    }
-
-    fn ensure_context(&mut self) -> Result<u64, WriteError> {
-        if let Some(id) = self.context {
-            return Ok(id);
-        }
-        let body = self.context_body()?;
-        let id = self.alloc_extra(body);
-        self.context = Some(id);
-        Ok(id)
-    }
-
     fn add_record(&mut self, id: u64, body: String) -> Result<(), WriteError> {
-        if id == 0 {
-            return Err(WriteError::Invalid("CSG entity id must be nonzero"));
-        }
-        if self.rows.contains_key(&id) {
-            return Err(WriteError::Invalid("duplicate CSG entity id"));
-        }
-        self.rows.insert(id, body);
-        Ok(())
+        self.table.insert_record(
+            id,
+            body,
+            "CSG entity id must be nonzero",
+            "duplicate CSG entity id",
+        )
     }
 
-    fn alloc_extra(&mut self, body: String) -> u64 {
-        let id = self.next_extra;
-        self.next_extra += 1;
-        self.rows.insert(id, body);
-        id
-    }
-
-    fn finish(mut self) -> Result<String, WriteError> {
-        let mut max_id = self.rows.keys().next_back().copied().unwrap_or(0);
-        for &id in self.references.iter().chain(self.external.keys()) {
-            max_id = max_id.max(id);
-        }
-        self.next_extra = max_id + 1;
-        let references: Vec<u64> = self.references.iter().copied().collect();
-        for id in references {
-            if self.rows.contains_key(&id) {
-                continue;
-            }
-            if let Some(text) = self.external.get(&id) {
-                self.rows
-                    .insert(id, text.trim().trim_end_matches(';').to_string());
-                continue;
-            }
-            self.rows.insert(id, "REPRESENTATION_ITEM('')".into());
-        }
-        self.ensure_context()?;
-        let mut out = String::new();
-        write_file_header(&mut out, self.options, "ocad CSG export");
-        for (id, body) in &self.rows {
-            let _ = writeln!(out, "#{id}={body};");
-        }
-        write_file_footer(&mut out);
-        Ok(out)
+    fn finish_rows(mut self) -> Result<BTreeMap<u64, String>, WriteError> {
+        self.table
+            .resolve_references(&self.refs.roles, false, |_, _, _| {
+                Ok("REPRESENTATION_ITEM('')".into())
+            })?;
+        self.table.ensure_context()?;
+        Ok(self.table.rows)
     }
 }
 
@@ -920,5 +874,18 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             write_csg_step(&empty, &StepWriteOptions::default()),
             Err(WriteError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn csg_document_domain_rewrite_preserves_primitives() {
+        let file = parse_text(FIXTURE);
+        let written = crate::document::write_document_with_domain(
+            &file,
+            crate::document::DocumentDomain::Csg,
+            &StepWriteOptions::default(),
+        )
+        .unwrap();
+        let back = parse_text(&written);
+        assert_primitives_close(&file, &back);
     }
 }

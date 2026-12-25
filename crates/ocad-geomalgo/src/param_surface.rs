@@ -108,6 +108,35 @@ pub trait ParamSurface {
     fn mesh_counts(&self) -> Option<(usize, usize)> {
         None
     }
+    /// Face-domain sample counts `(u, v)` of the reference's seed-search
+    /// ladder over the given window (surface-type dependent, at least
+    /// 10 x 10, at most 50 x 50).
+    fn seed_sample_counts(&self, window: ((f64, f64), (f64, f64))) -> (usize, usize) {
+        let _ = window;
+        (10, 10)
+    }
+    /// UV polylines of the face's trimmed boundary loops, when the carrier
+    /// carries them. The seed search samples these arcs for boundary
+    /// zeroes instead of only the rectangular window borders.
+    fn boundary_arcs(&self) -> Vec<Vec<(f64, f64)>> {
+        Vec::new()
+    }
+    /// Whether `(u, v)` lies inside the face domain within `tol`.
+    fn contains_domain_uv(&self, u: f64, v: f64, tol: f64) -> bool {
+        let ((u0, u1), (v0, v1)) = self.window();
+        u >= u0 - tol && u <= u1 + tol && v >= v0 - tol && v <= v1 + tol
+    }
+    /// The parameter increment along `u` that moves the surface point by
+    /// `r3d` (the reference's surface resolution): the walker's stop and
+    /// deflection resolutions read it at the linear confusion.
+    fn u_resolution(&self, r3d: f64) -> f64 {
+        r3d * 0.01
+    }
+    /// The parameter increment along `v` that moves the surface point by
+    /// `r3d`.
+    fn v_resolution(&self, r3d: f64) -> f64 {
+        r3d * 0.01
+    }
     /// Sample counts of the offset-mesh pass used when the surface pair is
     /// in near contact without a transversal crossing: the reference's
     /// near-contact mesh refinement starts from the carrier's own sample
@@ -143,6 +172,32 @@ struct WorkBox {
 fn work_box(a: &dyn ParamSurface, b: &dyn ParamSurface, imp_extent: Option<f64>) -> WorkBox {
     let (anchor_a, anchor_b) = (a.anchor(), b.anchor());
     let center = Point3::from((anchor_a.coords + anchor_b.coords) * 0.5);
+    let finite = |ps: &dyn ParamSurface| {
+        let ((u0, u1), (v0, v1)) = ps.window();
+        u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite()
+    };
+    if finite(a) && finite(b) {
+        let mut extent = 0.0f64;
+        for ps in [a, b] {
+            let ((u0, u1), (v0, v1)) = ps.window();
+            for i in 0..=4 {
+                for j in 0..=4 {
+                    let u = u0 + (u1 - u0) * (i as f64) / 4.0;
+                    let v = v0 + (v1 - v0) * (j as f64) / 4.0;
+                    if let Ok(p) = ps.point(u, v) {
+                        extent = extent.max((p - center).norm());
+                    }
+                }
+            }
+        }
+        if let Some(e) = imp_extent {
+            extent = extent.max(e);
+        }
+        if extent < 1.0e-9 {
+            extent = 1.0;
+        }
+        return WorkBox { center, extent };
+    }
     let mut extent = a.extent_hint().max(b.extent_hint()).max(1.0);
     if let Some(e) = imp_extent {
         extent = extent.max(e);
@@ -314,6 +369,48 @@ fn level_correct(
         uv[1] = uv[1].clamp(win.1.0, win.1.1);
     }
     level(view, ps, uv[0], uv[1]).is_some_and(|(f, _, _, _, _, grad)| level_ok(f, &grad, tol))
+}
+
+/// The reference's interior seed search: minimum-norm Newton on the level
+/// set, bounded to the local sample window (periodic seam folding stays
+/// with the caller's widened walking window).
+fn level_correct_in_box(
+    view: &ImplicitView<'_>,
+    ps: &dyn ParamSurface,
+    uv: &mut [f64; 2],
+    bounds: &Window,
+    tol: f64,
+) -> bool {
+    for _ in 0..16 {
+        let Some((f, gu, gv, _, _, grad)) = level(view, ps, uv[0], uv[1]) else {
+            return false;
+        };
+        if level_ok(f, &grad, tol) {
+            return true;
+        }
+        let denom = gu * gu + gv * gv;
+        if denom <= 1.0e-30 || !denom.is_finite() {
+            return false;
+        }
+        uv[0] -= f * gu / denom;
+        uv[1] -= f * gv / denom;
+        uv[0] = uv[0].clamp(bounds.0.0, bounds.0.1);
+        uv[1] = uv[1].clamp(bounds.1.0, bounds.1.1);
+    }
+    level(view, ps, uv[0], uv[1]).is_some_and(|(f, _, _, _, _, grad)| level_ok(f, &grad, tol))
+}
+
+/// The implicit level and gradient norm at a parameter pair (point-only
+/// evaluation for fast sample rejection along boundary arcs).
+fn implicit_value_at(
+    view: &ImplicitView<'_>,
+    ps: &dyn ParamSurface,
+    u: f64,
+    v: f64,
+) -> Option<(f64, f64)> {
+    let p = ps.point(u, v).ok()?;
+    let grad = view.gradient(p);
+    Some((view.value(p), grad.norm()))
 }
 
 /// Refines the critical point of the implicit level on the parametric
@@ -601,29 +698,6 @@ fn isolated_level_touch(
         return None;
     }
     ps.point(uvt[0], uvt[1]).ok()
-}
-
-/// Bisection along a parameter-space segment between two level samples.
-fn bisect_uv(
-    view: &ImplicitView<'_>,
-    ps: &dyn ParamSurface,
-    a: [f64; 2],
-    b: [f64; 2],
-) -> Option<[f64; 2]> {
-    let (fa, ..) = level(view, ps, a[0], a[1])?;
-    let (mut lo, mut hi) = (0.0f64, 1.0f64);
-    let mut m = [0.0; 2];
-    for _ in 0..48 {
-        let frac = lo + (hi - lo) * 0.5;
-        m = [a[0] + (b[0] - a[0]) * frac, a[1] + (b[1] - a[1]) * frac];
-        let (fm, ..) = level(view, ps, m[0], m[1])?;
-        if (fm > 0.0) == (fa > 0.0) {
-            lo = frac;
-        } else {
-            hi = frac;
-        }
-    }
-    Some(m)
 }
 
 /// The angular parameter of an implicit carrier whose parameterization
@@ -1123,22 +1197,29 @@ pub fn march_imp_param_in(
         _ => None,
     };
 
-    // -- Seeds. Bounds first: the four window edges (the reference's
-    // boundary zero search, rectangular-window form).
+    // -- Seeds (reference seed-search shape): boundary roots along the
+    // face's trimmed boundary arcs and interior roots from the face-domain
+    // sample ladder, each interior sample corrected by a local Newton
+    // search window around it.
     let mut seeds: Vec<[f64; 2]> = Vec::new();
-    let nu = 33usize;
-    let nv = 33usize;
-    let us: Vec<f64> = (0..nu)
-        .map(|k| win.0.0 + (win.0.1 - win.0.0) * k as f64 / (nu - 1) as f64)
-        .collect();
-    let vs: Vec<f64> = (0..nv)
-        .map(|k| win.1.0 + (win.1.1 - win.1.0) * k as f64 / (nv - 1) as f64)
-        .collect();
-    // Window-edge crossings: one seed per sign change, bisected onto the
-    // level set and Newton-polished, deduplicated at a fraction of the
-    // grid pitch.
-    let seed_du = wu * 1.0e-4;
-    let seed_dv = wv * 1.0e-4;
+    let sample_win = ps.window_near(box_.center, box_.extent);
+    let ((su0, su1), (sv0, sv1)) = sample_win;
+    let sample_span_u = (su1 - su0).abs();
+    let sample_span_v = (sv1 - sv0).abs();
+    if !(sample_span_u.is_finite()
+        && sample_span_v.is_finite()
+        && sample_span_u > 0.0
+        && sample_span_v > 0.0)
+    {
+        return Ok(SurfacePairResult::Empty);
+    }
+    let tol_root = match imp {
+        AnalyticSurface::Sphere(s) => 2.0e-6 * s.radius(),
+        AnalyticSurface::Cylinder(c) => 2.0e-6 * c.radius(),
+        _ => precision::LINEAR,
+    };
+    let seed_du = sample_span_u * 1.0e-4;
+    let seed_dv = sample_span_v * 1.0e-4;
     let mut push_seed = |m: [f64; 2]| {
         if ps.is_singular(m[0], m[1]) {
             return;
@@ -1150,12 +1231,13 @@ pub fn march_imp_param_in(
             seeds.push(m);
         }
     };
-    // The seed acceptance gate is three orders tighter than the walk's
-    // root tolerance: a point bisected onto a sign crossing sits on the
-    // level set exactly, while a near-tangential band (the implicit value
-    // small but not crossing) only reaches its valley floor and fails.
     let tol_seed = tol_point * 1.0e-3;
+    let mut arcs = ps.boundary_arcs();
+    let has_face_arcs = !arcs.is_empty();
     let (mut boundary_curves, coincident_borders) = coincident_border_curves(&view, ps, tol_seed);
+    if has_face_arcs {
+        boundary_curves.clear();
+    }
     if let Some(imp_window) = imp_window {
         let window_tol = t.linear.max(1.0e-9 * extent);
         boundary_curves.extend(implicit_window_border_curves(
@@ -1214,137 +1296,197 @@ pub fn march_imp_param_in(
             o >= b.range.0 - tol_other && o <= b.range.1 + tol_other
         })
     };
-    let mut grid_f: Vec<Option<f64>> = vec![None; nu * nv];
-    for (iu, &u) in us.iter().enumerate() {
-        for (iv, &v) in vs.iter().enumerate() {
-            grid_f[iu * nv + iv] = level(&view, ps, u, v).map(|(f, ..)| f);
+    if arcs.is_empty() {
+        let corners = [(su0, sv0), (su1, sv0), (su1, sv1), (su0, sv1)];
+        for i in 0..4 {
+            arcs.push(vec![corners[i], corners[(i + 1) % 4]]);
         }
     }
-    let mut scan_cached = |p0: [f64; 2], p1: [f64; 2], f0: Option<f64>, f1: Option<f64>| {
-        let (Some(f0), Some(f1)) = (f0, f1) else {
-            return;
-        };
-        if (f0 > 0.0) != (f1 > 0.0) {
-            if let Some(mut m) = bisect_uv(&view, ps, p0, p1) {
-                if level_correct(&view, ps, &mut m, &win, tol_seed, false) {
-                    push_seed(m);
+    let resample_arc = |arc: &[(f64, f64)]| -> Vec<(f64, f64)> {
+        if arc.len() < 2 {
+            return arc.to_vec();
+        }
+        let samples = arc.len().max(100);
+        let mut lengths = Vec::with_capacity(arc.len() - 1);
+        let mut total = 0.0;
+        for w in arc.windows(2) {
+            let d = ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt();
+            lengths.push(d);
+            total += d;
+        }
+        if !(total.is_finite() && total > 0.0) {
+            return arc.to_vec();
+        }
+        let mut out = Vec::with_capacity(samples + 1);
+        for k in 0..=samples {
+            let target = total * k as f64 / samples as f64;
+            let mut acc = 0.0;
+            let mut seg = 0usize;
+            while seg + 1 < lengths.len() && acc + lengths[seg] < target {
+                acc += lengths[seg];
+                seg += 1;
+            }
+            let frac = if lengths[seg] > 0.0 {
+                ((target - acc) / lengths[seg]).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let a = arc[seg];
+            let b = arc[seg + 1];
+            out.push((a.0 + (b.0 - a.0) * frac, a.1 + (b.1 - a.1) * frac));
+        }
+        out
+    };
+    for arc in &arcs {
+        let pts = resample_arc(arc);
+        if pts.len() < 2 {
+            continue;
+        }
+        let vals: Vec<Option<(f64, f64)>> = pts
+            .iter()
+            .map(|&(u, v)| implicit_value_at(&view, ps, u, v))
+            .collect();
+        let all_zero = vals
+            .iter()
+            .all(|value| value.is_some_and(|(f, grad)| f == 0.0 || f.abs() <= tol_root * grad));
+        if all_zero && vals.iter().any(Option::is_some) {
+            if has_face_arcs {
+                let line: Vec<Point3<f64>> = pts
+                    .iter()
+                    .filter_map(|&(u, v)| ps.point(u, v).ok())
+                    .collect();
+                if let Some(curve) = polyline_to_spline(&line) {
+                    boundary_curves.push(curve);
                 }
             }
+            continue;
         }
-    };
-    for (iu, &u) in us.iter().enumerate() {
-        let f0 = grid_f[iu * nv];
-        let f1 = grid_f[iu * nv + nv - 1];
-        scan_cached([u, win.1.0], [u, win.1.1], f0, f1);
-    }
-    for (iv, &v) in vs.iter().enumerate() {
-        let f0 = grid_f[iv];
-        let f1 = grid_f[(nu - 1) * nv + iv];
-        scan_cached([win.0.0, v], [win.0.1, v], f0, f1);
-    }
-    // Interior: crossings between adjacent grid samples only — the
-    // reference's interior search is gated on the sampled grid showing a
-    // sign change, so a near-tangential band where the implicit value
-    // stays small without crossing yields no seeds at all.
-    for (iu, &u) in us.iter().enumerate() {
-        for (iv, &v) in vs.iter().enumerate() {
-            let f = grid_f[iu * nv + iv];
-            if iu + 1 < us.len() {
-                let next = grid_f[(iu + 1) * nv + iv];
-                scan_cached([u, v], [us[iu + 1], v], f, next);
-            }
-            if iv + 1 < vs.len() {
-                let next = grid_f[iu * nv + iv + 1];
-                scan_cached([u, v], [u, vs[iv + 1]], f, next);
-            }
-        }
-    }
-    // Boundary zeros: a boundary point already on the level set (the
-    // intersection curve runs along the window border) seeds a border
-    // walk; the sign-crossing scan above misses it because the function
-    // has the same sign on both sides of the border.
-    let mut boundary_zero = |u: f64, v: f64| {
-        if let Some((f, _, _, _, _, grad)) = level(&view, ps, u, v) {
-            if level_ok(f, &grad, tol_seed) {
-                let mut m = [u, v];
-                if level_correct(&view, ps, &mut m, &win, tol_seed, false) {
-                    push_seed(m);
-                }
-            }
-        }
-    };
-    for &u in &us {
-        boundary_zero(u, win.1.0);
-        boundary_zero(u, win.1.1);
-    }
-    for &v in &vs {
-        boundary_zero(win.0.0, v);
-        boundary_zero(win.0.1, v);
-    }
-    // Critical-point candidates for isolated contacts: a grid node whose
-    // level value is a strict local minimum of |F| among same-sign
-    // neighbours marks an extremum of the restricted level touching zero
-    // (a tangency point); the sign-change scan above gives it no seed.
-    let mut touch_seeds: Vec<[f64; 2]> = Vec::new();
-    for iu in 0..nu {
-        for iv in 0..nv {
-            let Some(f) = grid_f[iu * nv + iv] else {
+        for k in 0..pts.len() {
+            let Some((f, grad)) = vals[k] else {
                 continue;
             };
-            let sign = if f > 0.0 {
-                1i32
-            } else if f < 0.0 {
-                -1i32
-            } else {
-                0i32
+            if !(f == 0.0 || f.abs() <= tol_root * grad) {
+                continue;
+            }
+            let near_zero = |idx: usize| -> bool {
+                vals[idx].is_some_and(|(f0, g0)| f0 == 0.0 || f0.abs() <= tol_root * g0)
             };
-            let mut local = true;
-            let mut neighbours = 0usize;
-            let mut neighbour_sign = 0i32;
-            'neighbours: for du in -1i32..=1 {
-                for dv in -1i32..=1 {
-                    if du == 0 && dv == 0 {
-                        continue;
-                    }
-                    let (ju, jv) = (iu as i32 + du, iv as i32 + dv);
-                    if ju < 0 || jv < 0 || ju >= nu as i32 || jv >= nv as i32 {
-                        continue;
-                    }
-                    let Some(g) = grid_f[ju as usize * nv + jv as usize] else {
-                        continue;
-                    };
-                    let g_sign = if g > 0.0 {
-                        1i32
-                    } else if g < 0.0 {
-                        -1i32
-                    } else {
-                        0i32
-                    };
-                    if sign == 0 {
-                        if g_sign == 0 || (neighbour_sign != 0 && g_sign != neighbour_sign) {
-                            local = false;
-                            break 'neighbours;
-                        }
-                        neighbour_sign = g_sign;
-                    } else if g_sign != sign {
-                        local = false;
-                        break 'neighbours;
-                    }
-                    let weaker = g.abs() < f.abs()
-                        || (g.abs() == f.abs() && (ju as usize, jv as usize) < (iu, iv));
-                    if weaker {
-                        local = false;
-                        break 'neighbours;
-                    }
-                    neighbours += 1;
+            let prev = k > 0 && near_zero(k - 1);
+            let next = k + 1 < pts.len() && near_zero(k + 1);
+            if !(prev || next) {
+                let mut m = [pts[k].0, pts[k].1];
+                if level_correct(&view, ps, &mut m, &win, tol_root, false) {
+                    push_seed(m);
                 }
             }
-            if local && neighbours > 0 && (sign != 0 || neighbour_sign != 0) {
-                touch_seeds.push([us[iu], vs[iv]]);
+        }
+        for k in 0..pts.len() - 1 {
+            let (Some((f0, _)), Some((f1, _))) = (vals[k], vals[k + 1]) else {
+                continue;
+            };
+            if f0 == 0.0 || f1 == 0.0 || (f0 > 0.0) == (f1 > 0.0) {
+                continue;
+            }
+            let a = pts[k];
+            let b = pts[k + 1];
+            let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+            let mut flo = f0;
+            for _ in 0..60 {
+                let mid = 0.5 * (lo + hi);
+                let u = a.0 + (b.0 - a.0) * mid;
+                let v = a.1 + (b.1 - a.1) * mid;
+                let Some((fm, _)) = implicit_value_at(&view, ps, u, v) else {
+                    break;
+                };
+                if (fm > 0.0) == (flo > 0.0) {
+                    lo = mid;
+                    flo = fm;
+                } else {
+                    hi = mid;
+                }
+                if hi - lo < 1.0e-12 {
+                    break;
+                }
+            }
+            let mid = 0.5 * (lo + hi);
+            let mut m = [a.0 + (b.0 - a.0) * mid, a.1 + (b.1 - a.1) * mid];
+            if level_correct(&view, ps, &mut m, &win, tol_root, false) {
+                push_seed(m);
             }
         }
     }
-    if seeds.is_empty() && boundary_curves.is_empty() && touch_seeds.is_empty() {
+    let (nbsu, nbsv) = ps.seed_sample_counts(sample_win);
+    let nbsu = nbsu.clamp(2, 50);
+    let nbsv = nbsv.clamp(2, 50);
+    let step_u = sample_span_u / (nbsu + 1) as f64;
+    let step_v = sample_span_v / (nbsv + 1) as f64;
+    let du_search = sample_span_u / (nbsu as f64 * 0.5);
+    let dv_search = sample_span_v / (nbsv as f64 * 0.5);
+    let toler_u = ps.u_resolution(precision::LINEAR);
+    let toler_v = ps.v_resolution(precision::LINEAR);
+    let mut class_tol = toler_u.max(toler_v) * 1000.0;
+    class_tol = class_tol.min(du_search * 0.001).min(dv_search * 0.001);
+    let umin = su0 + du_search * 0.01;
+    let umax = su1 - du_search * 0.01;
+    let vmin = sv0 + dv_search * 0.01;
+    let vmax = sv1 - dv_search * 0.01;
+    let mut samples = Vec::with_capacity(nbsu * nbsv + 12);
+    for index in 1..=nbsu * nbsv {
+        let iv = 1 + index / nbsu;
+        let iu = 1 + index - (iv - 1) * nbsu;
+        samples.push([su0 + iu as f64 * step_u, sv0 + iv as f64 * step_v]);
+    }
+    let corners = [
+        (umin + du_search * 0.02, vmin + dv_search * 0.02),
+        (umax - du_search * 0.02, vmin + dv_search * 0.02),
+        (umin + du_search * 0.02, vmax - dv_search * 0.02),
+        (umax - du_search * 0.02, vmax - dv_search * 0.02),
+        (umin + du_search * 0.02, vmin + dv_search * 0.02),
+        (umax - du_search * 0.02, vmin + dv_search * 0.02),
+        (umin + du_search * 0.02, vmax - dv_search * 0.02),
+        (umax - du_search * 0.02, vmax - dv_search * 0.02),
+        (umin + du_search * 0.005, vmin + dv_search * 0.005),
+        (umax - du_search * 0.005, vmin + dv_search * 0.005),
+        (umin + du_search * 0.005, vmax - dv_search * 0.005),
+        (umax - du_search * 0.005, vmax - dv_search * 0.005),
+    ];
+    for (cu, cv) in corners {
+        samples.push([cu, cv]);
+    }
+    for sample in samples {
+        let [u, v] = sample;
+        if ps.is_singular(u, v) {
+            continue;
+        }
+        let lu0 = (u - du_search).max(umin);
+        let lu1 = (u + du_search).min(umax);
+        let lv0 = (v - dv_search).max(vmin);
+        let lv1 = (v + dv_search).min(vmax);
+        if lu1 <= lu0 || lv1 <= lv0 {
+            continue;
+        }
+        let Some((f, _, _, _, _, _)) = level(&view, ps, u, v) else {
+            continue;
+        };
+        if let (Ok(p1), Ok(p2)) = (ps.point(lu0, lv0), ps.point(lu1, lv1)) {
+            let d2 = (p1 - p2).norm_squared();
+            if f * f > 3.0 * d2 {
+                continue;
+            }
+        }
+        let mut m = [u, v];
+        let local = ((lu0, lu1), (lv0, lv1));
+        if !level_correct_in_box(&view, ps, &mut m, &local, tol_root) {
+            continue;
+        }
+        if !ps.contains_domain_uv(m[0], m[1], class_tol) {
+            continue;
+        }
+        if level_normal_sine(&view, ps, m[0], m[1]).is_none_or(|sine| sine >= TANGENT_SIN) {
+            push_seed(m);
+        }
+    }
+    if seeds.is_empty() && boundary_curves.is_empty() {
         return Ok(SurfacePairResult::Empty);
     }
     // -- Walk both directions from every unused seed. The step control is
@@ -2021,15 +2163,6 @@ pub fn march_imp_param_in(
             }
         }
     }
-    for seed in &touch_seeds {
-        if let Some(point) = isolated_level_touch(&view, ps, *seed, &win, tol_point)
-            && isolated
-                .iter()
-                .all(|q| (q - point).norm() > extent * 1.0e-6)
-        {
-            isolated.push(point);
-        }
-    }
     let mut curves = boundary_curves;
     if let SurfacePairResult::Curves(walked) = finish(lines) {
         curves.extend(walked);
@@ -2342,6 +2475,42 @@ fn pair_velocity(d: &[Vector3<f64>; 4], tangent: &Vector3<f64>) -> Option<[f64; 
     let v1 = solve2(d[0], d[1])?;
     let v2 = solve2(d[2], d[3])?;
     Some([v1[0], v1[1], v2[0], v2[1]])
+}
+
+/// The reference's per-parameter walking resolutions: the surface
+/// resolution at the linear confusion, scaled with the parameter bounds
+/// and floored at one hundred-thousandth of the walk's initial budget.
+const WALK_PAS_MAX: f64 = 0.2 * 1.0e-3;
+
+fn walk_resolutions(
+    a: &dyn ParamSurface,
+    b: &dyn ParamSurface,
+    win_a: &Window,
+    win_b: &Window,
+) -> [f64; 4] {
+    let r3d = precision::LINEAR;
+    let windows = [win_a.0, win_a.1, win_b.0, win_b.1];
+    let mut reso = [
+        a.u_resolution(r3d),
+        a.v_resolution(r3d),
+        b.u_resolution(r3d),
+        b.v_resolution(r3d),
+    ];
+    for k in 0..4 {
+        let (lo, hi) = windows[k];
+        let maxv = lo.abs().max(hi.abs());
+        if maxv.is_finite() && maxv > 0.0 {
+            let scaled = reso[k] * maxv;
+            if scaled > reso[k] && scaled < 10.0 {
+                reso[k] = scaled;
+            }
+        }
+        let host = WALK_PAS_MAX * (hi - lo).abs();
+        if host.is_finite() && host > 0.0 && reso[k] > 0.0001 * host {
+            reso[k] = 0.00001 * host;
+        }
+    }
+    reso
 }
 
 struct Joint<'a> {
@@ -4811,6 +4980,45 @@ fn walk_gap_bridge(
     None
 }
 
+/// Refines triangle-crossing seeds onto the surface pair: clamps into
+/// the carrier windows, gates out tangent touches, and solves the pair
+/// coincidence with the joint correction.
+fn refine_pair_crossings(joint: &Joint<'_>, raw: &[Crossing], tol: f64, seeds: &mut Vec<[f64; 4]>) {
+    for (_point, uva, uvb) in raw {
+        let mut x = [uva[0], uva[1], uvb[0], uvb[1]];
+        // Triangle-interpolated uvs at shared domain edges land
+        // sub-tolerance outside the carrier's natural domain (a
+        // ruling is both faces' bound): clamp onto the domain before
+        // evaluating - the reference's solver box tolerates domain
+        // +-1% instead of rejecting.
+        joint.clamp(&mut x);
+        // Refine the seed onto the pair (a few coincidence Newtons).
+        let Some((pa, _pb, d)) = joint.eval(&x) else {
+            continue;
+        };
+        let tangent = {
+            let n1 = d[0].cross(&d[1]);
+            let n2 = d[2].cross(&d[3]);
+            // The reference's tangency gate: parallel surface normals mean
+            // a tangent touch, not a transversal crossing — no walking
+            // seed there.
+            let (n1, n2) = (n1 / n1.norm().max(1.0e-30), n2 / n2.norm().max(1.0e-30));
+            if n1.dot(&n2).abs() > 1.0 - 1.0e-9 {
+                continue;
+            }
+            let c = n1.cross(&n2);
+            if c.norm_squared() <= 1.0e-30 {
+                continue;
+            }
+            c.normalize()
+        };
+        let pred = pa;
+        if joint.correct(&mut x, &tangent, &pred, tol, None) {
+            seeds.push(x);
+        }
+    }
+}
+
 fn march_param_pair_impl(
     a: &dyn ParamSurface,
     b: &dyn ParamSurface,
@@ -4960,38 +5168,29 @@ fn march_param_pair_impl(
         }
 
         seeds.clear();
-        for (_point, uva, uvb) in &raw {
-            let mut x = [uva[0], uva[1], uvb[0], uvb[1]];
-            // Triangle-interpolated uvs at shared domain edges land
-            // sub-tolerance outside the carrier's natural domain (a
-            // ruling is both faces' bound): clamp onto the domain before
-            // evaluating - the reference's solver box tolerates domain
-            // +-1% instead of rejecting.
-            joint.clamp(&mut x);
-            // Refine the seed onto the pair (a few coincidence Newtons).
-            let Some((pa, _pb, d)) = joint.eval(&x) else {
-                continue;
-            };
-            let tangent = {
-                let n1 = d[0].cross(&d[1]);
-                let n2 = d[2].cross(&d[3]);
-                // The reference's tangency gate: parallel surface normals mean
-                // a tangent touch, not a transversal crossing — no walking
-                // seed there.
-                let (n1, n2) = (n1 / n1.norm().max(1.0e-30), n2 / n2.norm().max(1.0e-30));
-                if n1.dot(&n2).abs() > 1.0 - 1.0e-9 {
-                    continue;
+        refine_pair_crossings(&joint, &raw, tol, &mut seeds);
+        if seeds.is_empty() {
+            // The reference's advanced shifted-mesh pass: when the
+            // standard mesh finds no crossing, the two carriers can still
+            // touch within one chord error of the sample mesh. Four shifted
+            // meshes, offset along the surface normals by 1.5 times the
+            // sampling deflection, expose the near-contact branch.
+            let oa = offset_grid(a, &mesh_a, nu_a, nv_a);
+            let ob = offset_grid(b, &mesh_b, nu_b, nv_b);
+            if let (Some(grid_a), Some(grid_b)) = (oa, ob)
+                && let (Some(defl_a), Some(defl_b)) = (
+                    offset_mesh_deflection(a, &grid_a),
+                    offset_mesh_deflection(b, &grid_b),
+                )
+            {
+                for sign_a in [1.0f64, -1.0] {
+                    let tris_a_shifted = offset_mesh_tris(&grid_a, defl_a, sign_a);
+                    for sign_b in [1.0f64, -1.0] {
+                        let tris_b_shifted = offset_mesh_tris(&grid_b, defl_b, sign_b);
+                        let shifted = interfere(&tris_a_shifted, &tris_b_shifted, None);
+                        refine_pair_crossings(&joint, &shifted, tol, &mut seeds);
+                    }
                 }
-                let c = n1.cross(&n2);
-                if c.norm_squared() <= 1.0e-30 {
-                    continue;
-                }
-                c.normalize()
-            };
-            let pred = pa;
-            let corrected = joint.correct(&mut x, &tangent, &pred, tol, None);
-            if corrected {
-                seeds.push(x);
             }
         }
         // Tangent contacts are seeded beside the crossing seeds, ahead of
@@ -5043,9 +5242,9 @@ fn march_param_pair_impl(
     const PAS_MAX: f64 = 0.2 * INCREMENT;
     // The deflection budget (the reference's fleche): the sagitta band
     // [fleche/2, fleche] is the accepted chord error; two spline patches
-    // halve it (the reference's own rule).
+    // shrink it tenfold (the reference's own rule).
     let fleche = if a.is_spline() && b.is_spline() {
-        0.05
+        0.01
     } else {
         0.1
     };
@@ -5056,6 +5255,7 @@ fn march_param_pair_impl(
     // segmentation.
     let untrimmed = !a.has_caller_window() && !b.has_caller_window();
     let pas_base = |k: usize| (PAS_MAX * (windows[k].1 - windows[k].0).abs()).min(10.0);
+    let param_reso = walk_resolutions(a, b, &win_a, &win_b);
     let mut lines: Vec<Vec<Point3<f64>>> = Vec::new();
     // Whether the walk hit a true tangent contact (the reference's
     // ArretSurPoint): such pairs split their walked lines at the tangent
@@ -5164,8 +5364,9 @@ fn march_param_pair_impl(
             // toward the walked line's own uv span as the line grows.
             let mut pas_init = pasuv;
             // The per-parameter resolutions (the reference's Reso: the
-            // parameter delta that moves the 3D point by the tolerance).
-            let mut step_reso = [tol * 1.0e4; 4];
+            // parameter delta that moves the 3D point by the linear
+            // confusion at the carrier's largest derivative).
+            let step_reso = param_reso;
             let mut prev_t3 = None::<Vector3<f64>>;
             // The state at the last committed point: the tangent (3D + the
             // per-surface uv velocity pairs) the deflection gates compare
@@ -5399,17 +5600,11 @@ fn march_param_pair_impl(
                     break; // no append for 60 iterations: stalled
                 }
 
-                // -- The deflection tests run on the accepted step before
+                // The deflection tests run on the accepted step before
                 // the point joins the line (the reference's
-                // TestDeflection). The per-parameter resolutions: the
-                // parameter delta that moves the 3D point by the walk
-                // tolerance.
-                for k in 0..4 {
-                    let speed = [d[0], d[1], d[2], d[3]][k].norm();
-                    step_reso[k] = tol / speed.max(1.0e-30);
-                }
-                // The tangence stop (the reference's IsTangent /
-                // ComputeTangence ahead of its TestDeflection): while the
+                // TestDeflection). The tangence stop (the reference's
+                // IsTangent / ComputeTangence ahead of its TestDeflection):
+                // while the
                 // carriers' tangent planes are separated past the walking
                 // resolutions the intersection is transversal; at a tangent
                 // contact the line ends on the contact point (the
@@ -6981,6 +7176,219 @@ mod tests {
             SectionCurve::Parabola(par) => (-8..=8).map(|k| par.point(k as f64)).collect(),
             SectionCurve::Hyperbola(hyp) => (-4..=4).map(|k| hyp.point(k as f64)).collect(),
             SectionCurve::Line(l) => (0..32).map(|k| l.point(k as f64 / 31.0)).collect(),
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::excessive_precision, clippy::panic)]
+mod resolution_tests {
+    use super::*;
+
+    #[derive(Clone, Copy)]
+    struct FixedSurface {
+        u_res: f64,
+        v_res: f64,
+        win: Window,
+    }
+
+    impl ParamSurface for FixedSurface {
+        fn point(&self, _u: f64, _v: f64) -> Result<Point3<f64>, GeomError> {
+            Ok(Point3::origin())
+        }
+        fn derivatives(&self, _u: f64, _v: f64) -> Result<(Vector3<f64>, Vector3<f64>), GeomError> {
+            Ok((Vector3::zeros(), Vector3::zeros()))
+        }
+        fn window(&self) -> Window {
+            self.win
+        }
+        fn anchor(&self) -> Point3<f64> {
+            Point3::origin()
+        }
+        fn extent_hint(&self) -> f64 {
+            1.0
+        }
+        fn u_resolution(&self, _r3d: f64) -> f64 {
+            self.u_res
+        }
+        fn v_resolution(&self, _r3d: f64) -> f64 {
+            self.v_res
+        }
+    }
+
+    #[test]
+    fn walk_resolutions_follow_the_reference_pas_init_rules() {
+        let small = FixedSurface {
+            u_res: 1.0e-10,
+            v_res: 1.0e-10,
+            win: ((0.0, 1.0), (0.0, 1.0)),
+        };
+        let reso = walk_resolutions(&small, &small, &small.win, &small.win);
+        for value in reso {
+            assert!((value - 1.0e-10).abs() <= 1.0e-22);
+        }
+        let wide = FixedSurface {
+            u_res: 1.0e-10,
+            v_res: 1.0e-10,
+            win: ((0.0, 100.0), (0.0, 100.0)),
+        };
+        let reso = walk_resolutions(&wide, &wide, &wide.win, &wide.win);
+        for value in reso {
+            assert!((value - 1.0e-8).abs() <= 1.0e-20, "{value:e}");
+        }
+        let coarse = FixedSurface {
+            u_res: 5.0e-7,
+            v_res: 5.0e-7,
+            win: ((0.0, 1.0), (0.0, 1.0)),
+        };
+        let reso = walk_resolutions(&coarse, &coarse, &coarse.win, &coarse.win);
+        let expected = 0.2 * 1.0e-3 * 1.0e-5;
+        for value in reso {
+            assert!((value - expected).abs() <= expected * 1.0e-12, "{value:e}");
+        }
+    }
+
+    #[test]
+    fn trait_default_resolution_is_the_reference_parametric_rule() {
+        let default_surface = DefaultSurface;
+        assert!((default_surface.u_resolution(1.0e-7) - 1.0e-9).abs() <= 1.0e-20);
+        assert!((default_surface.v_resolution(1.0e-7) - 1.0e-9).abs() <= 1.0e-20);
+    }
+
+    struct CrossSheetA;
+
+    impl ParamSurface for CrossSheetA {
+        fn point(&self, u: f64, v: f64) -> Result<Point3<f64>, GeomError> {
+            Ok(nalgebra::point![u, v, 0.0])
+        }
+        fn derivatives(&self, _u: f64, _v: f64) -> Result<(Vector3<f64>, Vector3<f64>), GeomError> {
+            Ok((
+                nalgebra::vector![1.0, 0.0, 0.0],
+                nalgebra::vector![0.0, 1.0, 0.0],
+            ))
+        }
+        fn window(&self) -> Window {
+            ((0.0, 1.0), (0.0, 1.0))
+        }
+        fn anchor(&self) -> Point3<f64> {
+            Point3::origin()
+        }
+        fn extent_hint(&self) -> f64 {
+            1.0
+        }
+        fn is_spline(&self) -> bool {
+            true
+        }
+        fn mesh_counts(&self) -> Option<(usize, usize)> {
+            Some((15, 15))
+        }
+        fn u_resolution(&self, _r3d: f64) -> f64 {
+            1.0e-9
+        }
+        fn v_resolution(&self, _r3d: f64) -> f64 {
+            1.0e-9
+        }
+    }
+
+    struct CrossSheetB;
+
+    impl ParamSurface for CrossSheetB {
+        fn point(&self, u: f64, v: f64) -> Result<Point3<f64>, GeomError> {
+            Ok(nalgebra::point![u, v, 2.0 * u - 1.0])
+        }
+        fn derivatives(&self, _u: f64, _v: f64) -> Result<(Vector3<f64>, Vector3<f64>), GeomError> {
+            Ok((
+                nalgebra::vector![1.0, 0.0, 2.0],
+                nalgebra::vector![0.0, 1.0, 0.0],
+            ))
+        }
+        fn window(&self) -> Window {
+            ((0.0, 1.0), (0.0, 1.0))
+        }
+        fn anchor(&self) -> Point3<f64> {
+            Point3::origin()
+        }
+        fn extent_hint(&self) -> f64 {
+            1.0
+        }
+        fn is_spline(&self) -> bool {
+            true
+        }
+        fn mesh_counts(&self) -> Option<(usize, usize)> {
+            Some((15, 15))
+        }
+        fn u_resolution(&self, _r3d: f64) -> f64 {
+            1.0e-9
+        }
+        fn v_resolution(&self, _r3d: f64) -> f64 {
+            1.0e-9
+        }
+    }
+
+    #[test]
+    fn high_tolerance_walk_uses_resolution_not_the_face_tolerance() {
+        let tol = Tolerances {
+            linear: 2.0e-3,
+            angular: 1.0e-12,
+        };
+        let result = march_param_pair(&CrossSheetA, &CrossSheetB, &tol).unwrap();
+        let SurfacePairResult::Curves(curves) = result else {
+            panic!("expected a walked curve, got {result:?}");
+        };
+        assert!(!curves.is_empty());
+    }
+
+    struct SmallSheet;
+
+    impl ParamSurface for SmallSheet {
+        fn point(&self, u: f64, v: f64) -> Result<Point3<f64>, GeomError> {
+            Ok(nalgebra::point![u, v, 0.0])
+        }
+        fn derivatives(&self, _u: f64, _v: f64) -> Result<(Vector3<f64>, Vector3<f64>), GeomError> {
+            Ok((
+                nalgebra::vector![1.0, 0.0, 0.0],
+                nalgebra::vector![0.0, 1.0, 0.0],
+            ))
+        }
+        fn window(&self) -> Window {
+            ((0.0, 0.001), (0.0, 0.001))
+        }
+        fn anchor(&self) -> Point3<f64> {
+            Point3::origin()
+        }
+        fn extent_hint(&self) -> f64 {
+            10.0
+        }
+    }
+
+    #[test]
+    fn finite_window_work_box_follows_the_sampled_geometry_scale() {
+        let sheet = SmallSheet;
+        let box_ = work_box(&sheet, &sheet, None);
+        assert!(
+            box_.extent > 0.0 && box_.extent < 0.01,
+            "extent={}",
+            box_.extent
+        );
+    }
+
+    struct DefaultSurface;
+
+    impl ParamSurface for DefaultSurface {
+        fn point(&self, _u: f64, _v: f64) -> Result<Point3<f64>, GeomError> {
+            Ok(Point3::origin())
+        }
+        fn derivatives(&self, _u: f64, _v: f64) -> Result<(Vector3<f64>, Vector3<f64>), GeomError> {
+            Ok((Vector3::zeros(), Vector3::zeros()))
+        }
+        fn window(&self) -> Window {
+            ((0.0, 1.0), (0.0, 1.0))
+        }
+        fn anchor(&self) -> Point3<f64> {
+            Point3::origin()
+        }
+        fn extent_hint(&self) -> f64 {
+            1.0
         }
     }
 }

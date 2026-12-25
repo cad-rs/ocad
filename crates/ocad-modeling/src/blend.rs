@@ -224,6 +224,212 @@ fn normalized_trimmed_body(body: &Body) -> Option<Body> {
 /// breadth-first over faces sharing an edge from the first selected-edge
 /// face, with each modified face's wire edges in its block-breadth-first
 /// order from the first split old edge. Edges are stored by first occurrence.
+/// Re-emits a chamfer result with its faces ordered like the target's:
+/// each target face maps to the result face carrying the same surface and
+/// sense (the trimmed original), and the genuinely new faces follow. The
+/// reference chamfer trims faces in place and appends the new ones, so
+/// this keeps the exploded face numbering stable across the corpus
+/// sequence steps. Loops (outer and internal) re-emit unchanged and the
+/// shells and solids rebuild over the remapped faces.
+/// Re-emits a chamfer result with its faces ordered like the target's:
+/// each target face maps to the result face carrying the same surface and
+/// sense (the trimmed original), and the genuinely new faces follow. The
+/// reference chamfer trims faces in place and appends the new ones, so
+/// this keeps the exploded face numbering stable across the corpus
+/// sequence steps. Loops (outer and internal) re-emit unchanged and the
+/// shells and solids rebuild over the remapped faces.
+pub(crate) fn stabilize_face_order(target: &Body, result: Body) -> Body {
+    let topo = result.topo();
+    let face_count = topo.len_faces();
+    if face_count == 0 {
+        return result;
+    }
+    let mut order: Vec<FaceId> = Vec::with_capacity(face_count);
+    let mut taken = vec![false; face_count];
+    for i in 0..target.topo().len_faces() as u32 {
+        let Ok(target_geometry) = target.face(FaceId(i)) else {
+            continue;
+        };
+        for (j, was_taken) in taken.iter_mut().enumerate() {
+            if *was_taken {
+                continue;
+            }
+            let Ok(geometry) = result.face(FaceId(j as u32)) else {
+                continue;
+            };
+            if geometry.surface == target_geometry.surface
+                && geometry.sense == target_geometry.sense
+            {
+                order.push(FaceId(j as u32));
+                *was_taken = true;
+                break;
+            }
+        }
+    }
+    for (j, was_taken) in taken.iter().enumerate() {
+        if !was_taken {
+            order.push(FaceId(j as u32));
+        }
+    }
+    let base = Tolerances {
+        linear: 1.0e-7,
+        angular: 1.0e-6,
+    };
+    let mut builder = BodyBuilder::new();
+    // The vertices and edges copy first; the re-emitted loops reference
+    // the new arena ids (dangling old ids would pass add_face_unchecked
+    // and break every downstream walker). Vertices copy in index order,
+    // so old vertex ids stay valid.
+    for k in 0..topo.len_vertices() as u32 {
+        if let Ok(point) = result.point(VertexId(k)) {
+            builder.add_vertex(point);
+        }
+    }
+    let mut edges: Vec<Option<EdgeId>> = vec![None; topo.len_edges()];
+    for k in 0..topo.len_edges() as u32 {
+        let old = EdgeId(k);
+        let Ok(edge_geometry) = result.edge(old) else {
+            continue;
+        };
+        let (Some(vs), Some(ve)) = (topo.edge_start(old), topo.edge_end(old)) else {
+            continue;
+        };
+        let tolerances = Tolerances {
+            linear: edge_geometry.tolerance.max(base.linear),
+            angular: base.angular,
+        };
+        if edge_geometry.degenerated {
+            if let Ok(degenerated) = builder.add_degenerated_edge(VertexId(vs.0), &tolerances) {
+                edges[k as usize] = Some(degenerated);
+            }
+            continue;
+        }
+        if let Ok(new_edge) = builder.add_edge_unchecked(
+            edge_geometry.curve.clone(),
+            edge_geometry.range,
+            vs,
+            ve,
+            tolerances.linear,
+        ) {
+            edges[k as usize] = Some(new_edge);
+        }
+    }
+    let remap = |use_: &EdgeUse| -> EdgeUse {
+        EdgeUse {
+            edge: edges[use_.edge.0 as usize].unwrap_or(use_.edge),
+            sense: use_.sense,
+        }
+    };
+    for old_face in &order {
+        let Ok(geometry) = result.face(*old_face) else {
+            continue;
+        };
+        let loops: Vec<Loop> = topo
+            .face_loops(*old_face)
+            .unwrap_or(&[])
+            .iter()
+            .map(|loop_| Loop {
+                uses: loop_.uses.iter().map(&remap).collect(),
+            })
+            .collect();
+        let face = builder.add_face_unchecked(
+            geometry.surface.clone(),
+            geometry.sense,
+            loops,
+            &Tolerances {
+                linear: geometry.tolerance.max(base.linear),
+                angular: base.angular,
+            },
+        );
+        if builder.set_face_window(face, geometry.window).is_err() {
+            return result;
+        }
+        if builder
+            .set_face_outer(face, geometry.outer.clone())
+            .is_err()
+        {
+            return result;
+        }
+        if let Some(internal) = topo.face_internal_loops(*old_face) {
+            for loop_ in internal {
+                let remapped = Loop {
+                    uses: loop_.uses.iter().map(&remap).collect(),
+                };
+                if builder.add_internal_loop(face, remapped).is_err() {
+                    return result;
+                }
+            }
+        }
+        for pcurve in &geometry.pcurves {
+            let Some(new_edge) = edges[pcurve.edge.0 as usize] else {
+                continue;
+            };
+            if builder
+                .add_face_pcurve_with_sense(
+                    face,
+                    new_edge,
+                    pcurve.curve.clone(),
+                    pcurve.range,
+                    pcurve.sense,
+                )
+                .is_err()
+            {
+                return result;
+            }
+        }
+    }
+    for i in 0..topo.len_shells() {
+        let Some(faces) = topo.shell_faces(ShellId(i as u32)) else {
+            return result;
+        };
+        let remapped = faces
+            .iter()
+            .map(|use_| {
+                let position = order
+                    .iter()
+                    .position(|face| *face == use_.face)
+                    .unwrap_or(use_.face.0 as usize);
+                FaceUse {
+                    face: FaceId(position as u32),
+                    sense: use_.sense,
+                }
+            })
+            .collect::<Vec<_>>();
+        let tolerance = result
+            .shell_tolerance(ShellId(i as u32))
+            .unwrap_or(base.linear);
+        if builder
+            .add_shell(
+                remapped,
+                &Tolerances {
+                    linear: tolerance,
+                    angular: base.angular,
+                },
+            )
+            .is_err()
+        {
+            return result;
+        }
+    }
+    for i in 0..topo.len_solids() {
+        let Some(shell) = topo.solid_shell(SolidId(i as u32)) else {
+            return result;
+        };
+        let Some(voids) = topo.solid_voids(SolidId(i as u32)) else {
+            return result;
+        };
+        if builder
+            .add_solid_with_voids(ShellId(shell.0), voids.to_vec())
+            .is_err()
+        {
+            return result;
+        }
+    }
+    let mut out = builder.build();
+    out.orientation = result.orientation;
+    out
+}
+
 pub(crate) fn reorder_reference_body(
     body: &Body,
     sources: &[&Body],
@@ -1210,14 +1416,16 @@ pub fn chamfer(
         let geometry = target.edge(*edge).ok()?;
         geometry.curve.point(geometry.range.0).ok()
     });
-    blend_dispatch(target, edges, BlendSpec::Chamfer(spec), tolerances).map(|result| {
-        reorder_reference_body(
-            &result,
-            &[target],
-            start.map(|face| (0, face)),
-            selected_start,
-        )
-    })
+    blend_dispatch(target, edges, BlendSpec::Chamfer(spec), tolerances)
+        .map(|result| {
+            reorder_reference_body(
+                &result,
+                &[target],
+                start.map(|face| (0, face)),
+                selected_start,
+            )
+        })
+        .map(|result| stabilize_face_order(target, result))
 }
 
 /// Builds chamfers along independently parameterized edges.
@@ -1300,14 +1508,15 @@ pub fn chamfer_edges(
         .filter(|edge| !is_curved(target, *edge))
         .collect();
     if curved.is_empty() || straight.is_empty() {
-        return single_pass(
+        let blended = single_pass(
             target,
             &edges,
             BlendSpec::Chamfer(first.spec),
             &plan,
             start.map(|face| (0, face)),
             selected_start,
-        );
+        )?;
+        return Ok(stabilize_face_order(target, blended));
     }
     // Mixed curved/straight selection: the rim and sector paths run on the
     // curved picks first — as one call when their specs agree, sequentially
@@ -1397,14 +1606,15 @@ pub fn chamfer_edges(
         let geometry = after_curved.edge(*edge).ok()?;
         geometry.curve.point(geometry.range.0).ok()
     });
-    single_pass(
+    let blended = single_pass(
         &after_curved,
         &remapped,
         BlendSpec::Chamfer(first.spec),
         &straight_plan,
         straight_start.map(|face| (0, face)),
         straight_hint,
-    )
+    )?;
+    Ok(stabilize_face_order(target, blended))
 }
 
 /// Strips trimmed/offset wrappers down to the bare carrier.
@@ -2529,31 +2739,38 @@ fn parse_revolved_body(
     })
 }
 
-fn try_blend_revolved_rims(
+/// The faces a revolved rim claim may read: the solid's outer shell
+/// followed by every void shell, each with the orientation its shell
+/// carries (void faces point into the cavity, so hole walls enter the
+/// candidate pool exactly as the reference's reversed bore faces do).
+fn revolved_rim_shell_faces(body: &Body, solid: &ocad_topo::SolidData) -> Option<Vec<FaceUse>> {
+    let mut shell_faces = Vec::new();
+    let mut shells = Vec::with_capacity(1 + solid.voids.len());
+    shells.push(solid.shell);
+    shells.extend(solid.voids.iter().copied());
+    for shell in shells {
+        shell_faces.extend_from_slice(body.topo().shell_faces(shell)?);
+    }
+    Some(shell_faces)
+}
+
+/// The cap/candidate pools and edge adjacency derived from the merged
+/// shell faces.
+struct RevolvedRimCandidates {
+    cap_faces: Vec<FaceId>,
+    candidates: Vec<(FaceId, RevolvedSupport)>,
+    edge_faces: BTreeMap<EdgeId, BTreeSet<FaceId>>,
+}
+
+fn collect_revolved_rim_candidates(
     body: &Body,
-    edges: &[EdgeId],
-    spec: BlendSpec,
-    t: &Tolerances,
-) -> Result<Option<Body>, BlendError> {
-    let selected: BTreeSet<EdgeId> = edges.iter().copied().collect();
-    if selected.is_empty()
-        || body.topo().len_solids() != 1
-        || body.topo().len_shells() != 1
-        || !(3..=5).contains(&body.topo().len_faces())
-    {
-        return Ok(None);
-    }
-    let solid = body.solid(SolidId(0)).map_err(|_| BlendError::Missing)?;
-    if !solid.voids.is_empty() {
-        return Ok(None);
-    }
-    let shell_faces = body
-        .solid_faces(SolidId(0))
-        .map_err(|_| BlendError::Missing)?;
+    solid: &ocad_topo::SolidData,
+) -> Option<RevolvedRimCandidates> {
+    let shell_faces = revolved_rim_shell_faces(body, solid)?;
     let mut cap_faces = Vec::new();
     let mut candidates = Vec::new();
-    for use_ in shell_faces {
-        let geometry = body.face(use_.face).map_err(|_| BlendError::Missing)?;
+    for use_ in &shell_faces {
+        let geometry = body.face(use_.face).ok()?;
         match &geometry.surface {
             Surface::Plane(_) => cap_faces.push(use_.face),
             Surface::Cylinder(cylinder) => {
@@ -2563,18 +2780,15 @@ fn try_blend_revolved_rims(
                 candidates.push((use_.face, RevolvedSupport::Cone(cone.clone())))
             }
             Surface::Torus(_) => {}
-            _ => return Ok(None),
+            _ => return None,
         }
     }
     if cap_faces.len() != 2 || candidates.is_empty() {
-        return Ok(None);
+        return None;
     }
     let mut edge_faces: BTreeMap<EdgeId, BTreeSet<FaceId>> = BTreeMap::new();
-    for use_ in shell_faces {
-        let loops = body
-            .topo()
-            .face_loops(use_.face)
-            .ok_or(BlendError::Missing)?;
+    for use_ in &shell_faces {
+        let loops = body.topo().face_loops(use_.face)?;
         for loop_ in loops {
             for edge_use in &loop_.uses {
                 edge_faces
@@ -2584,8 +2798,57 @@ fn try_blend_revolved_rims(
             }
         }
     }
+    Some(RevolvedRimCandidates {
+        cap_faces,
+        candidates,
+        edge_faces,
+    })
+}
+
+fn try_blend_revolved_rims(
+    body: &Body,
+    edges: &[EdgeId],
+    spec: BlendSpec,
+    t: &Tolerances,
+) -> Result<Option<Body>, BlendError> {
+    let selected: BTreeSet<EdgeId> = edges.iter().copied().collect();
+    let solid = if selected.is_empty() || body.topo().len_solids() != 1 {
+        None
+    } else {
+        body.solid(SolidId(0)).ok()
+    };
+    let solid = match solid {
+        // The shell set must be exactly the solid's own shells: free
+        // shells keep this handler declined, as before voids were merged.
+        Some(solid)
+            if body.topo().len_shells() == 1 + solid.voids.len()
+                && (3..=5).contains(&body.topo().len_faces()) =>
+        {
+            solid
+        }
+        _ => {
+            return {
+                chamfer_debug(|| "RIM gate decline".to_string());
+                Ok(None)
+            };
+        }
+    };
+    let Some(collections) = collect_revolved_rim_candidates(body, &solid) else {
+        return {
+            chamfer_debug(|| "RIM gate decline".to_string());
+            Ok(None)
+        };
+    };
+    let RevolvedRimCandidates {
+        cap_faces,
+        candidates,
+        edge_faces,
+    } = collections;
     if edge_faces.len() != body.topo().len_edges() {
-        return Ok(None);
+        return {
+            chamfer_debug(|| "RIM gate decline".to_string());
+            Ok(None)
+        };
     }
     for &edge in &selected {
         if !edge_faces.contains_key(&edge) {
@@ -2621,7 +2884,12 @@ fn try_blend_revolved_rims(
         let mut bottom_blend = parsed.existing_bottom;
         if bottom_selected {
             let (wall_distance, cap_distance) =
-                rim_distances(spec, wall_face, parsed.low_cap_face, &bottom_section, tol)?;
+                rim_distances(spec, wall_face, parsed.low_cap_face, &bottom_section, tol).map_err(
+                    |e| {
+                        chamfer_debug(|| format!("RIM decline low cap: {e}"));
+                        e
+                    },
+                )?;
             bottom_blend = Some(if matches!(spec, BlendSpec::Fillet { .. }) {
                 RimBlend::Fillet {
                     radius: wall_distance,
@@ -2636,7 +2904,12 @@ fn try_blend_revolved_rims(
         let mut top_blend = parsed.existing_top;
         if top_selected {
             let (wall_distance, cap_distance) =
-                rim_distances(spec, wall_face, parsed.top_cap_face, &top_section, tol)?;
+                rim_distances(spec, wall_face, parsed.top_cap_face, &top_section, tol).map_err(
+                    |e| {
+                        chamfer_debug(|| format!("RIM decline top cap: {e}"));
+                        e
+                    },
+                )?;
             top_blend = Some(if matches!(spec, BlendSpec::Fillet { .. }) {
                 RimBlend::Fillet {
                     radius: wall_distance,
@@ -2881,7 +3154,11 @@ fn try_blend_apex_cone_rim(
         height: rim_axial,
     };
     let section = rim_section(wall, true);
-    let (wall_distance, cap_distance) = rim_distances(spec, wall_face, cap_face, &section, tol)?;
+    let (wall_distance, cap_distance) = rim_distances(spec, wall_face, cap_face, &section, tol)
+        .map_err(|e| {
+            chamfer_debug(|| format!("RIM decline section: {e}"));
+            e
+        })?;
     let blend = if matches!(spec, BlendSpec::Fillet { .. }) {
         RimBlend::Fillet {
             radius: wall_distance,
@@ -11096,7 +11373,11 @@ fn try_blend_revolved_sector_apex_rim(
         height,
     };
     let section = rim_section(wall, false);
-    let (wall_distance, cap_distance) = rim_distances(spec, wall_face, cap_face, &section, tol)?;
+    let (wall_distance, cap_distance) = rim_distances(spec, wall_face, cap_face, &section, tol)
+        .map_err(|e| {
+            chamfer_debug(|| format!("RIM decline section: {e}"));
+            e
+        })?;
     let blend = if matches!(spec, BlendSpec::Fillet { .. }) {
         RimBlend::Fillet {
             radius: wall_distance,
@@ -34634,7 +34915,16 @@ fn try_blend_planar_chamfer_plan(
 /// to the reference's one-line text, so reasons are only observable here).
 pub(crate) fn chamfer_debug(message: impl FnOnce() -> String) {
     if std::env::var_os("OCAD_CHAMF_DEBUG").is_some() {
-        eprintln!("{}", message());
+        let text = message();
+        eprintln!("{text}");
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/tmp/ocad_chamf_debug.log")
+        {
+            use std::io::Write;
+            let _ = writeln!(file, "{text}");
+        }
     }
 }
 
@@ -39014,6 +39304,74 @@ mod hole_rim_tests {
         assert_eq!(both.topo().len_vertices(), body.topo().len_vertices() + 2);
         assert_eq!(both.topo().len_edges(), body.topo().len_edges() + 4);
         assert_eq!(both.topo().len_faces(), body.topo().len_faces() + 2);
+    }
+
+    fn puck_with_internal_cavity() -> Body {
+        let t = Tolerances {
+            linear: 1.0e-7,
+            angular: 1.0e-12,
+        };
+        let puck = ocad_build::prim::cylinder_solid(3.0, 3.0).unwrap();
+        let sphere = ocad_build::prim::sphere_solid(0.4).unwrap();
+        let moved = ocad_build::transformed_body(
+            &sphere,
+            &ocad_math::Rigid3::new(Matrix3::identity(), Vector3::new(1.5, 1.5, 1.5)),
+        );
+        crate::slice::slice(
+            &puck,
+            crate::slice::SliceTool::Face {
+                body: &moved,
+                face: FaceId(0),
+            },
+            crate::slice::Keep::Both,
+            &t,
+        )
+        .unwrap()
+        .front
+        .unwrap()
+    }
+
+    #[test]
+    fn void_shell_faces_join_the_revolved_rim_pool() {
+        let t = Tolerances::spike();
+        let carved = puck_with_internal_cavity();
+        let solid = carved.solid(SolidId(0)).unwrap();
+        assert_eq!(solid.voids.len(), 1);
+
+        // The merged pool reads the outer shell plus the void shell, the
+        // cavity face entering with the orientation its shell carries.
+        let faces = revolved_rim_shell_faces(&carved, &solid).unwrap();
+        assert_eq!(faces.len(), carved.topo().len_faces());
+        let cavity = carved.topo().shell_faces(solid.voids[0]).unwrap();
+        assert_eq!(cavity.len(), 1);
+        assert!(
+            faces
+                .iter()
+                .any(|use_| use_.face == cavity[0].face && use_.sense == cavity[0].sense)
+        );
+
+        // The void body passes the shell gate and reaches the collection,
+        // which still declines it: the sphere cavity carrier is outside the
+        // plane/cylinder/cone/torus candidate alphabet until the per-wall
+        // cap model lands.
+        assert!(collect_revolved_rim_candidates(&carved, &solid).is_none());
+        let edge = EdgeId(0);
+        assert!(
+            try_blend_revolved_rims(&carved, &[edge], BlendSpec::Fillet { radius: 0.1 }, &t)
+                .unwrap()
+                .is_none()
+        );
+
+        // The no-void pool is unchanged: the puck collects its wall, two
+        // caps and full edge coverage as before.
+        let puck = ocad_build::prim::cylinder_solid(2.0, 3.0).unwrap();
+        let puck_solid = puck.solid(SolidId(0)).unwrap();
+        let merged = revolved_rim_shell_faces(&puck, &puck_solid).unwrap();
+        assert_eq!(merged.len(), 3);
+        let pools = collect_revolved_rim_candidates(&puck, &puck_solid).unwrap();
+        assert_eq!(pools.cap_faces.len(), 2);
+        assert_eq!(pools.candidates.len(), 1);
+        assert_eq!(pools.edge_faces.len(), puck.topo().len_edges());
     }
 
     fn box_with_boss() -> Body {

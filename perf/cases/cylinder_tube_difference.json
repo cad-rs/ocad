@@ -1,0 +1,54 @@
+{
+  "id": "boolean/difference-cylinder-tube",
+  "group": "boolean",
+  "requires": [
+    "cylinder",
+    "difference"
+  ],
+  "prepare": [
+    {
+      "let": "a",
+      "op": "cylinder",
+      "args": {
+        "origin": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius": 10.0,
+        "height": 20.0
+      }
+    },
+    {
+      "let": "b",
+      "op": "cylinder",
+      "args": {
+        "origin": [
+          0.0,
+          0.0,
+          -5.0
+        ],
+        "radius": 5.0,
+        "height": 30.0
+      }
+    }
+  ],
+  "timed": {
+    "op": "difference",
+    "args": {
+      "a": "$a",
+      "b": "$b"
+    }
+  },
+  "verify": {
+    "expect": {
+      "valid": true,
+      "closed": true,
+      "volume": 4712.3889803846905,
+      "volume_rel": 1e-05,
+      "area": 2356.194490192345,
+      "area_rel": 0.0001
+    }
+  },
+  "timeout_s": 60
+}

@@ -1,0 +1,12 @@
+id = "scx"
+name = "scx"
+upstream = "https://github.com/solidcorex/scx"
+pin = "36d592fedeef90859dbf9ffeb058c219f1e52741"
+license = "Apache-2.0"
+enabled = true
+workspace = "perf/adapters/scx"
+toolchain = "1.100.0"
+profile = "release"
+features = []
+rustflags = []
+sparse = ["/Cargo.toml", "/README.md", "/crates/**"]

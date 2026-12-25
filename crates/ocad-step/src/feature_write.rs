@@ -9,13 +9,12 @@
 //! [`write_feature_step_with_external`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 
-use crate::feature::{FeatureModel, FeatureRelationKind, FeatureShapeAspectKind};
-use crate::write::{
-    StepWriteOptions, WriteError, WriterUnits, add_writer_units, escape_text, real,
-    validate_write_options, write_file_footer, write_file_header,
+use crate::entity_writer::{
+    EntityTable, ReferenceRole, ReferenceRoles, domain_entities, standalone_text, validate_external,
 };
+use crate::feature::{FeatureModel, FeatureRelationKind, FeatureShapeAspectKind};
+use crate::write::{StepWriteOptions, WriteError, validate_write_options};
 
 /// Role of an entity referenced by a feature record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,7 +26,7 @@ enum RefRole {
     Other,
 }
 
-impl RefRole {
+impl ReferenceRole for RefRole {
     fn priority(self) -> u8 {
         match self {
             Self::Context => 5,
@@ -40,23 +39,8 @@ impl RefRole {
 }
 
 struct FeatureWriter<'a> {
-    options: &'a StepWriteOptions,
-    external: &'a BTreeMap<u64, String>,
-    rows: BTreeMap<u64, String>,
-    defined: BTreeSet<u64>,
-    roles: BTreeMap<u64, RefRole>,
-    next_extra: u64,
-    units: Option<WriterUnits>,
-    geometry: GeometryPlaceholders,
-}
-
-#[derive(Default)]
-struct GeometryPlaceholders {
-    point: Option<u64>,
-    direction_z: Option<u64>,
-    direction_x: Option<u64>,
-    axis: Option<u64>,
-    context: Option<u64>,
+    table: EntityTable<'a>,
+    refs: ReferenceRoles<RefRole>,
 }
 
 /// Writes a feature model as a deterministic standalone STEP file using
@@ -78,13 +62,7 @@ pub fn write_feature_step_with_external(
     external: &BTreeMap<u64, String>,
 ) -> Result<String, WriteError> {
     let (_, rows) = feature_rows_with_external(model, options, external)?;
-    let mut out = String::new();
-    write_file_header(&mut out, options, "ocad feature export");
-    for (id, body) in &rows {
-        let _ = writeln!(out, "#{id}={body};");
-    }
-    write_file_footer(&mut out);
-    Ok(out)
+    Ok(standalone_text(&rows, options, "ocad feature export"))
 }
 
 /// Returns the domain-owned rows (model records and synthesized domain helpers)
@@ -99,28 +77,13 @@ fn feature_rows_with_external(
         return Err(WriteError::Invalid("empty feature model"));
     }
     validate_write_options(options)?;
-    for (id, text) in external {
-        if *id == 0 {
-            return Err(WriteError::Invalid("external entity id must be nonzero"));
-        }
-        if text.contains(['\0', '\n', '\r']) {
-            return Err(WriteError::Invalid(
-                "external entity text contains NUL or line break",
-            ));
-        }
-    }
+    validate_external(external)?;
     let mut writer = FeatureWriter {
-        options,
-        external,
-        rows: BTreeMap::new(),
-        defined: BTreeSet::new(),
-        roles: BTreeMap::new(),
-        next_extra: 1,
-        units: None,
-        geometry: GeometryPlaceholders::default(),
+        table: EntityTable::new(options, external, 1),
+        refs: ReferenceRoles::default(),
     };
     writer.emit_records(model)?;
-    let defined = writer.rows.keys().copied().collect::<BTreeSet<u64>>();
+    let defined = writer.table.rows.keys().copied().collect::<BTreeSet<u64>>();
     let rows = writer.finish_rows()?;
     Ok((defined, rows))
 }
@@ -134,16 +97,10 @@ pub(crate) fn feature_entities_with_external(
     external: &BTreeMap<u64, String>,
 ) -> Result<BTreeMap<u64, String>, WriteError> {
     let (defined, rows) = feature_rows_with_external(model, options, external)?;
-    let mut out = BTreeMap::new();
-    for (id, body) in rows {
-        if defined.contains(&id) || !external.contains_key(&id) {
-            out.insert(id, body);
-        }
-    }
-    Ok(out)
+    Ok(domain_entities(&defined, rows, external))
 }
 
-fn model_is_empty(model: &FeatureModel) -> bool {
+pub(crate) fn model_is_empty(model: &FeatureModel) -> bool {
     model.constructive_geometry_representations.is_empty()
         && model.constructive_geometry_relationships.is_empty()
         && model.feature_component_definitions.is_empty()
@@ -164,27 +121,29 @@ impl FeatureWriter<'_> {
         for rep in &model.constructive_geometry_representations {
             let body = format!(
                 "CONSTRUCTIVE_GEOMETRY_REPRESENTATION({},{},{})",
-                self.string_opt(rep.name.as_deref()),
-                self.reference_list(&rep.items, RefRole::Other),
-                self.reference(rep.context, RefRole::Context)
+                self.table.string_opt(rep.name.as_deref()),
+                self.refs.reference_list(&rep.items, RefRole::Other),
+                self.refs.reference(rep.context, RefRole::Context)
             );
             self.add_record(rep.entity_id, body)?;
         }
         for relationship in &model.constructive_geometry_relationships {
             let body = format!(
                 "CONSTRUCTIVE_GEOMETRY_REPRESENTATION_RELATIONSHIP({},{},{},{})",
-                self.string_opt(relationship.name.as_deref()),
-                self.string_opt(relationship.description.as_deref()),
-                self.reference(relationship.relating, RefRole::Representation),
-                self.reference(relationship.related, RefRole::Representation)
+                self.table.string_opt(relationship.name.as_deref()),
+                self.table.string_opt(relationship.description.as_deref()),
+                self.refs
+                    .reference(relationship.relating, RefRole::Representation),
+                self.refs
+                    .reference(relationship.related, RefRole::Representation)
             );
             self.add_record(relationship.entity_id, body)?;
         }
         for definition in &model.feature_component_definitions {
             let body = format!(
                 "FEATURE_COMPONENT_DEFINITION({},{})",
-                self.string_opt(definition.name.as_deref()),
-                self.string_opt(definition.description.as_deref())
+                self.table.string_opt(definition.name.as_deref()),
+                self.table.string_opt(definition.description.as_deref())
             );
             self.add_record(definition.entity_id, body)?;
         }
@@ -196,10 +155,10 @@ impl FeatureWriter<'_> {
             };
             let body = format!(
                 "{keyword}({},{},{},{})",
-                self.string_opt(relationship.name.as_deref()),
-                self.string_opt(relationship.description.as_deref()),
-                self.reference(relationship.relating, RefRole::Other),
-                self.reference(relationship.related, RefRole::Other)
+                self.table.string_opt(relationship.name.as_deref()),
+                self.table.string_opt(relationship.description.as_deref()),
+                self.refs.reference(relationship.relating, RefRole::Other),
+                self.refs.reference(relationship.related, RefRole::Other)
             );
             self.add_record(relationship.entity_id, body)?;
         }
@@ -211,35 +170,35 @@ impl FeatureWriter<'_> {
             };
             let body = format!(
                 "{keyword}({},{},{},{})",
-                self.string_opt(aspect.name.as_deref()),
-                self.string_opt(aspect.description.as_deref()),
-                self.reference(aspect.of_shape, RefRole::Other),
-                self.bool_opt(aspect.product_definitional)
+                self.table.string_opt(aspect.name.as_deref()),
+                self.table.string_opt(aspect.description.as_deref()),
+                self.refs.reference(aspect.of_shape, RefRole::Other),
+                self.table.bool_opt(aspect.product_definitional)
             );
             self.add_record(aspect.entity_id, body)?;
         }
         for sequence in &model.operation_sequences {
             let body = format!(
                 "OPERATION_SEQUENCE({},{})",
-                self.string_opt(sequence.name.as_deref()),
-                self.reference_list(&sequence.items, RefRole::Other)
+                self.table.string_opt(sequence.name.as_deref()),
+                self.refs.reference_list(&sequence.items, RefRole::Other)
             );
             self.add_record(sequence.entity_id, body)?;
         }
         for element in &model.imported_reference_elements {
             let body = format!(
                 "IMPORTED_REFERENCE_ELEMENT({},{})",
-                self.string_opt(element.name.as_deref()),
-                self.reference_list(&element.items, RefRole::Other)
+                self.table.string_opt(element.name.as_deref()),
+                self.refs.reference_list(&element.items, RefRole::Other)
             );
             self.add_record(element.entity_id, body)?;
         }
         for extrusion in &model.parametric_extrusions {
             let body = format!(
                 "PARAMETRIC_EXTRUDED_FACE_SOLID({},{},{},{})",
-                self.string_opt(extrusion.name.as_deref()),
-                self.reference(extrusion.face, RefRole::Other),
-                self.reference(extrusion.direction, RefRole::Direction),
+                self.table.string_opt(extrusion.name.as_deref()),
+                self.refs.reference(extrusion.face, RefRole::Other),
+                self.refs.reference(extrusion.direction, RefRole::Direction),
                 self.length_opt(extrusion.length_mm)?
             );
             self.add_record(extrusion.entity_id, body)?;
@@ -247,22 +206,25 @@ impl FeatureWriter<'_> {
         for model in &model.functional_history_models {
             let body = format!(
                 "FUNCTIONAL_PARAMETRIC_HISTORY_MODEL({},{},{},{})",
-                self.string_opt(model.name.as_deref()),
-                self.reference(model.shape_representation, RefRole::Representation),
-                self.reference(model.history_representation, RefRole::Representation),
-                self.reference(model.imported_reference, RefRole::Other)
+                self.table.string_opt(model.name.as_deref()),
+                self.refs
+                    .reference(model.shape_representation, RefRole::Representation),
+                self.refs
+                    .reference(model.history_representation, RefRole::Representation),
+                self.refs
+                    .reference(model.imported_reference, RefRole::Other)
             );
             self.add_record(model.entity_id, body)?;
         }
         for blend in &model.edge_blends {
             let body = format!(
                 "EDGE_BLEND_FILLET_FIXED_RADIUS({},{},{},{},{},{},{})",
-                self.string_opt(blend.name.as_deref()),
-                self.string_opt(blend.description.as_deref()),
-                self.reference(blend.of_shape, RefRole::Other),
-                self.bool_opt(blend.product_definitional),
-                self.reference(blend.relating, RefRole::Other),
-                self.reference_list(&blend.edges, RefRole::Other),
+                self.table.string_opt(blend.name.as_deref()),
+                self.table.string_opt(blend.description.as_deref()),
+                self.refs.reference(blend.of_shape, RefRole::Other),
+                self.table.bool_opt(blend.product_definitional),
+                self.refs.reference(blend.relating, RefRole::Other),
+                self.refs.reference_list(&blend.edges, RefRole::Other),
                 self.length_list(&blend.radii_mm)?
             );
             self.add_record(blend.entity_id, body)?;
@@ -270,25 +232,25 @@ impl FeatureWriter<'_> {
         for option in &model.make_from_usage_options {
             let body = format!(
                 "MAKE_FROM_USAGE_OPTION({},{},{},{},{},{},{},{})",
-                self.string_opt(option.id.as_deref()),
-                self.string_opt(option.name.as_deref()),
-                self.string_opt(option.description.as_deref()),
-                self.reference(option.relating, RefRole::Other),
-                self.reference(option.related, RefRole::Other),
-                self.int_opt(option.ranking),
-                self.string_opt(option.ranking_rationale.as_deref()),
-                self.reference(option.quantity, RefRole::Other)
+                self.table.string_opt(option.id.as_deref()),
+                self.table.string_opt(option.name.as_deref()),
+                self.table.string_opt(option.description.as_deref()),
+                self.refs.reference(option.relating, RefRole::Other),
+                self.refs.reference(option.related, RefRole::Other),
+                self.table.int_opt(option.ranking),
+                self.table.string_opt(option.ranking_rationale.as_deref()),
+                self.refs.reference(option.quantity, RefRole::Other)
             );
             self.add_record(option.entity_id, body)?;
         }
         for relationship in &model.product_formation_relationships {
             let body = format!(
                 "PRODUCT_DEFINITION_FORMATION_RELATIONSHIP({},{},{},{},{})",
-                self.string_opt(relationship.id.as_deref()),
-                self.string_opt(relationship.name.as_deref()),
-                self.string_opt(relationship.description.as_deref()),
-                self.reference(relationship.relating, RefRole::Other),
-                self.reference(relationship.related, RefRole::Other)
+                self.table.string_opt(relationship.id.as_deref()),
+                self.table.string_opt(relationship.name.as_deref()),
+                self.table.string_opt(relationship.description.as_deref()),
+                self.refs.reference(relationship.relating, RefRole::Other),
+                self.refs.reference(relationship.related, RefRole::Other)
             );
             self.add_record(relationship.entity_id, body)?;
         }
@@ -301,14 +263,14 @@ impl FeatureWriter<'_> {
             let body = match point.surface {
                 Some(surface) => format!(
                     "APLL_POINT_WITH_SURFACE({},{},{},{})",
-                    self.string_opt(point.name.as_deref()),
+                    self.table.string_opt(point.name.as_deref()),
                     coordinates,
                     marker,
-                    self.reference(Some(surface), RefRole::Surface)
+                    self.refs.reference(Some(surface), RefRole::Surface)
                 ),
                 None => format!(
                     "APLL_POINT({},{},{})",
-                    self.string_opt(point.name.as_deref()),
+                    self.table.string_opt(point.name.as_deref()),
                     coordinates,
                     marker
                 ),
@@ -319,41 +281,17 @@ impl FeatureWriter<'_> {
     }
 
     fn add_record(&mut self, id: u64, body: String) -> Result<(), WriteError> {
-        if id == 0 {
-            return Err(WriteError::Invalid("feature entity id must be nonzero"));
-        }
-        if self.rows.contains_key(&id) || !self.defined.insert(id) {
-            return Err(WriteError::Invalid("duplicate feature entity id"));
-        }
-        self.rows.insert(id, body);
-        Ok(())
-    }
-
-    fn string_opt(&self, value: Option<&str>) -> String {
-        match value {
-            Some(value) => format!("'{}'", escape_text(value)),
-            None => "$".into(),
-        }
-    }
-
-    fn bool_opt(&self, value: Option<bool>) -> String {
-        match value {
-            Some(true) => ".T.".into(),
-            Some(false) => ".F.".into(),
-            None => "$".into(),
-        }
-    }
-
-    fn int_opt(&self, value: Option<i64>) -> String {
-        match value {
-            Some(value) => format!("{value}"),
-            None => "$".into(),
-        }
+        self.table.insert_record(
+            id,
+            body,
+            "feature entity id must be nonzero",
+            "duplicate feature entity id",
+        )
     }
 
     fn length_opt(&self, value: Option<f64>) -> Result<String, WriteError> {
         match value {
-            Some(value) => self.length_real(value),
+            Some(value) => self.table.length_real(value),
             None => Ok("$".into()),
         }
     }
@@ -361,164 +299,41 @@ impl FeatureWriter<'_> {
     fn length_list(&self, values: &[f64]) -> Result<String, WriteError> {
         let mut parts = Vec::with_capacity(values.len());
         for &value in values {
-            parts.push(self.length_real(value)?);
+            parts.push(self.table.length_real(value)?);
         }
         Ok(format!("({})", parts.join(",")))
     }
 
-    fn length_real(&self, value: f64) -> Result<String, WriteError> {
-        real(value / self.options.mm_per_unit())
-    }
-
-    fn remember(&mut self, id: u64, role: RefRole) -> String {
-        self.roles
-            .entry(id)
-            .and_modify(|old| {
-                if role.priority() > old.priority() {
-                    *old = role;
-                }
-            })
-            .or_insert(role);
-        format!("#{id}")
-    }
-
-    fn reference(&mut self, id: Option<u64>, role: RefRole) -> String {
-        match id {
-            Some(id) => self.remember(id, role),
-            None => "$".into(),
-        }
-    }
-
-    fn reference_list(&mut self, ids: &[u64], role: RefRole) -> String {
-        let mut refs = Vec::with_capacity(ids.len());
-        for &id in ids {
-            refs.push(self.remember(id, role));
-        }
-        format!("({})", refs.join(","))
-    }
-
     fn finish_rows(mut self) -> Result<BTreeMap<u64, String>, WriteError> {
-        let mut max_id = self.rows.keys().next_back().copied().unwrap_or(0);
-        for &id in self.roles.keys().chain(self.external.keys()) {
-            max_id = max_id.max(id);
-        }
-        self.next_extra = max_id + 1;
-        let external_ids: Vec<(u64, RefRole)> = self
-            .roles
-            .iter()
-            .filter(|(id, _)| !self.defined.contains(id))
-            .map(|(id, role)| (*id, *role))
-            .collect();
-        for (id, role) in external_ids {
-            if self.rows.contains_key(&id) {
-                continue;
-            }
-            if let Some(text) = self.external.get(&id) {
-                self.rows
-                    .insert(id, text.trim().trim_end_matches(';').to_string());
-                continue;
-            }
-            let body = self.placeholder(role)?;
-            self.rows.insert(id, body);
-        }
+        self.table
+            .resolve_references(&self.refs.roles, false, |table, _, role| {
+                placeholder(table, role)
+            })?;
         // Declare the writer's units even when no record references a
         // context: scaled lengths cannot be read back without them.
-        self.ensure_context()?;
-        Ok(self.rows)
+        self.table.ensure_context()?;
+        Ok(self.table.rows)
     }
+}
 
-    fn placeholder(&mut self, role: RefRole) -> Result<String, WriteError> {
-        match role {
-            RefRole::Context => self.context_body(),
-            RefRole::Direction => Ok("DIRECTION('',(0.,0.,1.))".into()),
-            RefRole::Representation => {
-                let context = self.ensure_context()?;
-                Ok(format!("SHAPE_REPRESENTATION('',(),#{context})"))
-            }
-            RefRole::Surface => {
-                let axis = self.ensure_axis_placement()?;
-                Ok(format!("PLANE('',#{axis})"))
-            }
-            RefRole::Other => {
-                let point = self.ensure_point()?;
-                let z = self.ensure_direction_z()?;
-                let x = self.ensure_direction_x()?;
-                Ok(format!("AXIS2_PLACEMENT_3D('',#{point},#{z},#{x})"))
-            }
+fn placeholder(table: &mut EntityTable<'_>, role: RefRole) -> Result<String, WriteError> {
+    match role {
+        RefRole::Context => table.context_body(),
+        RefRole::Direction => Ok("DIRECTION('',(0.,0.,1.))".into()),
+        RefRole::Representation => {
+            let context = table.ensure_context()?;
+            Ok(format!("SHAPE_REPRESENTATION('',(),#{context})"))
         }
-    }
-
-    fn ensure_point(&mut self) -> Result<u64, WriteError> {
-        if let Some(id) = self.geometry.point {
-            return Ok(id);
+        RefRole::Surface => {
+            let axis = table.ensure_axis_placement();
+            Ok(format!("PLANE('',#{axis})"))
         }
-        let id = self.alloc_extra("CARTESIAN_POINT('',(0.,0.,0.))".into());
-        self.geometry.point = Some(id);
-        Ok(id)
-    }
-
-    fn ensure_direction_z(&mut self) -> Result<u64, WriteError> {
-        if let Some(id) = self.geometry.direction_z {
-            return Ok(id);
+        RefRole::Other => {
+            let point = table.ensure_point();
+            let z = table.ensure_direction_z();
+            let x = table.ensure_direction_x();
+            Ok(format!("AXIS2_PLACEMENT_3D('',#{point},#{z},#{x})"))
         }
-        let id = self.alloc_extra("DIRECTION('',(0.,0.,1.))".into());
-        self.geometry.direction_z = Some(id);
-        Ok(id)
-    }
-
-    fn ensure_direction_x(&mut self) -> Result<u64, WriteError> {
-        if let Some(id) = self.geometry.direction_x {
-            return Ok(id);
-        }
-        let id = self.alloc_extra("DIRECTION('',(1.,0.,0.))".into());
-        self.geometry.direction_x = Some(id);
-        Ok(id)
-    }
-
-    fn ensure_axis_placement(&mut self) -> Result<u64, WriteError> {
-        if let Some(id) = self.geometry.axis {
-            return Ok(id);
-        }
-        let point = self.ensure_point()?;
-        let z = self.ensure_direction_z()?;
-        let x = self.ensure_direction_x()?;
-        let id = self.alloc_extra(format!("AXIS2_PLACEMENT_3D('',#{point},#{z},#{x})"));
-        self.geometry.axis = Some(id);
-        Ok(id)
-    }
-
-    fn ensure_units(&mut self) -> Result<WriterUnits, WriteError> {
-        if let Some(units) = self.units {
-            return Ok(units);
-        }
-        let units = add_writer_units(self.options, 1e-6, |text| self.alloc_extra(text))?;
-        self.units = Some(units);
-        Ok(units)
-    }
-
-    fn context_body(&mut self) -> Result<String, WriteError> {
-        let units = self.ensure_units()?;
-        Ok(format!(
-            "(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{})) GLOBAL_UNIT_ASSIGNED_CONTEXT((#{},#{},#{})) REPRESENTATION_CONTEXT('',''))",
-            units.uncertainty, units.length, units.angle, units.solid_angle
-        ))
-    }
-
-    fn ensure_context(&mut self) -> Result<u64, WriteError> {
-        if let Some(id) = self.geometry.context {
-            return Ok(id);
-        }
-        let body = self.context_body()?;
-        let id = self.alloc_extra(body);
-        self.geometry.context = Some(id);
-        Ok(id)
-    }
-
-    fn alloc_extra(&mut self, body: String) -> u64 {
-        let id = self.next_extra;
-        self.next_extra += 1;
-        self.rows.insert(id, body);
-        id
     }
 }
 

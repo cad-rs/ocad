@@ -162,7 +162,12 @@ pub fn edge_face_parts_in(
             {
                 return parts;
             }
-            generic_edge_face_parts(curve, range, tol, surface, domain)
+            if let Some(window) = finite_window(surface, uv_window)
+                && curve_rides_surface(curve, range, tol, surface, window, domain)
+            {
+                return vec![EfPart::Ride { window: range }];
+            }
+            generic_edge_face_parts(curve, range, tol, surface, uv_window, domain)
         }
     }
 }
@@ -177,6 +182,7 @@ fn generic_edge_face_parts(
     range: (f64, f64),
     tol: f64,
     surface: &Surface,
+    uv_window: Option<UvWindow>,
     domain: &Domain<'_>,
 ) -> Vec<EfPart> {
     let lo = range.0.min(range.1);
@@ -185,8 +191,15 @@ fn generic_edge_face_parts(
     if !(lo.is_finite() && hi.is_finite() && span > 1.0e-12) {
         return Vec::new();
     }
+    let window = finite_window(surface, uv_window);
+    let seed = std::cell::Cell::new(None::<(f64, f64)>);
     let project = |t: f64| -> Option<(Point3<f64>, (f64, f64), f64)> {
         let p = curve.point(t).ok()?;
+        if let Some(window) = window {
+            let (u, v, d) = project_window_point(surface, window, seed.get(), &p, f64::INFINITY)?;
+            seed.set(Some((u, v)));
+            return Some((p, (u, v), d));
+        }
         let (u, v) = crate::domain::surface_to_uv(surface, p).ok()?;
         let q = surface.point(u, v).ok()?;
         Some((p, (u, v), (p - q).norm()))
@@ -307,10 +320,10 @@ fn line_surface_parts(
     domain: &Domain<'_>,
 ) -> Option<Vec<EfPart>> {
     let window = finite_window(surface, uv_window)?;
-    let mesh = ParamMesh::build(surface, window)?;
-    if line_rides_surface(line, range, tol, surface, &mesh, domain) {
+    if line_rides_surface(line, range, tol, surface, window, domain) {
         return Some(vec![EfPart::Ride { window: range }]);
     }
+    let mesh = ParamMesh::build(surface, window)?;
     let lo = range.0.min(range.1);
     let hi = range.0.max(range.1);
     let (t0, t1) = clip_line_box(line, &mesh, lo, hi)?;
@@ -431,13 +444,14 @@ fn clamp_window_to_carrier(
 
 /// The number of grid cells along each parameter direction: the
 /// reference's carrier-dependent sample counts, range scaling on dense
-/// carriers, and the twenty-cell floor of the line sweep.
+/// carriers and the forty-cell polyhedron cap.
 fn grid_counts(surface: &Surface, window: UvWindow) -> (usize, usize) {
     let (base_u, base_v) = match surface {
         Surface::Spline(s) => (
             distinct_knots(s.knots_u()) * s.degree_u(),
             distinct_knots(s.knots_v()) * s.degree_v(),
         ),
+        Surface::Extrusion(_) | Surface::Revolution(_) => (10, 15),
         _ => (10, 10),
     };
     let (base_u, base_v) = (base_u.max(2), base_v.max(2));
@@ -454,7 +468,7 @@ fn grid_counts(surface: &Surface, window: UvWindow) -> (usize, usize) {
                 n = 5;
             }
         }
-        n.max(20) as usize
+        n.clamp(3, 40) as usize
     };
     let nu = scaled(base_u, window.0.0, window.0.1, natural.0, natural.1);
     let nv = scaled(base_v, window.1.0, window.1.1, natural.2, natural.3);
@@ -476,7 +490,6 @@ fn distinct_knots(knots: &[f64]) -> usize {
 /// The sampled carrier grid (points, uv parameters, bounds and the
 /// chord deviation bound used to pad the mesh query).
 struct ParamMesh {
-    window: UvWindow,
     nu: usize,
     nv: usize,
     us: Vec<f64>,
@@ -516,7 +529,6 @@ impl ParamMesh {
             }
         }
         let mesh = Self {
-            window,
             nu,
             nv,
             us,
@@ -584,31 +596,6 @@ impl ParamMesh {
             self.points[self.node_index(nodes[2].0, nodes[2].1)],
         ];
         (uvs, ps)
-    }
-
-    /// The mesh seed nearest to a point: its distance and the interpolation
-    /// parameters on the nearest triangle.
-    fn closest_seed(&self, p: &Point3<f64>) -> (f64, f64, f64) {
-        let mut best = f64::INFINITY;
-        let mut uv = (0.0, 0.0);
-        for i in 0..self.nu {
-            for j in 0..self.nv {
-                for second in [false, true] {
-                    let (uvs, ps) = self.cell_triangle(i, j, second);
-                    let (wa, wb, wc) = closest_barycentric(p, &ps[0], &ps[1], &ps[2]);
-                    let q = Point3::from(ps[0].coords * wa + ps[1].coords * wb + ps[2].coords * wc);
-                    let d2 = (q - p).norm_squared();
-                    if d2 < best {
-                        best = d2;
-                        uv = (
-                            uvs[0].0 * wa + uvs[1].0 * wb + uvs[2].0 * wc,
-                            uvs[0].1 * wa + uvs[1].1 * wb + uvs[2].1 * wc,
-                        );
-                    }
-                }
-            }
-        }
-        (best.sqrt(), uv.0, uv.1)
     }
 
     /// The line/triangle seeds inside the clipped line window, sorted and
@@ -714,15 +701,38 @@ fn clip_line_box(line: &Line3, mesh: &ParamMesh, lo: f64, hi: f64) -> Option<(f6
     Some((t0, t1))
 }
 
-/// Whether the line stays on the carrier over the whole window: every
-/// probe is within the mesh bound, then five projected probes confirm
-/// the exact carrier distance and the midpoint lies on the face.
+/// Coincidence check of a line against the carrier over the whole
+/// window: the reference's twenty-three-segment test projects the
+/// endpoints and the interior sample points onto the bounded surface,
+/// then checks that the range midpoint lies on the face.
 fn line_rides_surface(
     line: &Line3,
     range: (f64, f64),
     tol: f64,
     surface: &Surface,
-    mesh: &ParamMesh,
+    window: UvWindow,
+    domain: &Domain<'_>,
+) -> bool {
+    curve_rides_surface(
+        &Curve3::Line(line.clone()),
+        range,
+        tol,
+        surface,
+        window,
+        domain,
+    )
+}
+
+/// The reference's coincidence test over a general curve window: the
+/// twenty-three-segment sample walk projects endpoints and interior
+/// points onto the bounded carrier, then checks the range midpoint lies
+/// on the face.
+fn curve_rides_surface(
+    curve: &Curve3,
+    range: (f64, f64),
+    tol: f64,
+    surface: &Surface,
+    window: UvWindow,
     domain: &Domain<'_>,
 ) -> bool {
     let lo = range.0.min(range.1);
@@ -731,39 +741,89 @@ fn line_rides_surface(
     if !(span.is_finite() && span > 1.0e-12) {
         return false;
     }
-    const SAMPLES: usize = 17;
-    let slack = mesh.deflection * 2.0 + tol * 2.0 + 1.0e-9;
-    let mut probes: Vec<(usize, f64, f64)> = Vec::new();
-    for k in 0..SAMPLES {
-        let t = lo + span * (k as f64 + 0.5) / (SAMPLES as f64);
-        let p = line.point(t);
-        let (d, u, v) = mesh.closest_seed(&p);
-        if d > slack {
-            return false;
-        }
-        if k == 0
-            || k == SAMPLES - 1
-            || k == SAMPLES / 2
-            || k == SAMPLES / 4
-            || k == (3 * SAMPLES) / 4
-        {
-            probes.push((k, u, v));
-        }
-    }
-    for (k, u, v) in probes {
-        let t = lo + span * (k as f64 + 0.5) / (SAMPLES as f64);
-        let p = line.point(t);
-        let Some((pu, pv, dist)) = project_point(surface, mesh.window, (u, v), &p) else {
+    const NB_SEG: usize = 23;
+    let criteria = tol;
+    let mut seed: Option<(f64, f64)> = None;
+    let within = |t: f64, seed: &mut Option<(f64, f64)>| -> bool {
+        let Ok(p) = curve.point(t) else {
             return false;
         };
-        if dist > tol {
+        let Some((u, v, d)) = project_window_point(surface, window, *seed, &p, criteria) else {
             return false;
-        }
-        if k == SAMPLES / 2 && !domain(pu, pv) {
+        };
+        *seed = Some((u, v));
+        d <= criteria
+    };
+    if !within(lo, &mut seed) || !within(hi, &mut seed) {
+        return false;
+    }
+    let step = span / NB_SEG as f64;
+    for i in 1..NB_SEG {
+        let t = lo + (i as f64) * step;
+        if !within(t, &mut seed) {
             return false;
         }
     }
-    true
+    let mid = 0.5 * (lo + hi);
+    let Ok(p) = curve.point(mid) else {
+        return false;
+    };
+    project_window_point(surface, window, seed, &p, criteria)
+        .is_some_and(|(u, v, d)| d <= criteria && domain(u, v))
+}
+
+/// Closest point on the bounded carrier: a seeded Newton step when it
+/// lands inside the tolerance band, otherwise a bounded window scan and
+/// Newton refinement from spread minima.
+fn project_window_point(
+    surface: &Surface,
+    window: UvWindow,
+    seed: Option<(f64, f64)>,
+    p: &Point3<f64>,
+    accept: f64,
+) -> Option<(f64, f64, f64)> {
+    if let Some(seed) = seed
+        && let Some((u, v, d)) = project_point(surface, window, seed, p)
+        && d <= accept
+    {
+        return Some((u, v, d));
+    }
+    let ((u0, u1), (v0, v1)) = window;
+    const GRID: usize = 8;
+    let mut samples = Vec::with_capacity((GRID + 1) * (GRID + 1));
+    for i in 0..=GRID {
+        let u = u0 + (u1 - u0) * (i as f64) / (GRID as f64);
+        for j in 0..=GRID {
+            let v = v0 + (v1 - v0) * (j as f64) / (GRID as f64);
+            if let Ok(q) = surface.point(u, v) {
+                samples.push((u, v, (q - p).norm_squared()));
+            }
+        }
+    }
+    samples.sort_by(|a, b| a.2.total_cmp(&b.2));
+    let mut best: Option<(f64, f64, f64)> = None;
+    let mut chosen: Vec<(f64, f64)> = Vec::new();
+    for &(su, sv, _) in &samples {
+        let near = chosen.iter().any(|&(cu, cv)| {
+            (su - cu).abs() <= 1.0e-3 * (u1 - u0) && (sv - cv).abs() <= 1.0e-3 * (v1 - v0)
+        });
+        if near {
+            continue;
+        }
+        chosen.push((su, sv));
+        if let Some((u, v, d)) = project_point(surface, window, (su, sv), p) {
+            if best.is_none_or(|b| d < b.2) {
+                best = Some((u, v, d));
+            }
+            if d <= accept {
+                return best;
+            }
+        }
+        if chosen.len() >= 3 {
+            break;
+        }
+    }
+    best
 }
 
 /// Least-squares Newton projection of a point onto the carrier, started
@@ -914,72 +974,6 @@ fn triangle_weights(
     let wb = (a - c).cross(&(p - c)).dot(&n) / nn;
     let wc = (b - a).cross(&(p - a)).dot(&n) / nn;
     Some((wa, wb, wc))
-}
-
-/// Clamped barycentric coordinates of the triangle point closest to `p`.
-fn closest_barycentric(
-    p: &Point3<f64>,
-    a: &Point3<f64>,
-    b: &Point3<f64>,
-    c: &Point3<f64>,
-) -> (f64, f64, f64) {
-    let ab = b - a;
-    let ac = c - a;
-    let ap = p - a;
-    let d1 = ab.dot(&ap);
-    let d2 = ac.dot(&ap);
-    if d1 <= 0.0 && d2 <= 0.0 {
-        return (1.0, 0.0, 0.0);
-    }
-    let bp = p - b;
-    let d3 = ab.dot(&bp);
-    let d4 = ac.dot(&bp);
-    if d3 >= 0.0 && d4 <= d3 {
-        return (0.0, 1.0, 0.0);
-    }
-    let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        let denom = d1 - d3;
-        let v = if denom.abs() <= 1.0e-30 {
-            0.0
-        } else {
-            d1 / denom
-        };
-        return (1.0 - v, v, 0.0);
-    }
-    let cp = p - c;
-    let d5 = ab.dot(&cp);
-    let d6 = ac.dot(&cp);
-    if d6 >= 0.0 && d5 <= d6 {
-        return (0.0, 0.0, 1.0);
-    }
-    let vb = d5 * d2 - d1 * d6;
-    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        let denom = d2 - d6;
-        let w = if denom.abs() <= 1.0e-30 {
-            0.0
-        } else {
-            d2 / denom
-        };
-        return (1.0 - w, 0.0, w);
-    }
-    let va = d3 * d6 - d5 * d4;
-    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 {
-        let denom = (d4 - d3) + (d5 - d6);
-        let w = if denom.abs() <= 1.0e-30 {
-            0.0
-        } else {
-            (d4 - d3) / denom
-        };
-        return (0.0, 1.0 - w, w);
-    }
-    let denom = va + vb + vc;
-    if denom.abs() <= 1.0e-30 {
-        return (1.0, 0.0, 0.0);
-    }
-    let v = vb / denom;
-    let w = vc / denom;
-    (1.0 - v - w, v, w)
 }
 
 /// The sight test for a line window vs a plane: the window midpoint's
@@ -1550,6 +1544,8 @@ fn circle_quadric(
     let f = |t: f64| quadric.value(&circle.point(t));
     let mut out = Vec::new();
     let steps = 128;
+    let mut samples: Vec<(f64, f64)> = Vec::with_capacity(steps + 1);
+    samples.push((range.0, f(range.0)));
     let mut prev_t = range.0;
     let mut prev_v = f(prev_t);
     let mut in_band = false;
@@ -1596,8 +1592,69 @@ fn circle_quadric(
         } else {
             in_band = false;
         }
+        samples.push((t, v));
         prev_t = t;
         prev_v = v;
+    }
+    // Tangential contacts touch zero without a sign change: refine every
+    // local minimum of |f| and keep touches within the tolerance band
+    // (the reference's curve/face extremum sweep finds these contacts).
+    let refine_min = |a: f64, b: f64| -> (f64, f64) {
+        let phi = 0.618_033_988_749_894_9;
+        let mut lo = a;
+        let mut hi = b;
+        let mut m1 = hi - phi * (hi - lo);
+        let mut m2 = lo + phi * (hi - lo);
+        let mut f1 = f(m1).abs();
+        let mut f2 = f(m2).abs();
+        for _ in 0..80 {
+            if hi - lo <= 1.0e-14 * span.max(1.0) {
+                break;
+            }
+            if f1 < f2 {
+                hi = m2;
+                m2 = m1;
+                f2 = f1;
+                m1 = hi - phi * (hi - lo);
+                f1 = f(m1).abs();
+            } else {
+                lo = m1;
+                m1 = m2;
+                f1 = f2;
+                m2 = lo + phi * (hi - lo);
+                f2 = f(m2).abs();
+            }
+        }
+        let t = 0.5 * (lo + hi);
+        (t, f(t).abs())
+    };
+    for i in 1..samples.len().saturating_sub(1) {
+        let (_, vi) = samples[i];
+        let vi = vi.abs();
+        if vi > samples[i - 1].1.abs() || vi > samples[i + 1].1.abs() {
+            continue;
+        }
+        let (tm, fm) = refine_min(samples[i - 1].0, samples[i + 1].0);
+        if fm > tol {
+            continue;
+        }
+        if out
+            .iter()
+            .any(|part| matches!(part, EfPart::Point { t, .. } if (t - tm).abs() <= 1.0e-9 * span.max(1.0)))
+        {
+            continue;
+        }
+        let p = circle.point(tm);
+        if let Some((u, v2)) = quadric.uv(&p) {
+            if domain(u, v2) {
+                let tangent = circle.derivative(tm);
+                let slope = tangent.dot(&surface_gradient(quadric, &p)).abs();
+                out.push(EfPart::Point {
+                    t: tm,
+                    window: crossing_window(tm, slope, tol),
+                });
+            }
+        }
     }
     out
 }
@@ -1749,5 +1806,79 @@ mod tests {
             &inside_all,
         );
         assert_eq!(parts.len(), 1);
+    }
+
+    fn bilinear_xy_plane() -> Surface {
+        let controls = vec![
+            nalgebra::Vector4::new(0.0, 0.0, 0.0, 1.0),
+            nalgebra::Vector4::new(1.0, 0.0, 0.0, 1.0),
+            nalgebra::Vector4::new(0.0, 1.0, 0.0, 1.0),
+            nalgebra::Vector4::new(1.0, 1.0, 0.0, 1.0),
+        ];
+        let spline = ocad_geom::BSplineSurface::try_new(
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+            controls,
+        )
+        .unwrap();
+        Surface::Spline(spline)
+    }
+
+    #[test]
+    fn line_lying_on_a_bilinear_spline_rides_through_coincidence() {
+        let dir = vector![1.0, 1.0, 0.0].normalize();
+        let line = Line3::try_new(Point3::new(0.1, 0.1, 0.0), dir).unwrap();
+        let range = (0.0, (0.5_f64).hypot(0.5));
+        let parts = edge_face_parts_in(
+            &Curve3::Line(line),
+            range,
+            2.0e-9,
+            &bilinear_xy_plane(),
+            Some(((0.0, 1.0), (0.0, 1.0))),
+            &inside_all,
+        );
+        assert_eq!(parts, vec![EfPart::Ride { window: range }]);
+    }
+
+    #[test]
+    fn line_crossing_a_bilinear_spline_finds_the_root() {
+        let line = Line3::try_new(Point3::new(0.25, 0.75, -1.0), vector![0.0, 0.0, 1.0]).unwrap();
+        let parts = edge_face_parts_in(
+            &Curve3::Line(line),
+            (0.0, 2.0),
+            2.0e-9,
+            &bilinear_xy_plane(),
+            Some(((0.0, 1.0), (0.0, 1.0))),
+            &inside_all,
+        );
+        assert_eq!(parts.len(), 1);
+        let EfPart::Point { t, .. } = parts[0] else {
+            panic!("expected one crossing");
+        };
+        assert!((t - 1.0).abs() < 1.0e-9, "t = {t}");
+    }
+
+    #[test]
+    fn spline_curve_lying_on_a_spline_face_rides_through_coincidence() {
+        let spline = ocad_geom::BSplineCurve::try_new(
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![
+                nalgebra::Vector4::new(0.1, 0.1, 0.0, 1.0),
+                nalgebra::Vector4::new(0.6, 0.6, 0.0, 1.0),
+            ],
+        )
+        .unwrap();
+        let parts = edge_face_parts_in(
+            &Curve3::Spline(spline),
+            (0.0, 1.0),
+            2.0e-9,
+            &bilinear_xy_plane(),
+            Some(((0.0, 1.0), (0.0, 1.0))),
+            &inside_all,
+        );
+        assert_eq!(parts, vec![EfPart::Ride { window: (0.0, 1.0) }]);
     }
 }

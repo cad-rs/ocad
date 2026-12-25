@@ -1,14 +1,15 @@
 //! Inspects one STEP file: parser summary, mapped geometry/topology counts,
 //! and optional round-trip volume and per-face diagnostics.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 
 use ocad_brep::{Body, Curve3, Surface};
 use ocad_math::Tolerances;
 use ocad_step::{
-    CountingSink, Driver, GeometryMapper, MappedCurve, MappedFile, MappedSurface, StepPart,
-    StepWriteOptions, write_parts,
+    CountingSink, Driver, MappedCurve, MappedFile, MappedSurface, StepPart, StepWriteOptions,
+    write_parts,
 };
 use ocad_topo::SolidId;
 use ocad_topoalgo::domain::planar_loop_area_along;
@@ -61,7 +62,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if !geometry && !volume {
         return Ok(());
     }
-    let file = map_file(&bytes)?;
+    let file = crate::step_parse::parse_mapped(&bytes)?;
     if geometry {
         print_geometry(&file);
     }
@@ -69,20 +70,6 @@ pub fn run(args: &[String]) -> Result<(), String> {
         print_volumes(&file)?;
     }
     Ok(())
-}
-
-fn map_file(bytes: &[u8]) -> Result<MappedFile, String> {
-    let mut driver = Driver::new();
-    let mut mapper = GeometryMapper::new();
-    for chunk in bytes.chunks(64 * 1024) {
-        driver
-            .feed(chunk, &mut mapper)
-            .map_err(|error| format!("parse: {error}"))?;
-    }
-    driver
-        .finish(&mut mapper)
-        .map_err(|error| format!("parse: {error}"))?;
-    mapper.finalize().map_err(|error| format!("map: {error}"))
 }
 
 fn print_geometry(file: &MappedFile) {
@@ -148,11 +135,16 @@ fn print_volumes(file: &MappedFile) -> Result<(), String> {
             labels: Default::default(),
             groups: Default::default(),
             source: None,
+            face_colours: BTreeMap::new(),
+            hidden_faces: BTreeSet::new(),
+            edge_colours: BTreeMap::new(),
+            hidden_edges: BTreeSet::new(),
+            hidden: false,
         })
         .collect();
     let text = write_parts(&parts, &StepWriteOptions::default())
         .map_err(|error| format!("write: {error}"))?;
-    let back = map_file(text.as_bytes())?;
+    let back = crate::step_parse::parse_mapped(text.as_bytes())?;
     let bodies_back = back
         .instantiated_bodies(&t)
         .map_err(|error| format!("re-instantiate: {error}"))?;

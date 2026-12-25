@@ -138,6 +138,13 @@ pub enum Defect {
         /// Signed volume.
         volume: f64,
     },
+    /// A void shell reaches outside its solid's outer shell.
+    VoidOutsideOuter {
+        /// The solid.
+        solid: SolidId,
+        /// The offending void shell.
+        void: ShellId,
+    },
 }
 
 impl Defect {
@@ -681,6 +688,27 @@ fn coincident_vertices(body: &Body, tolerance: f64) -> Vec<Defect> {
     if !(tolerance.is_finite() && tolerance > 0.0) {
         return Vec::new();
     }
+    let mut zero_edge_pairs: BTreeSet<(u32, u32)> = BTreeSet::new();
+    for index in 0..body.topo().len_edges() {
+        let edge = EdgeId(index as u32);
+        let (Some(start), Some(end)) = (body.topo().edge_start(edge), body.topo().edge_end(edge))
+        else {
+            continue;
+        };
+        if start == end {
+            continue;
+        }
+        if let (Ok(a), Ok(b)) = (body.point(start), body.point(end))
+            && (a - b).norm() <= tolerance
+        {
+            let pair = if start.0 < end.0 {
+                (start.0, end.0)
+            } else {
+                (end.0, start.0)
+            };
+            zero_edge_pairs.insert(pair);
+        }
+    }
     let mut grid: BTreeMap<(i64, i64, i64), Vec<usize>> = BTreeMap::new();
     let mut defects = Vec::new();
     for index in 0..body.topo().len_vertices() {
@@ -698,7 +726,12 @@ fn coincident_vertices(body: &Body, tolerance: f64) -> Vec<Defect> {
                                 continue;
                             };
                             let distance = (other_point - point).norm();
-                            if distance <= tolerance {
+                            let pair = if (other as u32) < (index as u32) {
+                                (other as u32, index as u32)
+                            } else {
+                                (index as u32, other as u32)
+                            };
+                            if distance <= tolerance && !zero_edge_pairs.contains(&pair) {
                                 defects.push(Defect::CoincidentVertices {
                                     first: VertexId(other as u32),
                                     second: VertexId(index as u32),
@@ -797,12 +830,61 @@ pub fn analyze(body: &Body, options: &HealingOptions) -> HealingAnalysis {
     for index in 0..topo.len_solids() {
         let solid = SolidId(index as u32);
         if let Ok(volume) = ocad_topoalgo::solid_volume(body, solid, &t) {
-            if volume < 0.0 {
+            if volume <= 0.0 {
                 defects.push(Defect::InvertedSolid { solid, volume });
+            }
+        }
+        let Ok(data) = body.solid(solid) else {
+            continue;
+        };
+        let Some((outer_min, outer_max)) = shell_bounds(body, data.shell) else {
+            continue;
+        };
+        let tol = t.linear.max(1.0e-12);
+        for void in data.voids {
+            let Some((void_min, void_max)) = shell_bounds(body, void) else {
+                continue;
+            };
+            if (0..3).any(|k| void_min[k] < outer_min[k] - tol || void_max[k] > outer_max[k] + tol)
+            {
+                defects.push(Defect::VoidOutsideOuter { solid, void });
             }
         }
     }
     HealingAnalysis { defects }
+}
+
+/// Bounding box of all vertices reached by a shell's face loops.
+fn shell_bounds(body: &Body, shell: ShellId) -> Option<([f64; 3], [f64; 3])> {
+    let faces = body.topo().shell_faces(shell)?;
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    let mut any = false;
+    for use_ in faces {
+        let loops = body.topo().face_loops(use_.face)?;
+        for loop_ in loops {
+            for edge in &loop_.uses {
+                for vertex in [
+                    body.topo().edge_start(edge.edge),
+                    body.topo().edge_end(edge.edge),
+                ] {
+                    let Some(vertex) = vertex else {
+                        continue;
+                    };
+                    let Ok(point) = body.point(vertex) else {
+                        continue;
+                    };
+                    any = true;
+                    for k in 0..3 {
+                        let value = point[k];
+                        min[k] = min[k].min(value);
+                        max[k] = max[k].max(value);
+                    }
+                }
+            }
+        }
+    }
+    any.then_some((min, max))
 }
 
 /// Validates a body (H-10): returns `Ok` when no validity failure is found.
@@ -3469,6 +3551,30 @@ mod tests {
             // x = 2, outward +x
             [p(2., 0., 0.), p(2., 2., 0.), p(2., 2., 2.), p(2., 0., 2.)],
         ]
+    }
+
+    #[test]
+    fn zero_length_edge_endpoints_are_not_coincident_defects() {
+        let t = Tolerances::spike();
+        let mut body = Body::new();
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let v0 = body.add_vertex(origin);
+        let v1 = body.add_vertex(origin);
+        let v2 = body.add_vertex(origin);
+        let line = Line3::try_new(origin, Vector3::new(1.0, 0.0, 0.0)).unwrap();
+        body.add_edge(v0, v1, Curve3::Line(line), (0.0, 0.0), t.linear)
+            .unwrap();
+        let defects = coincident_vertices(&body, t.linear);
+        assert!(!defects.iter().any(|defect| matches!(
+            defect,
+            Defect::CoincidentVertices { first, second, .. }
+                if (*first == v0 && *second == v1) || (*first == v1 && *second == v0)
+        )));
+        assert!(defects.iter().any(|defect| matches!(
+            defect,
+            Defect::CoincidentVertices { first, second, .. }
+                if *first == v2 || *second == v2
+        )));
     }
 
     #[test]

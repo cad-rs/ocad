@@ -1,0 +1,25 @@
+[workspace]
+
+[package]
+name = "cadperf-adapter-occtrust"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[example]]
+name = "adapter"
+path = "examples/adapter.rs"
+
+[dev-dependencies]
+cadperf-adapter-sdk = { path = "../../crates/cadperf-adapter-sdk" }
+cadperf-protocol = { path = "../../crates/cadperf-protocol" }
+occt-bop = { path = "../../../temp/perf/vendor/occtrust/crates/occt-bop" }
+occt-brepadaptor = { path = "../../../temp/perf/vendor/occtrust/crates/occt-brepadaptor" }
+occt-check = { path = "../../../temp/perf/vendor/occtrust/crates/occt-check" }
+occt-fillet = { path = "../../../temp/perf/vendor/occtrust/crates/occt-fillet" }
+occt-gp = { path = "../../../temp/perf/vendor/occtrust/crates/occt-gp" }
+occt-gprop = { path = "../../../temp/perf/vendor/occtrust/crates/occt-gprop" }
+occt-io = { path = "../../../temp/perf/vendor/occtrust/crates/occt-io" }
+occt-prim = { path = "../../../temp/perf/vendor/occtrust/crates/occt-prim" }
+occt-topo = { path = "../../../temp/perf/vendor/occtrust/crates/occt-topo" }
+serde_json = "1"

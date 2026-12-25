@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::corpus::{SkipKind, run_corpus_case_epilogued, skip_kind};
+use crate::corpus::{SkipKind, run_corpus_case_epilogued, run_corpus_cases_epilogued, skip_kind};
 use crate::runner::RunReport;
 
 /// One case address (`<group>/<grid>/<case>`).
@@ -739,26 +739,112 @@ pub fn run_suite_case(
     };
     let (wrapper, report) = run_corpus_case_epilogued(root, group, grid, case, &epilogue);
     let _ = std::fs::remove_file(&wrapper);
-    let raw = classify(&report, rules);
-    let skip = skip_kind(&report);
+    Ok(build_case_record(
+        group, grid, case, case_id, entry, &report, rules,
+    ))
+}
+
+/// Runs a batch of cases of one grid through the shared interpreter path,
+/// preserving per-case classification and ordering.
+pub fn run_suite_cases(
+    root: &Path,
+    group: &str,
+    grid: &str,
+    cases: &[String],
+    rules: &RuleSet,
+    profile: Profile,
+    overrides: Option<&OverrideSet>,
+) -> Vec<Result<CaseRecord, String>> {
+    struct Prepared<'a> {
+        index: usize,
+        case: String,
+        case_id: String,
+        entry: Option<&'a CaseOverride>,
+        epilogue: String,
+    }
+    let mut prepared = Vec::with_capacity(cases.len());
+    let mut results: Vec<Option<Result<CaseRecord, String>>> =
+        (0..cases.len()).map(|_| None).collect();
+    for (index, case) in cases.iter().enumerate() {
+        let case_id = CaseId {
+            group: group.to_string(),
+            grid: grid.to_string(),
+            case: case.clone(),
+        }
+        .label();
+        let entry = if profile == Profile::Corrected {
+            overrides.and_then(|set| set.lookup(&case_id))
+        } else {
+            None
+        };
+        let epilogue = match (entry, overrides) {
+            (Some(entry), Some(set)) => match set.epilogue(entry) {
+                Ok(epilogue) => epilogue,
+                Err(error) => {
+                    results[index] = Some(Err(error));
+                    continue;
+                }
+            },
+            _ => String::new(),
+        };
+        prepared.push(Prepared {
+            index,
+            case: case.clone(),
+            case_id,
+            entry,
+            epilogue,
+        });
+    }
+    let names: Vec<String> = prepared.iter().map(|item| item.case.clone()).collect();
+    let epilogues: Vec<String> = prepared.iter().map(|item| item.epilogue.clone()).collect();
+    let reports = run_corpus_cases_epilogued(root, group, grid, &names, &epilogues);
+    for (item, report) in prepared.into_iter().zip(reports) {
+        let record = build_case_record(
+            group,
+            grid,
+            &item.case,
+            item.case_id,
+            item.entry,
+            &report,
+            rules,
+        );
+        results[item.index] = Some(Ok(record));
+    }
+    results
+        .into_iter()
+        .map(|result| result.expect("every case has a result"))
+        .collect()
+}
+
+fn build_case_record(
+    group: &str,
+    grid: &str,
+    case: &str,
+    case_id: String,
+    entry: Option<&CaseOverride>,
+    report: &RunReport,
+    rules: &RuleSet,
+) -> CaseRecord {
+    let raw = classify(report, rules);
+    let skip = skip_kind(report);
     let blocking = if skip == Some(SkipKind::Command) {
-        blocking_command(&report)
+        blocking_command(report)
     } else {
         None
     };
     let checks = match entry {
         Some(entry) if skip.is_none() && !entry.checks.is_empty() => {
-            evaluate_checks(&report, &entry.checks)
+            evaluate_checks(report, &entry.checks)
         }
         _ => Vec::new(),
     };
     let outcome = resolve_outcome(raw, skip, entry, &checks);
     let detail = if outcome == CaseOutcome::Failed {
-        Some(outcome_excerpt(&report))
+        Some(outcome_excerpt(report))
     } else {
         None
     };
-    Ok(CaseRecord {
+    CaseRecord {
         group: group.to_string(),
         grid: grid.to_string(),
         case: case.to_string(),
@@ -772,7 +858,7 @@ pub fn run_suite_case(
             .and_then(|entry| (!entry.reference.is_empty()).then(|| entry.reference.clone())),
         checks,
         detail,
-    })
+    }
 }
 
 /// Aggregate counts of one suite report.

@@ -1,0 +1,57 @@
+{
+  "id": "boolean/intersection-sphere-box",
+  "group": "boolean",
+  "requires": [
+    "box",
+    "sphere",
+    "intersection"
+  ],
+  "prepare": [
+    {
+      "let": "a",
+      "op": "box",
+      "args": {
+        "origin": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "size": [
+          12.0,
+          12.0,
+          12.0
+        ]
+      }
+    },
+    {
+      "let": "b",
+      "op": "sphere",
+      "args": {
+        "center": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius": 10.0
+      }
+    }
+  ],
+  "timed": {
+    "op": "intersection",
+    "args": {
+      "a": "$a",
+      "b": "$b"
+    }
+  },
+  "verify": {
+    "expect": {
+      "valid": true,
+      "closed": true,
+      "volume": 523.5987755982989,
+      "volume_rel": 1e-05,
+      "area": 392.69908169872417,
+      "area_rel": 0.0001
+    }
+  },
+  "timeout_s": 60
+}

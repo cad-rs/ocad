@@ -49,7 +49,15 @@ impl ShrunkRange {
 pub(crate) fn curve_resolution(curve: &Curve3, tol: f64) -> f64 {
     match curve {
         Curve3::Line(_) => tol,
-        Curve3::Circle(c) => tol / c.radius(),
+        Curve3::Circle(c) => {
+            let r = c.radius();
+            if r > tol / 2.0 {
+                2.0 * (tol / (2.0 * r)).asin()
+            } else {
+                std::f64::consts::TAU
+            }
+        }
+        Curve3::Ellipse(c) => tol / c.major_radius(),
         _ => {
             // The converted carriers carry their edge range as the knot
             // domain, so the mid-domain derivative is the honest local

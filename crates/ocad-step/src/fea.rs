@@ -2,20 +2,21 @@
 //! nodes and groups, elements and materials, coordinate systems, freedoms,
 //! constraints, loads and analysis results.
 
-use std::collections::BTreeMap;
-
 use crate::access::{
-    boolean_at, enum_at, integer_at, number_at, number_of, reference_at, references_at,
-    simple_keyword, string_at,
+    boolean_at, entities_matching, enum_at, integer_at, number_at, number_of, reference_at,
+    references_at, simple_keyword, string_at,
 };
+use crate::entity_table::EntityLookup;
 use crate::geom::MappedFile;
-use crate::parser::{Entity, Param};
+use crate::parser::Param;
 
 /// One finite-element model representation (`FEA_MODEL_3D`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeaModelRecord {
     /// Entity id.
     pub entity_id: u64,
+    /// Whether the entity is `FEA_MODEL_3D` rather than `FEA_MODEL`.
+    pub model_3d: bool,
     /// Model name.
     pub name: Option<String>,
     /// Representation item references.
@@ -227,6 +228,9 @@ pub struct FeaStructuralResponseRepresentationRecord {
 pub struct FeaNodeRecord {
     /// Entity id.
     pub entity_id: u64,
+    /// Lowercase source keyword (`node`, `dummy_node`, `node_representation`,
+    /// `node_with_vector`, `node_with_solution_coordinate_system`).
+    pub keyword: String,
     /// Whether this is a `DUMMY_NODE`.
     pub dummy: bool,
     /// Node name.
@@ -311,6 +315,10 @@ pub struct FeaParametricPointRecord {
 pub struct FeaElementRecord {
     /// Entity id.
     pub entity_id: u64,
+    /// Lowercase source keyword (`volume_3d_element_representation`,
+    /// `surface_3d_element_representation`, `curve_3d_element_representation`
+    /// or `element_representation`).
+    pub keyword: String,
     /// Element name.
     pub name: Option<String>,
     /// Representation item references.
@@ -323,6 +331,8 @@ pub struct FeaElementRecord {
     pub model: Option<u64>,
     /// Element descriptor reference.
     pub descriptor: Option<u64>,
+    /// Surface/curve element property reference, when present.
+    pub property: Option<u64>,
     /// Material reference.
     pub material: Option<u64>,
 }
@@ -381,6 +391,20 @@ pub enum FeaMaterialPropertyKind {
     MassDensity,
     /// `FEA_TANGENTIAL_COEFFICIENT_OF_LINEAR_THERMAL_EXPANSION`.
     ThermalExpansion,
+    /// `FEA_AREA_DENSITY`.
+    AreaDensity,
+    /// `FEA_MOISTURE_ABSORPTION`.
+    MoistureAbsorption,
+    /// `FEA_SECANT_COEFFICIENT_OF_LINEAR_THERMAL_EXPANSION`.
+    SecantThermalExpansion,
+    /// `FEA_SHELL_BENDING_STIFFNESS`.
+    ShellBendingStiffness,
+    /// `FEA_SHELL_MEMBRANE_BENDING_COUPLING_STIFFNESS`.
+    ShellMembraneBendingCouplingStiffness,
+    /// `FEA_SHELL_MEMBRANE_STIFFNESS`.
+    ShellMembraneStiffness,
+    /// `FEA_SHELL_SHEAR_STIFFNESS`.
+    ShellShearStiffness,
 }
 
 /// One finite-element material property item.
@@ -398,6 +422,8 @@ pub struct FeaMaterialPropertyRecord {
     pub tensor_kind: Option<String>,
     /// Tensor constants in written order.
     pub constants: Vec<f64>,
+    /// Reference temperature of the secant thermal expansion coefficient.
+    pub reference_temperature: Option<f64>,
 }
 
 /// One material property representation (`FEA_MATERIAL_PROPERTY_REPRESENTATION`).
@@ -677,6 +703,200 @@ pub struct FeaMassMeasureRecord {
     pub unit: Option<u64>,
 }
 
+/// One FEA element coordinate-system or parametric-direction record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FeaElementCoordinateSystemRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Lowercase source keyword.
+    pub keyword: String,
+    /// Item name.
+    pub name: Option<String>,
+    /// Referenced coordinate system, orientation or direction.
+    pub reference: Option<u64>,
+    /// Axis index for surface coordinate systems.
+    pub axis: Option<i64>,
+    /// Rotation angle in file units for surface coordinate systems.
+    pub angle: Option<f64>,
+}
+
+/// One curve element property (`CURVE_3D_ELEMENT_PROPERTY`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaCurveElementPropertyRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Property identifier.
+    pub property_id: Option<String>,
+    /// Property description.
+    pub description: Option<String>,
+    /// Interval definition references.
+    pub intervals: Vec<u64>,
+    /// End offset references.
+    pub end_offsets: Vec<u64>,
+    /// End release references.
+    pub end_releases: Vec<u64>,
+}
+
+/// One curve element location (`CURVE_ELEMENT_LOCATION`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaCurveElementLocationRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Referenced parametric point.
+    pub coordinate: Option<u64>,
+}
+
+/// One curve element interval (`CURVE_ELEMENT_INTERVAL*`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FeaCurveElementIntervalRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Lowercase source keyword.
+    pub keyword: String,
+    /// Finish position reference.
+    pub finish_position: Option<u64>,
+    /// Euler angles reference.
+    pub eu_angles: Option<u64>,
+    /// Constant-section definition reference.
+    pub section: Option<u64>,
+    /// Linearly-varying section definition references.
+    pub sections: Vec<u64>,
+}
+
+/// One curve element end offset (`CURVE_ELEMENT_END_OFFSET`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FeaCurveElementEndOffsetRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Coordinate-system select token.
+    pub coordinate_system: Option<String>,
+    /// Offset vector components.
+    pub offset_vector: Vec<f64>,
+}
+
+/// One curve element end release (`CURVE_ELEMENT_END_RELEASE`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaCurveElementEndReleaseRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Coordinate-system select token.
+    pub coordinate_system: Option<String>,
+    /// Release packet references.
+    pub releases: Vec<u64>,
+}
+
+/// One curve/surface section geometric relationship.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaSectionRelationshipRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Lowercase source keyword.
+    pub keyword: String,
+    /// Section definition reference.
+    pub section: Option<u64>,
+    /// Analysis item reference.
+    pub item: Option<u64>,
+}
+
+/// One FEAgroup (`FEA_GROUP`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaGroupRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Group name.
+    pub name: Option<String>,
+    /// Group description.
+    pub description: Option<String>,
+    /// Owning model reference.
+    pub model: Option<u64>,
+}
+
+/// One node definition (`NODE_DEFINITION`, a shape aspect).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaNodeDefinitionRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Shape aspect name.
+    pub name: Option<String>,
+    /// Shape aspect description.
+    pub description: Option<String>,
+    /// Owning shape reference.
+    pub of_shape: Option<u64>,
+    /// Product-definitional flag.
+    pub product_definitional: Option<bool>,
+}
+
+/// One parameter value of a generic FEA auxiliary record.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FeaValue {
+    /// `$`.
+    Unset,
+    /// `*`.
+    Derived,
+    /// Quoted string.
+    Str(String),
+    /// Binary literal contents.
+    Binary(String),
+    /// Integer literal.
+    Int(i64),
+    /// Real literal.
+    Real(f64),
+    /// Enumeration token without dots, lowercased.
+    Enumeration(String),
+    /// `#id`.
+    Reference(u64),
+    /// Typed parameter `KEYWORD(value)`.
+    Typed(String, Box<FeaValue>),
+    /// Parenthesized parameter list.
+    List(Vec<FeaValue>),
+}
+
+impl FeaValue {
+    fn from_param(param: &Param) -> Self {
+        match param {
+            Param::Unset => Self::Unset,
+            Param::Derived => Self::Derived,
+            Param::Str(value) => Self::Str(value.to_string()),
+            Param::Binary(value) => Self::Binary(value.to_string()),
+            Param::Int(value) => Self::Int(*value),
+            Param::Real(value) => Self::Real(*value),
+            Param::Enumeration(value) => Self::Enumeration(value.to_string()),
+            Param::Reference(id) => Self::Reference(*id),
+            Param::Typed(name, inner) => {
+                Self::Typed((**name).clone(), Box::new(Self::from_param(inner)))
+            }
+            Param::List(items) => Self::List(items.iter().map(Self::from_param).collect()),
+            Param::Coords2(values) => {
+                Self::List(values.iter().map(|value| Self::Real(*value)).collect())
+            }
+            Param::Coords3(values) => {
+                Self::List(values.iter().map(|value| Self::Real(*value)).collect())
+            }
+        }
+    }
+}
+
+/// One FEA entity preserved with its original parameter layout.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FeaAuxRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Lowercase entity keyword.
+    pub keyword: String,
+    /// Parameters in written order.
+    pub params: Vec<FeaValue>,
+}
+
+/// FEA entity keywords preserved as generic parameter records.
+pub(crate) const FEA_AUX_ENTITIES: &[&str] = &[
+    "fea_material_property_representation_item",
+    "fea_representation_item",
+];
+
+pub(crate) fn is_fea_aux_entity(keyword: &str) -> bool {
+    FEA_AUX_ENTITIES.contains(&keyword)
+}
+
 /// All finite-element analysis records extracted from one file.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FeaModel {
@@ -760,6 +980,26 @@ pub struct FeaModel {
     pub constraint_values: Vec<FeaConstraintValuesRecord>,
     /// Standalone mass measures in entity-id order.
     pub mass_measures: Vec<FeaMassMeasureRecord>,
+    /// Element coordinate systems and parametric directions in entity-id order.
+    pub element_coordinate_systems: Vec<FeaElementCoordinateSystemRecord>,
+    /// Curve element properties in entity-id order.
+    pub curve_element_properties: Vec<FeaCurveElementPropertyRecord>,
+    /// Curve element locations in entity-id order.
+    pub curve_element_locations: Vec<FeaCurveElementLocationRecord>,
+    /// Curve element intervals in entity-id order.
+    pub curve_element_intervals: Vec<FeaCurveElementIntervalRecord>,
+    /// Curve element end offsets in entity-id order.
+    pub curve_element_end_offsets: Vec<FeaCurveElementEndOffsetRecord>,
+    /// Curve element end releases in entity-id order.
+    pub curve_element_end_releases: Vec<FeaCurveElementEndReleaseRecord>,
+    /// Curve/surface section geometric relationships in entity-id order.
+    pub section_relationships: Vec<FeaSectionRelationshipRecord>,
+    /// FEAgroups in entity-id order.
+    pub groups: Vec<FeaGroupRecord>,
+    /// Node definitions in entity-id order.
+    pub node_definitions: Vec<FeaNodeDefinitionRecord>,
+    /// Auxiliary FEA records preserved generically in entity-id order.
+    pub auxiliaries: Vec<FeaAuxRecord>,
 }
 
 impl MappedFile {
@@ -816,7 +1056,7 @@ fn field_value_list_at(params: &[Param], index: usize) -> Vec<FeaFieldValueRecor
 
 fn collect_strings(param: &Param, out: &mut Vec<String>) {
     match param {
-        Param::Str(value) => out.push(value.clone()),
+        Param::Str(value) => out.push(value.to_string()),
         Param::List(items) => {
             for item in items {
                 collect_strings(item, out);
@@ -838,7 +1078,7 @@ fn strings_from(params: &[Param], start: usize) -> Vec<String> {
 fn select_text(param: &Param) -> Option<String> {
     match param {
         Param::Enumeration(token) => Some(token.to_ascii_uppercase()),
-        Param::Str(value) if !value.trim().is_empty() => Some(value.clone()),
+        Param::Str(value) if !value.trim().is_empty() => Some(value.to_string()),
         Param::Typed(_, inner) => select_text(inner),
         Param::List(items) => items.iter().find_map(select_text),
         _ => None,
@@ -864,21 +1104,115 @@ fn measured_values(param: Option<&Param>) -> Vec<Option<f64>> {
     items
         .iter()
         .map(|item| match item {
-            Param::Typed(name, _) if name == "unspecified_value" => None,
+            Param::Typed(name, _) if name.as_str() == "unspecified_value" => None,
             Param::Enumeration(_) | Param::Unset | Param::Derived => None,
             other => number_of(other),
         })
         .collect()
 }
 
-fn extract_model(instances: &BTreeMap<u64, Entity>) -> FeaModel {
+fn is_fea_keyword(keyword: &str) -> bool {
+    matches!(
+        keyword,
+        "aligned_curve_3d_element_coordinate_system"
+            | "aligned_surface_3d_element_coordinate_system"
+            | "analysis_item_within_representation"
+            | "arbitrary_volume_3d_element_coordinate_system"
+            | "calculated_state"
+            | "constant_surface_3d_element_coordinate_system"
+            | "control"
+            | "control_linear_static_analysis_step"
+            | "control_linear_static_load_increment_process"
+            | "control_result_relationship"
+            | "curve_3d_element_property"
+            | "curve_3d_element_representation"
+            | "curve_element_end_offset"
+            | "curve_element_end_release"
+            | "curve_element_interval"
+            | "curve_element_interval_constant"
+            | "curve_element_interval_linearly_varying"
+            | "curve_element_location"
+            | "data_environment"
+            | "dummy_node"
+            | "element_geometric_relationship"
+            | "element_group"
+            | "element_material"
+            | "element_representation"
+            | "fea_area_density"
+            | "fea_axis2_placement_3d"
+            | "fea_axis_2_placement_3d"
+            | "fea_curve_section_geometric_relationship"
+            | "fea_group"
+            | "fea_linear_elasticity"
+            | "fea_mass_density"
+            | "fea_material_property_representation"
+            | "fea_model"
+            | "fea_model_3d"
+            | "fea_model_definition"
+            | "fea_moisture_absorption"
+            | "fea_parametric_point"
+            | "fea_secant_coefficient_of_linear_thermal_expansion"
+            | "fea_shell_bending_stiffness"
+            | "fea_shell_membrane_bending_coupling_stiffness"
+            | "fea_shell_membrane_stiffness"
+            | "fea_shell_shear_stiffness"
+            | "fea_surface_section_geometric_relationship"
+            | "freedom_and_coefficient"
+            | "freedoms_list"
+            | "mass_measure_with_unit"
+            | "nodal_freedom_action_definition"
+            | "nodal_freedom_values"
+            | "node"
+            | "node_definition"
+            | "node_group"
+            | "node_representation"
+            | "node_set"
+            | "node_with_solution_coordinate_system"
+            | "node_with_vector"
+            | "output_request_state"
+            | "parametric_curve_3d_element_coordinate_direction"
+            | "parametric_curve_3d_element_coordinate_system"
+            | "parametric_surface_3d_element_coordinate_system"
+            | "result"
+            | "result_linear_static_analysis_sub_step"
+            | "single_point_constraint_element"
+            | "single_point_constraint_element_values"
+            | "specified_state"
+            | "state"
+            | "state_relationship"
+            | "structural_response_property"
+            | "surface_3d_element_representation"
+            | "volume_3d_element_descriptor"
+            | "volume_3d_element_group"
+            | "volume_3d_element_location_point_variable_values"
+            | "volume_3d_element_nodal_specified_variable_values"
+            | "volume_3d_element_representation"
+            | "volume_3d_element_value_and_location"
+            | "volume_3d_whole_element_variable_value"
+            | "volume_element_location"
+            | "fea_tangential_coefficient_of_linear_thermal_expansion"
+            | "structural_response_property_definition_representation"
+            | "volume_3d_element_boundary_constant_specified_variable_value"
+            | "volume_3d_element_boundary_edge_constant_specified_volume_variable_value"
+            | "volume_3d_element_boundary_edge_location_point_volume_variable_values"
+            | "volume_3d_element_boundary_edge_nodal_specified_variable_values"
+            | "volume_3d_element_boundary_edge_whole_edge_variable_value"
+            | "volume_3d_element_boundary_location_point_variable_values"
+            | "volume_3d_element_boundary_nodal_specified_variable_values"
+            | "volume_3d_element_boundary_whole_face_variable_value"
+            | "volume_3d_element_constant_specified_variable_value"
+    ) || is_fea_aux_entity(keyword)
+}
+
+fn extract_model(instances: &impl EntityLookup) -> FeaModel {
     let mut out = FeaModel::default();
-    for entity in instances.values() {
+    for entity in entities_matching(instances, is_fea_keyword) {
         let id = entity.id;
         let params = &entity.params;
-        if simple_keyword(entity, "fea_model_3d") {
+        if simple_keyword(entity, "fea_model_3d") || simple_keyword(entity, "fea_model") {
             out.models.push(FeaModelRecord {
                 entity_id: id,
+                model_3d: simple_keyword(entity, "fea_model_3d"),
                 name: string_at(params, 0),
                 items: references_at(params, 1),
                 context: reference_at(params, 2),
@@ -939,7 +1273,7 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> FeaModel {
             || simple_keyword(entity, "state")
             || simple_keyword(entity, "calculated_state")
         {
-            let kind = match entity.keyword.as_ref() {
+            let kind = match entity.keyword {
                 "specified_state" => FeaStateKind::Specified,
                 "state" => FeaStateKind::State,
                 _ => FeaStateKind::Calculated,
@@ -998,9 +1332,15 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> FeaModel {
                     used_representation: reference_at(params, 1),
                 },
             );
-        } else if simple_keyword(entity, "node") || simple_keyword(entity, "dummy_node") {
+        } else if simple_keyword(entity, "node")
+            || simple_keyword(entity, "dummy_node")
+            || simple_keyword(entity, "node_representation")
+            || simple_keyword(entity, "node_with_vector")
+            || simple_keyword(entity, "node_with_solution_coordinate_system")
+        {
             out.nodes.push(FeaNodeRecord {
                 entity_id: id,
+                keyword: entity.keyword.to_string(),
                 dummy: simple_keyword(entity, "dummy_node"),
                 name: string_at(params, 0),
                 items: references_at(params, 1),
@@ -1021,7 +1361,9 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> FeaModel {
                 model: reference_at(params, 2),
                 nodes: references_at(params, 3),
             });
-        } else if simple_keyword(entity, "fea_axis2_placement_3d") {
+        } else if simple_keyword(entity, "fea_axis2_placement_3d")
+            || simple_keyword(entity, "fea_axis_2_placement_3d")
+        {
             out.coordinate_systems.push(FeaCoordinateSystemRecord {
                 entity_id: id,
                 name: string_at(params, 0),
@@ -1044,16 +1386,35 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> FeaModel {
                 name: string_at(params, 0),
                 coordinates: numbers_recursive(params.get(1)),
             });
-        } else if simple_keyword(entity, "volume_3d_element_representation") {
+        } else if simple_keyword(entity, "volume_3d_element_representation")
+            || simple_keyword(entity, "surface_3d_element_representation")
+            || simple_keyword(entity, "curve_3d_element_representation")
+            || simple_keyword(entity, "element_representation")
+        {
+            let basic = simple_keyword(entity, "element_representation");
+            let property_element = simple_keyword(entity, "surface_3d_element_representation")
+                || simple_keyword(entity, "curve_3d_element_representation");
             out.elements.push(FeaElementRecord {
                 entity_id: id,
+                keyword: entity.keyword.to_string(),
                 name: string_at(params, 0),
                 items: references_at(params, 1),
                 context: reference_at(params, 2),
                 nodes: references_at(params, 3),
-                model: reference_at(params, 4),
-                descriptor: reference_at(params, 5),
-                material: reference_at(params, 6),
+                model: if basic { None } else { reference_at(params, 4) },
+                descriptor: if basic { None } else { reference_at(params, 5) },
+                property: if property_element {
+                    reference_at(params, 6)
+                } else {
+                    None
+                },
+                material: if basic {
+                    None
+                } else if property_element {
+                    reference_at(params, 7)
+                } else {
+                    reference_at(params, 6)
+                },
             });
         } else if simple_keyword(entity, "volume_3d_element_descriptor") {
             out.element_descriptors.push(FeaElementDescriptorRecord {
@@ -1087,14 +1448,22 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> FeaModel {
                 entity,
                 "fea_tangential_coefficient_of_linear_thermal_expansion",
             )
+            || simple_keyword(entity, "fea_area_density")
+            || simple_keyword(entity, "fea_moisture_absorption")
+            || simple_keyword(entity, "fea_secant_coefficient_of_linear_thermal_expansion")
+            || simple_keyword(entity, "fea_shell_bending_stiffness")
+            || simple_keyword(entity, "fea_shell_membrane_bending_coupling_stiffness")
+            || simple_keyword(entity, "fea_shell_membrane_stiffness")
+            || simple_keyword(entity, "fea_shell_shear_stiffness")
         {
-            let (kind, scalar, tensor_kind, constants) =
+            let (kind, scalar, tensor_kind, constants, reference_temperature) =
                 if simple_keyword(entity, "fea_linear_elasticity") {
                     (
                         FeaMaterialPropertyKind::LinearElasticity,
                         None,
                         params.get(1).and_then(typed_name),
                         numbers_recursive(params.get(1)),
+                        None,
                     )
                 } else if simple_keyword(entity, "fea_mass_density") {
                     (
@@ -1102,6 +1471,66 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> FeaModel {
                         number_at(params, 1),
                         None,
                         Vec::new(),
+                        None,
+                    )
+                } else if simple_keyword(entity, "fea_area_density") {
+                    (
+                        FeaMaterialPropertyKind::AreaDensity,
+                        number_at(params, 1),
+                        None,
+                        Vec::new(),
+                        None,
+                    )
+                } else if simple_keyword(entity, "fea_moisture_absorption") {
+                    (
+                        FeaMaterialPropertyKind::MoistureAbsorption,
+                        None,
+                        params.get(1).and_then(typed_name),
+                        numbers_recursive(params.get(1)),
+                        None,
+                    )
+                } else if simple_keyword(
+                    entity,
+                    "fea_secant_coefficient_of_linear_thermal_expansion",
+                ) {
+                    (
+                        FeaMaterialPropertyKind::SecantThermalExpansion,
+                        None,
+                        params.get(1).and_then(typed_name),
+                        numbers_recursive(params.get(1)),
+                        number_at(params, 2),
+                    )
+                } else if simple_keyword(entity, "fea_shell_bending_stiffness") {
+                    (
+                        FeaMaterialPropertyKind::ShellBendingStiffness,
+                        None,
+                        params.get(1).and_then(typed_name),
+                        numbers_recursive(params.get(1)),
+                        None,
+                    )
+                } else if simple_keyword(entity, "fea_shell_membrane_bending_coupling_stiffness") {
+                    (
+                        FeaMaterialPropertyKind::ShellMembraneBendingCouplingStiffness,
+                        None,
+                        params.get(1).and_then(typed_name),
+                        numbers_recursive(params.get(1)),
+                        None,
+                    )
+                } else if simple_keyword(entity, "fea_shell_membrane_stiffness") {
+                    (
+                        FeaMaterialPropertyKind::ShellMembraneStiffness,
+                        None,
+                        params.get(1).and_then(typed_name),
+                        numbers_recursive(params.get(1)),
+                        None,
+                    )
+                } else if simple_keyword(entity, "fea_shell_shear_stiffness") {
+                    (
+                        FeaMaterialPropertyKind::ShellShearStiffness,
+                        None,
+                        params.get(1).and_then(typed_name),
+                        numbers_recursive(params.get(1)),
+                        None,
                     )
                 } else {
                     (
@@ -1109,6 +1538,7 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> FeaModel {
                         None,
                         params.get(1).and_then(typed_name),
                         numbers_recursive(params.get(1)),
+                        None,
                     )
                 };
             out.material_properties.push(FeaMaterialPropertyRecord {
@@ -1118,6 +1548,7 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> FeaModel {
                 scalar,
                 tensor_kind,
                 constants,
+                reference_temperature,
             });
         } else if simple_keyword(entity, "fea_material_property_representation") {
             out.material_property_representations
@@ -1419,11 +1850,129 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> FeaModel {
                 freedoms: reference_at(params, 2),
                 values: measured_values(params.get(3)),
             });
+        } else if simple_keyword(entity, "aligned_curve_3d_element_coordinate_system")
+            || simple_keyword(entity, "aligned_surface_3d_element_coordinate_system")
+        {
+            out.element_coordinate_systems
+                .push(FeaElementCoordinateSystemRecord {
+                    entity_id: id,
+                    keyword: entity.keyword.to_string(),
+                    name: string_at(params, 0),
+                    reference: reference_at(params, 1),
+                    axis: None,
+                    angle: None,
+                });
+        } else if simple_keyword(entity, "constant_surface_3d_element_coordinate_system")
+            || simple_keyword(entity, "parametric_surface_3d_element_coordinate_system")
+        {
+            out.element_coordinate_systems
+                .push(FeaElementCoordinateSystemRecord {
+                    entity_id: id,
+                    keyword: entity.keyword.to_string(),
+                    name: string_at(params, 0),
+                    reference: None,
+                    axis: integer_at(params, 1),
+                    angle: number_at(params, 2),
+                });
+        } else if simple_keyword(entity, "parametric_curve_3d_element_coordinate_direction")
+            || simple_keyword(entity, "parametric_curve_3d_element_coordinate_system")
+        {
+            out.element_coordinate_systems
+                .push(FeaElementCoordinateSystemRecord {
+                    entity_id: id,
+                    keyword: entity.keyword.to_string(),
+                    name: string_at(params, 0),
+                    reference: reference_at(params, 1),
+                    axis: None,
+                    angle: None,
+                });
+        } else if simple_keyword(entity, "curve_3d_element_property") {
+            out.curve_element_properties
+                .push(FeaCurveElementPropertyRecord {
+                    entity_id: id,
+                    property_id: string_at(params, 0),
+                    description: string_at(params, 1),
+                    intervals: references_at(params, 2),
+                    end_offsets: references_at(params, 3),
+                    end_releases: references_at(params, 4),
+                });
+        } else if simple_keyword(entity, "curve_element_location") {
+            out.curve_element_locations
+                .push(FeaCurveElementLocationRecord {
+                    entity_id: id,
+                    coordinate: reference_at(params, 0),
+                });
+        } else if simple_keyword(entity, "curve_element_interval")
+            || simple_keyword(entity, "curve_element_interval_constant")
+            || simple_keyword(entity, "curve_element_interval_linearly_varying")
+        {
+            out.curve_element_intervals
+                .push(FeaCurveElementIntervalRecord {
+                    entity_id: id,
+                    keyword: entity.keyword.to_string(),
+                    finish_position: reference_at(params, 0),
+                    eu_angles: reference_at(params, 1),
+                    section: if simple_keyword(entity, "curve_element_interval_constant") {
+                        reference_at(params, 2)
+                    } else {
+                        None
+                    },
+                    sections: if simple_keyword(entity, "curve_element_interval_linearly_varying") {
+                        references_at(params, 2)
+                    } else {
+                        Vec::new()
+                    },
+                });
+        } else if simple_keyword(entity, "curve_element_end_offset") {
+            out.curve_element_end_offsets
+                .push(FeaCurveElementEndOffsetRecord {
+                    entity_id: id,
+                    coordinate_system: select_text_at(params, 0),
+                    offset_vector: numbers_recursive(params.get(1)),
+                });
+        } else if simple_keyword(entity, "curve_element_end_release") {
+            out.curve_element_end_releases
+                .push(FeaCurveElementEndReleaseRecord {
+                    entity_id: id,
+                    coordinate_system: select_text_at(params, 0),
+                    releases: references_at(params, 1),
+                });
+        } else if simple_keyword(entity, "fea_curve_section_geometric_relationship")
+            || simple_keyword(entity, "fea_surface_section_geometric_relationship")
+        {
+            out.section_relationships
+                .push(FeaSectionRelationshipRecord {
+                    entity_id: id,
+                    keyword: entity.keyword.to_string(),
+                    section: reference_at(params, 0),
+                    item: reference_at(params, 1),
+                });
+        } else if simple_keyword(entity, "fea_group") {
+            out.groups.push(FeaGroupRecord {
+                entity_id: id,
+                name: string_at(params, 0),
+                description: string_at(params, 1),
+                model: reference_at(params, 2),
+            });
+        } else if simple_keyword(entity, "node_definition") {
+            out.node_definitions.push(FeaNodeDefinitionRecord {
+                entity_id: id,
+                name: string_at(params, 0),
+                description: string_at(params, 1),
+                of_shape: reference_at(params, 2),
+                product_definitional: boolean_at(params, 3),
+            });
         } else if simple_keyword(entity, "mass_measure_with_unit") {
             out.mass_measures.push(FeaMassMeasureRecord {
                 entity_id: id,
                 value: number_at(params, 0),
                 unit: reference_at(params, 1),
+            });
+        } else if is_fea_aux_entity(entity.keyword) {
+            out.auxiliaries.push(FeaAuxRecord {
+                entity_id: id,
+                keyword: entity.keyword.to_string(),
+                params: params.iter().map(FeaValue::from_param).collect(),
             });
         }
     }
@@ -1431,7 +1980,7 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> FeaModel {
 }
 
 /// Extracts finite-element analysis records from the buffered instances.
-pub(crate) fn extract_fea(instances: &BTreeMap<u64, Entity>, file: &mut MappedFile) {
+pub(crate) fn extract_fea(instances: &impl EntityLookup, file: &mut MappedFile) {
     let fea = extract_model(instances);
     file.fea = fea;
 }

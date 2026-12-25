@@ -1,0 +1,54 @@
+{
+  "id": "boolean/difference-sphere-cylinder",
+  "group": "boolean",
+  "requires": [
+    "sphere",
+    "cylinder",
+    "difference"
+  ],
+  "prepare": [
+    {
+      "let": "a",
+      "op": "sphere",
+      "args": {
+        "center": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius": 10.0
+      }
+    },
+    {
+      "let": "b",
+      "op": "cylinder",
+      "args": {
+        "origin": [
+          0.0,
+          0.0,
+          -15.0
+        ],
+        "radius": 5.0,
+        "height": 30.0
+      }
+    }
+  ],
+  "timed": {
+    "op": "difference",
+    "args": {
+      "a": "$a",
+      "b": "$b"
+    }
+  },
+  "verify": {
+    "expect": {
+      "valid": true,
+      "closed": true,
+      "volume": 2720.699046351327,
+      "volume_rel": 1e-05,
+      "area": 1632.4194278107962,
+      "area_rel": 0.0001
+    }
+  },
+  "timeout_s": 60
+}

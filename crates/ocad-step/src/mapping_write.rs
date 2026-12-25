@@ -11,15 +11,14 @@
 //! [`write_mapping_step_with_external`].
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fmt::Write as _;
 
 use nalgebra::{Matrix2, Matrix3, Vector2, Vector3};
 
-use crate::mapping::{MappingModel, MappingTransform, MappingTransform2D, MappingTransform3D};
-use crate::write::{
-    StepWriteOptions, WriteError, WriterUnits, add_writer_units, escape_text, real,
-    validate_write_options, write_file_footer, write_file_header,
+use crate::entity_writer::{
+    EntityTable, ReferenceRole, ReferenceRoles, domain_entities, standalone_text, validate_external,
 };
+use crate::mapping::{MappingModel, MappingTransform, MappingTransform2D, MappingTransform3D};
+use crate::write::{StepWriteOptions, WriteError, real, validate_write_options};
 
 /// Role of an entity referenced by a mapping record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,7 +28,7 @@ enum RefRole {
     Other,
 }
 
-impl RefRole {
+impl ReferenceRole for RefRole {
     fn priority(self) -> u8 {
         match self {
             Self::Placement => 3,
@@ -53,15 +52,9 @@ struct Constraint {
 }
 
 struct MappingWriter<'a> {
-    options: &'a StepWriteOptions,
-    external: &'a BTreeMap<u64, String>,
-    rows: BTreeMap<u64, String>,
-    defined: BTreeSet<u64>,
-    roles: BTreeMap<u64, RefRole>,
+    table: EntityTable<'a>,
+    refs: ReferenceRoles<RefRole>,
     frames: BTreeMap<u64, PlacementFrame>,
-    next_extra: u64,
-    units: Option<WriterUnits>,
-    context: Option<u64>,
 }
 
 /// Writes a mapping model as a deterministic standalone STEP file using
@@ -83,13 +76,7 @@ pub fn write_mapping_step_with_external(
     external: &BTreeMap<u64, String>,
 ) -> Result<String, WriteError> {
     let (_, rows) = mapping_rows_with_external(model, options, external)?;
-    let mut out = String::new();
-    write_file_header(&mut out, options, "ocad mapping export");
-    for (id, body) in &rows {
-        let _ = writeln!(out, "#{id}={body};");
-    }
-    write_file_footer(&mut out);
-    Ok(out)
+    Ok(standalone_text(&rows, options, "ocad mapping export"))
 }
 
 /// Returns the domain-owned rows (model records and synthesized domain helpers)
@@ -104,31 +91,16 @@ fn mapping_rows_with_external(
         return Err(WriteError::Invalid("empty mapping model"));
     }
     validate_write_options(options)?;
-    for (id, text) in external {
-        if *id == 0 {
-            return Err(WriteError::Invalid("external entity id must be nonzero"));
-        }
-        if text.contains(['\0', '\n', '\r']) {
-            return Err(WriteError::Invalid(
-                "external entity text contains NUL or line break",
-            ));
-        }
-    }
+    validate_external(external)?;
     validate_model(model)?;
     let frames = solve_placement_frames(model)?;
     let mut writer = MappingWriter {
-        options,
-        external,
-        rows: BTreeMap::new(),
-        defined: BTreeSet::new(),
-        roles: BTreeMap::new(),
+        table: EntityTable::new(options, external, 1),
+        refs: ReferenceRoles::default(),
         frames,
-        next_extra: 1,
-        units: None,
-        context: None,
     };
     writer.emit_records(model)?;
-    let defined = writer.rows.keys().copied().collect::<BTreeSet<u64>>();
+    let defined = writer.table.rows.keys().copied().collect::<BTreeSet<u64>>();
     let rows = writer.finish_rows()?;
     Ok((defined, rows))
 }
@@ -142,16 +114,10 @@ pub(crate) fn mapping_entities_with_external(
     external: &BTreeMap<u64, String>,
 ) -> Result<BTreeMap<u64, String>, WriteError> {
     let (defined, rows) = mapping_rows_with_external(model, options, external)?;
-    let mut out = BTreeMap::new();
-    for (id, body) in rows {
-        if defined.contains(&id) || !external.contains_key(&id) {
-            out.insert(id, body);
-        }
-    }
-    Ok(out)
+    Ok(domain_entities(&defined, rows, external))
 }
 
-fn model_is_empty(model: &MappingModel) -> bool {
+pub(crate) fn model_is_empty(model: &MappingModel) -> bool {
     model.representation_maps.is_empty() && model.mapped_items.is_empty()
 }
 
@@ -405,8 +371,12 @@ fn vector2_diff(a: Vector2<f64>, b: Vector2<f64>) -> f64 {
 impl MappingWriter<'_> {
     fn emit_records(&mut self, model: &MappingModel) -> Result<(), WriteError> {
         for record in &model.representation_maps {
-            let origin = self.reference(record.mapping_origin, RefRole::Placement);
-            let mapped = self.reference(record.mapped_representation, RefRole::Representation);
+            let origin = self
+                .refs
+                .reference(record.mapping_origin, RefRole::Placement);
+            let mapped = self
+                .refs
+                .reference(record.mapped_representation, RefRole::Representation);
             let keyword = if record.camera_usage {
                 "CAMERA_USAGE"
             } else {
@@ -415,10 +385,26 @@ impl MappingWriter<'_> {
             self.add_record(record.entity_id, format!("{keyword}({origin},{mapped})"))?;
         }
         for record in &model.mapped_items {
-            let name = self.string_opt(record.name.as_deref());
-            let source = self.reference(record.mapping_source, RefRole::Other);
-            let target = self.reference(record.mapping_target, RefRole::Placement);
-            let body = if record.camera_image {
+            let name = self.table.string_opt(record.name.as_deref());
+            let source = self.refs.reference(record.mapping_source, RefRole::Other);
+            let target = self
+                .refs
+                .reference(record.mapping_target, RefRole::Placement);
+            let body = if let Some(kind) = &record.camera_image_kind {
+                let kind = match kind.as_str() {
+                    "camera_image_3d_with_scale" => "CAMERA_IMAGE_3D_WITH_SCALE",
+                    "camera_image_2d_with_scale" => "CAMERA_IMAGE_2D_WITH_SCALE",
+                    _ => "CAMERA_IMAGE",
+                };
+                let parent = if kind == "CAMERA_IMAGE" {
+                    String::new()
+                } else {
+                    " CAMERA_IMAGE()".to_string()
+                };
+                format!(
+                    "( {kind}(){parent} GEOMETRIC_REPRESENTATION_ITEM() MAPPED_ITEM({source},{target}) REPRESENTATION_ITEM({name}) )"
+                )
+            } else if record.camera_image {
                 format!(
                     "( CAMERA_IMAGE() GEOMETRIC_REPRESENTATION_ITEM() MAPPED_ITEM({source},{target}) REPRESENTATION_ITEM({name}) )"
                 )
@@ -431,186 +417,107 @@ impl MappingWriter<'_> {
     }
 
     fn add_record(&mut self, id: u64, body: String) -> Result<(), WriteError> {
-        if id == 0 {
-            return Err(WriteError::Invalid("mapping entity id must be nonzero"));
-        }
-        if self.rows.contains_key(&id) || !self.defined.insert(id) {
-            return Err(WriteError::Invalid("duplicate mapping entity id"));
-        }
-        self.rows.insert(id, body);
-        Ok(())
+        self.table.insert_record(
+            id,
+            body,
+            "mapping entity id must be nonzero",
+            "duplicate mapping entity id",
+        )
     }
 
-    fn string_opt(&self, value: Option<&str>) -> String {
-        match value {
-            Some(value) => format!("'{}'", escape_text(value)),
-            None => "$".into(),
-        }
-    }
-
-    fn remember(&mut self, id: u64, role: RefRole) -> String {
-        self.roles
-            .entry(id)
-            .and_modify(|old| {
-                if role.priority() > old.priority() {
-                    *old = role;
-                }
-            })
-            .or_insert(role);
-        format!("#{id}")
-    }
-
-    fn reference(&mut self, id: Option<u64>, role: RefRole) -> String {
-        match id {
-            Some(id) => self.remember(id, role),
-            None => "$".into(),
-        }
-    }
-
-    fn finish_rows(mut self) -> Result<BTreeMap<u64, String>, WriteError> {
-        let mut max_id = self.rows.keys().next_back().copied().unwrap_or(0);
-        for &id in self.roles.keys().chain(self.external.keys()) {
-            max_id = max_id.max(id);
-        }
-        self.next_extra = max_id + 1;
-        let external_ids: Vec<(u64, RefRole)> = self
-            .roles
-            .iter()
-            .filter(|(id, _)| !self.defined.contains(id))
-            .map(|(id, role)| (*id, *role))
-            .collect();
-        for (id, role) in external_ids {
-            if self.rows.contains_key(&id) {
-                continue;
+    fn finish_rows(self) -> Result<BTreeMap<u64, String>, WriteError> {
+        let MappingWriter {
+            mut table,
+            refs,
+            frames,
+        } = self;
+        table.resolve_references(&refs.roles, false, |table, id, role| {
+            if let Some(frame) = frames.get(&id).copied() {
+                return frame_body(table, frame);
             }
-            if let Some(text) = self.external.get(&id) {
-                self.rows
-                    .insert(id, text.trim().trim_end_matches(';').to_string());
-                continue;
-            }
-            if let Some(frame) = self.frames.get(&id).copied() {
-                let body = self.frame_body(frame)?;
-                self.rows.insert(id, body);
-                continue;
-            }
-            let body = match role {
+            Ok(match role {
                 RefRole::Representation => "SHAPE_REPRESENTATION('',(),$)".to_string(),
                 RefRole::Placement | RefRole::Other => "REPRESENTATION_ITEM('')".to_string(),
-            };
-            self.rows.insert(id, body);
-        }
-        self.ensure_context()?;
-        Ok(self.rows)
+            })
+        })?;
+        table.ensure_context()?;
+        Ok(table.rows)
     }
+}
 
-    fn frame_body(&mut self, frame: PlacementFrame) -> Result<String, WriteError> {
-        match frame {
-            PlacementFrame::Three(rigid) => {
-                let unit_scale = self.options.mm_per_unit();
-                let tx = real(rigid.translation.x / unit_scale)?;
-                let ty = real(rigid.translation.y / unit_scale)?;
-                let tz = real(rigid.translation.z / unit_scale)?;
-                let point = self.alloc_extra(format!("CARTESIAN_POINT('',({tx},{ty},{tz}))"));
-                if (rigid.scale - 1.0).abs() <= 1e-9 {
-                    let zx = real(rigid.rotation[(0, 2)])?;
-                    let zy = real(rigid.rotation[(1, 2)])?;
-                    let zz = real(rigid.rotation[(2, 2)])?;
-                    let xx = real(rigid.rotation[(0, 0)])?;
-                    let xy = real(rigid.rotation[(1, 0)])?;
-                    let xz = real(rigid.rotation[(2, 0)])?;
-                    let z = self.alloc_extra(format!("DIRECTION('',({zx},{zy},{zz}))"));
-                    let x = self.alloc_extra(format!("DIRECTION('',({xx},{xy},{xz}))"));
-                    Ok(format!("AXIS2_PLACEMENT_3D('',#{point},#{z},#{x})"))
-                } else {
-                    if !rigid.scale.is_finite() || rigid.scale <= 0.0 {
-                        return Err(WriteError::Invalid(
-                            "mapping 3D transform scale must be positive",
-                        ));
-                    }
-                    let xx = real(rigid.rotation[(0, 0)])?;
-                    let xy = real(rigid.rotation[(1, 0)])?;
-                    let xz = real(rigid.rotation[(2, 0)])?;
-                    let yx = real(rigid.rotation[(0, 1)])?;
-                    let yy = real(rigid.rotation[(1, 1)])?;
-                    let yz = real(rigid.rotation[(2, 1)])?;
-                    let zx = real(rigid.rotation[(0, 2)])?;
-                    let zy = real(rigid.rotation[(1, 2)])?;
-                    let zz = real(rigid.rotation[(2, 2)])?;
-                    let factor = real(rigid.scale)?;
-                    let x = self.alloc_extra(format!("DIRECTION('',({xx},{xy},{xz}))"));
-                    let y = self.alloc_extra(format!("DIRECTION('',({yx},{yy},{yz}))"));
-                    let z = self.alloc_extra(format!("DIRECTION('',({zx},{zy},{zz}))"));
-                    Ok(format!(
-                        "CARTESIAN_TRANSFORMATION_OPERATOR_3D('',#{x},#{y},#{point},{factor},#{z})"
-                    ))
-                }
-            }
-            PlacementFrame::Two(two)
-                if two.rotation.determinant() < 0.0 || (two.scale - 1.0).abs() > 1e-9 =>
-            {
-                if !two.scale.is_finite() || two.scale <= 0.0 {
+fn frame_body(table: &mut EntityTable<'_>, frame: PlacementFrame) -> Result<String, WriteError> {
+    match frame {
+        PlacementFrame::Three(rigid) => {
+            let unit_scale = table.options.mm_per_unit();
+            let tx = real(rigid.translation.x / unit_scale)?;
+            let ty = real(rigid.translation.y / unit_scale)?;
+            let tz = real(rigid.translation.z / unit_scale)?;
+            let point = table.alloc_extra(format!("CARTESIAN_POINT('',({tx},{ty},{tz}))"));
+            if (rigid.scale - 1.0).abs() <= 1e-9 {
+                let zx = real(rigid.rotation[(0, 2)])?;
+                let zy = real(rigid.rotation[(1, 2)])?;
+                let zz = real(rigid.rotation[(2, 2)])?;
+                let xx = real(rigid.rotation[(0, 0)])?;
+                let xy = real(rigid.rotation[(1, 0)])?;
+                let xz = real(rigid.rotation[(2, 0)])?;
+                let z = table.alloc_extra(format!("DIRECTION('',({zx},{zy},{zz}))"));
+                let x = table.alloc_extra(format!("DIRECTION('',({xx},{xy},{xz}))"));
+                Ok(format!("AXIS2_PLACEMENT_3D('',#{point},#{z},#{x})"))
+            } else {
+                if !rigid.scale.is_finite() || rigid.scale <= 0.0 {
                     return Err(WriteError::Invalid(
-                        "mapping 2D transform scale must be positive",
+                        "mapping 3D transform scale must be positive",
                     ));
                 }
-                let px = real(two.translation.x)?;
-                let py = real(two.translation.y)?;
-                let xx = real(two.rotation[(0, 0)])?;
-                let xy = real(two.rotation[(1, 0)])?;
-                let yx = real(two.rotation[(0, 1)])?;
-                let yy = real(two.rotation[(1, 1)])?;
-                let scale = real(two.scale)?;
-                let point = self.alloc_extra(format!("CARTESIAN_POINT('',({px},{py}))"));
-                let x = self.alloc_extra(format!("DIRECTION('',({xx},{xy}))"));
-                let y = self.alloc_extra(format!("DIRECTION('',({yx},{yy}))"));
+                let xx = real(rigid.rotation[(0, 0)])?;
+                let xy = real(rigid.rotation[(1, 0)])?;
+                let xz = real(rigid.rotation[(2, 0)])?;
+                let yx = real(rigid.rotation[(0, 1)])?;
+                let yy = real(rigid.rotation[(1, 1)])?;
+                let yz = real(rigid.rotation[(2, 1)])?;
+                let zx = real(rigid.rotation[(0, 2)])?;
+                let zy = real(rigid.rotation[(1, 2)])?;
+                let zz = real(rigid.rotation[(2, 2)])?;
+                let factor = real(rigid.scale)?;
+                let x = table.alloc_extra(format!("DIRECTION('',({xx},{xy},{xz}))"));
+                let y = table.alloc_extra(format!("DIRECTION('',({yx},{yy},{yz}))"));
+                let z = table.alloc_extra(format!("DIRECTION('',({zx},{zy},{zz}))"));
                 Ok(format!(
-                    "CARTESIAN_TRANSFORMATION_OPERATOR_2D('',#{x},#{y},#{point},{scale})"
+                    "CARTESIAN_TRANSFORMATION_OPERATOR_3D('',#{x},#{y},#{point},{factor},#{z})"
                 ))
             }
-            PlacementFrame::Two(two) => {
-                let px = real(two.translation.x)?;
-                let py = real(two.translation.y)?;
-                let dx = real(two.rotation[(0, 0)])?;
-                let dy = real(two.rotation[(1, 0)])?;
-                let point = self.alloc_extra(format!("CARTESIAN_POINT('',({px},{py}))"));
-                let direction = self.alloc_extra(format!("DIRECTION('',({dx},{dy}))"));
-                Ok(format!("AXIS2_PLACEMENT_2D('',#{point},#{direction})"))
+        }
+        PlacementFrame::Two(two)
+            if two.rotation.determinant() < 0.0 || (two.scale - 1.0).abs() > 1e-9 =>
+        {
+            if !two.scale.is_finite() || two.scale <= 0.0 {
+                return Err(WriteError::Invalid(
+                    "mapping 2D transform scale must be positive",
+                ));
             }
+            let px = real(two.translation.x)?;
+            let py = real(two.translation.y)?;
+            let xx = real(two.rotation[(0, 0)])?;
+            let xy = real(two.rotation[(1, 0)])?;
+            let yx = real(two.rotation[(0, 1)])?;
+            let yy = real(two.rotation[(1, 1)])?;
+            let scale = real(two.scale)?;
+            let point = table.alloc_extra(format!("CARTESIAN_POINT('',({px},{py}))"));
+            let x = table.alloc_extra(format!("DIRECTION('',({xx},{xy}))"));
+            let y = table.alloc_extra(format!("DIRECTION('',({yx},{yy}))"));
+            Ok(format!(
+                "CARTESIAN_TRANSFORMATION_OPERATOR_2D('',#{x},#{y},#{point},{scale})"
+            ))
         }
-    }
-
-    fn ensure_units(&mut self) -> Result<WriterUnits, WriteError> {
-        if let Some(units) = self.units {
-            return Ok(units);
+        PlacementFrame::Two(two) => {
+            let px = real(two.translation.x)?;
+            let py = real(two.translation.y)?;
+            let dx = real(two.rotation[(0, 0)])?;
+            let dy = real(two.rotation[(1, 0)])?;
+            let point = table.alloc_extra(format!("CARTESIAN_POINT('',({px},{py}))"));
+            let direction = table.alloc_extra(format!("DIRECTION('',({dx},{dy}))"));
+            Ok(format!("AXIS2_PLACEMENT_2D('',#{point},#{direction})"))
         }
-        let units = add_writer_units(self.options, 1e-6, |text| self.alloc_extra(text))?;
-        self.units = Some(units);
-        Ok(units)
-    }
-
-    fn context_body(&mut self) -> Result<String, WriteError> {
-        let units = self.ensure_units()?;
-        Ok(format!(
-            "(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{})) GLOBAL_UNIT_ASSIGNED_CONTEXT((#{},#{},#{})) REPRESENTATION_CONTEXT('',''))",
-            units.uncertainty, units.length, units.angle, units.solid_angle
-        ))
-    }
-
-    fn ensure_context(&mut self) -> Result<u64, WriteError> {
-        if let Some(id) = self.context {
-            return Ok(id);
-        }
-        let body = self.context_body()?;
-        let id = self.alloc_extra(body);
-        self.context = Some(id);
-        Ok(id)
-    }
-
-    fn alloc_extra(&mut self, body: String) -> u64 {
-        let id = self.next_extra;
-        self.next_extra += 1;
-        self.rows.insert(id, body);
-        id
     }
 }
 
@@ -659,6 +566,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             assert_eq!(left.mapped_representation, right.mapped_representation);
             assert_eq!(left.mapping_origin, right.mapping_origin);
             assert_eq!(left.camera_image, right.camera_image);
+            assert_eq!(left.camera_image_kind, right.camera_image_kind);
             match (left.transform, right.transform) {
                 (None, None) => {}
                 (Some(a), Some(b)) => assert!(transforms_close(&a, &b), "{a:?} vs {b:?}"),

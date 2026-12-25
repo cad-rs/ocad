@@ -9,8 +9,8 @@
 //! parameter slices through [`EntitySink::complex_entity`].
 //!
 //! Malformed DATA-section statements are skipped through their terminating
-//! `;`, mirroring the reference reader's statement-level error recovery:
-//! damaged files still deliver every intact record after the corruption.
+//! `;` (statement-level error recovery): damaged files still deliver every
+//! intact record after the corruption.
 
 use crate::error::StepError;
 use crate::lexer::{Lexer, Token};
@@ -25,16 +25,20 @@ pub enum Param {
     /// Real literal.
     Real(f64),
     /// String literal, escapes decoded.
-    Str(String),
+    Str(Box<str>),
     /// Binary literal `"0123ABC"` (contents kept as written, no bit
     /// unpacking yet).
-    Binary(String),
-    /// Enumeration without dots, lowercased.
-    Enumeration(String),
+    Binary(Box<str>),
+    /// Enumeration without dots, lowercased, interned by the lexer.
+    Enumeration(&'static str),
     /// Nested list.
-    List(Vec<Param>),
+    List(Box<[Param]>),
+    /// Inline 2-component coordinate list of a point or direction.
+    Coords2([f64; 2]),
+    /// Inline 3-component coordinate list of a point or direction.
+    Coords3(Box<[f64; 3]>),
     /// `KEYWORD(param)`.
-    Typed(String, Box<Param>),
+    Typed(Box<String>, Box<Param>),
     /// `$`.
     Unset,
     /// `*`.
@@ -47,10 +51,10 @@ pub struct Entity {
     /// `#id`.
     pub id: u64,
     /// Lowercased keyword; complex instances join their groups with `&`.
-    /// Borrowed from the lexer intern table for simple instances.
-    pub keyword: std::borrow::Cow<'static, str>,
+    /// Interned to a static string by the parser/lexer.
+    pub keyword: &'static str,
     /// Parameter list; complex instances concatenate their groups.
-    pub params: Vec<Param>,
+    pub params: Box<[Param]>,
 }
 
 /// Per-group parameter lists of one complex instance.
@@ -178,7 +182,7 @@ impl Driver {
                     }
                     let params = self.take_params()?;
                     self.take_statement_end()?;
-                    sink.header(&keyword, &params)?;
+                    sink.header(keyword, &params)?;
                 }
                 Section::BetweenSections => {
                     let keyword = match self.take_keyword_opt() {
@@ -303,21 +307,21 @@ impl Driver {
                 Ok((
                     Entity {
                         id,
-                        keyword: std::borrow::Cow::Owned(keyword),
-                        params,
+                        keyword: crate::lexer::intern_lowercase_bytes(keyword.as_bytes()),
+                        params: params.into(),
                     },
                     Some(groups),
                 ))
             }
             Some(Token::Keyword(k)) => {
-                let keyword = std::borrow::Cow::Borrowed(*k);
+                let keyword = *k;
                 self.pending.pop_front();
-                let params = self.take_params()?;
+                let params = compact_coordinate_params(keyword, self.take_params()?);
                 Ok((
                     Entity {
                         id,
                         keyword,
-                        params,
+                        params: params.into(),
                     },
                     None,
                 ))
@@ -393,13 +397,36 @@ impl Driver {
         self.take_list_body()
     }
 
+    /// Number of top-level parameters remaining in the current list, used as
+    /// an exact allocation capacity.
+    fn list_param_count(&self) -> usize {
+        let mut depth = 0usize;
+        let mut count = 1usize;
+        for token in self.pending.iter() {
+            match token {
+                Token::ListOpen => depth += 1,
+                Token::ListClose => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                Token::Comma if depth == 0 => count += 1,
+                _ => {}
+            }
+        }
+        count
+    }
+
     /// Comma-separated parameters up to and including the closing `)`.
     fn take_list_body(&mut self) -> Result<Vec<Param>, StepError> {
         if matches!(self.pending.front(), Some(Token::ListClose)) {
             self.pending.pop_front();
             return Ok(Vec::new());
         }
-        let mut params = vec![self.take_param()?];
+        let capacity = self.list_param_count();
+        let mut params = Vec::with_capacity(capacity);
+        params.push(self.take_param()?);
         loop {
             match self.pending.front() {
                 Some(Token::Comma) => {
@@ -427,12 +454,12 @@ impl Driver {
             Some(Token::EntityId(id)) => Ok(Param::Reference(id)),
             Some(Token::Int(v)) => Ok(Param::Int(v)),
             Some(Token::Real(v)) => Ok(Param::Real(v)),
-            Some(Token::Str(s)) => Ok(Param::Str(s)),
-            Some(Token::Binary(s)) => Ok(Param::Binary(s)),
-            Some(Token::Enumeration(e)) => Ok(Param::Enumeration(e.into())),
+            Some(Token::Str(s)) => Ok(Param::Str(s.into())),
+            Some(Token::Binary(s)) => Ok(Param::Binary(s.into())),
+            Some(Token::Enumeration(e)) => Ok(Param::Enumeration(e)),
             Some(Token::Dollar) => Ok(Param::Unset),
             Some(Token::Asterisk) => Ok(Param::Derived),
-            Some(Token::ListOpen) => Ok(Param::List(self.take_list_body()?)),
+            Some(Token::ListOpen) => Ok(Param::List(self.take_list_body()?.into())),
             Some(Token::Keyword(k)) => {
                 match self.pending.pop_front() {
                     Some(Token::ListOpen) => {}
@@ -453,7 +480,7 @@ impl Driver {
                         ));
                     }
                 }
-                Ok(Param::Typed(k.to_string(), Box::new(inner)))
+                Ok(Param::Typed(Box::new(k.to_string()), Box::new(inner)))
             }
             Some(_) => Err(StepError::UnexpectedToken(
                 self.lexer.offset(),
@@ -462,6 +489,37 @@ impl Driver {
             None => Err(StepError::UnexpectedEnd(self.lexer.offset())),
         }
     }
+}
+
+/// Collapses the coordinate list of a point or direction into an inline
+/// `Param` variant, removing one heap allocation per coordinate record.
+fn compact_coordinate_params(keyword: &str, mut params: Vec<Param>) -> Vec<Param> {
+    if keyword != "cartesian_point" && keyword != "direction" || params.len() < 2 {
+        return params;
+    }
+    let Some(Param::List(items)) = params.get(1) else {
+        return params;
+    };
+    let mut values = [0.0f64; 3];
+    let mut count = 0usize;
+    for item in items.iter() {
+        let value = match item {
+            Param::Real(value) => *value,
+            Param::Int(value) => *value as f64,
+            _ => return params,
+        };
+        if count >= values.len() {
+            return params;
+        }
+        values[count] = value;
+        count += 1;
+    }
+    if count == 2 {
+        params[1] = Param::Coords2([values[0], values[1]]);
+    } else if count == 3 {
+        params[1] = Param::Coords3(Box::new(values));
+    }
+    params
 }
 
 #[cfg(test)]

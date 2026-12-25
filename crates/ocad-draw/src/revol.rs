@@ -160,6 +160,7 @@ fn orient_wall_loop(
     base_edge: EdgeId,
     axis: Vector3<f64>,
     origin: Point3<f64>,
+    full: bool,
 ) {
     let Some(use_) = uses.iter().find(|use_| use_.edge == base_edge) else {
         return;
@@ -172,7 +173,12 @@ fn orient_wall_loop(
     if sweep.norm() <= TOL {
         return;
     }
-    if outward.cross(&tangent).dot(&sweep) < 0.0 {
+    // The base edge of a full-turn wall sits on the u = 2pi branch and the
+    // loop interior lies on the -sweep side; a partial wall keeps the
+    // base edge on the u = 0 branch with the interior on the +sweep side.
+    let left = outward.cross(&tangent).dot(&sweep);
+    let reverse = if full { left > 0.0 } else { left < 0.0 };
+    if reverse {
         reverse_uses(uses);
     }
 }
@@ -590,6 +596,7 @@ pub fn revol(session: &mut Session, args: &[String]) -> Result<String, String> {
                 base_edge,
                 axis,
                 origin,
+                full,
             );
             let face_id = builder
                 .add_face(surface, sense, vec![Loop { uses }], &t())
@@ -949,4 +956,81 @@ fn add_radial_cap(
     builder
         .add_face(Surface::Plane(plane), true, loops, &t())
         .map_err(|e| format!("revol: {e}"))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    /// A full turn of a profile with a cylindrical wall keeps the wall
+    /// loop counter-clockwise: the solid volume must be positive and match
+    /// the profile's Pappus volume.
+    #[test]
+    fn full_revolution_keeps_positive_wall_orientation() {
+        let mut s = Session::new();
+        let points = [
+            ["0", "0", "0"],
+            ["9", "0", "0"],
+            ["9", "0", "3"],
+            ["6.25", "0", "3"],
+            ["6", "0", "4"],
+            ["0", "0", "4"],
+        ];
+        for (index, point) in points.iter().enumerate() {
+            crate::topology::vertex(
+                &mut s,
+                &[
+                    format!("v{}", index + 1),
+                    point[0].into(),
+                    point[1].into(),
+                    point[2].into(),
+                ],
+            )
+            .unwrap();
+        }
+        for (name, start, end) in [
+            ("ea", "v1", "v2"),
+            ("eb", "v2", "v3"),
+            ("ec", "v3", "v4"),
+            ("ed", "v4", "v5"),
+            ("ee", "v5", "v6"),
+            ("ef", "v6", "v1"),
+        ] {
+            crate::topology::edge(&mut s, &[name.into(), start.into(), end.into()]).unwrap();
+        }
+        crate::boptest::wire(
+            &mut s,
+            &[
+                "wa".into(),
+                "ea".into(),
+                "eb".into(),
+                "ec".into(),
+                "ed".into(),
+                "ee".into(),
+                "ef".into(),
+            ],
+        )
+        .unwrap();
+        crate::topology::mkplane(&mut s, &["pa".into(), "wa".into()]).unwrap();
+        revol(
+            &mut s,
+            &[
+                "cyla".into(),
+                "pa".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "1".into(),
+                "360".into(),
+            ],
+        )
+        .unwrap();
+        let body = s.shape("cyla").unwrap();
+        let volume = ocad_topoalgo::solid_volume(&body, ocad_topo::SolidId(0), &t()).unwrap();
+        let expected = std::f64::consts::PI * (243.0 + 37.520_833_333_333_33);
+        assert!((volume - expected).abs() < 1.0e-6, "volume={volume}");
+    }
 }

@@ -12,6 +12,7 @@ ocad-build = { path = "../ocad-build" }
 ocad-topo = { path = "../ocad-topo" }
 ocad-geom = { path = "../ocad-geom" }
 ocad-geomalgo = { path = "../ocad-geomalgo" }
+ocad-kernel = { path = "../ocad-kernel" }
 ocad-math = { path = "../ocad-math" }
 nalgebra.workspace = true
 ocad-topoalgo = { path = "../ocad-topoalgo" }

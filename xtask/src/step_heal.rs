@@ -7,6 +7,7 @@
 //! optional shape-processing hook: transfer first, then a repair pass over
 //! the transferred shape before it reaches the application.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,7 +15,7 @@ use std::path::{Path, PathBuf};
 use ocad_brep::Body;
 use ocad_healing::{HealResult, HealingOptions};
 use ocad_math::Tolerances;
-use ocad_step::{Driver, GeometryMapper, StepPart, StepWriteOptions};
+use ocad_step::{StepPart, StepWriteOptions};
 use rayon::prelude::*;
 
 use crate::corpus_common::{repo_root, take_value};
@@ -22,20 +23,6 @@ use crate::corpus_common::{repo_root, take_value};
 /// Tolerances the heal pipeline runs with (the corpus spike profile).
 fn options() -> HealingOptions {
     HealingOptions::new(Tolerances::spike())
-}
-
-fn parse_step(bytes: &[u8]) -> Result<ocad_step::MappedFile, String> {
-    let mut driver = Driver::new();
-    let mut mapper = GeometryMapper::new();
-    for chunk in bytes.chunks(64 * 1024) {
-        driver
-            .feed(chunk, &mut mapper)
-            .map_err(|e| format!("parse: {e}"))?;
-    }
-    driver
-        .finish(&mut mapper)
-        .map_err(|e| format!("parse: {e}"))?;
-    mapper.finalize().map_err(|e| format!("map: {e}"))
 }
 
 /// The written STEP text of a healthy box, the base for defect injection.
@@ -49,6 +36,11 @@ pub fn healthy_box_text() -> String {
         labels: Default::default(),
         groups: Default::default(),
         source: None,
+        face_colours: BTreeMap::new(),
+        hidden_faces: BTreeSet::new(),
+        edge_colours: BTreeMap::new(),
+        hidden_edges: BTreeSet::new(),
+        hidden: false,
     };
     ocad_step::write_parts(&[part], &StepWriteOptions::default()).unwrap()
 }
@@ -267,7 +259,7 @@ fn write_tsv(path: &Path, rows: &[CaseRow]) -> Result<(), String> {
 /// (orientation flips may make the injected volume arbitrary; only the
 /// healed result closes).
 fn corpus_rows(rel: &str, healthy_text: &str) -> Vec<(CaseRow, String)> {
-    let (reference, gap_delta) = match parse_step(healthy_text.as_bytes()) {
+    let (reference, gap_delta) = match crate::step_parse::parse_mapped(healthy_text.as_bytes()) {
         Ok(file) => {
             // The gap injection shifts a point in file units; divide the
             // kernel gap by the file's length factor so every file carries
@@ -464,7 +456,7 @@ pub fn heal_case(case: &str, text: &str) -> (CaseRow, String) {
         volume_out: f64::NAN,
         error: None,
     };
-    let file = match parse_step(text.as_bytes()) {
+    let file = match crate::step_parse::parse_mapped(text.as_bytes()) {
         Ok(file) => file,
         Err(e) => return fail(row, e),
     };
@@ -503,12 +495,17 @@ pub fn heal_case(case: &str, text: &str) -> (CaseRow, String) {
         labels: Default::default(),
         groups: Default::default(),
         source: None,
+        face_colours: BTreeMap::new(),
+        hidden_faces: BTreeSet::new(),
+        edge_colours: BTreeMap::new(),
+        hidden_edges: BTreeSet::new(),
+        hidden: false,
     };
     let out = match ocad_step::write_parts(&[part], &StepWriteOptions::default()) {
         Ok(text) => text,
         Err(e) => return fail(row, format!("write: {e}")),
     };
-    let back = match parse_step(out.as_bytes()) {
+    let back = match crate::step_parse::parse_mapped(out.as_bytes()) {
         Ok(back) => back,
         Err(e) => return fail(row, format!("reparse: {e}")),
     };

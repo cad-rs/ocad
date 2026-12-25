@@ -72,6 +72,14 @@ impl<'a> ocad_geomalgo::ParamSurface for SurfacePort<'a> {
         self.win
     }
 
+    fn u_resolution(&self, r3d: f64) -> f64 {
+        ocad_topoalgo::resolution::surface_resolution(self.surface, self.win, r3d).0
+    }
+
+    fn v_resolution(&self, r3d: f64) -> f64 {
+        ocad_topoalgo::resolution::surface_resolution(self.surface, self.win, r3d).1
+    }
+
     fn u_period(&self) -> Option<f64> {
         match self.surface {
             ocad_brep::Surface::Revolution(_)
@@ -90,6 +98,10 @@ impl<'a> ocad_geomalgo::ParamSurface for SurfacePort<'a> {
             ocad_brep::Surface::Torus(_) => Some(std::f64::consts::TAU),
             _ => None,
         }
+    }
+
+    fn seed_sample_counts(&self, window: ((f64, f64), (f64, f64))) -> (usize, usize) {
+        self.surface.domain_sample_counts(window)
     }
 
     fn mesh_counts(&self) -> Option<(usize, usize)> {
@@ -2135,6 +2147,36 @@ mod tests {
             let q = surface.point(u, v).unwrap();
             assert!((q - p).norm() < 1e-7, "{p:?} -> uv=({u},{v}) -> {q:?}");
         }
+    }
+
+    /// The swept port reads the carrier's type-specific resolutions (the
+    /// extrusion's u follows its circular basis curve, not the generic
+    /// parametric fallback; v is the linear resolution).
+    #[test]
+    fn surface_port_resolution_follows_the_carrier_kind() {
+        use ocad_brep::{Curve3, ExtrusionSurface};
+        use ocad_geomalgo::ParamSurface;
+        let basis = Curve3::Circle(
+            ocad_geom::Circle3::try_new(
+                nalgebra::Point3::origin(),
+                nalgebra::Vector3::new(1.0, 0.0, 0.0),
+                nalgebra::Vector3::new(0.0, 1.0, 0.0),
+                65.0,
+            )
+            .unwrap(),
+        );
+        let carrier = CarrierSurface {
+            surface: Surface::Extrusion(
+                ExtrusionSurface::try_new(basis, nalgebra::Vector3::new(0.0, 0.0, 1.0)).unwrap(),
+            ),
+            window: Some((0.0, std::f64::consts::TAU, 0.0, 1000.0)),
+            face_window: true,
+        };
+        let port = swept_port(&carrier).expect("extrusion is a swept carrier");
+        let r3d: f64 = 1.0e-7;
+        let expected_u = 2.0 * (r3d / 130.0).asin();
+        assert!((port.u_resolution(r3d) - expected_u).abs() <= expected_u * 1.0e-12);
+        assert!((port.v_resolution(r3d) - r3d).abs() <= r3d * 1.0e-12);
     }
 
     fn pl_analytic() -> ocad_geom::AnalyticSurface {

@@ -8,6 +8,7 @@
 //! - `align-props`: the corpus digit-alignment driver (measurement, not a gate).
 //! - `ssi-corpus`: fetch and inspect the external SSI corpus (read-only data).
 //! - `bool-corpus`: fetch, catalog and diff the external boolean corpus snapshots.
+//! - `gen-step-write-ledger`: regenerate the writer entity-keyword ledger from the writer sources.
 //! - `step-corpus`: fetch, catalog and diff the STEP import/tessellation corpus snapshots; mesh scores tessellated parts.
 //! - `step-bench`: generate a synthetic large STEP file and measure parse/write throughput and peak RSS.
 //! - `assembly-bench`: generate a synthetic large assembly and measure structure, traversal, BVH and query costs.
@@ -24,6 +25,7 @@
 //! - `hlr-cases`: compare ocad-hlr screen curve lengths per visibility/kind with OCCT DRAWEXE.
 //! - `hlr-draw`: run the available OCCT `tests/hlr/exact_hlr` DRAW cases against ocad-hlr.
 //! - `draw-corpus`: list, batch-run, report and diff the reference DRAW test corpus.
+//! - `perf`: cross-kernel CAD operation and STEP I/O performance comparison driver.
 //!
 //! The single-session DRAW runtime lives in its own private crate
 //! (`cargo run -p ocad-draw -- ...`); the batched corpus tooling is
@@ -40,6 +42,7 @@ mod bool_bench;
 mod bool_corpus;
 mod conformance;
 mod conformance_adapter;
+mod conformance_step;
 mod corpus_common;
 mod dodgy_corpus;
 mod draw_corpus;
@@ -53,6 +56,7 @@ mod mesh_bin;
 mod mesh_corpus;
 mod mesh_metrics;
 mod mfcad_corpus;
+mod perf;
 mod probe_ext;
 mod probe_intss;
 mod probe_nurbs;
@@ -62,6 +66,7 @@ mod ssi_corpus;
 mod ssi_score;
 mod step_assembly_bench;
 mod step_bench;
+mod step_bench_heavy;
 mod step_check;
 mod step_corpus;
 mod step_coverage;
@@ -69,7 +74,9 @@ mod step_freeform;
 mod step_heal;
 mod step_inspect;
 mod step_mesh;
+mod step_parse;
 mod step_ref_mesh;
+mod step_write_ledger;
 
 use std::collections::BTreeMap;
 use std::process::{Command, ExitCode};
@@ -318,6 +325,10 @@ fn main() -> ExitCode {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             bool_corpus::run(&rest)
         }
+        Some("gen-step-write-ledger") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            step_write_ledger::run(&rest)
+        }
         Some("step-corpus") => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             step_corpus::run(&rest)
@@ -390,9 +401,13 @@ fn main() -> ExitCode {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             draw_corpus::run(&rest)
         }
+        Some("perf") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            perf::run(&rest)
+        }
         _ => {
             eprintln!(
-                "usage: cargo xtask <layers|ci|audit-step|align-props|gen-ref-topology|align-nbshapes|gen-pf-tests|gen-builder-tests|ssi-corpus|bool-corpus|step-corpus|step-heal|step-inspect|step-bench|assembly-bench|step-assembly-bench|conformance|bench-corpus|bool-bench|fixture-corpus|dodgy-corpus|goldens-corpus|solidcraft-corpus|mfcad-corpus|mesh-corpus|hlr-cases|hlr-draw|draw-corpus>  (ocad-draw runs standalone: cargo run -p ocad-draw -- <geometry|boolean|run|list-commands>)"
+                "usage: cargo xtask <layers|ci|audit-step|align-props|gen-ref-topology|align-nbshapes|gen-pf-tests|gen-builder-tests|gen-step-write-ledger|ssi-corpus|bool-corpus|step-corpus|step-heal|step-inspect|step-bench|assembly-bench|step-assembly-bench|conformance|bench-corpus|bool-bench|fixture-corpus|dodgy-corpus|goldens-corpus|solidcraft-corpus|mfcad-corpus|mesh-corpus|hlr-cases|hlr-draw|draw-corpus|perf>  (ocad-draw runs standalone: cargo run -p ocad-draw -- <geometry|boolean|run|list-commands>)"
             );
             return ExitCode::from(2);
         }

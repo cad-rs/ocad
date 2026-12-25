@@ -1485,6 +1485,9 @@ pub(crate) struct ShapeRef {
     /// The reference char is `-` (internal/external chars ride forward,
     /// §29).
     pub reversed: bool,
+    /// The reference char is `i` or `e`: an internal/external member
+    /// (not part of a wire's boundary chain).
+    pub internal: bool,
     pub record: usize,
     pub location: usize,
 }
@@ -1624,6 +1627,7 @@ impl Tokens<'_> {
             return Err(format!("bad shape reference {buffer}"));
         }
         let reversed = lead == b'-';
+        let internal = matches!(lead, b'i' | b'e');
         let n: usize = buffer[1..]
             .parse()
             .map_err(|e| format!("bad reference {buffer}: {e}"))?;
@@ -1634,6 +1638,7 @@ impl Tokens<'_> {
         let location = Tokens::int(self)? as usize;
         Ok(ShapeRef {
             reversed,
+            internal,
             record,
             location,
         })
@@ -1729,12 +1734,13 @@ struct AssembleState<'a> {
     /// identity of the flat body. Reference orientations ride the uses,
     /// not the rows.
     memo: HashMap<(usize, [u64; 12]), Assembled>,
-    /// The welded vertex rows: a flat body merges coincident vertex
-    /// instances (the same TShape referenced under locations that
-    /// evaluate to the same world point) — the file's instance identity
-    /// is finer than the flat body's. Linear scan; the corpus files stay
-    /// small.
-    welds: Vec<(Point3<f64>, f64, VertexId)>,
+    /// The welded vertex rows: a flat body merges coincident instances of
+    /// the same vertex record (the record referenced under different
+    /// locations that evaluate to the same world point). Distinct vertex
+    /// records stay distinct even when their tolerance spheres overlap:
+    /// the file's topology is authoritative. Linear scan; the corpus files
+    /// stay small.
+    welds: Vec<(usize, Point3<f64>, f64, VertexId)>,
 }
 
 #[derive(Clone)]
@@ -1817,24 +1823,24 @@ fn assemble(
             // wider of the two tolerances; the surviving row then carries
             // the wider tolerance, so it still covers both records.
             let mut hit = None;
-            for (i, (q, tol, _)) in state.welds.iter().enumerate() {
-                if (world - *q).norm() <= tolerance.max(*tol) {
+            for (i, (record, q, tol, _)) in state.welds.iter().enumerate() {
+                if *record == record_index && (world - *q).norm() <= tolerance.max(*tol) {
                     hit = Some(i);
                     break;
                 }
             }
             match hit {
                 Some(i) => {
-                    let (id, tol) = (state.welds[i].2, state.welds[i].1);
+                    let (id, tol) = (state.welds[i].3, state.welds[i].2);
                     if *tolerance > tol {
                         state.builder.set_vertex_tolerance(id, *tolerance);
-                        state.welds[i].1 = *tolerance;
+                        state.welds[i].2 = *tolerance;
                     }
                     assembled.vertices.push(id);
                 }
                 None => {
                     let id = state.builder.add_vertex_with_tolerance(world, *tolerance);
-                    state.welds.push((world, *tolerance, id));
+                    state.welds.push((record_index, world, *tolerance, id));
                     assembled.vertices.push(id);
                 }
             }
@@ -1913,16 +1919,36 @@ fn assemble(
                 };
                 // Nearest-child binding of the two range ends (greedy; the
                 // ends are distinct for every non-degenerated edge). The
-                // evaluation saturates into the curve domain: container
-                // ranges may disagree with the stored knots, and the file
-                // is accepted as stored (the reference's reader form).
+                // trimmed carrier delegates evaluation to its basis, so a
+                // range outside the stored trim bounds still evaluates as
+                // the basis curve at the edge's own parameters.
                 let (dom_lo, dom_hi) = placed.domain();
-                let p_start = placed
-                    .point(range.0.clamp(dom_lo, dom_hi))
-                    .map_err(|e| e.to_string())?;
-                let _p_end = placed
-                    .point(range.1.clamp(dom_lo, dom_hi))
-                    .map_err(|e| e.to_string())?;
+                let snap_range = |range: (f64, f64)| -> (f64, f64) {
+                    if !(dom_lo.is_finite() && dom_hi.is_finite()) {
+                        return range;
+                    }
+                    let eps = 1.0e-9 * (dom_hi - dom_lo).abs().max(1.0);
+                    let snap = |t: f64| -> f64 {
+                        if (t - dom_lo).abs() <= eps {
+                            dom_lo.min(dom_hi)
+                        } else if (t - dom_hi).abs() <= eps {
+                            dom_hi.max(dom_lo)
+                        } else {
+                            t
+                        }
+                    };
+                    (snap(range.0), snap(range.1))
+                };
+                let range = snap_range(range);
+                let eval_end = |t: f64| -> Result<_, String> {
+                    placed.point(t).or_else(|_| {
+                        placed
+                            .point(t.clamp(dom_lo, dom_hi))
+                            .map_err(|e| e.to_string())
+                    })
+                };
+                let p_start = eval_end(range.0)?;
+                let _p_end = eval_end(range.1)?;
                 let mut order: Vec<usize> = (0..child_vertices.len()).collect();
                 order.sort_by(|&x, &y| {
                     let dx = (child_points[x] - p_start).norm();
@@ -1953,6 +1979,9 @@ fn assemble(
             let mut items: Vec<(EdgeId, Sense)> = Vec::with_capacity(record.refs.len());
             let mut edges_out = Vec::new();
             for r in &record.refs {
+                if r.internal {
+                    continue;
+                }
                 let child_loc = child_location(state.container, loc, r.location);
                 let child = assemble(state, r.record, &child_loc, flip ^ r.reversed)?;
                 for eid in &child.edges {
@@ -2316,6 +2345,32 @@ So
         assert!(
             (line.origin() - Point3::new(6.0, 1.0, 0.0)).norm() < 1e-12,
             "the edge curve follows the root location"
+        );
+    }
+
+    #[test]
+    fn restores_distinct_vertex_records_within_overlapping_tolerances() {
+        let text = std::fs::read_to_string("/Users/alex/works/opencascade-dataset-7.9.0/brep/b201")
+            .expect("corpus dataset present");
+        let body = read_brep_body(&text).unwrap();
+        let topo = body.topo();
+        let mut low = None;
+        let mut stepped = None;
+        for index in 0..topo.len_vertices() as u32 {
+            let id = VertexId(index);
+            let p = body.point(id).unwrap();
+            if (p - Point3::new(-25.0, 25.0, -25.0)).norm() < 1e-6 {
+                low = Some(id);
+            }
+            if (p - Point3::new(-25.0, 25.0, -24.44561386108)).norm() < 1e-6 {
+                stepped = Some(id);
+            }
+        }
+        let low = low.expect("corner vertex");
+        let stepped = stepped.expect("stepped vertex");
+        assert_ne!(
+            low, stepped,
+            "distinct vertex records 0.55 apart must not weld through a tolerance sphere"
         );
     }
 }

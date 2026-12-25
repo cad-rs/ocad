@@ -89,23 +89,22 @@ impl Implicit for Torus {
         let z = self.z_dir();
         let axial = rel.dot(&z);
         let ring = rel - z * axial;
-        let rho = ring.norm();
-        (rho - self.major_radius()) * (rho - self.major_radius()) + axial * axial
-            - self.minor_radius() * self.minor_radius()
+        let rho_sq = ring.norm_squared();
+        let r = self.major_radius();
+        let minor_sq = self.minor_radius() * self.minor_radius();
+        let a = rho_sq + r * r + axial * axial - minor_sq;
+        a * a - 4.0 * r * r * rho_sq
     }
     fn gradient(&self, p: Point3<f64>) -> Vector3<f64> {
         let rel = p - self.center();
         let z = self.z_dir();
         let axial = rel.dot(&z);
         let ring = rel - z * axial;
-        let rho = ring.norm();
-        if rho <= 1e-12 {
-            // On the axis: the ring term degenerates; the axial gradient
-            // dominates and any radial direction serves. Use the x dir.
-            let radial = self.x_dir() * (2.0 * (-self.major_radius()));
-            return radial + z * (2.0 * axial);
-        }
-        ring * (2.0 * (rho - self.major_radius()) / rho) + z * (2.0 * axial)
+        let rho_sq = ring.norm_squared();
+        let r = self.major_radius();
+        let minor_sq = self.minor_radius() * self.minor_radius();
+        let a = rho_sq + r * r + axial * axial - minor_sq;
+        4.0 * (ring * (a - 2.0 * r * r) + z * (a * axial))
     }
     fn work_extent(&self) -> f64 {
         (self.major_radius() + self.minor_radius()) * 2.0 + 10.0

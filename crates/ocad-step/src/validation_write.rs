@@ -7,16 +7,16 @@
 //! placeholders and a millimetre representation context when they are absent.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 
+use crate::entity_writer::{
+    EntityTable, ReferenceRole, ReferenceRoles, domain_entities, standalone_text, text_literal,
+    validate_external,
+};
 use crate::validation::{
     ValidationItemRecord, ValidationModel, ValidationPropertyRecord, ValidationQuantity,
     ValidationTarget,
 };
-use crate::write::{
-    StepWriteOptions, WriteError, WriterUnits, add_writer_units, escape_text, real,
-    validate_write_options, write_file_footer, write_file_header,
-};
+use crate::write::{StepWriteOptions, WriteError, real, validate_write_options};
 
 const PROPERTY_NAME: &str = "geometric validation property";
 
@@ -27,19 +27,19 @@ enum RefRole {
     ShapeAspect,
 }
 
-struct ValidationWriter<'a> {
-    options: &'a StepWriteOptions,
-    external: &'a BTreeMap<u64, String>,
-    rows: BTreeMap<u64, String>,
-    defined: BTreeSet<u64>,
-    roles: BTreeMap<u64, RefRole>,
-    next_extra: u64,
-    units: Option<WriterUnits>,
-    measure_units: Option<(u64, u64)>,
-    context: Option<u64>,
+impl ReferenceRole for RefRole {
+    fn priority(self) -> u8 {
+        0
+    }
 }
 
-fn model_is_empty(model: &ValidationModel) -> bool {
+struct ValidationWriter<'a> {
+    table: EntityTable<'a>,
+    refs: ReferenceRoles<RefRole>,
+    measure_units: Option<(u64, u64)>,
+}
+
+pub(crate) fn model_is_empty(model: &ValidationModel) -> bool {
     model.properties.is_empty()
 }
 
@@ -81,13 +81,11 @@ pub fn write_validation_step_with_external(
     external: &BTreeMap<u64, String>,
 ) -> Result<String, WriteError> {
     let (_, rows) = validation_rows_with_external(model, options, external)?;
-    let mut out = String::new();
-    write_file_header(&mut out, options, "ocad validation property export");
-    for (id, body) in &rows {
-        let _ = writeln!(out, "#{id}={body};");
-    }
-    write_file_footer(&mut out);
-    Ok(out)
+    Ok(standalone_text(
+        &rows,
+        options,
+        "ocad validation property export",
+    ))
 }
 
 /// Returns the validation-domain rows for the preserved-document merge:
@@ -98,13 +96,7 @@ pub(crate) fn validation_entities_with_external(
     external: &BTreeMap<u64, String>,
 ) -> Result<BTreeMap<u64, String>, WriteError> {
     let (defined, rows) = validation_rows_with_external(model, options, external)?;
-    let mut out = BTreeMap::new();
-    for (id, body) in rows {
-        if defined.contains(&id) || !external.contains_key(&id) {
-            out.insert(id, body);
-        }
-    }
-    Ok(out)
+    Ok(domain_entities(&defined, rows, external))
 }
 
 fn validation_rows_with_external(
@@ -116,30 +108,15 @@ fn validation_rows_with_external(
         return Err(WriteError::Invalid("empty validation property model"));
     }
     validate_write_options(options)?;
-    for (id, text) in external {
-        if *id == 0 {
-            return Err(WriteError::Invalid("external entity id must be nonzero"));
-        }
-        if text.contains(['\0', '\n', '\r']) {
-            return Err(WriteError::Invalid(
-                "external entity text contains NUL or line break",
-            ));
-        }
-    }
+    validate_external(external)?;
     let base = model_max_id(model).max(external.keys().copied().max().unwrap_or(0));
     let mut writer = ValidationWriter {
-        options,
-        external,
-        rows: BTreeMap::new(),
-        defined: BTreeSet::new(),
-        roles: BTreeMap::new(),
-        next_extra: base + 1,
-        units: None,
+        table: EntityTable::new(options, external, base + 1),
+        refs: ReferenceRoles::default(),
         measure_units: None,
-        context: None,
     };
     writer.emit_records(model)?;
-    let defined = writer.rows.keys().copied().collect();
+    let defined = writer.table.rows.keys().copied().collect();
     let rows = writer.finish_rows()?;
     Ok((defined, rows))
 }
@@ -202,7 +179,7 @@ impl ValidationWriter<'_> {
     }
 
     fn emit_item(&mut self, item: &ValidationItemRecord) -> Result<(), WriteError> {
-        if self.rows.contains_key(&item.entity_id) {
+        if self.table.rows.contains_key(&item.entity_id) {
             return Ok(());
         }
         let body = match item.quantity {
@@ -263,7 +240,7 @@ impl ValidationWriter<'_> {
         &self,
         point: nalgebra::Point3<f64>,
     ) -> Result<(String, String, String), WriteError> {
-        let scale = self.options.mm_per_unit();
+        let scale = self.table.options.mm_per_unit();
         Ok((
             real(point.x / scale)?,
             real(point.y / scale)?,
@@ -275,125 +252,76 @@ impl ValidationWriter<'_> {
         if let Some(units) = self.measure_units {
             return Ok(units);
         }
-        let millimetre =
-            self.alloc_extra("(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.))".into());
-        let area_element = self.alloc_extra(format!("DERIVED_UNIT_ELEMENT(#{millimetre},2.)"));
-        let area = self.alloc_extra(format!("DERIVED_UNIT((#{area_element}))"));
-        let volume_element = self.alloc_extra(format!("DERIVED_UNIT_ELEMENT(#{millimetre},3.)"));
-        let volume = self.alloc_extra(format!("DERIVED_UNIT((#{volume_element}))"));
+        let millimetre = self
+            .table
+            .alloc_extra("(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.))".into());
+        let area_element = self
+            .table
+            .alloc_extra(format!("DERIVED_UNIT_ELEMENT(#{millimetre},2.)"));
+        let area = self
+            .table
+            .alloc_extra(format!("DERIVED_UNIT((#{area_element}))"));
+        let volume_element = self
+            .table
+            .alloc_extra(format!("DERIVED_UNIT_ELEMENT(#{millimetre},3.)"));
+        let volume = self
+            .table
+            .alloc_extra(format!("DERIVED_UNIT((#{volume_element}))"));
         self.measure_units = Some((area, volume));
         Ok((area, volume))
     }
 
     fn context_ref(&mut self, requested: Option<u64>) -> Result<u64, WriteError> {
         if let Some(id) = requested {
-            if self.external.contains_key(&id) || self.rows.contains_key(&id) {
-                self.roles.entry(id).or_insert(RefRole::Context);
+            if self.table.external.contains_key(&id) || self.table.rows.contains_key(&id) {
+                let _ = self.refs.remember(id, RefRole::Context);
                 return Ok(id);
             }
-            let body = self.context_body()?;
+            let body = self.table.context_body()?;
             self.add_record(id, body)?;
             return Ok(id);
         }
-        if let Some(id) = self.context {
-            return Ok(id);
-        }
-        let body = self.context_body()?;
-        let id = self.alloc_extra(body);
-        self.context = Some(id);
-        Ok(id)
-    }
-
-    fn context_body(&mut self) -> Result<String, WriteError> {
-        let units = self.ensure_units()?;
-        Ok(format!(
-            "(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{})) GLOBAL_UNIT_ASSIGNED_CONTEXT((#{},#{},#{})) REPRESENTATION_CONTEXT('',''))",
-            units.uncertainty, units.length, units.angle, units.solid_angle
-        ))
-    }
-
-    fn ensure_units(&mut self) -> Result<WriterUnits, WriteError> {
-        if let Some(units) = self.units {
-            return Ok(units);
-        }
-        let units = add_writer_units(self.options, 1e-6, |text| self.alloc_extra(text))?;
-        self.units = Some(units);
-        Ok(units)
+        self.table.ensure_context()
     }
 
     fn reference(&mut self, id: u64, role: RefRole) -> String {
-        if !self.defined.contains(&id) && !self.rows.contains_key(&id) {
-            self.roles.entry(id).or_insert(role);
+        if !self.table.rows.contains_key(&id) {
+            let _ = self.refs.remember(id, role);
         }
         format!("#{id}")
     }
 
     fn text(&self, value: &str) -> Result<String, WriteError> {
-        if value.contains('\0') {
-            return Err(WriteError::Invalid("string contains NUL"));
-        }
-        Ok(format!("'{}'", escape_text(value)))
-    }
-
-    fn alloc_extra(&mut self, body: String) -> u64 {
-        let id = self.next_extra;
-        self.next_extra += 1;
-        self.rows.insert(id, body);
-        self.defined.insert(id);
-        id
+        text_literal(value)
     }
 
     fn add_record(&mut self, id: u64, body: String) -> Result<(), WriteError> {
         if id == 0 {
             return Err(WriteError::Invalid("validation entity id must be nonzero"));
         }
-        if let Some(existing) = self.rows.get(&id) {
+        if let Some(existing) = self.table.rows.get(&id) {
             if existing == &body {
                 return Ok(());
             }
             return Err(WriteError::Invalid("duplicate validation entity id"));
         }
-        self.rows.insert(id, body);
-        self.defined.insert(id);
+        self.table.rows.insert(id, body);
         Ok(())
     }
 
     fn finish_rows(mut self) -> Result<BTreeMap<u64, String>, WriteError> {
-        let mut max_id = self.rows.keys().next_back().copied().unwrap_or(0);
-        for &id in self.roles.keys().chain(self.external.keys()) {
-            max_id = max_id.max(id);
-        }
-        self.next_extra = max_id + 1;
-        let external_rows: Vec<(u64, String)> = self
-            .external
-            .iter()
-            .map(|(id, text)| (*id, text.trim().trim_end_matches(';').to_string()))
-            .collect();
-        for (id, text) in external_rows {
-            self.rows.entry(id).or_insert(text);
-        }
-        let roles: Vec<(u64, RefRole)> = self
-            .roles
-            .iter()
-            .filter(|(id, _)| !self.rows.contains_key(id))
-            .map(|(id, role)| (*id, *role))
-            .collect();
-        for (id, role) in roles {
-            if self.rows.contains_key(&id) {
-                continue;
-            }
-            if let Some(text) = self.external.get(&id) {
-                self.rows
-                    .insert(id, text.trim().trim_end_matches(';').to_string());
-                continue;
-            }
-            let body = match role {
-                RefRole::Context => self.context_body()?,
-                RefRole::ProductDefinitionShape => "PRODUCT_DEFINITION_SHAPE('','',$)".into(),
-                RefRole::ShapeAspect => "SHAPE_ASPECT('','',$,.F.)".into(),
-            };
-            self.rows.insert(id, body);
-        }
-        Ok(self.rows)
+        self.table
+            .resolve_references(&self.refs.roles, true, |table, _, role| {
+                placeholder(table, role)
+            })?;
+        Ok(self.table.rows)
+    }
+}
+
+fn placeholder(table: &mut EntityTable<'_>, role: RefRole) -> Result<String, WriteError> {
+    match role {
+        RefRole::Context => table.context_body(),
+        RefRole::ProductDefinitionShape => Ok("PRODUCT_DEFINITION_SHAPE('','',$)".into()),
+        RefRole::ShapeAspect => Ok("SHAPE_ASPECT('','',$,.F.)".into()),
     }
 }

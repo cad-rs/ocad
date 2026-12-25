@@ -1,0 +1,24 @@
+{
+  "id": "boolean/box-cut-through-cylinder",
+  "group": "boolean",
+  "requires": ["box", "cylinder", "difference"],
+  "prepare": [
+    {"let": "a", "op": "box", "args": {"origin": [0.0, 0.0, 0.0], "size": [40.0, 30.0, 20.0]}},
+    {"let": "b", "op": "cylinder", "args": {"origin": [20.0, 15.0, -5.0], "radius": 5.0, "height": 30.0}}
+  ],
+  "timed": {
+    "op": "difference",
+    "args": {"a": "$a", "b": "$b"}
+  },
+  "verify": {
+    "expect": {
+      "valid": true,
+      "closed": true,
+      "volume": 22429.203673205104,
+      "volume_rel": 1e-6,
+      "area": 5671.238898038469,
+      "area_rel": 1e-4
+    }
+  },
+  "timeout_s": 60
+}

@@ -1,0 +1,23 @@
+[workspace]
+
+[package]
+name = "cadperf-adapter-workpiece"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[example]]
+name = "adapter"
+path = "examples/adapter.rs"
+
+[dev-dependencies]
+cadperf-adapter-sdk = { path = "../../crates/cadperf-adapter-sdk" }
+cadperf-protocol = { path = "../../crates/cadperf-protocol" }
+serde_json = "1"
+workpiece-boolean = { path = "../../../temp/perf/vendor/Workpiece/lib/boolean" }
+workpiece-core = { path = "../../../temp/perf/vendor/Workpiece/core" }
+workpiece-ops-blend = { path = "../../../temp/perf/vendor/Workpiece/ops/blend" }
+workpiece-ops-sketch = { path = "../../../temp/perf/vendor/Workpiece/ops/sketch" }
+workpiece-ops-step = { path = "../../../temp/perf/vendor/Workpiece/ops/step" }
+workpiece-ops-sweep = { path = "../../../temp/perf/vendor/Workpiece/ops/sweep" }
+workpiece-shape = { path = "../../../temp/perf/vendor/Workpiece/lib/shape" }

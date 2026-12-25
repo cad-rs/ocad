@@ -1221,8 +1221,8 @@ mod tests {
         use ocad_topo::{EdgeUse, Loop, Sense};
         let plane = Plane::try_new(
             Point3::new(1.0, 0.0, 0.0),
-            Vector3::new(1.0, 0.0, 0.0),
             Vector3::new(0.0, 1.0, 0.0),
+            Vector3::new(0.0, 0.0, 1.0),
         )
         .unwrap();
         let mut builder = BodyBuilder::new();

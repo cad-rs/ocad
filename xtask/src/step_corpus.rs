@@ -9,6 +9,7 @@
 //!   cargo xtask step-corpus report [--dir DIR] [--out DIR]
 //!   cargo xtask step-corpus diff --old DIR --new DIR [--out FILE]
 //!   cargo xtask step-corpus import [--dir DIR] [--out FILE] [--filter TEXT] [--nist] [--occt] [--occt-dir DIR]
+//!   cargo xtask step-corpus semantic-roundtrip [--dir DIR] [--out FILE] [--filter TEXT] [--nist] [--occt] [--occt-dir DIR] [--mapped]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -17,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use ocad_math::Tolerances;
-use ocad_step::{Driver, GeometryMapper, MappedFile};
+use ocad_step::{DocumentDomain, Driver, GeometryMapper, MappedFile, Param};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -68,6 +69,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         "kinematics" => cmd_kinematics(&args[1..]),
         "write-roundtrip" => cmd_write_roundtrip(&args[1..]),
         "document-roundtrip" => cmd_document_roundtrip(&args[1..]),
+        "semantic-roundtrip" => cmd_semantic_roundtrip(&args[1..]),
         "mesh" => crate::step_mesh::run(&args[1..]),
         "coverage" => crate::step_coverage::run(&args[1..]),
         other => Err(format!("unknown step-corpus command {other}; {}", usage())),
@@ -75,7 +77,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
 }
 
 fn usage() -> String {
-    "usage: cargo xtask step-corpus <fetch|report|diff|import|pmi|annotation|mapping|geometry|feature|fea|kinematics|write-roundtrip|document-roundtrip|mesh|coverage> [...]\
+    "usage: cargo xtask step-corpus <fetch|report|diff|import|pmi|annotation|mapping|geometry|feature|fea|kinematics|write-roundtrip|document-roundtrip|semantic-roundtrip|mesh|coverage> [...]\
      \n  fetch  [--dir DIR] [--rev REV] [--nist]\
      \n  report [--dir DIR] [--out DIR]\
      \n  diff   --old DIR --new DIR [--out FILE]\
@@ -88,6 +90,7 @@ fn usage() -> String {
      \n  kinematics [--dir DIR] [--out FILE] [--filter TEXT] [--nist] [--occt] [--occt-dir DIR]\
      \n  write-roundtrip [--dir DIR] [--out FILE] [--filter TEXT] [--nist] [--occt] [--occt-dir DIR] [--assembly] [--dump DIR]\
      \n  document-roundtrip [--dir DIR] [--out FILE] [--filter TEXT] [--nist] [--occt] [--occt-dir DIR]\
+     \n  semantic-roundtrip [--dir DIR] [--out FILE] [--filter TEXT] [--nist] [--occt] [--occt-dir DIR] [--mapped]\
      \n  mesh   [--dir DIR] [--out FILE] [--filter TEXT] [--tolerance T] [--tolerances a,b,c] [--nist] [--write-meshes DIR]\n         [--reference-tolerance T] [--ref-dir DIR] [--occt-root DIR] [--refresh-reference] [--no-reference]"
         .into()
 }
@@ -659,7 +662,6 @@ pub(crate) struct CorpusPart {
 }
 
 /// Candidate STEP files of a corpus directory, in sorted order.
-/// Candidate STEP files of a corpus directory, in sorted order.
 pub(crate) fn corpus_parts(dir: &Path, source: &CorpusSource) -> Result<Vec<CorpusPart>, String> {
     let mut out = Vec::new();
     match source {
@@ -831,21 +833,10 @@ fn cmd_document_roundtrip(args: &[String]) -> Result<(), String> {
 
 fn document_roundtrip_part(path: &Path) -> Result<(usize, usize), String> {
     let bytes = fs::read(path).map_err(|e| format!("read: {e}"))?;
-    let parse = |input: &[u8]| -> Result<ocad_step::MappedFile, String> {
-        let mut driver = ocad_step::Driver::new();
-        let mut mapper = ocad_step::GeometryMapper::new();
-        driver
-            .feed(input, &mut mapper)
-            .map_err(|e| format!("parse: {e}"))?;
-        driver
-            .finish(&mut mapper)
-            .map_err(|e| format!("parse: {e}"))?;
-        mapper.finalize().map_err(|e| format!("map: {e}"))
-    };
-    let first = parse(&bytes)?;
+    let first = crate::step_parse::parse_mapped(&bytes)?;
     let written = ocad_step::write_document(&first, &ocad_step::StepWriteOptions::default())
         .map_err(|e| format!("write: {e}"))?;
-    let second = parse(written.as_bytes())?;
+    let second = crate::step_parse::parse_mapped(written.as_bytes())?;
     if first.header != second.header {
         return Err("header changed through document round trip".to_string());
     }
@@ -853,6 +844,487 @@ fn document_roundtrip_part(path: &Path) -> Result<(usize, usize), String> {
         return Err("raw entity table changed through document round trip".to_string());
     }
     Ok((first.entities.len(), written.len()))
+}
+
+fn domain_label(domain: DocumentDomain) -> &'static str {
+    match domain {
+        DocumentDomain::Pmi => "pmi",
+        DocumentDomain::Annotation => "annotation",
+        DocumentDomain::Feature => "feature",
+        DocumentDomain::Fea => "fea",
+        DocumentDomain::Kinematics => "kinematics",
+        DocumentDomain::Mapping => "mapping",
+        DocumentDomain::Validation => "validation",
+        DocumentDomain::Tessellated => "tessellated",
+        DocumentDomain::Csg => "csg",
+        DocumentDomain::Style => "style",
+        DocumentDomain::Groups => "groups",
+    }
+}
+
+struct SemanticRoundtripOutcome {
+    domains: Vec<DocumentDomain>,
+    entities_in: usize,
+    entities_out: usize,
+    bytes: usize,
+    mapped: &'static str,
+}
+
+fn collect_param_references(params: &[Param], out: &mut Vec<u64>) {
+    for param in params {
+        match param {
+            Param::Reference(id) => out.push(*id),
+            Param::List(items) => collect_param_references(items, out),
+            Param::Typed(_, inner) => {
+                collect_param_references(std::slice::from_ref(inner.as_ref()), out)
+            }
+            _ => {}
+        }
+    }
+}
+
+macro_rules! count_fields {
+    ($model:expr, $($field:ident),+ $(,)?) => {
+        vec![$( (stringify!($field), $model.$field.len()) ),+]
+    };
+}
+
+fn domain_counts(domain: DocumentDomain, file: &MappedFile) -> Vec<(&'static str, usize)> {
+    match domain {
+        DocumentDomain::Pmi => count_fields!(
+            file.pmi,
+            dimensions,
+            geometric_tolerances,
+            datums,
+            annotation_planes,
+            limits_and_fits,
+            measure_qualifications,
+            value_ranges,
+            shape_aspects,
+            shape_aspect_relationships,
+            geometric_tolerance_relationships,
+            item_usages,
+            characterized_items,
+        ),
+        DocumentDomain::Annotation => count_fields!(
+            file.annotations,
+            models,
+            views,
+            cameras,
+            view_volumes,
+            planar_boxes,
+            fill_areas,
+            fill_area_occurrences,
+            callouts,
+            callout_relationships,
+            occurrences,
+            texts,
+            composite_texts,
+            tessellated_curve_sets,
+            tessellated_geometric_sets,
+            complex_triangulated_surface_sets,
+            symbols,
+            symbol_targets,
+            symbol_colours,
+            symbol_styles,
+            leaders,
+            associations,
+            fonts,
+            drawing_definitions,
+            drawing_revisions,
+            drawing_sheet_revisions,
+            drawing_sheet_revision_usages,
+            draughting_titles,
+        ),
+        DocumentDomain::Feature => count_fields!(
+            file.features,
+            constructive_geometry_representations,
+            constructive_geometry_relationships,
+            feature_component_definitions,
+            feature_relations,
+            feature_shape_aspects,
+            operation_sequences,
+            imported_reference_elements,
+            functional_history_models,
+            parametric_extrusions,
+            edge_blends,
+            make_from_usage_options,
+            product_formation_relationships,
+            apll_points,
+        ),
+        DocumentDomain::Fea => count_fields!(
+            file.fea,
+            models,
+            model_definitions,
+            data_environments,
+            controls,
+            control_steps,
+            load_processes,
+            control_result_relationships,
+            states,
+            output_request_states,
+            state_relationships,
+            results,
+            result_sub_steps,
+            structural_response_properties,
+            structural_response_representations,
+            nodes,
+            node_sets,
+            node_groups,
+            coordinate_systems,
+            arbitrary_coordinate_systems,
+            parametric_points,
+            elements,
+            element_descriptors,
+            element_groups,
+            element_materials,
+            material_properties,
+            material_property_representations,
+            element_geometric_relationships,
+            analysis_items,
+            volume_element_locations,
+            volume_values_and_locations,
+            volume_variable_values,
+            boundary_variable_values,
+            field_variable_values,
+            freedoms_lists,
+            freedom_coefficients,
+            nodal_freedom_values,
+            nodal_freedom_actions,
+            constraints,
+            constraint_values,
+            mass_measures,
+            element_coordinate_systems,
+            curve_element_properties,
+            curve_element_locations,
+            curve_element_intervals,
+            curve_element_end_offsets,
+            curve_element_end_releases,
+            section_relationships,
+            groups,
+            node_definitions,
+            auxiliaries,
+        ),
+        DocumentDomain::Kinematics => count_fields!(
+            file.kinematics,
+            links,
+            joints,
+            oriented_joints,
+            link_representations,
+            link_associations,
+            context_dependent_links,
+            mechanism_representations,
+            mechanism_states,
+            topology_structures,
+            properties,
+            property_representations,
+            property_mechanisms,
+            pairs,
+            pair_values,
+            pair_relationships,
+            rotations,
+        ),
+        DocumentDomain::Mapping => count_fields!(file.mappings, representation_maps, mapped_items,),
+        DocumentDomain::Validation => count_fields!(file.validation, properties),
+        DocumentDomain::Tessellated => count_fields!(
+            file,
+            coordinates_lists,
+            tessellated_faces,
+            tessellated_edges,
+            tessellated_vertices,
+            tessellated_wires,
+            tessellated_point_sets,
+            triangulated_surface_sets,
+            tessellated_accuracy_representations,
+            tessellated_shapes,
+        ),
+        DocumentDomain::Csg => count_fields!(file, csg_primitives, boolean_results),
+        DocumentDomain::Style | DocumentDomain::Groups => count_fields!(
+            file.metadata,
+            item_names,
+            colours,
+            style_colours,
+            style_assignments,
+            surface_styles,
+            curve_styles,
+            point_styles,
+            text_styles,
+            styled_items,
+            item_colours,
+            plain_item_colours,
+            item_curve_colours,
+            plain_curve_colours,
+            contextual_curve_colours,
+            hidden_items,
+            contextual_hidden_faces,
+            contextual_face_colours,
+            layers,
+            curve_style_fonts,
+            curve_style_font_patterns,
+            externally_defined_text_fonts,
+            presented_items,
+            applied_presented_items,
+            presentation_views,
+            surface_texture_representations,
+            presentation_representations,
+            pre_defined_items,
+            context_dependent_invisibilities,
+            contextual_hidden_items,
+            area_in_sets,
+            presentation_relationships,
+            groups,
+            group_assignments,
+            group_relationships,
+        ),
+    }
+}
+
+fn check_domain_model(
+    domain: DocumentDomain,
+    first: &MappedFile,
+    second: &MappedFile,
+) -> Result<(), String> {
+    let before = domain_counts(domain, first);
+    let after = domain_counts(domain, second);
+    if before != after {
+        let changes = before
+            .iter()
+            .zip(&after)
+            .filter(|(left, right)| left.1 != right.1)
+            .map(|((name, left), (_, right))| format!("{name} {left}->{right}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "{} model changed after document rewrite ({changes})",
+            domain_label(domain)
+        ));
+    }
+    Ok(())
+}
+
+fn check_preserved_reference_closure(
+    input: &MappedFile,
+    output: &MappedFile,
+) -> Result<(), String> {
+    let input_ids: BTreeSet<u64> = input.entities.keys().copied().collect();
+    let output_ids: BTreeSet<u64> = output.entities.keys().copied().collect();
+    let mut references = Vec::new();
+    for (id, entity) in &output.entities {
+        references.clear();
+        collect_param_references(&entity.params, &mut references);
+        for &referenced in &references {
+            if output_ids.contains(&referenced) {
+                continue;
+            }
+            if input_ids.contains(&referenced) {
+                return Err(format!("entity #{id} lost referenced entity #{referenced}"));
+            }
+            if input.entities.get(id) != Some(entity) {
+                return Err(format!(
+                    "rewritten entity #{id} references unknown entity #{referenced}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn missing_reference_targets(file: &MappedFile) -> BTreeSet<u64> {
+    let ids: BTreeSet<u64> = file.entities.keys().copied().collect();
+    let mut missing = BTreeSet::new();
+    let mut references = Vec::new();
+    for entity in file.entities.values() {
+        references.clear();
+        collect_param_references(&entity.params, &mut references);
+        for &referenced in &references {
+            if !ids.contains(&referenced) {
+                missing.insert(referenced);
+            }
+        }
+    }
+    missing
+}
+
+fn semantic_roundtrip_part(
+    path: &Path,
+    check_mapped: bool,
+) -> Result<SemanticRoundtripOutcome, String> {
+    let bytes = fs::read(path).map_err(|e| format!("read: {e}"))?;
+    let first = crate::step_parse::parse_mapped(&bytes)?;
+    let domains: Vec<DocumentDomain> = DocumentDomain::ALL
+        .into_iter()
+        .filter(|domain| domain.is_present(&first))
+        .collect();
+    let written = ocad_step::write_document_with_domains(
+        &first,
+        &domains,
+        &ocad_step::StepWriteOptions::default(),
+    )
+    .map_err(|e| format!("write: {e}"))?;
+    let second = crate::step_parse::parse_mapped(written.as_bytes())?;
+    for &domain in &domains {
+        check_domain_model(domain, &first, &second)?;
+    }
+    check_preserved_reference_closure(&first, &second)?;
+    let mapped = if check_mapped {
+        let input_missing = missing_reference_targets(&first);
+        match ocad_step::write_mapped_document_step(
+            &first,
+            &Tolerances::spike(),
+            &ocad_step::StepWriteOptions::default(),
+        ) {
+            Ok(document) => {
+                let third = crate::step_parse::parse_mapped(document.as_bytes())?;
+                let output_missing = missing_reference_targets(&third);
+                if let Some(&missing) = output_missing
+                    .iter()
+                    .find(|referenced| !input_missing.contains(referenced))
+                {
+                    return Err(format!(
+                        "mapped document references missing entity #{missing}"
+                    ));
+                }
+                for &domain in &domains {
+                    if matches!(domain, DocumentDomain::Tessellated | DocumentDomain::Csg) {
+                        continue;
+                    }
+                    if !domain.is_present(&third) {
+                        return Err(format!(
+                            "mapped document lost {} records",
+                            domain_label(domain)
+                        ));
+                    }
+                }
+                "ok"
+            }
+            Err(ocad_step::WriteError::NoBodies) => "no_brep",
+            Err(error) => return Err(format!("mapped-write: {error}")),
+        }
+    } else {
+        ""
+    };
+    Ok(SemanticRoundtripOutcome {
+        domains,
+        entities_in: first.entities.len(),
+        entities_out: second.entities.len(),
+        bytes: written.len(),
+        mapped,
+    })
+}
+
+fn cmd_semantic_roundtrip(args: &[String]) -> Result<(), String> {
+    let mut dir = default_dir();
+    let mut out: Option<PathBuf> = None;
+    let mut filter: Option<String> = None;
+    let mut with_nist = false;
+    let mut with_occt = false;
+    let mut occt_dir: Option<PathBuf> = None;
+    let mut check_mapped = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => dir = PathBuf::from(take_value(args, &mut i, "--dir")?),
+            "--out" => out = Some(PathBuf::from(take_value(args, &mut i, "--out")?)),
+            "--filter" => filter = Some(take_value(args, &mut i, "--filter")?),
+            "--nist" => with_nist = true,
+            "--occt" => with_occt = true,
+            "--occt-dir" => occt_dir = Some(PathBuf::from(take_value(args, &mut i, "--occt-dir")?)),
+            "--mapped" => check_mapped = true,
+            other => return Err(format!("unknown semantic-roundtrip argument {other}")),
+        }
+        i += 1;
+    }
+    let source = corpus_source(with_nist, with_occt, occt_dir)?;
+    let out_path = out.unwrap_or_else(|| {
+        dir.join("report").join(match &source {
+            CorpusSource::Nist => "semantic_roundtrip_nist.tsv",
+            CorpusSource::Occt(_) => "semantic_roundtrip_occt.tsv",
+            CorpusSource::Repo => "semantic_roundtrip.tsv",
+        })
+    });
+    let parts = corpus_parts(&dir, &source)?;
+    let mut rows = Vec::new();
+    let mut clean = 0usize;
+    let mut failed = 0usize;
+    let mut mapped_ok = 0usize;
+    let mut mapped_no_brep = 0usize;
+    let mut domain_files: BTreeMap<&'static str, usize> = DocumentDomain::ALL
+        .iter()
+        .map(|d| (domain_label(*d), 0))
+        .collect();
+    for part in &parts {
+        if let Some(filter) = &filter {
+            if !part.rel.contains(filter.as_str()) {
+                continue;
+            }
+        }
+        match semantic_roundtrip_part(&part.path, check_mapped) {
+            Ok(outcome) => {
+                clean += 1;
+                for domain in &outcome.domains {
+                    *domain_files.entry(domain_label(*domain)).or_insert(0) += 1;
+                }
+                match outcome.mapped {
+                    "ok" => mapped_ok += 1,
+                    "no_brep" => mapped_no_brep += 1,
+                    _ => {}
+                }
+                let names = outcome
+                    .domains
+                    .iter()
+                    .map(|&domain| domain_label(domain))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                rows.push(format!(
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t",
+                    part.rel,
+                    part.kind,
+                    names,
+                    outcome.entities_in,
+                    outcome.entities_out,
+                    outcome.bytes,
+                    outcome.mapped
+                ));
+            }
+            Err(error) => {
+                failed += 1;
+                rows.push(format!(
+                    "{}\t{}\t0\t0\t0\t0\t\t{}",
+                    part.rel,
+                    part.kind,
+                    error.replace(['\t', '\n'], " ")
+                ));
+            }
+        }
+    }
+    fs::create_dir_all(out_path.parent().unwrap_or_else(|| Path::new(".")))
+        .map_err(|e| format!("cannot create report directory: {e}"))?;
+    let mut text =
+        String::from("part\tkind\tdomains\tentities_in\tentities_out\tbytes\tmapped\terror\n");
+    for row in rows {
+        text.push_str(&row);
+        text.push('\n');
+    }
+    fs::write(&out_path, text).map_err(|e| format!("cannot write {}: {e}", out_path.display()))?;
+    println!(
+        "step-corpus semantic-roundtrip: files={} clean={} failed={} mapped_ok={} mapped_no_brep={}",
+        clean + failed,
+        clean,
+        failed,
+        mapped_ok,
+        mapped_no_brep
+    );
+    let counts = DocumentDomain::ALL
+        .iter()
+        .map(|&domain| {
+            let label = domain_label(domain);
+            format!("{label}={}", domain_files.get(label).copied().unwrap_or(0))
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    println!("  domains: {counts}");
+    println!("wrote {}", out_path.display());
+    Ok(())
 }
 
 fn cmd_import(args: &[String]) -> Result<(), String> {
@@ -1017,7 +1489,7 @@ fn cmd_pmi(args: &[String]) -> Result<(), String> {
             }
         }
         let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        let row = match parse_step(&bytes) {
+        let row = match crate::step_parse::parse_mapped(&bytes) {
             Ok(file) => {
                 let pmi = file.pmi();
                 let target_count = pmi.datums.iter().map(|d| d.targets.len()).sum::<usize>();
@@ -1204,7 +1676,7 @@ fn cmd_kinematics(args: &[String]) -> Result<(), String> {
         }
         parts += 1;
         let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        match parse_step(&bytes) {
+        match crate::step_parse::parse_mapped(&bytes) {
             Ok(file) => {
                 let kinematics = file.kinematics();
                 let values = [
@@ -1303,7 +1775,7 @@ fn cmd_fea(args: &[String]) -> Result<(), String> {
         }
         parts += 1;
         let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        match parse_step(&bytes) {
+        match crate::step_parse::parse_mapped(&bytes) {
             Ok(file) => {
                 let features = file.fea();
                 let meshes = file.fea_meshes();
@@ -1485,7 +1957,7 @@ fn cmd_feature(args: &[String]) -> Result<(), String> {
         }
         parts += 1;
         let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        match parse_step(&bytes) {
+        match crate::step_parse::parse_mapped(&bytes) {
             Ok(file) => {
                 let features = file.features();
                 let values = [
@@ -1595,7 +2067,7 @@ fn cmd_geometry(args: &[String]) -> Result<(), String> {
         }
         parts += 1;
         let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        match parse_step(&bytes) {
+        match crate::step_parse::parse_mapped(&bytes) {
             Ok(file) => {
                 let wireframe_2d = file.wireframe_2d_geometries();
                 let values = [
@@ -1698,7 +2170,7 @@ fn cmd_annotation(args: &[String]) -> Result<(), String> {
         }
         parts += 1;
         let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        match parse_step(&bytes) {
+        match crate::step_parse::parse_mapped(&bytes) {
             Ok(file) => {
                 let annotation = file.annotations();
                 let geometries = file.tessellated_annotation_geometries();
@@ -1846,7 +2318,7 @@ fn cmd_mapping(args: &[String]) -> Result<(), String> {
         }
         parts += 1;
         let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        match parse_step(&bytes) {
+        match crate::step_parse::parse_mapped(&bytes) {
             Ok(file) => {
                 let mappings = file.mappings();
                 let camera_images = mappings
@@ -1984,47 +2456,33 @@ fn cmd_write_roundtrip(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-struct RoundtripRow {
-    part: String,
-    kind: String,
-    mode: String,
-    bodies_in: usize,
-    bodies_out: usize,
-    vertices_in: usize,
-    vertices_out: usize,
-    edges_in: usize,
-    edges_out: usize,
-    faces_in: usize,
-    faces_out: usize,
-    solids_in: usize,
-    solids_out: usize,
-    pcurves_in: usize,
-    pcurves_out: usize,
-    windows_in: usize,
-    windows_out: usize,
-    bbox_deviation: f64,
-    volume_deviation: f64,
-    no_brep: bool,
-    occurrences_in: usize,
-    occurrences_out: usize,
-    names_ok: bool,
-    transforms_ok: bool,
-    instances_ok: bool,
-    error: Option<String>,
-}
-
-fn parse_step(bytes: &[u8]) -> Result<MappedFile, String> {
-    let mut driver = Driver::new();
-    let mut mapper = GeometryMapper::new();
-    for chunk in bytes.chunks(64 * 1024) {
-        driver
-            .feed(chunk, &mut mapper)
-            .map_err(|e| format!("parse: {e}"))?;
-    }
-    driver
-        .finish(&mut mapper)
-        .map_err(|e| format!("parse: {e}"))?;
-    mapper.finalize().map_err(|e| format!("map: {e}"))
+pub(crate) struct RoundtripRow {
+    pub(crate) part: String,
+    pub(crate) kind: String,
+    pub(crate) mode: String,
+    pub(crate) bodies_in: usize,
+    pub(crate) bodies_out: usize,
+    pub(crate) vertices_in: usize,
+    pub(crate) vertices_out: usize,
+    pub(crate) edges_in: usize,
+    pub(crate) edges_out: usize,
+    pub(crate) faces_in: usize,
+    pub(crate) faces_out: usize,
+    pub(crate) solids_in: usize,
+    pub(crate) solids_out: usize,
+    pub(crate) pcurves_in: usize,
+    pub(crate) pcurves_out: usize,
+    pub(crate) windows_in: usize,
+    pub(crate) windows_out: usize,
+    pub(crate) bbox_deviation: f64,
+    pub(crate) volume_deviation: f64,
+    pub(crate) no_brep: bool,
+    pub(crate) occurrences_in: usize,
+    pub(crate) occurrences_out: usize,
+    pub(crate) names_ok: bool,
+    pub(crate) transforms_ok: bool,
+    pub(crate) instances_ok: bool,
+    pub(crate) error: Option<String>,
 }
 
 fn body_stats(bodies: &[ocad_brep::Body]) -> (usize, usize, usize, usize, usize, usize) {
@@ -2088,7 +2546,7 @@ fn body_volume_deviation(left: &[ocad_brep::Body], right: &[ocad_brep::Body]) ->
     worst
 }
 
-fn write_roundtrip_part(
+pub(crate) fn write_roundtrip_part(
     path: &Path,
     part: &str,
     kind: &str,
@@ -2130,7 +2588,7 @@ fn write_roundtrip_part(
             return row;
         }
     };
-    let file = match parse_step(&bytes) {
+    let file = match crate::step_parse::parse_mapped(&bytes) {
         Ok(file) => file,
         Err(e) => {
             row.error = Some(e);
@@ -2239,6 +2697,11 @@ fn write_roundtrip_part(
                     labels: Default::default(),
                     groups: Default::default(),
                     source: None,
+                    face_colours: BTreeMap::new(),
+                    hidden_faces: BTreeSet::new(),
+                    edge_colours: BTreeMap::new(),
+                    hidden_edges: BTreeSet::new(),
+                    hidden: false,
                 })
                 .collect();
             match ocad_step::write_parts(&parts, &ocad_step::StepWriteOptions::default()) {
@@ -2265,7 +2728,7 @@ fn write_roundtrip_part(
             return row;
         }
     }
-    let back = match parse_step(text.as_bytes()) {
+    let back = match crate::step_parse::parse_mapped(text.as_bytes()) {
         Ok(back) => back,
         Err(e) => {
             row.error = Some(format!("reparse: {e}"));
@@ -2475,7 +2938,7 @@ fn definition_body_counts(file: &MappedFile, tolerances: &Tolerances) -> BTreeMa
     counts
 }
 
-fn write_roundtrip_tsv(path: &Path, rows: &[RoundtripRow]) -> Result<(), String> {
+pub(crate) fn write_roundtrip_tsv(path: &Path, rows: &[RoundtripRow]) -> Result<(), String> {
     let mut out = String::from(
         "part\tkind\tmode\tbodies_in\tbodies_out\tvertices_in\tvertices_out\tedges_in\tedges_out\t\
 faces_in\tfaces_out\tsolids_in\tsolids_out\tpcurves_in\tpcurves_out\twindows_in\twindows_out\t\
@@ -2729,5 +3192,29 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             "unbounded curve set should be classified no_brep"
         );
         assert!(row.error.is_none(), "{:?}", row.error);
+    }
+
+    #[test]
+    fn semantic_roundtrip_preserves_merged_domains_and_reference_closure() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=COLOUR_RGB('red',1.,0.,0.);\n\
+#3=PRE_DEFINED_POINT_MARKER_SYMBOL('x');\n\
+#4=POINT_STYLE('marker',#3,POSITIVE_LENGTH_MEASURE(1.),#2);\n\
+#5=PRESENTATION_STYLE_ASSIGNMENT((#4));\n\
+#6=STYLED_ITEM('paint',(#5),#1);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let path = std::env::temp_dir().join(format!("ocad-semantic-{}.stp", std::process::id()));
+        std::fs::write(&path, text).unwrap();
+        let outcome = semantic_roundtrip_part(&path, false);
+        let _ = std::fs::remove_file(&path);
+        let outcome = outcome.unwrap();
+        assert_eq!(
+            outcome.domains,
+            vec![DocumentDomain::Annotation, DocumentDomain::Style]
+        );
+        assert_eq!(outcome.entities_in, 6);
+        assert!(outcome.entities_out >= outcome.entities_in);
+        assert!(outcome.bytes > 0);
     }
 }

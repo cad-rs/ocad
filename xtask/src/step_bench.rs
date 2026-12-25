@@ -10,6 +10,7 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use ocad_math::Tolerances;
 use ocad_step::{Driver, GeometryMapper, StepWriteOptions};
 
 use crate::bench_support::peak_rss_mb;
@@ -23,6 +24,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut keep = false;
     let mut min_mb_s: Option<f64> = None;
     let mut max_rss_mb: Option<f64> = None;
+    let mut heavy = false;
+    let mut build_bodies = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -49,6 +52,16 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 ));
             }
             "--keep" => keep = true,
+            "--profile" => {
+                i += 1;
+                match args.get(i).map(String::as_str) {
+                    Some("points") => heavy = false,
+                    Some("heavy") => heavy = true,
+                    _ => return Err("--profile must be points or heavy".to_string()),
+                }
+            }
+            "--heavy" => heavy = true,
+            "--bodies" => build_bodies = true,
             "--min-mb-s" => {
                 i += 1;
                 min_mb_s = Some(
@@ -75,9 +88,18 @@ pub fn run(args: &[String]) -> Result<(), String> {
         return Err("--size-mb must be positive".to_string());
     }
     fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    let path = dir.join(format!("synthetic_{size_mb}mb.step"));
+    let path = dir.join(if heavy {
+        format!("heavy_{size_mb}mb.step")
+    } else {
+        format!("synthetic_{size_mb}mb.step")
+    });
     if !path.exists() {
-        generate(&path, size_mb)?;
+        if heavy {
+            let layout = crate::step_bench_heavy::generate(&path, size_mb)?;
+            println!("step-bench {layout}");
+        } else {
+            generate(&path, size_mb)?;
+        }
     }
     let file_size = fs::metadata(&path)
         .map_err(|e| format!("stat {}: {e}", path.display()))?
@@ -112,8 +134,44 @@ pub fn run(args: &[String]) -> Result<(), String> {
         0.0
     };
     let rss_after_parse = peak_rss_mb();
+    if heavy {
+        let assembly = file.assembly();
+        println!(
+            "step-bench heavy: entities={} faces={} solids={} products={} occurrences={} pmi_dimensions={} pmi_tolerances={}",
+            file.entities.len(),
+            file.faces.len(),
+            file.solids.len(),
+            assembly.products.len(),
+            assembly.occurrences.len(),
+            file.pmi.dimensions.len(),
+            file.pmi.geometric_tolerances.len()
+        );
+    }
+    if build_bodies {
+        let start = Instant::now();
+        let tolerances = Tolerances::spike();
+        let mut built = 0usize;
+        let mut failed = 0usize;
+        for solid in &file.solids {
+            match ocad_step::solid_body(&file, solid.id, &tolerances) {
+                Ok(_) => built += 1,
+                Err(_) => failed += 1,
+            }
+        }
+        println!(
+            "step-bench bodies: solids={} built={} failed={} time={:.3}s",
+            file.solids.len(),
+            built,
+            failed,
+            start.elapsed().as_secs_f64()
+        );
+    }
 
-    let write_path = dir.join(format!("synthetic_{size_mb}mb.out.step"));
+    let write_path = dir.join(if heavy {
+        format!("heavy_{size_mb}mb.out.step")
+    } else {
+        format!("synthetic_{size_mb}mb.out.step")
+    });
     let write_start = Instant::now();
     let output = BufWriter::with_capacity(
         1 << 20,
@@ -163,7 +221,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     report.flush().map_err(|e| format!("flush report: {e}"))?;
 
     println!(
-        "step-bench: size={size_mb_f:.1} MB entities={} parse={parse_s:.3}s ({parse_mb_s:.1} MB/s) write={write_s:.3}s ({write_mb_s:.1} MB/s) peak_rss={peak_rss:.1} MB",
+        "step-bench: size={size_mb_f:.1} MB entities={} parse={parse_s:.3}s ({parse_mb_s:.1} MB/s) parse_rss={rss_after_parse:.1} MB write={write_s:.3}s ({write_mb_s:.1} MB/s) peak_rss={peak_rss:.1} MB",
         file.entities.len()
     );
     println!("wrote {}", out_path.display());

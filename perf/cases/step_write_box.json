@@ -1,0 +1,23 @@
+{
+  "id": "step/write-box",
+  "group": "step",
+  "requires": ["box", "step_write"],
+  "prepare": [
+    {"let": "body", "op": "box", "args": {"origin": [0.0, 0.0, 0.0], "size": [40.0, 30.0, 20.0]}}
+  ],
+  "timed": {
+    "op": "step_write",
+    "args": {"body": "$body"}
+  },
+  "verify": {
+    "expect": {
+      "valid": true,
+      "closed": true,
+      "volume": 24000.0,
+      "volume_rel": 1e-6,
+      "area": 5200.0,
+      "area_rel": 1e-4
+    }
+  },
+  "timeout_s": 60
+}

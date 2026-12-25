@@ -6,6 +6,8 @@
 //!   cargo xtask conformance fetch [--dir DIR] [--rev REV]
 //!   cargo xtask conformance report [--dir DIR] [--out DIR]
 //!   cargo xtask conformance diff --old DIR --new DIR [--out FILE]
+//!   cargo xtask conformance step [--dir DIR] [--out FILE] [--filter TEXT]
+//!   cargo xtask conformance serve (JSON-line STEP adapter on stdin/stdout)
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -53,6 +55,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
         "fetch" => cmd_fetch(&args[1..]),
         "report" => cmd_report(&args[1..]),
         "diff" => cmd_diff(&args[1..]),
+        "step" => crate::conformance_step::cmd_step(&args[1..]),
+        "serve" => crate::conformance_adapter::run(&args[1..]),
         "adapter" => crate::conformance_adapter::run(&args[1..]),
         "run" => cmd_run(&args[1..]),
         other => Err(format!("unknown conformance command {other}; {}", usage())),
@@ -60,11 +64,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
 }
 
 fn usage() -> String {
-    "usage: cargo xtask conformance <fetch|report|diff|adapter|run> [...]\
+    "usage: cargo xtask conformance <fetch|report|diff|step|serve|adapter|run> [...]\
      \n  fetch   [--dir DIR] [--rev REV]\
      \n  report  [--dir DIR] [--out DIR]\
      \n  diff    --old DIR --new DIR [--out FILE]\
-     \n  adapter (JSON-line adapter on stdin/stdout)\
+     \n  step    [--dir DIR] [--out FILE] [--filter TEXT]\
+     \n  serve   (JSON-line adapter on stdin/stdout; alias: adapter)\
      \n  run     [--family box-box] [--seed N] [--count N] [--adapter CMD] [--out FILE]"
         .into()
 }

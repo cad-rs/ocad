@@ -1,0 +1,12 @@
+id = "workpiece"
+name = "Workpiece"
+upstream = "https://github.com/geop-cad/Workpiece"
+pin = "d952a26cf8a53269cd1fc3c45b6493511156b4a2"
+license = "MIT OR Apache-2.0"
+enabled = true
+workspace = "perf/adapters/workpiece"
+toolchain = ""
+profile = "release"
+features = []
+rustflags = []
+sparse = ["/Cargo.toml", "/Cargo.lock", "/README.md", "/core/**", "/lib/**", "/ops/**", "/cad/*/Cargo.toml", "/bench/*/Cargo.toml", "/hosts/*/Cargo.toml"]

@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use ocad_draw::corpus::{missing_prerequisite, run_corpus_case_asserted, tests_root};
 use ocad_draw::suite::{
     CaseFilter, CaseOutcome, OverrideSet, Profile, RuleSet, Verdict, classify,
-    default_manifest_path, list_cases, list_grids, run_suite_case,
+    default_manifest_path, list_cases, list_grids, run_suite_cases,
 };
 
 fn run_case(root: &Path, group: &str, grid: &str, case: &str) -> (PathBuf, ocad_draw::RunReport) {
@@ -157,19 +157,21 @@ fn corpus_grid_sweep() {
     let mut tally: BTreeMap<String, usize> = BTreeMap::new();
     for grid in &grids {
         let rules = RuleSet::load(&root, &filter.group, grid);
-        for case in list_cases(&root, &filter.group, grid) {
-            if !filter.matches_case(grid, &case) {
-                continue;
-            }
-            let record = match run_suite_case(
-                &root,
-                &filter.group,
-                grid,
-                &case,
-                &rules,
-                profile,
-                overrides.as_ref(),
-            ) {
+        let selected: Vec<String> = list_cases(&root, &filter.group, grid)
+            .into_iter()
+            .filter(|case| filter.matches_case(grid, case))
+            .collect();
+        let records = run_suite_cases(
+            &root,
+            &filter.group,
+            grid,
+            &selected,
+            &rules,
+            profile,
+            overrides.as_ref(),
+        );
+        for (case, result) in selected.into_iter().zip(records) {
+            let record = match result {
                 Ok(record) => record,
                 Err(error) => {
                     failures.push(format!("{}/{grid}/{case}: {error}", filter.group));

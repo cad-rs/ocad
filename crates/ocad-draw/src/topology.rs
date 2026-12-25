@@ -380,9 +380,163 @@ pub fn bopaddpcs(session: &mut Session, args: &[String]) -> Result<String, Strin
     Ok(String::new())
 }
 
-/// `btolx shape [minTol]` / `fsameparameter shape` / `updatetolerance
-/// shape`: tolerance maintenance commands; the ocad edges already carry
-/// the tolerances their curves were built under.
+/// `btolx shape [minTol]`: lowers the edge, face, and vertex tolerances
+/// to the maintenance floor (the restored curve/surface carriers already
+/// coincide, so the pcurve deviation term is zero; the reference command's
+/// minimum is 1e-7).
+pub fn btolx(session: &mut Session, args: &[String]) -> Result<String, String> {
+    let Some(name) = args.first() else {
+        return Err(" use btolx Shape [minTol=1.e-7]\n".to_string());
+    };
+    let Some(mut body) = session.shape(name) else {
+        return Ok(" Null shape is not allowed\n".to_string());
+    };
+    let min_tol = if let Some(value) = args.get(1) {
+        value.parse::<f64>().unwrap_or(1.0e-7)
+    } else {
+        1.0e-7
+    };
+    let min_tol = min_tol.max(0.0);
+    let topo = body.topo().clone();
+    let n_edges = topo.len_edges();
+    let n_faces = topo.len_faces();
+    let n_vertices = topo.len_vertices();
+    let mut edge_faces: Vec<Vec<FaceId>> = vec![Vec::new(); n_edges];
+    for f in 0..n_faces {
+        let face = FaceId(f as u32);
+        if let Some(loops) = topo.face_loops(face) {
+            for loop_ in loops {
+                for use_ in &loop_.uses {
+                    let list = &mut edge_faces[use_.edge.0 as usize];
+                    if !list.contains(&face) {
+                        list.push(face);
+                    }
+                }
+            }
+        }
+    }
+    for (e, faces) in edge_faces.iter().enumerate() {
+        let edge = EdgeId(e as u32);
+        let Ok(geometry) = body.edge(edge) else {
+            continue;
+        };
+        if geometry.degenerated || faces.is_empty() {
+            continue;
+        }
+        // The reference's edge reduction measures the stored pcurves
+        // against the 3D curve at 24 samples; without stored pcurves the
+        // maintenance floor is the only bound available.
+        let mut max_deviation: Option<f64> = None;
+        for &face in faces {
+            let Ok(face_geometry) = body.face(face) else {
+                continue;
+            };
+            for pcurve in face_geometry
+                .pcurves
+                .iter()
+                .filter(|pcurve| pcurve.edge == edge)
+            {
+                let (t1, t2) = geometry.range;
+                if !t1.is_finite() || !t2.is_finite() {
+                    continue;
+                }
+                let mut sample_max = 0.0f64;
+                for k in 0..24 {
+                    let t = t1 + (t2 - t1) * k as f64 / 23.0;
+                    let Ok(p3) = geometry.curve.point(t) else {
+                        continue;
+                    };
+                    let uv = pcurve.curve.point(t);
+                    let Ok(p_surface) = face_geometry.surface.point(uv.x, uv.y) else {
+                        continue;
+                    };
+                    sample_max = sample_max.max((p3 - p_surface).norm());
+                }
+                max_deviation = Some(max_deviation.map_or(sample_max, |m| m.max(sample_max)));
+            }
+        }
+        let tolerance = max_deviation.map_or(min_tol, |d| d.max(min_tol));
+        let _ = body.set_edge_tolerance(edge, tolerance);
+    }
+    for f in 0..n_faces {
+        let face = FaceId(f as u32);
+        let Some(loops) = topo.face_loops(face) else {
+            continue;
+        };
+        let mut min_edge = f64::INFINITY;
+        for loop_ in loops {
+            for use_ in &loop_.uses {
+                if let Ok(geometry) = body.edge(use_.edge) {
+                    min_edge = min_edge.min(geometry.tolerance);
+                }
+            }
+        }
+        if min_edge.is_finite() {
+            let _ = body.set_face_tolerance(face, min_edge.max(min_tol));
+        }
+    }
+    for v in 0..n_vertices {
+        let vertex = VertexId(v as u32);
+        let Some(incident_edges) = topo.vertex_edges(vertex) else {
+            continue;
+        };
+        if incident_edges.is_empty() {
+            continue;
+        }
+        let Ok(vertex_point) = body.point(vertex) else {
+            continue;
+        };
+        let Ok(old_tol) = body.vertex_tolerance(vertex) else {
+            continue;
+        };
+        let mut max_distance = 0.0f64;
+        let mut incident_faces: Vec<FaceId> = Vec::new();
+        for &edge in incident_edges {
+            let Ok(geometry) = body.edge(edge) else {
+                continue;
+            };
+            let start = topo.edge_start(edge);
+            let end = topo.edge_end(edge);
+            let t = if end != Some(vertex) {
+                geometry.range.0
+            } else if start != Some(vertex) {
+                geometry.range.1
+            } else {
+                geometry.range.0
+            };
+            if let Ok(p) = geometry.curve.point(t) {
+                max_distance = max_distance.max((p - vertex_point).norm());
+            }
+            for &face in &edge_faces[edge.0 as usize] {
+                if !incident_faces.contains(&face) {
+                    incident_faces.push(face);
+                }
+            }
+        }
+        if max_distance > old_tol {
+            continue;
+        }
+        for &edge in incident_edges {
+            if let Ok(geometry) = body.edge(edge) {
+                max_distance = max_distance.max(geometry.tolerance);
+            }
+        }
+        for face in incident_faces {
+            if let Ok(geometry) = body.face(face) {
+                max_distance = max_distance.max(geometry.tolerance);
+            }
+        }
+        if max_distance <= old_tol {
+            let _ = body.set_vertex_tolerance(vertex, max_distance);
+        }
+    }
+    session.set_shape(name, body);
+    Ok(String::new())
+}
+
+/// `fsameparameter shape` / `updatetolerance shape`: tolerance
+/// maintenance commands outside the section path remain no-ops; the
+/// ocad edges already carry the tolerances their curves were built under.
 pub fn tolerance_noop(session: &mut Session, args: &[String]) -> Result<String, String> {
     let Some(name) = args.first() else {
         return Err(String::new());
@@ -1058,7 +1212,7 @@ pub fn prism(session: &mut Session, args: &[String]) -> Result<String, String> {
     {
         return prism_wire_base(session, &args[0], &base, direction);
     }
-    if !single_face(&base) {
+    if base.topo().len_faces() != 1 || base.topo().len_solids() != 0 {
         return Err("Syntax error".to_string());
     }
     let shift = Rigid3::new(Matrix3::identity(), direction);
@@ -1696,11 +1850,13 @@ pub fn halfspace(session: &mut Session, args: &[String]) -> Result<String, Strin
     }
     let mut normal = cross / len;
     let mut sense = geometry.sense;
+    let mut face_forward = true;
     for sid in 0..shape.topo().len_shells() as u32 {
         if let Some(uses) = shape.topo().shell_faces(ShellId(sid))
             && let Some(use_) = uses.iter().find(|use_| use_.face == fid)
         {
-            sense ^= !use_.sense.is_forward();
+            face_forward = use_.sense.is_forward();
+            sense ^= !face_forward;
             break;
         }
     }
@@ -1708,15 +1864,11 @@ pub fn halfspace(session: &mut Session, args: &[String]) -> Result<String, Strin
         normal = -normal;
     }
     let to_reverse = (ref_pnt - foot).dot(&normal) > 0.0;
-    let mut body = shape.clone();
+    let mut body = crate::shapes::face_body(&shape, fid)?;
     let shell = body.add_shell(
         vec![FaceUse {
-            face: fid,
-            sense: if to_reverse {
-                Sense::Reversed
-            } else {
-                Sense::Forward
-            },
+            face: FaceId(0),
+            sense: Sense::from_bool(face_forward ^ to_reverse),
         }],
         geometry.tolerance.max(t().linear),
     );
@@ -1958,6 +2110,81 @@ mod tests {
         .unwrap();
         crate::shapes::mkedge(session, &["e".into(), "c".into()]).unwrap();
         crate::boptest::wire(session, &[wire.into(), "e".into()]).unwrap();
+    }
+
+    #[test]
+    fn btolx_measures_materialized_pcurve_deviation() {
+        use ocad_geom::{Curve2, Line2, Plane};
+        use ocad_math::Tolerances;
+        let mut b = BodyBuilder::new();
+        let p = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(1.0, 1.0, 0.0),
+            Point3::new(0.0, 1.0, 0.0),
+        ];
+        let v: Vec<_> = p.iter().map(|&point| b.add_vertex(point)).collect();
+        let edges_spec = [
+            (p[0], [1.0, 0.0, 0.0], 1.0),
+            (p[1], [0.0, 1.0, 0.0], 1.0),
+            (p[2], [-1.0, 0.0, 0.0], 1.0),
+            (p[3], [0.0, -1.0, 0.0], 1.0),
+        ];
+        let mut edges = Vec::new();
+        for (k, (origin, dir, len)) in edges_spec.into_iter().enumerate() {
+            let line =
+                ocad_geom::Line3::try_new(origin, Vector3::new(dir[0], dir[1], dir[2])).unwrap();
+            let tols = Tolerances {
+                linear: 0.1,
+                ..Tolerances::spike()
+            };
+            edges.push(
+                b.add_edge(Curve3::Line(line), (0.0, len), v[k], v[(k + 1) % 4], &tols)
+                    .unwrap(),
+            );
+        }
+        let plane = Plane::try_new(
+            p[0],
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+        )
+        .unwrap();
+        let face = b
+            .add_face(
+                Surface::Plane(plane),
+                true,
+                vec![ocad_topo::Loop {
+                    uses: edges
+                        .iter()
+                        .map(|&edge| ocad_topo::EdgeUse {
+                            edge,
+                            sense: Sense::Forward,
+                        })
+                        .collect(),
+                }],
+                &Tolerances::spike(),
+            )
+            .unwrap();
+        let pcurve_line = Line2::try_new(
+            nalgebra::Point2::new(0.0, 0.001),
+            nalgebra::Vector2::new(1.0, 0.0),
+        )
+        .unwrap();
+        b.add_face_pcurve(face, edges[0], Curve2::Line(pcurve_line), (0.0, 1.0))
+            .unwrap();
+        let mut session = Session::new();
+        session.set_shape("b", b.build());
+        btolx(&mut session, &["b".into(), "1e-7".into()]).unwrap();
+        let tolerance = session
+            .shape("b")
+            .unwrap()
+            .edge(edges[0])
+            .unwrap()
+            .tolerance;
+        assert!(
+            (tolerance - 0.001).abs() <= 1.0e-9,
+            "edge tolerance {tolerance}"
+        );
     }
 
     /// The corpus chain in miniature: circle wire -> reversed inner wire

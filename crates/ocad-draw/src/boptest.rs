@@ -609,9 +609,11 @@ pub fn bcleartools(session: &mut Session, args: &[String]) -> Result<String, Str
 /// one window-clipped piece (docs/tech-selection.md §36). The stored names
 /// follow the reference (`c_<i>`), and the report lines are the reference's
 /// verbatim (`Tolerance Reached=`, `<n> curve(s) found.`, ` has no 3d
-/// curves`). Recorded divergence: the 2d pcurve mirrors are accepted as
-/// flags but not yet generated, so the per-curve `(...)` name groups stay
-/// empty.
+/// curves`). With `-2d` the parameter-space mirrors are projected from
+/// each stored 3D piece and reported in the per-curve `(...)` name groups;
+/// the reached tolerance stays the honest 3D carrier residual (the
+/// reference adds its own projection-approximation noise, see
+/// docs/tech-selection.md §44).
 pub fn bopcurves(session: &mut Session, args: &[String]) -> Result<String, String> {
     if args.len() < 2 {
         return Err(
@@ -812,7 +814,11 @@ pub(crate) fn face_uv_window(body: &ocad_brep::Body) -> (f64, f64, f64, f64) {
         let mut v_hi = f64::NEG_INFINITY;
         let mut prev: Option<(f64, f64)> = None;
         let mut any = false;
+        let mut seen_edges = std::collections::BTreeSet::new();
+        let mut full_u = false;
+        let mut full_v = false;
         for item in &bound.uses {
+            let repeated = !seen_edges.insert(item.edge);
             let Ok(geom) = body.edge(item.edge) else {
                 continue;
             };
@@ -865,9 +871,24 @@ pub(crate) fn face_uv_window(body: &ocad_brep::Body) -> (f64, f64, f64, f64) {
                     vals[k] += ((prev - vals[k]) / p).round() * p;
                 }
             };
-            let (mut us, mut vs): (Vec<f64>, Vec<f64>) = samples.iter().copied().unzip();
-            unwrap_axis(&mut us, period_u, prev.map(|q| q.0));
-            unwrap_axis(&mut vs, period_v, prev.map(|q| q.1));
+            let (mut raw_us, mut raw_vs): (Vec<f64>, Vec<f64>) = samples.iter().copied().unzip();
+            if repeated {
+                let span = |values: &[f64]| -> f64 {
+                    let lo = values.iter().copied().fold(f64::INFINITY, f64::min);
+                    let hi = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    hi - lo
+                };
+                let eps = 1.0e-7;
+                if period_u.is_some() && span(&raw_us) <= eps {
+                    full_u = true;
+                }
+                if period_v.is_some() && span(&raw_vs) <= eps {
+                    full_v = true;
+                }
+            }
+            unwrap_axis(&mut raw_us, period_u, prev.map(|q| q.0));
+            unwrap_axis(&mut raw_vs, period_v, prev.map(|q| q.1));
+            let (us, vs) = (raw_us, raw_vs);
             for &u in &us {
                 u_lo = u_lo.min(u);
                 u_hi = u_hi.max(u);
@@ -880,6 +901,28 @@ pub(crate) fn face_uv_window(body: &ocad_brep::Body) -> (f64, f64, f64, f64) {
             any = true;
         }
         if any {
+            // A seam edge used twice collapses one periodic axis onto
+            // the seam copy; expand only the axis constant along that
+            // edge (the meridian's u, the parallel's v), matching the
+            // pcurve bounds of the reference UV window.
+            if full_u && let Some(p) = period_u {
+                let base = if natural.0.is_finite() {
+                    natural.0
+                } else {
+                    0.0
+                };
+                u_lo = base;
+                u_hi = base + p;
+            }
+            if full_v && let Some(p) = period_v {
+                let base = if natural.2.is_finite() {
+                    natural.2
+                } else {
+                    0.0
+                };
+                v_lo = base;
+                v_hi = base + p;
+            }
             loop_boxes.push(((u_lo, u_hi), (v_lo, v_hi)));
         }
     }

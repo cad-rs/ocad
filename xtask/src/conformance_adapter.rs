@@ -110,6 +110,7 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "union_all",
     "difference_all",
     "write_step",
+    "sew",
     "read_step",
     "volume",
     "area",
@@ -466,33 +467,6 @@ fn cmd_cone(adapter: &mut Adapter, request: &Value) -> Reply {
     }
 }
 
-fn boolean_command(adapter: &mut Adapter, request: &Value, op: ocad_modeling::BoolOp) -> Reply {
-    let a = match adapter.solid(request, "a") {
-        Ok(body) => body,
-        Err(error) => return Reply::err(error),
-    };
-    let b = match adapter.solid(request, "b") {
-        Ok(body) => body,
-        Err(error) => return Reply::err(error),
-    };
-    match ocad_modeling::boolean_with_builder(op, &a, &b, &adapter.tolerances) {
-        Ok(body) => Reply::ok(adapter.store(body)),
-        Err(error) => Reply::err(boolean_refusal(error)),
-    }
-}
-
-fn cmd_union(adapter: &mut Adapter, request: &Value) -> Reply {
-    boolean_command(adapter, request, ocad_modeling::BoolOp::Fuse)
-}
-
-fn cmd_intersection(adapter: &mut Adapter, request: &Value) -> Reply {
-    boolean_command(adapter, request, ocad_modeling::BoolOp::Common)
-}
-
-fn cmd_difference(adapter: &mut Adapter, request: &Value) -> Reply {
-    boolean_command(adapter, request, ocad_modeling::BoolOp::Cut)
-}
-
 fn handle_list(request: &Value, key: &str) -> Result<Vec<u64>, Refusal> {
     let items = request
         .get(key)
@@ -616,6 +590,33 @@ fn cmd_mesh(adapter: &mut Adapter, request: &Value) -> Reply {
     }
 }
 
+fn boolean_command(adapter: &mut Adapter, request: &Value, op: ocad_modeling::BoolOp) -> Reply {
+    let a = match adapter.solid(request, "a") {
+        Ok(body) => body,
+        Err(error) => return Reply::err(error),
+    };
+    let b = match adapter.solid(request, "b") {
+        Ok(body) => body,
+        Err(error) => return Reply::err(error),
+    };
+    match ocad_modeling::boolean_with_builder(op, &a, &b, &adapter.tolerances) {
+        Ok(body) => Reply::ok(adapter.store(body)),
+        Err(error) => Reply::err(boolean_refusal(error)),
+    }
+}
+
+fn cmd_union(adapter: &mut Adapter, request: &Value) -> Reply {
+    boolean_command(adapter, request, ocad_modeling::BoolOp::Fuse)
+}
+
+fn cmd_intersection(adapter: &mut Adapter, request: &Value) -> Reply {
+    boolean_command(adapter, request, ocad_modeling::BoolOp::Common)
+}
+
+fn cmd_difference(adapter: &mut Adapter, request: &Value) -> Reply {
+    boolean_command(adapter, request, ocad_modeling::BoolOp::Cut)
+}
+
 fn cmd_volume(adapter: &mut Adapter, request: &Value) -> Reply {
     let body = match adapter.solid(request, "s") {
         Ok(body) => body,
@@ -710,6 +711,44 @@ fn cmd_write_step(adapter: &mut Adapter, request: &Value) -> Reply {
         Ok(text) => Reply::Ok(json!(text)),
         Err(error) => Reply::err(Refusal::failed(format!("STEP write: {error}"))),
     }
+}
+
+fn cmd_sew(adapter: &mut Adapter, request: &Value) -> Reply {
+    let Some(text) = request.get("text").and_then(Value::as_str) else {
+        return Reply::err(Refusal::invalid("`text` is not a string"));
+    };
+    let Some(tolerance) = request.get("tolerance").and_then(Value::as_f64) else {
+        return Reply::err(Refusal::invalid("`tolerance` is not a number"));
+    };
+    if !tolerance.is_finite() || tolerance <= 0.0 {
+        return Reply::err(Refusal::invalid("`tolerance` must be positive"));
+    }
+    let file = match crate::step_parse::parse_mapped(text.as_bytes()) {
+        Ok(file) => file,
+        Err(error) => return Reply::err(Refusal::invalid(error)),
+    };
+    let mut effective = adapter.tolerances;
+    if let Some(uncertainty) = file.uncertainty_mm {
+        effective.linear = effective.linear.max(uncertainty);
+    }
+    let bodies = match file.instantiated_bodies(&effective) {
+        Ok(bodies) => bodies,
+        Err(error) => return Reply::err(Refusal::invalid(format!("instantiate: {error}"))),
+    };
+    if bodies.is_empty() {
+        return Reply::err(Refusal::failed("no faces to sew"));
+    }
+    let refs: Vec<&Body> = bodies.iter().collect();
+    let mut options = ocad_healing::HealingOptions::new(effective);
+    options.sew_tolerance = tolerance;
+    let sewn = match ocad_healing::sew(&refs, &options) {
+        Ok(result) => result,
+        Err(error) => return Reply::err(Refusal::failed(format!("sew: {error}"))),
+    };
+    if sewn.body.topo().len_solids() == 0 {
+        return Reply::err(Refusal::failed("sewn faces do not close into a solid"));
+    }
+    Reply::ok(adapter.store(sewn.body))
 }
 
 fn cmd_read_step(adapter: &mut Adapter, request: &Value) -> Reply {
@@ -926,8 +965,8 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "sew",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_sew,
     },
     Command {
         name: "read_step",
@@ -1250,15 +1289,8 @@ fn boolean_refusal(error: ocad_modeling::BoolError) -> Refusal {
 }
 
 fn body_volume(body: &Body, t: &Tolerances) -> Result<f64, Refusal> {
-    let solids = body.topo().len_solids();
-    if solids == 0 {
-        if body.topo().len_faces() > 0 {
-            return Err(Refusal::failed("shape has no solid"));
-        }
-        return Ok(0.0);
-    }
     let mut total = 0.0;
-    for index in 0..solids {
+    for index in 0..body.topo().len_solids() {
         let value = ocad_topoalgo::solid_volume(body, SolidId(index as u32), t)
             .map_err(|error| Refusal::failed(format!("volume: {error}")))?;
         total += value;
@@ -1267,111 +1299,62 @@ fn body_volume(body: &Body, t: &Tolerances) -> Result<f64, Refusal> {
 }
 
 fn body_area(body: &Body, t: &Tolerances) -> Result<f64, Refusal> {
-    let solids = body.topo().len_solids();
-    if solids == 0 {
-        if body.topo().len_faces() > 0 {
-            return Err(Refusal::failed("shape has no solid"));
-        }
-        return Ok(0.0);
-    }
     let mut total = 0.0;
-    for index in 0..solids {
-        let value = ocad_topoalgo::solid_area(body, SolidId(index as u32), t)
-            .map_err(|error| Refusal::failed(format!("area: {error}")))?;
-        total += value;
+    if body.topo().len_solids() > 0 {
+        for index in 0..body.topo().len_solids() {
+            let value = ocad_topoalgo::solid_area(body, SolidId(index as u32), t)
+                .map_err(|error| Refusal::failed(format!("area: {error}")))?;
+            total += value;
+        }
+    } else {
+        for index in 0..body.topo().len_faces() {
+            let face = FaceId(index as u32);
+            let use_ = FaceUse {
+                face,
+                sense: ocad_topo::Sense::Forward,
+            };
+            let value = ocad_topoalgo::face_area(body, &use_, t)
+                .map_err(|error| Refusal::failed(format!("area: {error}")))?;
+            total += value;
+        }
     }
     Ok(total)
 }
 
 fn check_body(body: &Body, t: &Tolerances) -> Vec<String> {
+    let options = ocad_healing::HealingOptions::new(*t);
+    let analysis = ocad_healing::analyze(body, &options);
     let mut issues = Vec::new();
-    let solids = body.topo().len_solids();
-    if solids == 0 {
-        if body.topo().len_faces() > 0 {
-            issues.push("shape has no solid".to_string());
-        }
-        return issues;
-    }
-    for index in 0..solids {
-        let solid = SolidId(index as u32);
-        let faces = match body.solid_faces(solid) {
-            Ok(faces) => faces,
-            Err(error) => {
-                issues.push(format!("solid {index}: {error}"));
-                continue;
-            }
-        };
-        let mut uses: BTreeMap<EdgeId, usize> = BTreeMap::new();
-        for face_use in faces {
-            let Some(loops) = body.topo().face_loops(face_use.face) else {
-                issues.push(format!(
-                    "solid {index}: face {} has no loops",
-                    face_use.face.0
-                ));
-                continue;
-            };
-            for loop_ in loops {
-                for use_ in &loop_.uses {
-                    let degenerate = body
-                        .edge(use_.edge)
-                        .is_ok_and(|geometry| geometry.degenerated);
-                    if !degenerate {
-                        *uses.entry(use_.edge).or_default() += 1;
-                    }
-                }
-            }
-        }
-        for (edge, count) in &uses {
-            if *count != 2 {
-                issues.push(format!("solid {index}: edge {} used {count} times", edge.0));
-                break;
-            }
-        }
-        match ocad_topoalgo::solid_volume(body, solid, t) {
-            Ok(volume) if volume.is_finite() && volume > 0.0 => {}
-            Ok(volume) => issues.push(format!("solid {index}: non-positive volume {volume}")),
-            Err(error) => issues.push(format!("solid {index}: volume: {error}")),
+    for defect in analysis.defects {
+        if defect.is_validity_failure() {
+            issues.push(format!("{defect:?}"));
         }
     }
     issues
 }
 
 fn read_step_body(text: &str, t: Tolerances) -> Result<Body, Refusal> {
-    let mut driver = ocad_step::Driver::new();
-    let mut mapper = ocad_step::GeometryMapper::new();
-    driver
-        .feed(text.as_bytes(), &mut mapper)
-        .map_err(|error| Refusal::failed(format!("STEP parse: {error}")))?;
-    driver
-        .finish(&mut mapper)
-        .map_err(|error| Refusal::failed(format!("STEP parse: {error}")))?;
-    let file = mapper
-        .finalize()
-        .map_err(|error| Refusal::failed(format!("STEP map: {error}")))?;
-    let mut bodies = Vec::new();
-    for solid in &file.solids {
-        let body = ocad_step::solid_body(&file, solid.id, &t)
-            .map_err(|error| Refusal::failed(format!("STEP body: {error}")))?;
-        bodies.push(body);
+    let file = crate::step_parse::parse_mapped(text.as_bytes()).map_err(Refusal::invalid)?;
+    let mut effective = t;
+    if let Some(uncertainty) = file.uncertainty_mm {
+        effective.linear = effective.linear.max(uncertainty);
     }
-    if bodies.is_empty() {
-        for model in &file.shell_models {
-            let body = ocad_step::shell_model_body(&file, model.id, &t)
-                .map_err(|error| Refusal::failed(format!("STEP body: {error}")))?;
-            bodies.push(body);
-        }
+    let bodies = file
+        .instantiated_bodies(&effective)
+        .map_err(|error| Refusal::invalid(format!("instantiate: {error}")))?;
+    let mut iter = bodies.into_iter();
+    let Some(first) = iter.next() else {
+        return Err(Refusal::invalid("no bodies in file"));
+    };
+    if iter.len() == 0 {
+        return Ok(first);
     }
-    match bodies.len() {
-        0 => Err(Refusal::failed("STEP file holds no solid")),
-        1 => Ok(bodies.remove(0)),
-        _ => {
-            let mut combined = Body::new();
-            for body in &bodies {
-                append_body(&mut combined, body)?;
-            }
-            Ok(combined)
-        }
+    let mut combined = Body::new();
+    append_body(&mut combined, &first)?;
+    for body in iter {
+        append_body(&mut combined, &body)?;
     }
+    Ok(combined)
 }
 
 fn append_body(dst: &mut Body, src: &Body) -> Result<(), Refusal> {
@@ -1538,6 +1521,7 @@ mod tests {
                 "union_all",
                 "difference_all",
                 "write_step",
+                "sew",
                 "read_step",
                 "volume",
                 "area",

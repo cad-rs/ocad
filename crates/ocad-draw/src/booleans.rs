@@ -210,8 +210,19 @@ pub(crate) fn boolean_many(
             Ok(fuse_list(&all)?.unwrap_or_default())
         }
         MultiOp::Common => {
-            let all: Vec<_> = objects.iter().chain(tools).cloned().collect();
-            Ok(common_list(&all)?.unwrap_or_default())
+            if objects.is_empty() || tools.is_empty() {
+                let all: Vec<_> = objects.iter().chain(tools).cloned().collect();
+                return Ok(common_list(&all)?.unwrap_or_default());
+            }
+            let objects_union = fuse_list(objects)?.unwrap_or_default();
+            let tools_union = fuse_list(tools)?.unwrap_or_default();
+            ocad_modeling::boolean_with_builder(
+                ocad_modeling::BoolOp::Common,
+                &objects_union,
+                &tools_union,
+                &t(),
+            )
+            .map_err(|e| format!("{e}"))
         }
         MultiOp::Cut => match fuse_list(objects)? {
             Some(base) => cut_list(base, tools),
@@ -255,7 +266,20 @@ pub fn bsection(session: &mut Session, args: &[String]) -> Result<String, String
         _ => return Ok(" Null shapes are not allowed \n".to_string()),
     };
     if a_s1.topo().len_faces() != 1 || a_s2.topo().len_faces() != 1 {
-        return Err("bsection: only the face-face form is carried by this slice".to_string());
+        let result = ocad_modeling::section_with_builder(&a_s1, &a_s2, &t())
+            .map_err(|e| format!("bsection: {e}"))?;
+        session.set_shape(&args[0], result);
+        return Ok(String::new());
+    }
+    // The face-pair solver can also handle a single-face pair; prefer its
+    // trimmed result when the face/face stage produced section curves,
+    // otherwise keep the direct surface-pair solver below.
+    if let Ok((result, from_ff)) = ocad_modeling::section_with_builder_ff(&a_s1, &a_s2, &t())
+        && from_ff
+        && result.topo().len_edges() > 0
+    {
+        session.set_shape(&args[0], result);
+        return Ok(String::new());
     }
     // The flag tail: every token is consumed silently (the approximation
     // and pcurve flags have no ocad carrier effect yet).
@@ -305,7 +329,14 @@ pub fn bsection(session: &mut Session, args: &[String]) -> Result<String, String
         b.add_edge_unchecked(curve, (piece.first, piece.last), vs, ve, weld_tol)
             .map_err(|e| format!("bsection: {e}"))?;
     }
-    session.set_shape(&args[0], b.build());
+    let mut body = b.build();
+    if body.topo().len_edges() == 0
+        && let Ok(result) = ocad_modeling::section_with_builder(&a_s1, &a_s2, &t())
+        && result.topo().len_edges() > 0
+    {
+        body = result;
+    }
+    session.set_shape(&args[0], body);
     Ok(String::new())
 }
 
@@ -419,6 +450,82 @@ mod tests {
             length += sum * h / 3.0;
         }
         assert!(length > 0.0 && length.is_finite(), "{length}");
+    }
+
+    /// A fuse chain whose intermediate result carries two disjoint solids
+    /// must keep every component when the next operand bridges them.
+    #[test]
+    fn multi_solid_fuse_chain_keeps_bridged_components() {
+        let mut s = Session::new();
+        for args in [
+            vec!["b1", "40", "10", "10"],
+            vec!["b2", "0", "0", "30", "40", "10", "10"],
+            vec!["b3", "10", "10", "40"],
+            vec!["b4", "30", "0", "0", "10", "10", "40"],
+        ] {
+            box_cmd(
+                &mut s,
+                &args.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+            )
+            .unwrap();
+        }
+        bfuse(&mut s, &["ab".into(), "b1".into(), "b2".into()]).unwrap();
+        bfuse(&mut s, &["abc".into(), "ab".into(), "b3".into()]).unwrap();
+        bfuse(&mut s, &["all".into(), "abc".into(), "b4".into()]).unwrap();
+        let body = s.shape("all").unwrap();
+        let volume = ocad_topoalgo::solid_volume(&body, ocad_topo::SolidId(0), &t()).unwrap();
+        let area = ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &t()).unwrap();
+        assert!((volume - 12000.0).abs() < 1.0e-6, "volume={volume}");
+        assert!((area - 4800.0).abs() < 1.0e-6, "area={area}");
+        assert_eq!(body.topo().len_faces(), 32);
+    }
+
+    /// The multi-operand Common uses the union of each operand group, as
+    /// the reference `BuildBOP` does for the objects and tools groups.
+    #[test]
+    fn multi_operand_common_intersects_group_unions() {
+        let mut s = Session::new();
+        for args in [
+            vec!["b1", "40", "10", "10"],
+            vec!["b2", "0", "0", "30", "40", "10", "10"],
+            vec!["b3", "10", "10", "40"],
+            vec!["b4", "30", "0", "0", "10", "10", "40"],
+        ] {
+            box_cmd(
+                &mut s,
+                &args.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+            )
+            .unwrap();
+        }
+        let objects = [s.shape("b1").unwrap(), s.shape("b2").unwrap()];
+        let tools = [s.shape("b3").unwrap(), s.shape("b4").unwrap()];
+        let result = boolean_many(MultiOp::Common, &objects, &tools).unwrap();
+        let mut volume = 0.0;
+        let mut area = 0.0;
+        for index in 0..result.topo().len_solids() as u32 {
+            let solid = ocad_topo::SolidId(index);
+            volume += ocad_topoalgo::solid_volume(&result, solid, &t()).unwrap();
+            area += ocad_topoalgo::solid_area(&result, solid, &t()).unwrap();
+        }
+        assert!((volume - 4000.0).abs() < 1.0e-6, "volume={volume}");
+        assert!((area - 2400.0).abs() < 1.0e-6, "area={area}");
+    }
+
+    /// A cylinder and a sphere tangent along the top rim: the section is
+    /// the full rim circle, including the boundary pieces.
+    #[test]
+    fn tangent_cylinder_sphere_bopsection_keeps_the_full_circle() {
+        let mut s = Session::new();
+        crate::primitives::pcylinder(&mut s, &["cyl".into(), "4".into(), "8".into()]).unwrap();
+        crate::shapes::psphere(&mut s, &["sph".into(), "4".into()]).unwrap();
+        crate::transform::ttranslate(&mut s, &["sph".into(), "0".into(), "0".into(), "8".into()])
+            .unwrap();
+        bop(&mut s, &["cyl".into(), "sph".into()]).unwrap();
+        bopsection(&mut s, &["sec".into()]).unwrap();
+        let body = s.shape("sec").unwrap();
+        let length = crate::props::length_of(&body).unwrap();
+        let expected = 8.0 * std::f64::consts::PI;
+        assert!((length - expected).abs() < 1.0e-6, "length={length}");
     }
 
     #[test]

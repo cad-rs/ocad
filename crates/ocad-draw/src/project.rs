@@ -190,7 +190,7 @@ pub(crate) fn pcurve_over_range(
     curve: &Curve3,
     range: (f64, f64),
 ) -> Option<Curve2> {
-    const PCURVE_SAMPLES: usize = 129;
+    const PCURVE_SAMPLES: usize = 513;
     let period_u = crate::intersect::u_period_of(surface);
     let period_v = crate::intersect::v_period_of(surface);
     let mut previous: Option<(f64, f64)> = None;
@@ -230,7 +230,7 @@ fn refine_uv_from(
     let (u0, u1, v0, v1) = surface.uv_bounds();
     let clamp_u = crate::intersect::u_period_of(surface).is_none();
     let clamp_v = crate::intersect::v_period_of(surface).is_none();
-    for _ in 0..16 {
+    for _ in 0..64 {
         let q = crate::intersect::surface_point(surface, u, v).ok()?;
         let r = q - p;
         if r.norm() <= 1.0e-13 * (1.0 + p.coords.norm()) {
@@ -267,7 +267,7 @@ fn refine_uv_from(
         }
     }
     let q = crate::intersect::surface_point(surface, u, v).ok()?;
-    ((q - p).norm() <= 1.0e-8 * (1.0 + p.coords.norm())).then_some((u, v))
+    ((q - p).norm() <= 1.0e-13 * (1.0 + p.coords.norm())).then_some((u, v))
 }
 
 /// The shared dense-sample interpolation pipeline (project pcurves and

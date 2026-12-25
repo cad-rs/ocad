@@ -491,7 +491,9 @@ impl Surface {
     /// this closed form; the DRAW intersection probe keeps [`Self::analytic`]
     /// so an extrusion stays in its swept parameterization there.
     pub fn analytic_primitive(&self) -> Option<ocad_geom::AnalyticSurface> {
-        if let Surface::Extrusion(s) = self {
+        if ocad_kernel::fast_path::fast_path_enabled()
+            && let Surface::Extrusion(s) = self
+        {
             return s
                 .as_plane()
                 .or_else(|| s.as_plane_geometric())
@@ -620,6 +622,163 @@ impl Surface {
             Surface::Revolution(s) => Surface::Revolution(s.transformed(t)),
             Surface::Extrusion(s) => Surface::Extrusion(s.transformed(t)),
             Surface::Offset(s) => Surface::Offset(Box::new(s.transformed(t))),
+        }
+    }
+
+    /// The face-domain sampling ladder over `window`: sample counts along
+    /// `u` and `v` for the walk seed search, keyed on the carrier kind
+    /// (cylinder/sphere/cone curvature angle, torus ring and tube radii,
+    /// extrusion/revolution 15, spline distinct-knot x degree with pole
+    /// curvature analysis and anisotropy, default 10). Both directions
+    /// clamp to [10, 50] except the cylinder's lower bound 2.
+    pub fn domain_sample_counts(&self, window: ((f64, f64), (f64, f64))) -> (usize, usize) {
+        let ((u0, u1), (v0, v1)) = window;
+        let span_u = (u1 - u0).abs();
+        let span_v = (v1 - v0).abs();
+        let span_u = if span_u.is_finite() { span_u } else { 2.0e5 };
+        let span_v = if span_v.is_finite() { span_v } else { 2.0e5 };
+        const DEFLECTION: f64 = 1.0e-2;
+        const ANGULAR: f64 = 1.0e-12;
+        let max_angle = |radius: f64| -> f64 {
+            if radius > DEFLECTION {
+                2.0 * (1.0 - DEFLECTION / radius).acos()
+            } else {
+                std::f64::consts::FRAC_PI_2
+            }
+        };
+        let count_from_angle = |span: f64, angle: f64| -> i64 {
+            if angle > ANGULAR {
+                (span / angle).floor() as i64
+            } else {
+                0
+            }
+        };
+        let clamp = |value: i64, lo: i64, hi: i64| -> usize { value.clamp(lo, hi) as usize };
+        match self {
+            Surface::Plane(_) => (10, 10),
+            Surface::Cylinder(s) => {
+                let angle = max_angle(s.radius());
+                let nbsu = count_from_angle(span_u, angle);
+                let nbsv = ((span_v as i64) / 10).max(2);
+                (clamp(nbsu, 2, 50), clamp(nbsv, 2, 50))
+            }
+            Surface::Cone(s) => {
+                let radial = |v: f64| {
+                    let p = s.point(0.0, v);
+                    let rel = p - s.apex();
+                    let axis = s.axis();
+                    (rel - axis * rel.dot(&axis)).norm()
+                };
+                let radius = radial(v0).max(radial(v1));
+                let angle = max_angle(radius);
+                let nbsu = count_from_angle(span_u, angle);
+                let nbsv = (span_v as i64) / 10;
+                (clamp(nbsu, 10, 50), clamp(nbsv, 10, 50))
+            }
+            Surface::Sphere(s) => {
+                let angle = max_angle(s.radius());
+                let nbsu = count_from_angle(span_u, angle);
+                let nbsv = count_from_angle(span_v, angle);
+                (clamp(nbsu, 10, 50), clamp(nbsv, 10, 50))
+            }
+            Surface::Torus(s) => {
+                let major = s.major_radius();
+                let minor = s.minor_radius();
+                let ring = |v: f64| (major + minor * v.cos()).abs();
+                let radius_u = ring(v0).max(ring(v1));
+                let radius_v = minor.abs();
+                let nbsu = count_from_angle(span_u, max_angle(radius_u));
+                let nbsv = count_from_angle(span_v, max_angle(radius_v));
+                (clamp(nbsu, 10, 50), clamp(nbsv, 10, 50))
+            }
+            Surface::Extrusion(_) => {
+                let nbsu = 15i64;
+                let nbsv = ((span_v as i64) / 10).max(15);
+                (clamp(nbsu, 15, 50), clamp(nbsv, 15, 50))
+            }
+            Surface::Revolution(_) => (15, 15),
+            Surface::Spline(s) => {
+                let knots = |ks: &[f64]| -> i64 {
+                    let mut count = 0i64;
+                    let mut previous: Option<f64> = None;
+                    for &k in ks {
+                        if previous != Some(k) {
+                            count += 1;
+                            previous = Some(k);
+                        }
+                    }
+                    count.max(1)
+                };
+                let mut nbsu = (knots(s.knots_u()) * s.degree_u() as i64).max(4);
+                let mut nbsv = (knots(s.knots_v()) * s.degree_v() as i64).max(4);
+                if nbsu > 10 || nbsv > 10 {
+                    let row = |j: usize, i: usize| -> [f64; 3] {
+                        let c = s.controls()[j * s.n_u() + i];
+                        [c.x, c.y, c.z]
+                    };
+                    let curvature_changes = |along_u: bool| -> i64 {
+                        let lines = if along_u { s.n_v() } else { s.n_u() };
+                        let length = if along_u { s.n_u() } else { s.n_v() };
+                        let mut changes = 0i64;
+                        for line in 0..lines {
+                            if length < 3 {
+                                continue;
+                            }
+                            let point = |k: usize| -> [f64; 3] {
+                                if along_u { row(line, k) } else { row(k, line) }
+                            };
+                            let second = |k: usize| -> [f64; 3] {
+                                let a = point(k);
+                                let b = point(k + 1);
+                                let c = point(k + 2);
+                                [
+                                    c[0] - 2.0 * b[0] + a[0],
+                                    c[1] - 2.0 * b[1] + a[1],
+                                    c[2] - 2.0 * b[2] + a[2],
+                                ]
+                            };
+                            let mut previous = second(0);
+                            let mut sign = 1i64;
+                            let mut local = 0i64;
+                            for k in 1..(length - 2) {
+                                let next = second(k);
+                                let dot = previous[0] * next[0]
+                                    + previous[1] * next[1]
+                                    + previous[2] * next[2];
+                                previous = next;
+                                if dot > 1.0e-7 || dot < -1.0e-7 {
+                                    if dot > 0.0 {
+                                        if sign == -1 {
+                                            sign = 1;
+                                            local += 1;
+                                        }
+                                    } else if sign == 1 {
+                                        sign = -1;
+                                        local += 1;
+                                    }
+                                }
+                            }
+                            changes = changes.max(local);
+                        }
+                        changes
+                    };
+                    nbsu = curvature_changes(true) + 5;
+                    nbsv = curvature_changes(false) + 5;
+                }
+                nbsu = nbsu.clamp(10, 50);
+                nbsv = nbsv.clamp(10, 50);
+                let (ru, rv) = s.resolution(1.0);
+                if ru.is_finite() && rv.is_finite() && ru > 0.0 && rv > 0.0 {
+                    let ratio = (span_u / ru) / (span_v / rv);
+                    if ratio >= 10.0 {
+                        nbsu = (nbsu * 2).min(50);
+                    } else if ratio <= 0.1 {
+                        nbsv = (nbsv * 2).min(50);
+                    }
+                }
+                (nbsu as usize, nbsv as usize)
+            }
+            Surface::Offset(_) => (10, 10),
         }
     }
 
@@ -1114,6 +1273,9 @@ impl ExtrusionSurface {
     /// directions are perpendicular). A degree-one two-pole spline basis
     /// is a straight line too.
     pub fn as_plane_geometric(&self) -> Option<ocad_geom::Plane> {
+        if !ocad_kernel::fast_path::fast_path_enabled() {
+            return None;
+        }
         let line = straight_basis_line(&self.basis).or_else(|| match &self.basis {
             Curve3::Spline(spline) => spline.straight().map(|(line, _)| line),
             _ => None,
@@ -1138,6 +1300,9 @@ impl ExtrusionSurface {
     /// extrusion direction is perpendicular to it (the parameterization
     /// matches exactly).
     pub fn as_plane(&self) -> Option<ocad_geom::Plane> {
+        if !ocad_kernel::fast_path::fast_path_enabled() {
+            return None;
+        }
         let line = straight_basis_line(&self.basis)?;
         let direction = line.derivative();
         let len = direction.norm();
@@ -1154,6 +1319,9 @@ impl ExtrusionSurface {
     /// The equivalent right circular cylinder when the basis is a circle
     /// and the extrusion direction is parallel to its plane normal.
     pub fn as_cylinder(&self) -> Option<ocad_geom::Cylinder> {
+        if !ocad_kernel::fast_path::fast_path_enabled() {
+            return None;
+        }
         let circle = circle_basis(&self.basis)?;
         if circle.normal().cross(&self.dir).norm() > 1.0e-9 {
             return None;
@@ -2152,5 +2320,100 @@ mod compound_tests {
         eprintln!("DBG converged {converged}");
         eprintln!("DBG uvs {:?}", &unknowns[3..9]);
         assert!(converged, "corner Newton must converge");
+    }
+
+    #[test]
+    fn domain_sample_counts_follow_the_reference_ladder() {
+        let plane = Surface::Plane(
+            ocad_geom::Plane::try_new(
+                Point3::origin(),
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            plane.domain_sample_counts(((0.0, 1.0), (0.0, 1.0))),
+            (10, 10)
+        );
+
+        let cylinder = Surface::Cylinder(
+            ocad_geom::Cylinder::try_new(
+                Point3::origin(),
+                Vector3::new(0.0, 0.0, 1.0),
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+                25.0,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            cylinder.domain_sample_counts(((0.0, std::f64::consts::TAU), (0.0, 100.0))),
+            (50, 10)
+        );
+
+        let sphere = Surface::Sphere(
+            ocad_geom::Sphere::try_new(
+                Point3::origin(),
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+                Vector3::new(0.0, 0.0, 1.0),
+                1.0,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            sphere.domain_sample_counts((
+                (0.0, std::f64::consts::TAU),
+                (-std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2)
+            )),
+            (22, 11)
+        );
+
+        let circle = Curve3::Circle(
+            Circle3::try_new(
+                Point3::origin(),
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 0.0, 1.0),
+                2.0,
+            )
+            .unwrap(),
+        );
+        let extrusion = Surface::Extrusion(
+            ExtrusionSurface::try_new(circle.clone(), Vector3::new(0.0, 0.0, 1.0)).unwrap(),
+        );
+        assert_eq!(
+            extrusion.domain_sample_counts(((0.0, 1.0), (0.0, 500.0))),
+            (15, 50)
+        );
+        let revolution = Surface::Revolution(
+            RevolutionSurface::try_new(circle, Point3::origin(), Vector3::new(0.0, 0.0, 1.0))
+                .unwrap(),
+        );
+        assert_eq!(
+            revolution.domain_sample_counts(((0.0, std::f64::consts::TAU), (0.0, 1.0))),
+            (15, 15)
+        );
+
+        let controls = vec![
+            nalgebra::Vector4::new(0.0, 0.0, 0.0, 1.0),
+            nalgebra::Vector4::new(1.0, 0.0, 0.0, 1.0),
+            nalgebra::Vector4::new(0.0, 1.0, 0.0, 1.0),
+            nalgebra::Vector4::new(1.0, 1.0, 0.0, 1.0),
+        ];
+        let spline = Surface::Spline(
+            ocad_geom::BSplineSurface::try_new(
+                1,
+                1,
+                vec![0.0, 0.0, 1.0, 1.0],
+                vec![0.0, 0.0, 1.0, 1.0],
+                controls,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            spline.domain_sample_counts(((0.0, 1.0), (0.0, 1.0))),
+            (10, 10)
+        );
     }
 }

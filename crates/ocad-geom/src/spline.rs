@@ -1260,24 +1260,110 @@ impl BSplineSurface {
         crate::Plane::try_new(origin, x_dir, y_dir).ok()
     }
 
-    /// The geometric plane of an affine bilinear patch: degree one in both
-    /// directions, four equal-weight corners forming a parallelogram at
-    /// any angle. The frame is orthonormal with its first axis along the
-    /// patch's `u` direction; unlike [`Self::planar_view`] the parameters
+    /// The geometric plane of a planar spline surface: an affine bilinear
+    /// patch, or any spline whose control points lie in one plane. The frame
+    /// is orthonormal with its normal matching the parameterization's
+    /// `Su x Sv` orientation; unlike [`Self::planar_view`] the parameters
     /// are not preserved.
     pub fn plane_carrier(&self) -> Option<crate::Plane> {
-        let patch = self.affine_patch()?;
-        let x_norm = patch.x.norm();
-        let normal = patch.x.cross(&patch.y);
-        let n_norm = normal.norm();
-        if x_norm <= 1.0e-12 || n_norm <= 1.0e-12 {
+        if let Some(patch) = self.affine_patch() {
+            let x_norm = patch.x.norm();
+            let normal = patch.x.cross(&patch.y);
+            let n_norm = normal.norm();
+            if x_norm <= 1.0e-12 || n_norm <= 1.0e-12 {
+                return None;
+            }
+            let x_dir = patch.x / x_norm;
+            // The frame's second axis lies in the patch, perpendicular to the
+            // first: the frame's normal is then the patch's.
+            let y_dir = normal.cross(&x_dir) / n_norm;
+            return crate::Plane::try_new(patch.origin, x_dir, y_dir).ok();
+        }
+        self.coplanar_plane()
+    }
+
+    /// The plane through all control points of a non-degenerate spline with
+    /// positive weights. This covers planar surfaces whose parameterization
+    /// is not bilinear (for example a degree-two patch with a still row of
+    /// control points).
+    fn coplanar_plane(&self) -> Option<crate::Plane> {
+        let points: Vec<Point3<f64>> = self
+            .controls
+            .iter()
+            .map(|c| {
+                (c.w.is_finite()
+                    && c.w > 0.0
+                    && c.x.is_finite()
+                    && c.y.is_finite()
+                    && c.z.is_finite())
+                .then_some(Point3::new(c.x, c.y, c.z))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let p0 = *points.first()?;
+        let scale = points
+            .iter()
+            .fold(1.0_f64, |acc, p| acc.max(p.coords.norm()));
+        let tol = 1.0e-9 * scale;
+        let e1 = points.iter().map(|p| p - p0).find(|v| v.norm() > tol)?;
+        let normal = points
+            .iter()
+            .filter_map(|p| {
+                let v = p - p0;
+                let n = e1.cross(&v);
+                (n.norm() > tol * e1.norm()).then_some(n)
+            })
+            .next()?
+            .normalize();
+        if points.iter().any(|p| (p - p0).dot(&normal).abs() > tol) {
             return None;
         }
-        let x_dir = patch.x / x_norm;
-        // The frame's second axis lies in the patch, perpendicular to the
-        // first: the frame's normal is then the patch's.
-        let y_dir = normal.cross(&x_dir) / n_norm;
-        crate::Plane::try_new(patch.origin, x_dir, y_dir).ok()
+        let ((u0, u1), (v0, v1)) = self.domain();
+        if !(u0.is_finite()
+            && u1.is_finite()
+            && v0.is_finite()
+            && v1.is_finite()
+            && u1 > u0
+            && v1 > v0)
+        {
+            return None;
+        }
+        let grid = 4usize;
+        let mut alignment = 0.0_f64;
+        'orient: for iu in 0..=grid {
+            for iv in 0..=grid {
+                let u = u0 + (u1 - u0) * iu as f64 / grid as f64;
+                let v = v0 + (v1 - v0) * iv as f64 / grid as f64;
+                let Ok((_, du, dv)) = self.point_and_derivatives(u, v) else {
+                    continue;
+                };
+                let cross = du.cross(&dv);
+                if cross.norm() > 1.0e-12 * du.norm() * dv.norm() {
+                    alignment = cross.dot(&normal);
+                    break 'orient;
+                }
+            }
+        }
+        if alignment == 0.0 {
+            return None;
+        }
+        let normal = if alignment < 0.0 { -normal } else { normal };
+        let (uc, vc) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
+        let origin = self.point(uc, vc).ok()?;
+        let x_dir = self
+            .u_derivative(uc, vc)
+            .ok()
+            .filter(|d| d.norm() > 1.0e-12)
+            .map(|d| d.normalize())
+            .unwrap_or_else(|| {
+                let axis = if normal.x.abs() < 0.9 {
+                    nalgebra::Vector3::x()
+                } else {
+                    nalgebra::Vector3::y()
+                };
+                (axis - normal * axis.dot(&normal)).normalize()
+            });
+        let y_dir = normal.cross(&x_dir);
+        crate::Plane::try_new(origin, x_dir, y_dir).ok()
     }
 
     /// The exact `(u, v)` of a point on a bilinear patch (degree one in
@@ -1481,6 +1567,94 @@ impl BSplineSurface {
     /// pre-scaled), row-major `index = j * n_u + i`.
     pub fn controls(&self) -> &[Vector4<f64>] {
         &self.controls
+    }
+
+    /// The parameter increments that move the surface point by `tol` along
+    /// each axis, from the control-net derivative bound (the reference's
+    /// surface resolution): the largest derivative the net's differences
+    /// allow, weights included, inverted and scaled by `tol`.
+    pub fn resolution(&self, tol: f64) -> (f64, f64) {
+        let rational = self.controls.iter().any(|c| (c.w - 1.0).abs() > 1.0e-12);
+        let min_weight = self
+            .controls
+            .iter()
+            .map(|c| c.w)
+            .fold(f64::INFINITY, f64::min);
+        let inv_span = |knots: &[f64], i: usize, degree: usize| -> f64 {
+            let d = knots[i + degree] - knots[i];
+            if d.abs() > 0.0 { 1.0 / d } else { 0.0 }
+        };
+        let weighted_diff = |a: Vector4<f64>, b: Vector4<f64>, p: Vector4<f64>| -> f64 {
+            let dx = ((p.x - a.x) * a.w - (p.x - b.x) * b.w).abs();
+            let dy = ((p.y - a.y) * a.w - (p.y - b.y) * b.w).abs();
+            let dz = ((p.z - a.z) * a.w - (p.z - b.z) * b.w).abs();
+            dx + dy + dz
+        };
+        let mut max_du = 0.0f64;
+        for i in 1..self.n_u {
+            let inv = inv_span(&self.knots_u, i, self.degree_u);
+            if !rational {
+                for j in 0..self.n_v {
+                    let a = self.controls[j * self.n_u + i];
+                    let b = self.controls[j * self.n_u + i - 1];
+                    let v = (a.x - b.x).abs() + (a.y - b.y).abs() + (a.z - b.z).abs();
+                    max_du = max_du.max(v * inv);
+                }
+            } else {
+                let lo_u = i.saturating_sub(self.degree_u + 1);
+                let hi_u = (i + 2 * self.degree_u + 1).min(self.n_u - 1);
+                for j in 0..self.n_v {
+                    let lo_v = j.saturating_sub(self.degree_v + 1);
+                    let hi_v = (j + 2 * self.degree_v + 1).min(self.n_v - 1);
+                    let pi = self.controls[j * self.n_u + i];
+                    let pm = self.controls[j * self.n_u + i - 1];
+                    for pp in lo_u..=hi_u {
+                        for qq in lo_v..=hi_v {
+                            let p = self.controls[qq * self.n_u + pp];
+                            max_du = max_du.max(weighted_diff(pi, pm, p) * inv);
+                        }
+                    }
+                }
+            }
+        }
+        if rational && min_weight > 0.0 {
+            max_du /= min_weight;
+        }
+        max_du *= self.degree_u as f64 * std::f64::consts::SQRT_2;
+        let mut max_dv = 0.0f64;
+        for i in 1..self.n_v {
+            let inv = inv_span(&self.knots_v, i, self.degree_v);
+            if !rational {
+                for j in 0..self.n_u {
+                    let a = self.controls[i * self.n_u + j];
+                    let b = self.controls[(i - 1) * self.n_u + j];
+                    let v = (a.x - b.x).abs() + (a.y - b.y).abs() + (a.z - b.z).abs();
+                    max_dv = max_dv.max(v * inv);
+                }
+            } else {
+                let lo_v = i.saturating_sub(self.degree_v + 1);
+                let hi_v = (i + 2 * self.degree_v + 1).min(self.n_v - 1);
+                for j in 0..self.n_u {
+                    let lo_u = j.saturating_sub(self.degree_u + 1);
+                    let hi_u = (j + 2 * self.degree_u + 1).min(self.n_u - 1);
+                    let pi = self.controls[i * self.n_u + j];
+                    let pm = self.controls[(i - 1) * self.n_u + j];
+                    for pp in lo_u..=hi_u {
+                        for qq in lo_v..=hi_v {
+                            let p = self.controls[qq * self.n_u + pp];
+                            max_dv = max_dv.max(weighted_diff(pi, pm, p) * inv);
+                        }
+                    }
+                }
+            }
+        }
+        if rational && min_weight > 0.0 {
+            max_dv /= min_weight;
+        }
+        max_dv *= self.degree_v as f64 * std::f64::consts::SQRT_2;
+        let u = if max_du > 0.0 { tol / max_du } else { 0.0 };
+        let v = if max_dv > 0.0 { tol / max_dv } else { 0.0 };
+        (u, v)
     }
 
     /// Degree of the polynomial pieces along U.
@@ -1904,7 +2078,12 @@ impl BSplineSurface {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::excessive_precision
+)]
 mod tests {
     use super::*;
 
@@ -2944,6 +3123,42 @@ mod tests {
     }
 
     #[test]
+    fn plane_carrier_accepts_a_planar_quadratic_patch() {
+        // Degree two in u with a still first row; all control points lie
+        // in the plane z = 5 + x / 10 + y / 20.
+        let controls = vec![
+            Vector4::new(0.0, 0.0, 5.0, 1.0),
+            Vector4::new(0.0, 0.0, 5.0, 1.0),
+            Vector4::new(10.0, 0.0, 6.0, 1.0),
+            Vector4::new(20.0, 0.0, 7.0, 1.0),
+            Vector4::new(0.0, 20.0, 6.0, 1.0),
+            Vector4::new(0.0, 20.0, 6.0, 1.0),
+            Vector4::new(10.0, 20.0, 7.0, 1.0),
+            Vector4::new(20.0, 20.0, 8.0, 1.0),
+        ];
+        let surface = BSplineSurface::try_new(
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+            controls,
+        )
+        .unwrap();
+        let plane = surface
+            .plane_carrier()
+            .expect("coplanar quadratic patch has a plane carrier");
+        assert!(surface.planar_view().is_none());
+        assert!((plane.normal() - Vector3::new(-0.1, -0.05, 1.0).normalize()).norm() < 1.0e-12);
+        for k in 0..=4 {
+            let u = k as f64 / 4.0;
+            let v = k as f64 / 4.0;
+            let p = surface.point(u, v).unwrap();
+            let signed = (p - plane.origin()).dot(&plane.normal());
+            assert!(signed.abs() < 1.0e-10, "{p:?} off plane by {signed}");
+        }
+    }
+
+    #[test]
     fn segment_pieces_match_the_rational_curve_and_keep_weights() {
         let curve = rational_three_segment();
         for (a, b) in [(0.5, 3.5), (1.0, 4.0), (0.3, 1.7), (0.0, 4.0)] {
@@ -2967,5 +3182,70 @@ mod tests {
         assert!(curve.segment(2.0, 2.0).is_err());
         assert!(curve.segment(3.0, 1.0).is_err());
         assert!(curve.segment(-1.0, 2.0).is_err());
+    }
+
+    #[test]
+    fn surfaces_resolution_matches_the_reference_values() {
+        let tol = 1.0e-7;
+        let close = |actual: f64, expected: f64| {
+            assert!(
+                (actual - expected).abs() <= expected.abs() * 1.0e-12,
+                "resolution {actual:e} != reference {expected:e}"
+            );
+        };
+        let bilinear = BSplineSurface::try_new(
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+            controls_xyz(&[
+                (0.0, 0.0, 0.0),
+                (1.0, 0.0, 0.0),
+                (0.0, 1.0, 0.0),
+                (1.0, 1.0, 0.0),
+            ]),
+        )
+        .unwrap();
+        let (u, v) = bilinear.resolution(tol);
+        close(u, 7.071_067_811_865_474_5e-8);
+        close(v, 7.071_067_811_865_474_5e-8);
+
+        let rational = BSplineSurface::try_new(
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![
+                Vector4::new(0.0, 0.0, 0.0, 1.0),
+                Vector4::new(1.0, 0.0, 0.0, 2.0),
+                Vector4::new(0.0, 1.0, 0.0, 3.0),
+                Vector4::new(1.0, 1.0, 0.0, 4.0),
+            ],
+        )
+        .unwrap();
+        let (u, v) = rational.resolution(tol);
+        close(u, 1.414_213_562_373_095e-8);
+        close(v, 1.178_511_301_977_579e-8);
+
+        let mut controls = Vec::new();
+        for j in 1..=7 {
+            for i in 1..=7 {
+                controls.push(Vector4::new(
+                    (i - 1) as f64 * 2.5,
+                    (j - 1) as f64 * 1.5,
+                    ((i * j) % 5) as f64 * 0.75,
+                    1.0,
+                ));
+            }
+        }
+        let mut knots = vec![0.0; 4];
+        knots.push(0.25);
+        knots.push(0.5);
+        knots.push(0.75);
+        knots.extend([1.0; 4]);
+        let bicubic = BSplineSurface::try_new(3, 3, knots.clone(), knots, controls).unwrap();
+        let (u, v) = bicubic.resolution(tol);
+        close(u, 1.473_139_127_471_973_7e-9);
+        close(v, 1.964_185_503_295_965_1e-9);
     }
 }

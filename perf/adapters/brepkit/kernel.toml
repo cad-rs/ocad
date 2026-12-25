@@ -1,0 +1,12 @@
+id = "brepkit"
+name = "brepkit"
+upstream = "https://github.com/andymai/brepkit"
+pin = "73430e18499116f8d37a69c6c7d6b704e551fb07"
+license = "AGPL-3.0-only"
+enabled = true
+workspace = "perf/adapters/brepkit"
+toolchain = ""
+profile = "release"
+features = []
+rustflags = []
+sparse = ["/Cargo.toml", "/README.md", "/crates/**"]

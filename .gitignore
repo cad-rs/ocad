@@ -1,3 +1,5 @@
 /target
 /temp
+/perf/target
+/perf/adapters/*/target
 .DS_Store

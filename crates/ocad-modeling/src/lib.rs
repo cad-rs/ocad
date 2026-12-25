@@ -33,6 +33,7 @@ pub use blend::{
 pub use boolean::{BoolError, BoolOp, boolean};
 pub use builder::{
     Builder, STAGE_ORDER, StageSnapshot, boolean_with_builder, section_with_builder,
+    section_with_builder_ff,
 };
 pub use offset::{
     EntityRef, NothingHollowed, OffsetError, OffsetJoin, OffsetKind, OffsetOptions,

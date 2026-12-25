@@ -4,6 +4,7 @@
 //! simple conversions and list walks so each schema module only carries its
 //! record layout.
 
+use crate::entity_table::EntityLookup;
 use crate::parser::{Entity, Param};
 
 /// Whether the entity's simple keyword equals `keyword`.
@@ -11,14 +12,101 @@ pub(crate) fn simple_keyword(entity: &Entity, keyword: &str) -> bool {
     entity.keyword == keyword
 }
 
+/// Entities in id order whose keyword satisfies `predicate`; schema
+/// extractors scan only these candidates instead of every geometry record.
+pub(crate) fn entities_matching(
+    instances: &impl EntityLookup,
+    predicate: impl Fn(&str) -> bool,
+) -> Vec<&Entity> {
+    instances
+        .values()
+        .filter(|entity| predicate(entity.keyword))
+        .collect()
+}
+
+/// Whether `keyword` is a plain geometry leaf record that carries no item
+/// name, style link or group semantics consumed by metadata extraction.
+pub(crate) fn is_plain_geometry_keyword(keyword: &str) -> bool {
+    matches!(
+        keyword,
+        "cartesian_point"
+            | "direction"
+            | "vector"
+            | "line"
+            | "circle"
+            | "ellipse"
+            | "parabola"
+            | "hyperbola"
+            | "b_spline_curve"
+            | "b_spline_curve_with_knots"
+            | "rational_b_spline_curve"
+            | "uniform_curve"
+            | "quasi_uniform_curve"
+            | "bezier_curve"
+            | "b_spline_surface"
+            | "b_spline_surface_with_knots"
+            | "rational_b_spline_surface"
+            | "uniform_surface"
+            | "quasi_uniform_surface"
+            | "bezier_surface"
+            | "plane"
+            | "cylindrical_surface"
+            | "conical_surface"
+            | "spherical_surface"
+            | "toroidal_surface"
+            | "degenerate_toroidal_surface"
+            | "surface_of_linear_extrusion"
+            | "surface_of_revolution"
+            | "offset_surface"
+            | "swept_surface"
+            | "rectangular_trimmed_surface"
+            | "oriented_surface"
+            | "trimmed_curve"
+            | "axis1_placement"
+            | "axis2_placement_3d"
+            | "axis2_placement_2d"
+            | "cartesian_transformation_operator"
+            | "cartesian_transformation_operator_2d"
+            | "cartesian_transformation_operator_3d"
+    )
+}
+
 /// Whether `keyword` (simple or `&`-joined complex groups) contains `group`.
 pub(crate) fn keyword_has_group(keyword: &str, group: &str) -> bool {
+    if keyword == group {
+        return true;
+    }
+    if !keyword.contains('&') {
+        return false;
+    }
     keyword.split('&').any(|item| item == group)
 }
 
 /// Whether the entity's keyword contains `group`.
 pub(crate) fn has_group(entity: &Entity, group: &str) -> bool {
-    keyword_has_group(&entity.keyword, group)
+    keyword_has_group(entity.keyword, group)
+}
+
+/// Whether `name` is a concrete shape-representation entity keyword.
+pub(crate) fn is_shape_representation_name(name: &str) -> bool {
+    name.ends_with("shape_representation")
+        || name == "tessellated_shape_representation_with_accuracy_parameters"
+}
+
+/// Whether an entity keyword (simple or complex) carries a shape
+/// representation and is not a representation context.
+pub(crate) fn is_shape_representation_keyword(keyword: &str) -> bool {
+    if keyword.len() < "shape_representation".len() {
+        return false;
+    }
+    if !keyword.contains('&') {
+        return is_shape_representation_name(keyword)
+            && !keyword.ends_with("representation_context");
+    }
+    keyword.split('&').any(is_shape_representation_name)
+        && !keyword
+            .split('&')
+            .any(|group| group.ends_with("representation_context"))
 }
 
 /// Numeric value of a real, integer or typed parameter.
@@ -73,8 +161,8 @@ pub(crate) fn reference_param(param: Option<&Param>) -> Option<u64> {
 /// Boolean value of `.T.` / `.F.`.
 pub(crate) fn boolean_of(param: &Param) -> Option<bool> {
     match param {
-        Param::Enumeration(token) if token == "t" => Some(true),
-        Param::Enumeration(token) if token == "f" => Some(false),
+        Param::Enumeration(token) if &**token == "t" => Some(true),
+        Param::Enumeration(token) if &**token == "f" => Some(false),
         _ => None,
     }
 }
@@ -86,7 +174,7 @@ pub(crate) fn boolean_at(params: &[Param], index: usize) -> Option<bool> {
 
 /// Boolean flag with `.F.` as the default.
 pub(crate) fn boolean_param(param: Option<&Param>) -> bool {
-    matches!(param, Some(Param::Enumeration(token)) if token == "t")
+    matches!(param, Some(Param::Enumeration(token)) if &**token == "t")
 }
 
 /// Uppercase enumeration token at `index`.
@@ -108,7 +196,7 @@ pub(crate) fn enumeration_param(param: Option<&Param>) -> Option<String> {
 /// Raw string of an optional parameter.
 pub(crate) fn raw_string_param(param: Option<&Param>) -> Option<String> {
     match param {
-        Some(Param::Str(value)) => Some(value.clone()),
+        Some(Param::Str(value)) => Some(value.to_string()),
         _ => None,
     }
 }
@@ -121,7 +209,7 @@ pub(crate) fn text_or_empty(param: Option<&Param>) -> String {
 /// Non-blank string of an optional parameter.
 pub(crate) fn string_param(param: Option<&Param>) -> Option<String> {
     match param {
-        Some(Param::Str(value)) if !value.trim().is_empty() => Some(value.clone()),
+        Some(Param::Str(value)) if !value.trim().is_empty() => Some(value.to_string()),
         _ => None,
     }
 }
@@ -213,8 +301,11 @@ pub(crate) fn group_params_with<'a>(
     wanted: &str,
     arity: impl Fn(&str) -> Option<usize>,
 ) -> Option<&'a [Param]> {
-    if !keyword.contains('&') {
-        return (keyword == wanted).then_some(params);
+    if keyword == wanted {
+        return Some(params);
+    }
+    if keyword.len() < wanted.len() || !keyword.contains('&') {
+        return None;
     }
     let mut offset = 0usize;
     for group in keyword.split('&') {

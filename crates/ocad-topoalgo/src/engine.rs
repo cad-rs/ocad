@@ -210,6 +210,22 @@ pub struct RunReport {
     pub summaries: Vec<(Phase, PhaseSummary)>,
 }
 
+struct DomainCacheSlot(std::cell::RefCell<crate::domain::FaceDomainCache>);
+
+impl std::fmt::Debug for DomainCacheSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FaceDomainCache")
+    }
+}
+
+impl DomainCacheSlot {
+    fn new() -> Self {
+        Self(std::cell::RefCell::new(
+            crate::domain::FaceDomainCache::new(),
+        ))
+    }
+}
+
 /// The split engine.
 #[derive(Debug)]
 pub struct SplitEngine {
@@ -223,6 +239,9 @@ pub struct SplitEngine {
     /// reference's done fence; the forced edge/face pass skips them
     /// unless its tolerance addition makes a re-run necessary).
     pub(crate) ef_done: BTreeSet<(RowId, SegmentId)>,
+    /// The per-operand face-domain tables cached across the phases (the
+    /// reference's per-face 2D classifiers held by its context).
+    face_domains: [DomainCacheSlot; 2],
 }
 
 impl SplitEngine {
@@ -233,7 +252,31 @@ impl SplitEngine {
             bodies: [a.clone(), b.clone()],
             stop_after: None,
             ef_done: BTreeSet::new(),
+            face_domains: [DomainCacheSlot::new(), DomainCacheSlot::new()],
         })
+    }
+
+    /// Face-domain membership backed by the engine's per-face cache.
+    pub(crate) fn point_in_domain_cached(
+        &self,
+        face: RowId,
+        u: f64,
+        v: f64,
+        t: &ocad_math::Tolerances,
+    ) -> Result<crate::domain::DomainSide, crate::domain::DomainError> {
+        let row = self.table.row(face);
+        let operand = row.operand as usize;
+        let body = self
+            .bodies
+            .get(operand)
+            .ok_or(crate::domain::DomainError::Missing)?;
+        let mut cache = self
+            .face_domains
+            .get(operand)
+            .ok_or(crate::domain::DomainError::Missing)?
+            .0
+            .borrow_mut();
+        cache.point_in_domain(body, ocad_topo::FaceId(row.source), u, v, t)
     }
 
     /// The operand body a table row belongs to.

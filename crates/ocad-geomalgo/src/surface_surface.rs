@@ -119,10 +119,28 @@ pub fn intersect_analytic_in(
     win_a: Option<(f64, f64, f64, f64)>,
     win_b: Option<(f64, f64, f64, f64)>,
 ) -> Result<SurfacePairResult, IntersectError> {
+    intersect_analytic_in_with_heights(a, b, t, win_a, win_b, (0.0, 0.0))
+}
+
+/// [`intersect_analytic_in`] with the cylindrical face heights the
+/// reference plane/cylinder solver receives (`0.0` for an unbounded or
+/// non-cylindrical side).
+pub fn intersect_analytic_in_with_heights(
+    a: &AnalyticSurface,
+    b: &AnalyticSurface,
+    t: &Tolerances,
+    win_a: Option<(f64, f64, f64, f64)>,
+    win_b: Option<(f64, f64, f64, f64)>,
+    heights: (f64, f64),
+) -> Result<SurfacePairResult, IntersectError> {
     let result = match (a, b) {
         (AnalyticSurface::Plane(p1), AnalyticSurface::Plane(p2)) => Ok(plane_plane(p1, p2, t)),
-        (AnalyticSurface::Plane(p), AnalyticSurface::Cylinder(c)) => plane_cylinder(p, c, t),
-        (AnalyticSurface::Cylinder(c), AnalyticSurface::Plane(p)) => plane_cylinder(p, c, t),
+        (AnalyticSurface::Plane(p), AnalyticSurface::Cylinder(c)) => {
+            plane_cylinder(p, c, t, heights.1)
+        }
+        (AnalyticSurface::Cylinder(c), AnalyticSurface::Plane(p)) => {
+            plane_cylinder(p, c, t, heights.0)
+        }
         (AnalyticSurface::Plane(p), AnalyticSurface::Sphere(s)) => Ok(plane_sphere(p, s)),
         (AnalyticSurface::Sphere(s), AnalyticSurface::Plane(p)) => Ok(plane_sphere(p, s)),
         (AnalyticSurface::Sphere(s), AnalyticSurface::Cylinder(c))
@@ -217,19 +235,17 @@ pub fn intersect_analytic_in(
         | (AnalyticSurface::Torus(tor), AnalyticSurface::Cylinder(c)) => {
             match cylinder_torus(c, tor, t) {
                 Some(result) => Ok(result),
-                None => Err(IntersectError::UnsupportedPair {
-                    a: "cylinder",
-                    b: "torus",
-                }),
+                // Off-axis/misaligned pairs have no closed-form ring; the
+                // parametric walk owns the general quartic section, as the
+                // reference retries its parametric intersector when the
+                // analytic quadric solver reports no geometric solution.
+                None => march_pair_win(a, b, t, win_a, win_b),
             }
         }
         (AnalyticSurface::Cone(c), AnalyticSurface::Torus(tor))
         | (AnalyticSurface::Torus(tor), AnalyticSurface::Cone(c)) => match cone_torus(c, tor, t) {
             Some(result) => Ok(result),
-            None => Err(IntersectError::UnsupportedPair {
-                a: "cone",
-                b: "torus",
-            }),
+            None => march_pair_win(a, b, t, win_a, win_b),
         },
         (x, y) if carries_implicit(x) && carries_implicit(y) => {
             march_pair_win(a, b, t, win_a, win_b)
@@ -1594,6 +1610,19 @@ impl<'a> AnalyticPort<'a> {
     }
 }
 
+fn angular_resolution(r3d: f64, radius: f64) -> f64 {
+    if radius > ocad_kernel::precision::LINEAR {
+        let res = r3d / (2.0 * radius);
+        if res <= 1.0 {
+            2.0 * res.asin()
+        } else {
+            std::f64::consts::TAU
+        }
+    } else {
+        0.0
+    }
+}
+
 impl crate::param_surface::ParamSurface for AnalyticPort<'_> {
     fn point(&self, u: f64, v: f64) -> Result<Point3<f64>, ocad_geom::GeomError> {
         Ok(match self.surface {
@@ -1646,6 +1675,39 @@ impl crate::param_surface::ParamSurface for AnalyticPort<'_> {
                 (tangent * ring, radial * (-r * sv) + x.z_dir() * (r * cv))
             }
         })
+    }
+
+    fn u_resolution(&self, r3d: f64) -> f64 {
+        match self.surface {
+            AnalyticSurface::Plane(_) => r3d,
+            AnalyticSurface::Cylinder(x) => angular_resolution(r3d, x.radius()),
+            AnalyticSurface::Cone(x) => {
+                let ((_, _), (v0, v1)) = self.window();
+                if !v0.is_finite() || !v1.is_finite() || (v1 - v0).abs() > 1.0e10 {
+                    return r3d * 0.01;
+                }
+                let radius =
+                    v0.abs().max(v1.abs()) * ocad_math::deterministic::tan(x.semi_angle()).abs();
+                if radius > ocad_kernel::precision::LINEAR {
+                    r3d / radius
+                } else {
+                    0.0
+                }
+            }
+            AnalyticSurface::Sphere(x) => angular_resolution(r3d, x.radius()),
+            AnalyticSurface::Torus(x) => {
+                angular_resolution(r3d, x.major_radius() + x.minor_radius())
+            }
+        }
+    }
+
+    fn v_resolution(&self, r3d: f64) -> f64 {
+        match self.surface {
+            AnalyticSurface::Plane(_) | AnalyticSurface::Cylinder(_) => r3d,
+            AnalyticSurface::Cone(x) => r3d * ocad_math::deterministic::cos(x.semi_angle()).abs(),
+            AnalyticSurface::Sphere(x) => angular_resolution(r3d, x.radius()),
+            AnalyticSurface::Torus(x) => angular_resolution(r3d, x.minor_radius()),
+        }
     }
 
     fn window(&self) -> ((f64, f64), (f64, f64)) {
@@ -1863,6 +1925,20 @@ fn march_pair_win(
     win_a: Option<(f64, f64, f64, f64)>,
     win_b: Option<(f64, f64, f64, f64)>,
 ) -> Result<SurfacePairResult, IntersectError> {
+    // The parametric side of the reference's implicit-parametric tier is
+    // the non-quadric carrier (the torus), with the plane as the level
+    // function; the torus parameter map covers the spindle branch.
+    match (a, b) {
+        (AnalyticSurface::Plane(_), AnalyticSurface::Torus(_)) => {
+            let port = AnalyticPort::windowed(b, win_b);
+            return crate::param_surface::march_imp_param_in(a, &port, t, None);
+        }
+        (AnalyticSurface::Torus(_), AnalyticSurface::Plane(_)) => {
+            let port = AnalyticPort::windowed(a, win_a);
+            return crate::param_surface::march_imp_param_in(b, &port, t, None);
+        }
+        _ => {}
+    }
     // A plane's parameter frame has no seams: the level-set walk on the
     // plane's (u, v) domain carries the whole section as one closed curve
     // (the other carrier's implicit form is the level function).
@@ -2200,79 +2276,124 @@ fn plane_cylinder(
     pl: &Plane,
     cy: &Cylinder,
     t: &Tolerances,
+    height: f64,
 ) -> Result<SurfacePairResult, IntersectError> {
+    const ANGULAR_FLOOR: f64 = 1.0e-8;
     let n = pl.normal();
-    let axis_alignment = cy.axis().dot(&n).abs();
-    if (axis_alignment - 1.0).abs() <= t.angular {
-        // Plane perpendicular to the axis: both surfaces are infinite, so
-        // the section circle always exists, centered where the axis
-        // pierces the plane (the reference solver's line-plane crossing;
-        // tangency and emptiness are impossible in this configuration).
-        let gap = (cy.origin() - pl.origin()).dot(&n);
-        let center = cy.origin() - gap * n;
-        let (x_dir, y_dir) = (cy.x_dir(), cy.y_dir());
-        match Circle3::try_new(center, x_dir, y_dir, cy.radius()) {
-            Ok(circle) => Ok(SurfacePairResult::Curves(vec![SectionCurve::Circle(
-                circle,
-            )])),
-            Err(_) => Ok(SurfacePairResult::Empty),
+    let axis = cy.axis();
+    let dot = axis.dot(&n);
+    let alignment = dot.abs();
+    let radius = cy.radius();
+    let tol = t.linear;
+    let mut parallel_tol = ANGULAR_FLOOR;
+    let mut linear_tol = tol;
+    let mut adjust_direction = false;
+    // Nearly parallel axes count as parallel when their deviation over
+    // the cylindrical face height fits the linear tolerance; the resulting
+    // ruling directions then follow points shifted along the axis (the
+    // reference quadric solver's near-parallel arm).
+    let axis_angle = dot.clamp(-1.0, 1.0).acos();
+    if axis_angle > std::f64::consts::FRAC_PI_4 {
+        let deviation = (axis_angle - std::f64::consts::FRAC_PI_2).abs();
+        if deviation > ANGULAR_FLOOR {
+            let sine = deviation.sin().abs();
+            let tolerance_delta = (sine - tol).abs();
+            if tolerance_delta < tol || (height > 0.0 && sine * height < 2.0 * tol) {
+                parallel_tol = sine * 2.0;
+                linear_tol = tol.max(sine * height * 1.01);
+                adjust_direction = true;
+            }
         }
-    } else if axis_alignment <= t.angular {
-        // Axis parallel to the plane, in the reference solver's shape
-        // (the reference quadric-quadric solver's parallel branch): the
-        // foot of the perpendicular from the axis anchor to the plane is
-        // omega = anchor - dist * n; rulings run from omega +/- h * axey
-        // with h^2 = r^2 - dist^2 and axey = axis x n (in-plane,
-        // perpendicular to the axis). A strictly positive h^2 keeps the
-        // two rulings even when their separation falls under the linear
-        // tolerance (the squared gap has a double-precision floor).
+    }
+    let parallel = alignment < parallel_tol
+        && (height <= 0.0 || alignment == 0.0 || height * alignment <= linear_tol);
+    if parallel {
         let dist = (cy.origin() - pl.origin()).dot(&n);
-        let r = cy.radius();
-        let h2 = r * r - dist * dist;
-        let near_tangent = (dist.abs() - r).abs() <= t.linear;
-        if h2 > 1.0e-14 * r * r || (!near_tangent && h2 > 0.0) {
-            let omega = cy.origin() - dist * n;
-            let h = h2.sqrt();
-            let axey = cy.axis().cross(&n).normalize();
+        let foot = cy.origin() - dist * n;
+        if (dist.abs() - radius).abs() < tol {
+            let dir = if adjust_direction {
+                let shifted = cy.origin() + axis * 100.0;
+                let shifted_dist = (shifted - pl.origin()).dot(&n);
+                let projected = shifted - shifted_dist * n;
+                (projected - foot).normalize()
+            } else {
+                axis
+            };
+            if dir.norm() <= 1.0e-300 {
+                return Ok(SurfacePairResult::Empty);
+            }
+            match Line3::try_new(foot, dir) {
+                Ok(line) => Ok(SurfacePairResult::Tangent(vec![SectionCurve::Line(line)])),
+                Err(_) => Ok(SurfacePairResult::Empty),
+            }
+        } else if dist.abs() < radius {
+            let h2 = radius * radius - dist * dist;
+            if h2 <= 0.0 {
+                return Ok(SurfacePairResult::Empty);
+            }
+            let half_gap = h2.sqrt();
+            let Some(side_axis) = axis.cross(&n).try_normalize(1.0e-14) else {
+                return Ok(SurfacePairResult::Empty);
+            };
+            let p1 = foot - side_axis * half_gap;
+            let p2 = foot + side_axis * half_gap;
+            let (dir1, dir2) = if adjust_direction {
+                let shifted = cy.origin() + axis * 100.0;
+                let shifted_dist = (shifted - pl.origin()).dot(&n);
+                let arg = radius * radius - shifted_dist * shifted_dist;
+                let shifted_half = if arg > 0.0 { arg.sqrt() } else { 0.0 };
+                let projected = shifted - shifted_dist * n;
+                let pp1 = projected - side_axis * shifted_half;
+                let pp2 = projected + side_axis * shifted_half;
+                ((pp1 - p1).normalize(), (pp2 - p2).normalize())
+            } else {
+                (axis, axis)
+            };
             let mut curves = Vec::new();
-            for signed in [-h, h] {
-                let anchor = omega + signed * axey;
-                if let Ok(line) = Line3::try_new(anchor, cy.axis()) {
+            for (anchor, direction) in [(p1, dir1), (p2, dir2)] {
+                if direction.norm() <= 1.0e-300 {
+                    continue;
+                }
+                if let Ok(line) = Line3::try_new(anchor, direction) {
                     curves.push(SectionCurve::Line(line));
                 }
             }
-            Ok(SurfacePairResult::Curves(curves))
-        } else if near_tangent {
-            // The shared ruling (the reference's tgline): the contact
-            // line runs along the axis through the foot point.
-            let omega = cy.origin() - dist * n;
-            match Line3::try_new(omega, cy.axis()) {
-                Ok(line) => Ok(SurfacePairResult::Tangent(vec![SectionCurve::Line(line)])),
-                Err(_) => Ok(SurfacePairResult::Empty),
+            if curves.is_empty() {
+                Ok(SurfacePairResult::Empty)
+            } else {
+                Ok(SurfacePairResult::Curves(curves))
             }
         } else {
             Ok(SurfacePairResult::Empty)
         }
     } else {
-        // Oblique plane: the section ellipse, exactly. The axis meets the
-        // plane at the ellipse center; the major semi-axis is R / |cos|
-        // along the tilt direction m (the axis's in-plane projection),
-        // the minor is R across it.
-        let cos_phi = cy.axis().dot(&n);
-        let center = cy.origin() + cy.axis() * ((pl.origin() - cy.origin()).dot(&n) / cos_phi);
-        let major_dir = (cy.axis() - n * cos_phi).normalize();
-        let minor_dir = major_dir.cross(&n);
-        let major = cy.radius() / cos_phi.abs();
-        let ellipse =
-            Ellipse3::try_new(center, major_dir, minor_dir, major, cy.radius()).map_err(|_| {
-                IntersectError::UnsupportedPair {
-                    a: "plane",
-                    b: "cylinder",
-                }
-            })?;
-        Ok(SurfacePairResult::Curves(vec![SectionCurve::Ellipse(
-            ellipse,
-        )]))
+        let cos_phi = dot;
+        let center = cy.origin() + axis * ((pl.origin() - cy.origin()).dot(&n) / cos_phi);
+        let axey = n.cross(&axis);
+        let sint = axey.norm();
+        if sint < tol / radius {
+            let (x_dir, y_dir) = (cy.x_dir(), cy.y_dir());
+            match Circle3::try_new(center, x_dir, y_dir, radius) {
+                Ok(circle) => Ok(SurfacePairResult::Curves(vec![SectionCurve::Circle(
+                    circle,
+                )])),
+                Err(_) => Ok(SurfacePairResult::Empty),
+            }
+        } else {
+            let major_dir = (axis - n * cos_phi).normalize();
+            let minor_dir = major_dir.cross(&n);
+            let major = radius / cos_phi.abs();
+            let ellipse =
+                Ellipse3::try_new(center, major_dir, minor_dir, major, radius).map_err(|_| {
+                    IntersectError::UnsupportedPair {
+                        a: "plane",
+                        b: "cylinder",
+                    }
+                })?;
+            Ok(SurfacePairResult::Curves(vec![SectionCurve::Ellipse(
+                ellipse,
+            )]))
+        }
     }
 }
 
@@ -4131,6 +4252,36 @@ mod march_tests {
         assert!(matches!(curves[0], SectionCurve::Circle(_)));
     }
 
+    /// A plane inside the circle band (`sin(angle) < linear_tol / radius`)
+    /// still gets a circle centered on the axis-plane crossing, so every
+    /// point stays on the cylinder surface.
+    #[test]
+    fn near_perpendicular_plane_cylinder_circle_stays_on_the_cylinder() {
+        let n = Vector3::new(1.0e-7, 0.0, 1.0).normalize();
+        let pl = plane([0.0, 0.0, 4.0], n);
+        let cy = cylinder(Vector3::new(0.0, 0.0, 1.0), 3.0, [0.0, 0.0, 0.0]);
+        let t = Tolerances {
+            linear: 1.0e-6,
+            angular: 1.0e-12,
+        };
+        let r = intersect_analytic(&pl, &cy, &t).unwrap();
+        let SurfacePairResult::Curves(curves) = r else {
+            panic!("expected curves");
+        };
+        let SectionCurve::Circle(circle) = &curves[0] else {
+            panic!("exact circle expected, got {curves:?}");
+        };
+        let axis_x = circle.center().x;
+        let axis_y = circle.center().y;
+        assert!(axis_x.abs() < 1.0e-12 && axis_y.abs() < 1.0e-12);
+        let implicit = ImplicitOf::of(&cy).unwrap();
+        for k in 0..16 {
+            let t = std::f64::consts::TAU * k as f64 / 16.0;
+            let residual = implicit.value(circle.point(t));
+            assert!(residual.abs() < 1.0e-9, "cylinder residual {residual}");
+        }
+    }
+
     /// The oblique plane-cylinder cut lands the exact ellipse arm: the
     /// constructed ellipse samples satisfy both surfaces exactly.
     #[test]
@@ -4972,16 +5123,17 @@ mod int_quad_quad_pins {
         }
         zs.sort_by(|a, b| a.partial_cmp(b).unwrap());
         assert!((zs[0] + dz).abs() < 1e-12 && (zs[1] - dz).abs() < 1e-12);
-        // Offset axes fall out of the analytic arm to the walking tier.
+        // Offset axes fall out of the analytic arm to the walking tier
+        // (the reference retries its parametric intersector when the
+        // quadric solver has no geometric solution).
         let off = Cylinder::try_new(Point3::new(1.0, 0.0, 0.0), z, x, y, 2.5).unwrap();
-        assert!(matches!(
-            intersect_analytic(
-                &AnalyticSurface::Cylinder(off),
-                &AnalyticSurface::Torus(torus),
-                &Tolerances::spike(),
-            ),
-            Err(crate::IntersectError::UnsupportedPair { .. })
-        ));
+        let off_result = intersect_analytic(
+            &AnalyticSurface::Cylinder(off),
+            &AnalyticSurface::Torus(torus),
+            &Tolerances::spike(),
+        )
+        .expect("offset axes must fall back to the walking tier");
+        assert!(!matches!(off_result, SurfacePairResult::Same));
     }
 
     /// Coaxial cone-torus: a 60-degree cone from the torus center cuts
@@ -5023,5 +5175,72 @@ mod int_quad_quad_pins {
                 "missing circle radius {r} at z={z}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::excessive_precision,
+    clippy::too_many_arguments
+)]
+mod resolution_tests {
+    use super::*;
+    use crate::param_surface::ParamSurface;
+    use nalgebra::{point, vector};
+
+    const X: Vector3<f64> = vector![1.0, 0.0, 0.0];
+    const Y: Vector3<f64> = vector![0.0, 1.0, 0.0];
+    const Z: Vector3<f64> = vector![0.0, 0.0, 1.0];
+
+    fn close(actual: f64, expected: f64) {
+        assert!(
+            (actual - expected).abs() <= expected.abs() * 1.0e-12,
+            "resolution {actual:e} != reference {expected:e}"
+        );
+    }
+
+    #[test]
+    fn analytic_surface_resolution_matches_reference_controls() {
+        let r3d = 1.0e-7;
+        let plane_surface =
+            AnalyticSurface::Plane(Plane::try_new(point![0.0, 0.0, 0.0], X, Y).unwrap());
+        let plane = AnalyticPort::windowed(&plane_surface, None);
+        close(plane.u_resolution(r3d), 1.0e-7);
+        close(plane.v_resolution(r3d), 1.0e-7);
+
+        let cylinder_surface = AnalyticSurface::Cylinder(
+            Cylinder::try_new(point![0.0, 0.0, 0.0], Z, X, Y, 2.0).unwrap(),
+        );
+        let cylinder = AnalyticPort::windowed(&cylinder_surface, None);
+        close(cylinder.u_resolution(r3d), 5.000_000_000_000_000_4e-8);
+        close(cylinder.v_resolution(r3d), 1.0e-7);
+
+        let sphere_surface =
+            AnalyticSurface::Sphere(Sphere::try_new(point![0.0, 0.0, 0.0], X, Y, Z, 3.0).unwrap());
+        let sphere = AnalyticPort::windowed(&sphere_surface, None);
+        close(sphere.u_resolution(r3d), 3.333_333_333_333_333_4e-8);
+        close(sphere.v_resolution(r3d), 3.333_333_333_333_333_4e-8);
+
+        let torus_surface = AnalyticSurface::Torus(
+            ocad_geom::Torus::try_new(point![0.0, 0.0, 0.0], X, Y, Z, 5.0, 1.5).unwrap(),
+        );
+        let torus = AnalyticPort::windowed(&torus_surface, None);
+        close(torus.u_resolution(r3d), 1.538_461_538_461_538_5e-8);
+        close(torus.v_resolution(r3d), 6.666_666_666_666_668_1e-8);
+
+        // The reference probe's cone (semi-angle 0.5, zero-height radius 2,
+        // reference V in [1, 5]); this carrier's axial v is
+        // v_zero + cos(semi) * V, so the V resolution scales by cos(semi).
+        let semi = 0.5_f64;
+        let v_zero = 2.0 / semi.tan();
+        let v0 = v_zero + semi.cos() * 1.0;
+        let v1 = v_zero + semi.cos() * 5.0;
+        let cone_surface =
+            AnalyticSurface::Cone(Cone::try_new(point![0.0, 0.0, 0.0], Z, X, Y, semi).unwrap());
+        let cone =
+            AnalyticPort::windowed(&cone_surface, Some((0.0, std::f64::consts::TAU, v0, v1)));
+        close(cone.u_resolution(r3d), 2.274_211_871_506_867_9e-8);
+        close(cone.v_resolution(r3d), 1.0e-7 * semi.cos().abs());
     }
 }

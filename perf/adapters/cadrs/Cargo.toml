@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "cadperf-adapter-cadrs"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[example]]
+name = "adapter"
+path = "examples/adapter.rs"
+
+[dev-dependencies]
+cadperf-adapter-sdk = { path = "../../crates/cadperf-adapter-sdk" }
+cadperf-protocol = { path = "../../crates/cadperf-protocol" }
+cadrs_kernel = { path = "../../../temp/perf/vendor/cadrs/crates/cadrs_kernel" }
+nalgebra = "0.35"
+serde_json = "1"

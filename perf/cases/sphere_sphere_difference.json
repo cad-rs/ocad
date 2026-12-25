@@ -1,0 +1,52 @@
+{
+  "id": "boolean/difference-sphere-sphere",
+  "group": "boolean",
+  "requires": [
+    "sphere",
+    "difference"
+  ],
+  "prepare": [
+    {
+      "let": "a",
+      "op": "sphere",
+      "args": {
+        "center": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius": 10.0
+      }
+    },
+    {
+      "let": "b",
+      "op": "sphere",
+      "args": {
+        "center": [
+          10.0,
+          0.0,
+          0.0
+        ],
+        "radius": 10.0
+      }
+    }
+  ],
+  "timed": {
+    "op": "difference",
+    "args": {
+      "a": "$a",
+      "b": "$b"
+    }
+  },
+  "verify": {
+    "expect": {
+      "valid": true,
+      "closed": true,
+      "volume": 2879.793265790644,
+      "volume_rel": 1e-05,
+      "area": 1256.6370614359173,
+      "area_rel": 0.0001
+    }
+  },
+  "timeout_s": 60
+}

@@ -1,0 +1,21 @@
+{
+  "id": "primitive/cylinder",
+  "group": "primitive",
+  "requires": ["cylinder"],
+  "prepare": [],
+  "timed": {
+    "op": "cylinder",
+    "args": {"origin": [0.0, 0.0, 0.0], "radius": 5.0, "height": 20.0}
+  },
+  "verify": {
+    "expect": {
+      "valid": true,
+      "closed": true,
+      "volume": 1570.7963267948966,
+      "volume_rel": 1e-6,
+      "area": 785.3981633974483,
+      "area_rel": 1e-6
+    }
+  },
+  "timeout_s": 30
+}

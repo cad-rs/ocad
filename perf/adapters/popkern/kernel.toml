@@ -1,0 +1,12 @@
+id = "popkern"
+name = "popkern"
+upstream = "https://github.com/popkern-dev/popkern"
+pin = "f73c97029b0c78c6f6506984a204b87b6585f5a2"
+license = "AGPL-3.0-only"
+enabled = true
+workspace = "perf/adapters/popkern"
+toolchain = ""
+profile = "release"
+features = []
+rustflags = []
+sparse = ["/Cargo.toml", "/crates/**"]

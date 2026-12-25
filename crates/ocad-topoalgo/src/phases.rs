@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use nalgebra::{Point3, Vector3};
 use ocad_brep::Curve3;
 use ocad_geom::{Circle3, Line3};
+use ocad_kernel::fast_path::fast_path_enabled;
 
 use crate::ledger::{
     ContactEe, ContactVe, ContactVf, ContactVv, EdgeCut, GroupId, RowId, RowKind, SegmentId,
@@ -189,11 +190,12 @@ fn capped_window(dt: f64, curve: &Curve3, tol: f64) -> f64 {
 /// Maps a principal angle into the circle's parameter window by whole
 /// turns; `None` when the angle misses the arc.
 fn angle_into_range(angle: f64, range: (f64, f64)) -> Option<f64> {
+    const RANGE_EPS: f64 = 1.0e-9;
     let tau = std::f64::consts::TAU;
     for shift in [-tau, 0.0, tau] {
         let t = angle + shift;
-        if t >= range.0 && t <= range.1 {
-            return Some(t);
+        if t >= range.0 - RANGE_EPS && t <= range.1 + RANGE_EPS {
+            return Some(t.clamp(range.0, range.1));
         }
     }
     None
@@ -543,7 +545,7 @@ fn analyze_shrunk_data(table: &mut SplitTable, sid: SegmentId, sr: &ShrunkRange)
 /// segment replaces itself with its full window's consecutive pieces, each
 /// piece gets its shrunk data, and pieces without a valid range fuse
 /// their endpoint vertices (which re-initializes their edges' pools).
-fn split_pave_blocks(
+pub(crate) fn split_pave_blocks(
     table: &mut SplitTable,
     edges: &BTreeSet<RowId>,
     add_interfs: bool,
@@ -1044,14 +1046,9 @@ fn compute_vf(
     if dist > tol_v + tol_f + fuzzy.max(CONFUSION) {
         return None;
     }
-    let inside = crate::domain::point_in_domain(
-        &engine.bodies[row.operand as usize],
-        ocad_topo::FaceId(row.source),
-        u,
-        v,
-        &ocad_math::Tolerances::spike(),
-    )
-    .ok()?;
+    let inside = engine
+        .point_in_domain_cached(face, u, v, &ocad_math::Tolerances::spike())
+        .ok()?;
     if inside != crate::domain::DomainSide::Inside {
         return None;
     }
@@ -1383,10 +1380,22 @@ fn intersect_segments(
     let (Some(c1), Some(c2)) = (table.edge_curve(edge1), table.edge_curve(edge2)) else {
         return Vec::new();
     };
+    // A trimmed carrier keeps its basis parameterization: unwrap it so the
+    // carrier-pair dispatch sees the analytic curve (the reference trims
+    // the basis result, preserving the parameters).
+    fn carrier(mut curve: &Curve3) -> &Curve3 {
+        while let Curve3::Trimmed(trimmed) = curve {
+            curve = &trimmed.basis;
+        }
+        curve
+    }
+    let c1 = carrier(c1);
+    let c2 = carrier(c2);
     let tol1 = table.tolerance_of(edge1) + fuzzy * 0.5;
     let tol2 = table.tolerance_of(edge2) + fuzzy * 0.5;
     let r1 = seg1.range();
     let r2 = seg2.range();
+    let fast = fast_path_enabled();
     // Two straight segments meet as lines whatever their carriers: a
     // degree-one two-pole spline is a line under an affine change of
     // parameter, so the range, the tolerance and the results map through
@@ -1401,7 +1410,7 @@ fn intersect_segments(
             _ => None,
         }
     };
-    if let (Some((l1, k1, u1)), Some((l2, k2, u2))) = (straight(c1), straight(c2)) {
+    if fast && let (Some((l1, k1, u1)), Some((l2, k2, u2))) = (straight(c1), straight(c2)) {
         let to_line = |k: f64, u0: f64, p: f64| k * (p - u0);
         let to_own = |k: f64, u0: f64, p: f64| p / k + u0;
         return intersect_line_line(
@@ -1430,53 +1439,25 @@ fn intersect_segments(
             swap_part_roles(intersect_line_circle(l, r2, tol2, c, r1, tol1))
         }
         (Curve3::Circle(a), Curve3::Circle(b)) => intersect_circle_circle(a, r1, tol1, b, r2, tol2),
-        (Curve3::Line(l), Curve3::Spline(b)) => intersect_line_spline(l, r1, tol1, b, r2, tol2),
+        (Curve3::Line(l), Curve3::Spline(b)) => {
+            if fast {
+                intersect_line_spline(l, r1, tol1, b, r2, tol2)
+            } else {
+                general_curve_common_parts(c1, r1, tol1, c2, r2, tol2)
+            }
+        }
         (Curve3::Spline(a), Curve3::Line(l)) => {
-            swap_part_roles(intersect_line_spline(l, r2, tol2, a, r1, tol1))
+            if fast {
+                swap_part_roles(intersect_line_spline(l, r2, tol2, a, r1, tol1))
+            } else {
+                general_curve_common_parts(c1, r1, tol1, c2, r2, tol2)
+            }
         }
         (Curve3::Spline(a), Curve3::Spline(b)) => {
-            // Converted straight splines collapse to their lines; other
-            // rational pairs run the general crossing primitive.
-            match (a.line_view(), b.line_view()) {
-                (Some(l1), Some(l2)) => intersect_line_line(&l1, r1, tol1, &l2, r2, tol2),
-                (Some(l), None) => match b.degree() {
-                    2 => intersect_spline_rational_line(b, r2, tol2, &l, r1, tol1),
-                    _ => Vec::new(),
-                },
-                (None, Some(l)) => match a.degree() {
-                    2 => intersect_spline_rational_line(a, r1, tol1, &l, r2, tol2),
-                    _ => Vec::new(),
-                },
-                (None, None) => {
-                    let tol = tol1 + tol2;
-                    let crossings = ocad_geom::project::curves_crossings(a, r1, b, r2, tol);
-                    crossings
-                        .iter()
-                        .map(|&(t1, t2)| {
-                            let tangent1 = a.derivative(t1).unwrap_or(Vector3::x());
-                            let tangent2 = b.derivative(t2).unwrap_or(Vector3::x());
-                            let angle = tangent1.angle(&tangent2);
-                            let dt1 = capped_window(
-                                compute_int_range(tol1, tol2, angle),
-                                &Curve3::Spline(a.clone()),
-                                tol,
-                            );
-                            let dt2 = capped_window(
-                                compute_int_range(tol2, tol1, angle),
-                                &Curve3::Spline(b.clone()),
-                                tol,
-                            );
-                            CommonPrt {
-                                kind: PrtKind::Point,
-                                r1: (t1 - dt1, t1 + dt1),
-                                r2: (t2 - dt2, t2 + dt2),
-                                t1,
-                                t2,
-                                mix_line_range: None,
-                            }
-                        })
-                        .collect()
-                }
+            if fast {
+                intersect_spline_spline(a, r1, tol1, b, r2, tol2)
+            } else {
+                general_curve_common_parts(c1, r1, tol1, c2, r2, tol2)
             }
         }
         _ => Vec::new(),
@@ -1493,6 +1474,60 @@ fn swap_part_roles(parts: Vec<CommonPrt>) -> Vec<CommonPrt> {
             part
         })
         .collect()
+}
+
+/// Intersections of a spline pair in input role order.
+fn intersect_spline_spline(
+    a: &ocad_geom::BSplineCurve,
+    r1: (f64, f64),
+    tol1: f64,
+    b: &ocad_geom::BSplineCurve,
+    r2: (f64, f64),
+    tol2: f64,
+) -> Vec<CommonPrt> {
+    // Converted straight splines collapse to their lines; other rational
+    // pairs run the general crossing primitive.
+    match (a.line_view(), b.line_view()) {
+        (Some(l1), Some(l2)) => intersect_line_line(&l1, r1, tol1, &l2, r2, tol2),
+        (Some(l), None) => match b.degree() {
+            2 => intersect_spline_rational_line(b, r2, tol2, &l, r1, tol1),
+            _ => Vec::new(),
+        },
+        (None, Some(l)) => match a.degree() {
+            2 => intersect_spline_rational_line(a, r1, tol1, &l, r2, tol2),
+            _ => Vec::new(),
+        },
+        (None, None) => {
+            let tol = tol1 + tol2;
+            let crossings = ocad_geom::project::curves_crossings(a, r1, b, r2, tol);
+            crossings
+                .iter()
+                .map(|&(t1, t2)| {
+                    let tangent1 = a.derivative(t1).unwrap_or(Vector3::x());
+                    let tangent2 = b.derivative(t2).unwrap_or(Vector3::x());
+                    let angle = tangent1.angle(&tangent2);
+                    let dt1 = capped_window(
+                        compute_int_range(tol1, tol2, angle),
+                        &Curve3::Spline(a.clone()),
+                        tol,
+                    );
+                    let dt2 = capped_window(
+                        compute_int_range(tol2, tol1, angle),
+                        &Curve3::Spline(b.clone()),
+                        tol,
+                    );
+                    CommonPrt {
+                        kind: PrtKind::Point,
+                        r1: (t1 - dt1, t1 + dt1),
+                        r2: (t2 - dt2, t2 + dt2),
+                        t1,
+                        t2,
+                        mix_line_range: None,
+                    }
+                })
+                .collect()
+        }
+    }
 }
 
 /// Intersections of a line and a spline in `(line, spline)` role order.
@@ -1566,6 +1601,101 @@ fn intersect_spline_rational_line(
             t2,
             mix_line_range: None,
         });
+    }
+    parts
+}
+
+/// General bounded-carrier common parts for pairs the closed-form ladder
+/// does not cover: the curve-curve extrema search supplies the minimum
+/// distance parameter pairs; a zero-distance parallel band becomes a riding
+/// overlap, and each isolated zero becomes a crossing point with the
+/// tolerance window.
+fn general_curve_common_parts(
+    a: &Curve3,
+    r1: (f64, f64),
+    tol1: f64,
+    b: &Curve3,
+    r2: (f64, f64),
+    tol2: f64,
+) -> Vec<CommonPrt> {
+    struct WindowCurve<'a> {
+        curve: &'a Curve3,
+        range: (f64, f64),
+    }
+    impl ocad_geom::ParamCurve3 for WindowCurve<'_> {
+        fn value(&self, t: f64) -> Result<Point3<f64>, ocad_geom::GeomError> {
+            self.curve
+                .point(t)
+                .map_err(|_| ocad_geom::GeomError::OutOfDomain)
+        }
+        fn d1(&self, t: f64) -> Result<Vector3<f64>, ocad_geom::GeomError> {
+            self.curve
+                .derivative(t)
+                .map_err(|_| ocad_geom::GeomError::OutOfDomain)
+        }
+        fn d2(&self, t: f64) -> Result<Vector3<f64>, ocad_geom::GeomError> {
+            self.curve
+                .second_derivative(t)
+                .map_err(|_| ocad_geom::GeomError::OutOfDomain)
+        }
+        fn bounds(&self) -> (f64, f64) {
+            self.range
+        }
+        fn kind(&self) -> ocad_geom::CurveKind {
+            ocad_geom::ParamCurve3::kind(self.curve)
+        }
+    }
+    let wa = WindowCurve {
+        curve: a,
+        range: r1,
+    };
+    let wb = WindowCurve {
+        curve: b,
+        range: r2,
+    };
+    let ca = ocad_geomalgo::extrema::CurveCarrier::Generic(&wa);
+    let cb = ocad_geomalgo::extrema::CurveCarrier::Generic(&wb);
+    let tol = tol1 + tol2;
+    let mut parts = Vec::new();
+    match ocad_geomalgo::extrema::curve_curve(&ca, &cb) {
+        ocad_geomalgo::extrema::PairExtrema::Parallel { sq_dist } if sq_dist.sqrt() <= tol => {
+            let win1 = (r1.0.min(r1.1), r1.0.max(r1.1));
+            let win2 = (r2.0.min(r2.1), r2.0.max(r2.1));
+            parts.push(CommonPrt {
+                kind: PrtKind::Ride,
+                r1: win1,
+                r2: win2,
+                t1: 0.5 * (win1.0 + win1.1),
+                t2: 0.5 * (win2.0 + win2.1),
+                mix_line_range: None,
+            });
+        }
+        ocad_geomalgo::extrema::PairExtrema::Points(points) => {
+            for extremum in points {
+                if extremum.sq_dist.sqrt() > tol {
+                    continue;
+                }
+                let t1 = extremum.param_a();
+                let t2 = extremum.param_b();
+                let angle = match (a.derivative(t1), b.derivative(t2)) {
+                    (Ok(d1), Ok(d2)) if d1.norm() > 1.0e-300 && d2.norm() > 1.0e-300 => {
+                        d1.angle(&d2)
+                    }
+                    _ => 0.0,
+                };
+                let dt1 = capped_window(compute_int_range(tol1, tol2, angle), a, tol);
+                let dt2 = capped_window(compute_int_range(tol2, tol1, angle), b, tol);
+                parts.push(CommonPrt {
+                    kind: PrtKind::Point,
+                    r1: (t1 - dt1, t1 + dt1),
+                    r2: (t2 - dt2, t2 + dt2),
+                    t1,
+                    t2,
+                    mix_line_range: None,
+                });
+            }
+        }
+        _ => {}
     }
     parts
 }
@@ -1985,14 +2115,20 @@ fn coincident_circle_parts(
     let n = c1.normal();
     let x1 = c1.x_dir();
     let x2 = c2.x_dir();
-    // Signed rotation from the first frame to the second about the plane.
+    // Angle from the first frame's x axis to the second's.
     let phi = (x1.cross(&x2)).dot(&n).atan2(x1.dot(&x2));
-    // The second window in first-frame angles.
-    let w2 = (r2.0 + phi, r2.1 + phi);
+    // The second frame either rotates with the first normal or reflects when
+    // the two circle normals point in opposite directions.
+    let same_sense = n.dot(&c2.normal()) >= 0.0;
+    let (w2_a, w2_b) = if same_sense {
+        (r2.0 + phi, r2.1 + phi)
+    } else {
+        (phi - r2.1, phi - r2.0)
+    };
     let tau = std::f64::consts::TAU;
     let mut out = Vec::new();
     for shift in [-tau, 0.0, tau] {
-        let (a2, b2) = (w2.0 + shift, w2.1 + shift);
+        let (a2, b2) = (w2_a + shift, w2_b + shift);
         let lo = r1.0.max(a2);
         let hi = r1.1.min(b2);
         if hi - lo <= 0.0 {
@@ -2004,10 +2140,11 @@ fn coincident_circle_parts(
             continue;
         }
         // Map the piece back to the second circle's parameters.
-        let Some(ta) = angle_into_range(lo - phi, r2) else {
+        let to_second = |theta: f64| if same_sense { theta - phi } else { phi - theta };
+        let Some(ta) = angle_into_range(to_second(lo), r2) else {
             continue;
         };
-        let Some(tb) = angle_into_range(hi - phi, r2) else {
+        let Some(tb) = angle_into_range(to_second(hi), r2) else {
             continue;
         };
         out.push(CommonPrt {
@@ -2093,14 +2230,9 @@ fn compute_vf_over_band(
         .surface
         .clone();
     let (u, v) = crate::domain::surface_to_uv(&surface, point).ok()?;
-    let inside = crate::domain::point_in_domain(
-        &engine.bodies[row.operand as usize],
-        ocad_topo::FaceId(row.source),
-        u,
-        v,
-        &ocad_math::Tolerances::spike(),
-    )
-    .ok()?;
+    let inside = engine
+        .point_in_domain_cached(face, u, v, &ocad_math::Tolerances::spike())
+        .ok()?;
     if inside != crate::domain::DomainSide::Inside {
         return None;
     }
@@ -2425,9 +2557,8 @@ fn in_domain_tol(
     let Ok((u, v)) = crate::domain::surface_to_uv(&geo.surface, point) else {
         return false;
     };
-    crate::domain::point_in_domain(
-        body,
-        ocad_topo::FaceId(row.source),
+    engine.point_in_domain_cached(
+        face,
         u,
         v,
         &ocad_math::Tolerances {
@@ -2762,10 +2893,6 @@ fn phase_force_ef(engine: &mut crate::engine::SplitEngine) {
                 continue;
             };
             let row_f = table.row(f);
-            let Some(body) = engine_ref.bodies.get(row_f.operand as usize) else {
-                continue;
-            };
-            let face_id = ocad_topo::FaceId(row_f.source);
             let face_bounds = table.bounds_of(f);
             let tol_f = table.tolerance_of(f);
             for &(pb, pb_box) in &kept {
@@ -2806,9 +2933,8 @@ fn phase_force_ef(engine: &mut crate::engine::SplitEngine) {
                 if dist > tol_check + fuzzy {
                     continue;
                 }
-                let inside = crate::domain::point_in_domain(
-                    body,
-                    face_id,
+                let inside = engine_ref.point_in_domain_cached(
+                    f,
                     u,
                     v,
                     &ocad_math::Tolerances {

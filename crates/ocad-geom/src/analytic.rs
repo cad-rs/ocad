@@ -54,7 +54,7 @@ pub fn default_plane_x_dir(v: Vector3<f64>) -> Vector3<f64> {
     } else if aabs > babs {
         Vector3::new(-b, a, 0.0)
     } else {
-        Vector3::new(a, -b, 0.0)
+        Vector3::new(b, -a, 0.0)
     }
     .normalize()
 }
@@ -709,6 +709,36 @@ mod tests {
     const Y: Vector3<f64> = Vector3::new(0.0, 1.0, 0.0);
     const Z: Vector3<f64> = Vector3::new(0.0, 0.0, 1.0);
     const ORIGIN: Point3<f64> = Point3::new(0.0, 0.0, 0.0);
+
+    #[test]
+    fn default_plane_x_dir_is_orthonormal_in_every_component_order() {
+        let vectors = [
+            Vector3::new(0.0, 1.0, 1.1102230246251565e-16),
+            Vector3::new(1.1102230246251565e-16, -1.0, 1.1102230246251565e-16),
+            Vector3::new(
+                -0.358_883_818_161_833_6,
+                -0.861_629_160_441_525_5,
+                0.358_883_818_161_833_5,
+            ),
+            Vector3::new(
+                0.647_981_853_676_091_7,
+                0.7547095802227719,
+                -0.102_630_243_234_943_4,
+            ),
+            X,
+            Y,
+            Z,
+        ];
+        for v in vectors {
+            let n = v.normalize();
+            let x = default_plane_x_dir(n);
+            let y = n.cross(&x);
+            assert!((x.norm() - 1.0).abs() < 1e-12, "x={x:?}");
+            assert!((y.norm() - 1.0).abs() < 1e-12, "y={y:?} for n={n:?}");
+            assert!(x.dot(&n).abs() < 1e-12, "x={x:?} n={n:?}");
+            assert!(y.dot(&n).abs() < 1e-12, "y={y:?} n={n:?}");
+        }
+    }
 
     #[test]
     fn line_and_circle_basics() {

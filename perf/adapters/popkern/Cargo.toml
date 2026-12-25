@@ -1,0 +1,20 @@
+[workspace]
+
+[package]
+name = "cadperf-adapter-popkern"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[example]]
+name = "adapter"
+path = "examples/adapter.rs"
+
+[dev-dependencies]
+cadperf-adapter-sdk = { path = "../../crates/cadperf-adapter-sdk" }
+cadperf-protocol = { path = "../../crates/cadperf-protocol" }
+popkern-bool = { path = "../../../temp/perf/vendor/popkern/crates/popkern-bool" }
+popkern-core = { path = "../../../temp/perf/vendor/popkern/crates/popkern-core" }
+popkern-io = { path = "../../../temp/perf/vendor/popkern/crates/popkern-io" }
+popkern-measure = { path = "../../../temp/perf/vendor/popkern/crates/popkern-measure" }
+serde_json = "1"

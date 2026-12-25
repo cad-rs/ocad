@@ -15,11 +15,12 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use nalgebra::{Point3, Vector3};
 use ocad_brep::{Curve3, Surface};
 use ocad_geom::AnalyticSurface;
+use ocad_kernel::fast_path::fast_path_enabled;
 use ocad_math::Tolerances;
 
 use crate::domain::{DomainSide, FaceDomainCache, surface_to_uv, uv_to_surface_point};
 use crate::engine::SplitEngine;
-use crate::ledger::{Bounds, NO_EDGE, RowId, RowKind, SegmentId};
+use crate::ledger::{Bounds, EdgeCut, NO_EDGE, RowId, RowKind, SegmentId};
 use crate::shrink::{self, CONFUSION, End, P_CONFUSION};
 
 /// The precision offset added to raised tolerances.
@@ -116,6 +117,12 @@ struct BuildState {
     touched_edges: BTreeSet<RowId>,
     /// Vertices involved in section edge creation (the reference MVI).
     section_vertices: BTreeSet<RowId>,
+    /// Bound vertices landing on existing pave blocks (segment, vertex,
+    /// parameter) for the post-treatment split.
+    bound_splits: Vec<(SegmentId, RowId, f64)>,
+    /// Section edge endpoints with their contact faces, checked against
+    /// existing face-boundary blocks at post treatment.
+    section_endpoints: Vec<(RowId, RowId, RowId)>,
 }
 
 /// The intermediate point of a parameter interval.
@@ -206,8 +213,16 @@ fn point_on_face(
 /// The surface normal at the projection of `p`.
 fn surface_normal_at(surface: &Surface, p: Point3<f64>) -> Option<Vector3<f64>> {
     let (u, v) = surface_to_uv(surface, p).ok()?;
-    let analytic: AnalyticSurface = surface.analytic_primitive()?;
-    Some(analytic.evaluate(u, v).normal)
+    if fast_path_enabled()
+        && let Some(analytic) = surface.analytic_primitive()
+    {
+        let normal: AnalyticSurface = analytic;
+        return Some(normal.evaluate(u, v).normal);
+    }
+    let (du, dv) = surface.derivatives(u, v).ok()?;
+    let n = du.cross(&dv);
+    let len = n.norm();
+    (len > 1.0e-300).then(|| n / len)
 }
 
 /// Bounded closest-point projection on a curve window.
@@ -502,6 +517,9 @@ fn put_bound_pave_on_curve(
         return;
     };
     let p = [p0, p1];
+    let fuzzy = engine.table.tolerance().fuzzy.max(CONFUSION);
+    let classify_tol = (engine.table.tolerance_of(f1) + engine.table.tolerance_of(f2) + fuzzy)
+        .max(state.tol_r3d());
     let tol_r3d = state.tol_r3d();
     let bnd = get_bound_paves(engine, state);
     let is_closed = (p[1] - p[0]).norm() <= CONFUSION;
@@ -515,8 +533,8 @@ fn put_bound_pave_on_curve(
         if j == 1 && is_closed {
             continue;
         }
-        if !point_on_face(engine, domains, f1, p[j], tol_r3d)
-            || !point_on_face(engine, domains, f2, p[j], tol_r3d)
+        if !point_on_face(engine, domains, f1, p[j], classify_tol)
+            || !point_on_face(engine, domains, f2, p[j], classify_tol)
         {
             continue;
         }
@@ -1025,16 +1043,18 @@ fn process_existing_bound_vertices(
             let Some(ec) = engine.table.edge_curve(edge) else {
                 continue;
             };
-            let Some(er) = engine.table.row(edge).edge_range else {
-                continue;
-            };
+            let (seg_a, seg_b) = seg.range();
+            let (lo, hi) = (seg_a.min(seg_b), seg_a.max(seg_b));
             let tol_e = engine.table.tolerance_of(edge);
-            let Some((_, dist)) = project_on_curve(ec, er, v_pt) else {
+            let Some((t, dist)) = project_on_curve(ec, (lo, hi), v_pt) else {
                 continue;
             };
             if dist <= tol_v + tol_e + fuzzy.max(CONFUSION) {
                 state.existing_done.insert(sid);
                 let _ = (contact, cid);
+                if t > lo + P_CONFUSION && t < hi - P_CONFUSION {
+                    state.bound_splits.push((sid, v, t));
+                }
                 let in1 = in_face_book(engine, f1, sid);
                 let in2 = in_face_book(engine, f2, sid);
                 if !in1 || !in2 {
@@ -1271,6 +1291,10 @@ fn process_contact(
                 continue;
             }
             let (v1, v2) = (a.vertex, b.vertex);
+            let classify_tol = (engine.table.tolerance_of(contact.f1)
+                + engine.table.tolerance_of(contact.f2)
+                + fuzzy)
+                .max(tol_r3d);
             if !block_valid(
                 engine,
                 domains,
@@ -1278,7 +1302,7 @@ fn process_contact(
                 &curve,
                 t1,
                 t2,
-                tol_r3d,
+                classify_tol,
             ) {
                 continue;
             }
@@ -1549,6 +1573,8 @@ fn post_treat_ff(engine: &mut SplitEngine, state: &mut BuildState) {
             sec.v2 = t;
         }
         state.sections[i] = sec.clone();
+        state.section_endpoints.push((sec.f1, sec.f2, sec.v1));
+        state.section_endpoints.push((sec.f1, sec.f2, sec.v2));
         let Ok((_edge, sid)) =
             engine
                 .table
@@ -1769,6 +1795,179 @@ fn update_face_info(
             }
             if ok {
                 engine.table.sides_mut(f).blocks_in.insert(sid);
+                if let Some(gid) = engine.table.group_of(sid) {
+                    engine.table.group_append_faces(gid, &[f]);
+                } else if let Some(gid) = engine.table.merge_into_group(&[sid]) {
+                    engine.table.group_append_faces(gid, &[f]);
+                }
+            }
+        }
+    }
+}
+
+/// Checks the section edge endpoints against the existing ON/IN blocks
+/// of their contact faces and queues the blocks the endpoint lands on for
+/// the post-treatment split.
+fn collect_section_endpoint_splits(engine: &SplitEngine, state: &mut BuildState) {
+    let endpoints = state.section_endpoints.clone();
+    for (f1, f2, v) in endpoints {
+        let v = state
+            .dm_new_sd
+            .get(&v)
+            .copied()
+            .unwrap_or_else(|| engine.table.resolve_same_surface(v));
+        let v_pt = engine.table.vertex_point(v);
+        let tol_v = engine.table.tolerance_of(v);
+        let mut candidates: BTreeSet<SegmentId> = BTreeSet::new();
+        for f in [f1, f2] {
+            if let Some(sides) = engine.table.sides_of(f) {
+                candidates.extend(sides.blocks_on.iter().copied());
+                candidates.extend(sides.blocks_in.iter().copied());
+            }
+        }
+        for sid in candidates {
+            let seg = engine.table.segment(sid).clone();
+            let (sv1, sv2) = seg.indices();
+            if sv1 == v || sv2 == v {
+                continue;
+            }
+            let edge = seg.edge.unwrap_or(seg.original_edge);
+            if edge.0 == u32::MAX {
+                continue;
+            }
+            let Some(ec) = engine.table.edge_curve(edge) else {
+                continue;
+            };
+            let (a, b) = seg.range();
+            let (lo, hi) = (a.min(b), a.max(b));
+            if !boxes_overlap(
+                &engine.table.bounds_of(edge),
+                &Bounds::around_point(v_pt, tol_v),
+            ) {
+                continue;
+            }
+            let Some((t, dist)) = project_on_curve(ec, (lo, hi), v_pt) else {
+                continue;
+            };
+            let tol_e = engine.table.tolerance_of(edge);
+            if dist <= tol_v + tol_e + CONFUSION
+                && t > lo + P_CONFUSION
+                && t < hi - P_CONFUSION
+                && !state.bound_splits.iter().any(|&(s, _, _)| s == sid)
+            {
+                state.bound_splits.push((sid, v, t));
+            }
+        }
+    }
+    state.section_endpoints.clear();
+}
+
+/// Applies the post-treatment split of existing pave blocks reached by the
+/// section bound vertices: each hit block receives the vertex as an
+/// interior cut, the segment split pass rewrites its pool, and the face
+/// books re-key the old segment to the new pieces.
+fn split_existing_bound_blocks(engine: &mut SplitEngine, state: &mut BuildState) {
+    if state.bound_splits.is_empty() {
+        return;
+    }
+    let mut touched_edges: BTreeSet<RowId> = BTreeSet::new();
+    let splits = std::mem::take(&mut state.bound_splits);
+    for (sid, v, t) in splits {
+        let (a, b) = engine.table.segment(sid).range();
+        let (lo, hi) = (a.min(b), a.max(b));
+        if !(t > lo + P_CONFUSION && t < hi - P_CONFUSION) {
+            continue;
+        }
+        let v = state
+            .dm_new_sd
+            .get(&v)
+            .copied()
+            .unwrap_or_else(|| engine.table.resolve_same_surface(v));
+        if engine.table.segment_mut(sid).append_extra_cut(EdgeCut {
+            vertex: v,
+            parameter: t,
+        }) {
+            touched_edges.insert(engine.table.segment(sid).original_edge);
+        }
+    }
+    if touched_edges.is_empty() {
+        return;
+    }
+    let before: BTreeMap<RowId, Vec<SegmentId>> = touched_edges
+        .iter()
+        .map(|&edge| (edge, engine.table.segments_of(edge).to_vec()))
+        .collect();
+    let mut old_ranges: BTreeMap<SegmentId, (f64, f64)> = BTreeMap::new();
+    for pool in before.values() {
+        for &sid in pool {
+            if engine.table.segment(sid).is_to_update() {
+                let (a, b) = engine.table.segment(sid).range();
+                old_ranges.insert(sid, (a.min(b), a.max(b)));
+            }
+        }
+    }
+    let fuzzy = engine.table.tolerance().fuzzy;
+    crate::phases::split_pave_blocks(&mut engine.table, &touched_edges, false, fuzzy);
+    // Map each replaced segment to its new pieces by range containment.
+    let mut remap: BTreeMap<SegmentId, Vec<SegmentId>> = BTreeMap::new();
+    for (&edge, old_pool) in &before {
+        let new_pool = engine.table.segments_of(edge).to_vec();
+        let fresh: Vec<SegmentId> = new_pool
+            .iter()
+            .copied()
+            .filter(|sid| !old_pool.contains(sid))
+            .collect();
+        for (&old_sid, &(lo, hi)) in &old_ranges {
+            if engine.table.segment(old_sid).original_edge != edge {
+                continue;
+            }
+            let mut pieces: Vec<(f64, SegmentId)> = Vec::new();
+            for &nid in &fresh {
+                if remap.values().any(|v| v.contains(&nid)) {
+                    continue;
+                }
+                let seg = engine.table.segment(nid);
+                let (a, b) = seg.range();
+                let (plo, phi) = (a.min(b), a.max(b));
+                if plo >= lo - P_CONFUSION && phi <= hi + P_CONFUSION && seg.original_edge == edge {
+                    pieces.push((plo, nid));
+                }
+            }
+            pieces.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let ids: Vec<SegmentId> = pieces.into_iter().map(|(_, sid)| sid).collect();
+            if !ids.is_empty() {
+                remap.insert(old_sid, ids);
+            }
+        }
+    }
+    let faces: Vec<RowId> = (0..engine.table.nb_source())
+        .map(|i| RowId(i as u32))
+        .filter(|&r| engine.table.row(r).kind == RowKind::Face)
+        .collect();
+    for f in faces {
+        let sides = engine.table.sides_mut(f);
+        for (old_sid, new_ids) in &remap {
+            if sides.blocks_in.remove(old_sid) {
+                sides.blocks_in.extend(new_ids.iter().copied());
+            }
+            if sides.blocks_on.remove(old_sid) {
+                sides.blocks_on.extend(new_ids.iter().copied());
+            }
+            if sides.blocks_sc.remove(old_sid) {
+                sides.blocks_sc.extend(new_ids.iter().copied());
+            }
+        }
+    }
+    let old_pb_faces: Vec<(SegmentId, Vec<RowId>)> = state
+        .pb_faces_map
+        .iter()
+        .map(|(&s, v)| (s, v.clone()))
+        .collect();
+    for (old_sid, faces) in old_pb_faces {
+        if let Some(new_ids) = remap.get(&old_sid) {
+            state.pb_faces_map.remove(&old_sid);
+            for &nid in new_ids {
+                state.pb_faces_map.insert(nid, faces.clone());
             }
         }
     }
@@ -1911,6 +2110,8 @@ pub(crate) fn run_make_blocks(engine: &mut SplitEngine) {
     remove_micro_section_edges(engine, &mut state);
     make_sd_vertices_ff(engine, &mut state);
     post_treat_ff(engine, &mut state);
+    collect_section_endpoint_splits(engine, &mut state);
+    split_existing_bound_blocks(engine, &mut state);
     correct_tolerance_of_se(engine);
     update_face_info(engine, &state, &mut domains);
     update_pave_blocks(engine, &state);

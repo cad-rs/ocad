@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["xtask", "crates/*"]
+exclude = ["perf", "temp"]
 
 [workspace.package]
 version = "0.1.0"
