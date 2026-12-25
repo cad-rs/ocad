@@ -405,6 +405,12 @@ cargo xtask bool-corpus diff   --old DIR --new DIR [--out FILE]
 - 发现的已有缺陷 (HEAD 上同样存在): **prim 球在任何容差下都不能剖分** ("face boundary could not be triangulated"), `mesh` 与 `display` 的球用例因此全部失败. 推测原因: 细分离开第二个极点时按"离已有角度最近"取 u 分支, 第二条缝边落在第一条缝边的分支上, 多边形宽度为零. 下一片处理.
 - 球的第一次修复尝试 (未提交): 在 `ocad-tess/src/face.rs` 的 `walk_face_loops` 离开极点处加规则 "同一条缝边第二次离开极点时取离第一次相差一整周期的分支, 侧别按面在环左侧 (sense 为真时 uv 中逆时针) 定". 结果球的报错从 "face boundary could not be triangulated" 变为 "surface kind is not supported by tessellation", 且 `silhouette::tests::full_sphere_body_silhouette_is_a_full_circle` 转为失败 (该测试此前通过, 说明轮廓线路径对现有分支选择有依赖). 已撤回. 下一次要先读清细分对整周期跨度环的后续处理 (面域构造与 `UnsupportedSurface` 的来源), 再决定改哪一层.
 
+### 2026-12-25 G1 第九片: prim 球的剖分
+
+- 命令: `cargo test -p ocad-tess` (93, 2 个慢测试按需跳过); `cargo clippy -p ocad-tess --all-targets -- -D warnings` 干净; `cargo test -p ocad-hlr` (47)、`-p ocad-assembly` (49)、`-p ocad-draw --lib` (292 通过, 2 个已有的 `brep_reader` 失败)、`-p xtask` (68); `cargo run -p ocad-draw -- geometry` 36/36; adapter `mesh` 对半径 2 与 5 的球、容差 0.1/0.01/0.001 全部成功 (此前全部失败).
+- 根因: 细分走环时, 缝边第二次离开极点的分支按 "离已有角度最近" 选, 落回第一次的分支, 环在 uv 中宽度为零. 修复分三处 (`ocad-tess/src/face.rs`): (1) 同一条边第二次离开极点时, 取离第一次相差一整周期的分支, 侧别按面在环左侧 (sense 为真时 uv 中逆时针); (2) 首尾都在极点上、且面有不止一个极点的环, 首尾相差一整周期只是沿极点行走, 按扇形 (不绕圈) 处理, 不再交给只支持一个极点的极帽构造 (第一次尝试的 "surface kind is not supported" 即来自那里); (3) 这样的扇形的极点行没有边采样, 三角化只能把两份缝边 (空间中同一条曲线) 直接相连, 全部退化, 故在每条极点行上补 16 个共享极点顶点的点, 极点处成扇形, 加密才有真实三角形可分.
+- 单测: 球不经朝向修复即朝外、角点法向与绕向一致; 球的 display 体积在 B42 界内, 每个顶点在球面上, 法向为精确的径向. 第一次尝试弄坏的 `silhouette::tests::full_sphere_body_silhouette_is_a_full_circle` 本次通过.
+
 ## 10. 开放问题
 
 1. ✅ 已定 (2026-12-14): 评分器首版用 Rust 重写; Python 只用于 schema 调查.

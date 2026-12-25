@@ -776,6 +776,7 @@ pub(crate) fn walk_face_loops(
     let (u_period, v_period) = eval.periods();
     let mut loops: Vec<Vec<FaceNode>> = Vec::new();
     let mut poles: Vec<(u32, Point3<f64>)> = Vec::new();
+    let face_sense = geometry.sense;
     for loop_data in topo_loops {
         let mut nodes: Vec<FaceNode> = Vec::new();
         let mut prev_uv: Option<Vec2> = None;
@@ -858,7 +859,20 @@ pub(crate) fn walk_face_loops(
                     {
                         let beside = pos + tangent.normalize() * 1e-3;
                         if let Ok((beside_u, _)) = eval.project(beside, None) {
-                            if step == 0 && !nodes.is_empty() {
+                            let twin: Vec<&FaceNode> = nodes
+                                .iter()
+                                .filter(|node| node.source.is_some_and(|(e, _)| e == use_.edge.0))
+                                .collect();
+                            if let (true, Some(first), Some(last)) =
+                                (step == 0, twin.first(), twin.last())
+                            {
+                                let period = u_period.unwrap_or(std::f64::consts::TAU);
+                                let down = last.uv.y < first.uv.y;
+                                let side = if down == face_sense { 1.0 } else { -1.0 };
+                                let target = first.uv.x + side * period;
+                                uv_raw.0 =
+                                    beside_u + ((target - beside_u) / period).round() * period;
+                            } else if step == 0 && !nodes.is_empty() {
                                 // Departing: pick the image nearest the loop's
                                 // existing angles so the sector stays one
                                 // sheet.
@@ -1179,7 +1193,14 @@ pub(crate) fn build_face_domain(
                 let (lo, hi) = uv_bbox(&nodes);
                 face_debug(face, &format!("loop v range {:.4}..{:.4}", lo.y, hi.y));
             }
-            if ok && (w_u != 0 || w_v != 0) {
+            // A loop that starts and ends on poles of a face with more
+            // than one pole drifts a whole period only along them: it is a
+            // sector closed across the pole rows, as a sphere's seam wire
+            // is, not a winding loop.
+            let pole_sector = poles.len() > 1
+                && nodes.first().is_some_and(|n| eval.at_angular_pole(n.pos))
+                && nodes.last().is_some_and(|n| eval.at_angular_pole(n.pos));
+            if ok && (w_u != 0 || w_v != 0) && !pole_sector {
                 if w_v != 0 && w_u == 0 && w_v.abs() == 1 {
                     chains.push((true, w_v, nodes));
                     continue;
@@ -1189,6 +1210,13 @@ pub(crate) fn build_face_domain(
                     continue;
                 }
                 return Err(TessError::Triangulation);
+            }
+            if pole_sector {
+                // Its pole rows carry no edge samples, so the only chords
+                // across the sector would join the two copies of the seam,
+                // which are one curve in space. Points along each row give
+                // the pole its fan and the refinement real triangles.
+                nodes = with_pole_rows(&nodes, &eval);
             }
             // A loop whose endpoints sit on different period images is a
             // pole-touching sector: only a whole-period drift makes a winding
@@ -2332,6 +2360,39 @@ fn cap_pole_v(
         }
         _ => Err(TessError::UnsupportedSurface),
     }
+}
+
+/// Pole-row points between consecutive nodes of a closed loop that both
+/// sit on the same pole at one parameter row, the closing pair included:
+/// each such row is split into equal steps that share the pole's vertex.
+fn with_pole_rows(nodes: &[FaceNode], eval: &SurfaceEval<'_>) -> Vec<FaceNode> {
+    const ROW_STEPS: usize = 16;
+    let count = nodes.len();
+    let mut out = Vec::with_capacity(count + 2 * ROW_STEPS);
+    for (index, a) in nodes.iter().enumerate() {
+        out.push(a.clone());
+        let Some(b) = nodes.get((index + 1) % count) else {
+            continue;
+        };
+        let row = a.gid == b.gid
+            && eval.at_angular_pole(a.pos)
+            && (b.uv.y - a.uv.y).abs() <= 1e-12 * (1.0 + a.uv.y.abs())
+            && (b.uv.x - a.uv.x).abs() > 1e-9;
+        if !row {
+            continue;
+        }
+        for step in 1..ROW_STEPS {
+            let t = step as f64 / ROW_STEPS as f64;
+            out.push(FaceNode {
+                uv: a.uv + (b.uv - a.uv) * t,
+                gid: a.gid,
+                pos: a.pos,
+                source: None,
+                normal: None,
+            });
+        }
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -386,8 +386,7 @@ mod tests {
 
     // Carriers on right-handed frames mesh outward on their own; the
     // primitive cone narrowing upward (left-handed frame) leans on the
-    // repair, and the primitive sphere does not triangulate yet (its second
-    // seam leaves the south pole on the first seam's branch).
+    // repair.
     #[test]
     fn primitive_meshes_wind_outward_without_repair() {
         for (name, body) in [
@@ -399,6 +398,7 @@ mod tests {
                 "cylinder",
                 ocad_build::prim::cylinder_solid(2.0, 4.0).unwrap(),
             ),
+            ("sphere", ocad_build::prim::sphere_solid(2.0).unwrap()),
             ("torus", ocad_build::prim::torus_solid(5.0, 1.0).unwrap()),
         ] {
             let mesh =
@@ -443,6 +443,21 @@ mod tests {
                 if (radial.norm() - 3.0).abs() < 1e-9 && p.z > 1e-9 && p.z < 8.0 - 1e-9 {
                     assert!((n - radial / 3.0).norm() < 1e-6, "side normal {n}");
                 }
+            }
+        }
+        let ball = ocad_build::prim::sphere_solid(2.0).unwrap();
+        let display = display_body(&ball, 0.01).unwrap();
+        let volume = enclosed_volume(&display);
+        let exact = 4.0 / 3.0 * std::f64::consts::PI * 8.0;
+        let area = 4.0 * std::f64::consts::PI * 4.0;
+        assert!(
+            (volume - exact).abs() < 2.0 * 0.01 * area,
+            "ball volume {volume}"
+        );
+        for face in &display.faces {
+            for (p, n) in face.positions.iter().zip(&face.normals) {
+                assert!((p.coords.norm() - 2.0).abs() < 1e-9, "off the ball {p}");
+                assert!((n - p.coords / 2.0).norm() < 1e-6, "ball normal {n} at {p}");
             }
         }
         let cone = ocad_build::prim::cone_solid(3.0, 0.0, 5.0).unwrap();
