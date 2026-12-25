@@ -471,8 +471,20 @@ impl Mirror {
                     .ok()
                     .map(Curve3::Ellipse)
             }
+            // These carriers map point for point under any linear map: the
+            // conics carry their frame vectors, the spline its control
+            // positions, so the rigid-transform path with the reflection's
+            // matrix is the exact image.
+            Curve3::Parabola(_) | Curve3::Hyperbola(_) | Curve3::Spline(_) => {
+                Some(curve.transformed(&self.as_affine()))
+            }
             _ => None,
         }
+    }
+
+    /// The reflection as the affine map `p -> linear p + offset`.
+    fn as_affine(&self) -> ocad_math::Rigid3 {
+        ocad_math::Rigid3::new(self.linear, self.offset)
     }
 
     /// The mirror image of one surface (the same closed-form rule as the
@@ -503,6 +515,37 @@ impl Mirror {
                     .ok()
                     .map(Surface::Extrusion)
             }
+            // The mirrored frames are left-handed, which the analytic
+            // carriers accept: their points are then exactly the images.
+            Surface::Sphere(s) => ocad_geom::Sphere::try_new(
+                self.apply_point(s.center()),
+                self.apply_vector(s.x_dir()),
+                self.apply_vector(s.y_dir()),
+                self.apply_vector(s.z_dir()),
+                s.radius(),
+            )
+            .ok()
+            .map(Surface::Sphere),
+            Surface::Cone(c) => ocad_geom::Cone::try_new(
+                self.apply_point(c.apex()),
+                self.apply_vector(c.axis()),
+                self.apply_vector(c.x_dir()),
+                self.apply_vector(c.y_dir()),
+                c.semi_angle(),
+            )
+            .ok()
+            .map(Surface::Cone),
+            Surface::Torus(t) => ocad_geom::Torus::try_new(
+                self.apply_point(t.center()),
+                self.apply_vector(t.x_dir()),
+                self.apply_vector(t.y_dir()),
+                self.apply_vector(t.z_dir()),
+                t.major_radius(),
+                t.minor_radius(),
+            )
+            .ok()
+            .map(Surface::Torus),
+            Surface::Spline(_) => Some(surface.transformed(&self.as_affine())),
             _ => None,
         }
     }

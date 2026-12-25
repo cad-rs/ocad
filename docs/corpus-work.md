@@ -379,6 +379,12 @@ cargo xtask bool-corpus diff   --old DIR --new DIR [--out FILE]
 - 结果: adapter 接线 29 → **31 / 60**. `ocad-topoalgo::query::distance` 实现 (见 `docs/tech-selection.md` §179.5); `interference` 在 adapter 里组合布尔交的体积与 `distance`. adapter 单测覆盖协议两个示例 (盒到球 15; 盒与圆柱干涉体积 392.699、间隙 0)、分开时体积 0 间隙 15、贴合的两个盒距离 0; 内核单测另有反向求距一致、边角到小球 `√25 − 1`、内含为 0、盒到圆柱 4.
 - 决定/偏差: 点投影的下降从 Gauss–Newton 换成 Hessian 正定时的 Newton 步 (二阶偏导用中心差分). 查询点离曲面超过曲率半径时 Gauss–Newton 会越过极小点, 回溯后收敛极慢, 第三片的球面足点因此在这类点上找不到 (旧测试碰巧把极小点放在了种子上).
 
+### 2026-12-25 G1 第五片: 镜像与缩放的 transform
+
+- 命令: `cargo test -p xtask -- conformance_adapter` (18); `cargo test -p ocad-build` (28 + 4); `cargo clippy -p ocad-build --all-targets -- -D warnings` 干净; `cargo run -p ocad-draw -- geometry` **36/36**; `cargo test -p ocad-draw --lib` 292 通过、2 失败 (`brep_reader::tests::restores_distinct_vertex_records_within_overlapping_tolerances`、`brep_reader::tests::restores_the_classifier_corpus_sample`, 读 BRep 文件, 与本片无关, 即第二片记的 `ocad-draw` 两个已有失败).
+- 结果: `transform` 支持全部相似变换 (刚体、镜像、缩放及其组合). `ocad-build::affine::similarity_body` 实现 (原点缩放 `scale::scaled_body` 后接刚体), 新增 `mirrored_body`; adapter 把 `M = cQ` 中 `det Q < 0` 的部分先做关于 x = 0 的镜像, 余下 `Q diag(-1,1,1)` 为真旋转. 单测: 盒、圆柱、球、环面、锥台各经沿 x 镜像、旋转加镜像、两倍缩放加平移三种变换, 合法、体积 ×c³、面积 ×c²、质心映射、内部点仍在内部; 零件与自身镜像相并体积 12000 且合法 (contract B29).
+- 决定/偏差: 见 `docs/tech-selection.md` §179.6. 已知缺口: 回转面带 pcurve 时镜像整体拒绝 (需要二维曲线的 u 反射); 偏置曲面与裁剪曲线的镜像拒绝. 套件在镜像被拒时改用镜像标架的基元 (contract "Stand-ins for a mirror image").
+
 ## 10. 开放问题
 
 1. ✅ 已定 (2026-12-14): 评分器首版用 Rust 重写; Python 只用于 schema 调查.

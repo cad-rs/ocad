@@ -1086,28 +1086,49 @@ fn cmd_transform(adapter: &mut Adapter, request: &Value) -> Reply {
     if (gram - Matrix3::identity() * scale_squared).norm() > SIMILARITY_TOLERANCE * scale_squared {
         return Reply::err(Refusal::invalid("the transform matrix is not a similarity"));
     }
-    if linear.determinant() < 0.0 {
-        return Reply::err(Refusal::unsupported(
-            "mirror similarities are not supported yet",
-        ));
-    }
-    if (scale_squared.sqrt() - 1.0).abs() > SIMILARITY_TOLERANCE {
-        return Reply::err(Refusal::unsupported(
-            "scaling similarities are not supported yet",
-        ));
-    }
-    // The nearest rotation, from the polar factor of `M`.
-    let rotation = if (gram - Matrix3::identity()).norm() <= f64::EPSILON {
-        linear
+    let scale = scale_squared.sqrt();
+    let mut orthogonal = linear / scale;
+    // A mirror reflects across the plane x = 0 first, so what remains,
+    // `Q diag(-1, 1, 1)`, is a proper rotation.
+    let body = if orthogonal.determinant() < 0.0 {
+        orthogonal *= Matrix3::from_diagonal(&Vector3::new(-1.0, 1.0, 1.0));
+        match ocad_build::affine::mirrored_body(&body, Point3::origin(), Vector3::x()) {
+            Ok(mirrored) => mirrored,
+            Err(error) => return Reply::err(transform_refusal(error)),
+        }
     } else {
-        let svd = linear.svd(true, true);
+        body
+    };
+    // The nearest rotation, from the polar factor.
+    let gram = orthogonal.transpose() * orthogonal;
+    let rotation = if (gram - Matrix3::identity()).norm() <= f64::EPSILON {
+        orthogonal
+    } else {
+        let svd = orthogonal.svd(true, true);
         match (svd.u, svd.v_t) {
             (Some(u), Some(v_t)) => u * v_t,
             _ => return Reply::err(Refusal::failed("the rotation has no polar factor")),
         }
     };
-    let rigid = Rigid3::new(rotation, translation);
-    Reply::ok(adapter.store(ocad_build::transformed_body(&body, &rigid)))
+    let similarity = ocad_math::Similarity3 {
+        rotation,
+        scale,
+        translation,
+    };
+    match ocad_build::affine::similarity_body(&body, &similarity, &adapter.tolerances) {
+        Ok(moved) => Reply::ok(adapter.store(moved)),
+        Err(error) => Reply::err(transform_refusal(error)),
+    }
+}
+
+fn transform_refusal(error: ocad_build::affine::TransformError) -> Refusal {
+    match error {
+        ocad_build::affine::TransformError::Singular => Refusal::invalid(error.to_string()),
+        ocad_build::affine::TransformError::NotImplemented { .. }
+        | ocad_build::affine::TransformError::UnsupportedCarrier => {
+            Refusal::unsupported(error.to_string())
+        }
+    }
 }
 
 fn cmd_write_step(adapter: &mut Adapter, request: &Value) -> Reply {
@@ -2405,14 +2426,6 @@ mod tests {
         );
         for (matrix, kind) in [
             (
-                json!([[-1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]]),
-                RefusalKind::Unsupported,
-            ),
-            (
-                json!([[2, 0, 0, 0], [0, 2, 0, 0], [0, 0, 2, 0]]),
-                RefusalKind::Unsupported,
-            ),
-            (
                 json!([[1, 1, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]]),
                 RefusalKind::Invalid,
             ),
@@ -2635,6 +2648,108 @@ mod tests {
             json!({"cmd": "distance", "a": prism, "b": touching}),
         );
         assert_eq!(gap, 0.0, "touching boxes");
+    }
+
+    #[test]
+    fn mirrors_and_scalings_keep_valid_outward_solids() {
+        let mut adapter = Adapter::new();
+        let mirror_x = json!([[-1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]]);
+        let turn_mirror = json!([[0, 1, 0, 3], [1, 0, 0, -2], [0, 0, 1, 1]]);
+        let double = json!([[2, 0, 0, 1], [0, 2, 0, 0], [0, 0, 2, 0]]);
+        // Each solid with a point it holds.
+        let solids = [
+            (
+                json!({"cmd": "box", "frame": identity_frame(), "size": [10.0, 20.0, 30.0]}),
+                [5.0, 10.0, 15.0],
+            ),
+            (
+                json!({"cmd": "cylinder", "frame": frame_at([4.0, 0.0, 0.0]), "radius": 3.0, "height": 8.0}),
+                [4.5, 0.5, 4.0],
+            ),
+            (
+                json!({"cmd": "sphere", "frame": frame_at([5.0, 1.0, 2.0]), "radius": 2.0}),
+                [5.5, 1.0, 2.5],
+            ),
+            (
+                json!({"cmd": "torus", "frame": frame_at([0.0, 6.0, 0.0]), "major": 5.0, "minor": 1.5}),
+                [5.0, 6.5, 0.5],
+            ),
+            (
+                json!({"cmd": "cone", "frame": frame_at([2.0, 2.0, 2.0]), "bottom": 4.0, "top": 1.0, "height": 6.0}),
+                [2.5, 2.0, 4.0],
+            ),
+        ];
+        for (request, held) in solids {
+            let solid = ok_value(call(&mut adapter, request.clone()));
+            let (volume, first, _) = raw_moments(&mut adapter, solid.as_u64().expect("handle"));
+            let area = number(&mut adapter, json!({"cmd": "area", "s": solid}));
+            for (matrix, factor) in [(&mirror_x, 1.0), (&turn_mirror, 1.0), (&double, 2.0)] {
+                let moved = ok_value(call(
+                    &mut adapter,
+                    json!({"cmd": "transform", "s": solid, "matrix": matrix}),
+                ));
+                assert_eq!(
+                    ok_value(call(&mut adapter, json!({"cmd": "check", "s": moved}))),
+                    json!([]),
+                    "{request} by {matrix}"
+                );
+                let (moved_volume, moved_first, _) =
+                    raw_moments(&mut adapter, moved.as_u64().expect("handle"));
+                let moved_area = number(&mut adapter, json!({"cmd": "area", "s": moved}));
+                let cube = factor * factor * factor;
+                assert!(
+                    (moved_volume - cube * volume).abs() < 1e-7 * cube * volume,
+                    "{request} by {matrix}: volume {moved_volume} against {}",
+                    cube * volume
+                );
+                assert!(
+                    (moved_area - factor * factor * area).abs() < 1e-6 * factor * factor * area,
+                    "{request} by {matrix}: area"
+                );
+                let rows: Vec<Vec<f64>> = serde_json::from_value(matrix.clone()).expect("rows");
+                let c = first / volume;
+                let image = Vector3::new(
+                    rows[0][0] * c.x + rows[0][1] * c.y + rows[0][2] * c.z + rows[0][3],
+                    rows[1][0] * c.x + rows[1][1] * c.y + rows[1][2] * c.z + rows[1][3],
+                    rows[2][0] * c.x + rows[2][1] * c.y + rows[2][2] * c.z + rows[2][3],
+                );
+                assert!(
+                    (moved_first / moved_volume - image).norm() < 1e-7,
+                    "{request} by {matrix}: centroid"
+                );
+                let map = |p: [f64; 3], row: usize| {
+                    rows[row][0] * p[0] + rows[row][1] * p[1] + rows[row][2] * p[2] + rows[row][3]
+                };
+                let probe = [map(held, 0), map(held, 1), map(held, 2)];
+                assert_eq!(
+                    ok_value(call(
+                        &mut adapter,
+                        json!({"cmd": "classify", "s": moved, "points": [probe]})
+                    )),
+                    json!(["in"]),
+                    "{request} by {matrix}: a held point stays held"
+                );
+            }
+        }
+        // A part joined to its own mirror image across its face on x = 0.
+        let part = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "box", "frame": identity_frame(), "size": [10.0, 20.0, 30.0]}),
+        ));
+        let image = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "transform", "s": part, "matrix": mirror_x}),
+        ));
+        let joined = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "union", "a": part, "b": image}),
+        ));
+        let volume = number(&mut adapter, json!({"cmd": "volume", "s": joined}));
+        assert!((volume - 12000.0).abs() < 1e-7, "joined {volume}");
+        assert_eq!(
+            ok_value(call(&mut adapter, json!({"cmd": "check", "s": joined}))),
+            json!([])
+        );
     }
 
     #[test]

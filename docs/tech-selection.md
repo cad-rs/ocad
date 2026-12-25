@@ -3143,3 +3143,9 @@ bool 12/12, 哨兵全绿. 测量层 ocad-topoalgo 零改动, 语料门与 pin �
 - 求精: 在种子面对之间交替取最近点 (`nearest::face_foot`, 覆盖面内、边与顶点), 每一步距离不增, 至步长停滞或 200 步. 共享材料先由采样点的分类判定 (在内部或边界上即为 0).
 - 点投影的下降: Hessian `JᵀJ − r·S''` 正定时取 Newton 步, 否则取 Gauss–Newton 步, 都带回溯; 收敛判停看步长而不看距离 (切向误差对距离只是二阶量).
 
+### 179.6 镜像与缩放 (G1 第五片)
+
+- 参考 (规则 6): 参考实现对负变换的处理是整体形状取反向 (`BRepBuilderAPI_Transform` 在变换为负时反转形状朝向); 本仓已有的 `ocad_build::reflected_body` (DRAW 镜像命令用) 也是这个形态: 翻转全部边 use、面 sense 与壳 FaceUse sense, 并把整体 orientation 标记取反. 本片没有沿用, 因为内核的测量、分类与 `face_outward_normal` 不读整体 orientation 标记, 且该函数只翻转 use 的 sense 而不倒转顺序, 环不再首尾相接.
+- 新的 `mirrored_body` 按 B-rep 的不变量直接构造: 每个环倒转顺序并翻转每个 use (镜像反转左右手, 环须仍以材料在左侧); 曲面像的参数法向若为原法向的像则面 sense 不变, 若反向则 sense 翻转. 圆柱、锥、球、环面取 `F S(-u, v)`, 标架 `(Fx, -Fy, Fz)` 仍为右手系 (内核的闭式体积等公式假定回转面标架为右手系: 左手标架下圆柱的体积贡献符号会错, 曾在单测中判为 InvertedSolid), 面 sense 不变, 窗口 u 区间取反; 平面与样条参数化不变 (左手无碍), 面 sense 翻转. `Mirror` 补了球、锥、环面、样条曲线与曲面、抛物线、双曲线的像 (样条按控制点映射, 对任意线性映射精确).
+- 缩放沿用 `ocad_build::scale::scaled_body` (以原点为中心, 载体尺寸、参数区间、窗口、pcurve 与容差一并缩放).
+
