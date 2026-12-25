@@ -1,0 +1,1846 @@
+//! Kernel-neutral conformance adapter: the JSON-line protocol over the ocad
+//! kernel, invoked as `cargo xtask conformance adapter`.
+//!
+//! One JSON request object per input line, one JSON reply object per output
+//! line. Solids live in this worker behind positive integer handles. The
+//! protocol surface is frozen in [`FUNCTIONS`] and [`COMMANDS`]; functions
+//! this adapter does not offer yet answer a typed `unsupported` refusal.
+//! An adapter is a thin mapping from protocol calls to kernel calls, so a
+//! refusal kind reports what the kernel's own error says.
+
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use nalgebra::{Matrix3, Point3, Vector3};
+use ocad_brep::{Body, Pcurve};
+use ocad_math::{Rigid3, Tolerances};
+use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, ShellId, SolidId, VertexId};
+use ocad_topoalgo::{ClassifyCache, ClassifyError, PointClass};
+use serde_json::{Value, json};
+
+/// The protocol version this adapter speaks: `hello` reports it.
+pub const PROTOCOL_VERSION: &str = "1.1.0";
+
+/// The kernel name reported in `hello`.
+pub const KERNEL_NAME: &str = "ocad";
+
+/// The kernel release reported in `hello`.
+pub const KERNEL_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The linear tolerance the kernel declares, in mm.
+pub const KERNEL_TOLERANCE: f64 = 1.0e-9;
+
+/// Every function of protocol 1.1.0, in the order of the published API.
+pub const FUNCTIONS: &[&str] = &[
+    "box",
+    "cylinder",
+    "sphere",
+    "torus",
+    "cone",
+    "extrude",
+    "revolve",
+    "screw",
+    "loft",
+    "loft_through",
+    "sweep",
+    "sweep_path",
+    "slab",
+    "union",
+    "intersection",
+    "difference",
+    "union_all",
+    "difference_all",
+    "fillet",
+    "fillet_radii",
+    "fillet_variable",
+    "fillet_conic",
+    "fillet_g2",
+    "fillet_setback",
+    "fillet_setback_g2",
+    "fillet_faces",
+    "full_round",
+    "chamfer",
+    "chamfer_two",
+    "chamfer_distances",
+    "offset",
+    "offset_faces",
+    "delete_faces",
+    "move_faces",
+    "thicken",
+    "shell",
+    "draft",
+    "write_step",
+    "sew",
+    "read_step",
+    "volume",
+    "area",
+    "classify",
+    "closest",
+    "normal",
+    "curvature",
+    "check",
+    "centroid",
+    "inertia",
+    "distance",
+    "interference",
+    "betti",
+    "section_area",
+    "section",
+    "project",
+    "bounding_box",
+    "split",
+    "mesh",
+    "display",
+    "raycast",
+    "transform",
+    "affine",
+];
+
+/// The functions this adapter offers, in protocol order.
+pub const SUPPORTED_FUNCTIONS: &[&str] = &[
+    "box",
+    "cylinder",
+    "sphere",
+    "torus",
+    "cone",
+    "union",
+    "intersection",
+    "difference",
+    "union_all",
+    "difference_all",
+    "write_step",
+    "read_step",
+    "volume",
+    "area",
+    "classify",
+    "check",
+    "bounding_box",
+    "mesh",
+];
+
+/// Why a kernel declined a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefusalKind {
+    /// The kernel has no way to do what is asked.
+    Unsupported,
+    /// The request is at fault.
+    Invalid,
+    /// The kernel took the request as fair and could not carry it out.
+    Failed,
+}
+
+impl RefusalKind {
+    /// The wire word of the kind.
+    pub fn word(self) -> &'static str {
+        match self {
+            RefusalKind::Unsupported => "unsupported",
+            RefusalKind::Invalid => "invalid",
+            RefusalKind::Failed => "failed",
+        }
+    }
+
+    /// The kind a wire word names; an unknown or missing word is a failure.
+    pub fn from_word(word: Option<&str>) -> RefusalKind {
+        match word {
+            Some("unsupported") => RefusalKind::Unsupported,
+            Some("invalid") => RefusalKind::Invalid,
+            _ => RefusalKind::Failed,
+        }
+    }
+}
+
+/// A declined request: its kind and the kernel's reason in its own words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    /// Why the kernel declined.
+    pub kind: RefusalKind,
+    /// The kernel's reason.
+    pub reason: String,
+}
+
+impl Refusal {
+    /// Builds a refusal of the given kind.
+    pub fn new(kind: RefusalKind, reason: impl Into<String>) -> Refusal {
+        Refusal {
+            kind,
+            reason: reason.into(),
+        }
+    }
+
+    /// The kernel does not offer the function or the arguments' geometry.
+    pub fn unsupported(reason: impl Into<String>) -> Refusal {
+        Refusal::new(RefusalKind::Unsupported, reason)
+    }
+
+    /// The request describes no valid input.
+    pub fn invalid(reason: impl Into<String>) -> Refusal {
+        Refusal::new(RefusalKind::Invalid, reason)
+    }
+
+    /// The kernel took the request as fair and could not carry it out.
+    pub fn failed(reason: impl Into<String>) -> Refusal {
+        Refusal::new(RefusalKind::Failed, reason)
+    }
+
+    /// The refusal as the wire reply object.
+    pub fn to_value(&self) -> Value {
+        json!({"err": self.reason, "kind": self.kind.word()})
+    }
+}
+
+/// One reply line: a value, a refusal, or a recovered panic.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Reply {
+    /// The call completed.
+    Ok(Value),
+    /// The kernel declined the call.
+    Err(Refusal),
+    /// The kernel panicked; the worker carries on.
+    Crash(String),
+}
+
+impl Reply {
+    /// A completed call.
+    pub fn ok(value: impl Into<Value>) -> Reply {
+        Reply::Ok(value.into())
+    }
+
+    /// A declined call.
+    pub fn err(refusal: Refusal) -> Reply {
+        Reply::Err(refusal)
+    }
+
+    /// A recovered panic.
+    pub fn crash(message: impl Into<String>) -> Reply {
+        Reply::Crash(message.into())
+    }
+
+    /// The reply as the wire reply object.
+    pub fn to_value(&self) -> Value {
+        match self {
+            Reply::Ok(value) => json!({"ok": value}),
+            Reply::Err(refusal) => refusal.to_value(),
+            Reply::Crash(message) => json!({"crash": message}),
+        }
+    }
+}
+
+/// The `hello` reply fields.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hello {
+    /// Kernel name.
+    pub name: String,
+    /// Kernel release.
+    pub version: String,
+    /// Declared linear tolerance, mm.
+    pub tolerance: f64,
+    /// Kernel settings changed from the defaults.
+    pub configuration: String,
+    /// Protocol version.
+    pub protocol: String,
+    /// Functions the kernel offers.
+    pub supports: Vec<String>,
+}
+
+impl Hello {
+    /// The hello reply as a JSON value.
+    pub fn to_value(&self) -> Value {
+        json!({
+            "name": self.name,
+            "version": self.version,
+            "tolerance": self.tolerance,
+            "configuration": self.configuration,
+            "protocol": self.protocol,
+            "supports": self.supports,
+        })
+    }
+}
+
+/// One worker's solid table and dispatch state.
+pub struct Adapter {
+    solids: BTreeMap<u64, Body>,
+    next: u64,
+    tolerances: Tolerances,
+}
+
+impl Default for Adapter {
+    fn default() -> Self {
+        Adapter::new()
+    }
+}
+
+impl Adapter {
+    /// A fresh worker with no solids.
+    pub fn new() -> Adapter {
+        Adapter {
+            solids: BTreeMap::new(),
+            next: 1,
+            tolerances: Tolerances::spike(),
+        }
+    }
+
+    /// Releases every solid; handles stay monotonic across resets.
+    pub fn reset(&mut self) {
+        self.solids.clear();
+    }
+
+    /// The `hello` payload.
+    pub fn hello(&self) -> Hello {
+        Hello {
+            name: KERNEL_NAME.to_string(),
+            version: KERNEL_VERSION.to_string(),
+            tolerance: KERNEL_TOLERANCE,
+            configuration: String::new(),
+            protocol: PROTOCOL_VERSION.to_string(),
+            supports: self
+                .supports()
+                .iter()
+                .filter(|name| FUNCTIONS.contains(name))
+                .map(|name| (*name).to_string())
+                .collect(),
+        }
+    }
+
+    /// The functions this adapter offers.
+    pub fn supports(&self) -> &'static [&'static str] {
+        SUPPORTED_FUNCTIONS
+    }
+
+    /// Answers one parsed request.
+    pub fn dispatch(&mut self, request: &Value) -> Reply {
+        dispatch(self, request)
+    }
+
+    fn store(&mut self, body: Body) -> Value {
+        let handle = self.next;
+        self.next += 1;
+        self.solids.insert(handle, body);
+        json!(handle)
+    }
+
+    fn solid(&self, request: &Value, key: &str) -> Result<Body, Refusal> {
+        let value = request
+            .get(key)
+            .ok_or_else(|| Refusal::failed(format!("`{key}` is missing")))?;
+        let handle =
+            integer(value).ok_or_else(|| Refusal::failed(format!("{value} is not a handle")))?;
+        self.solid_by_handle(handle)
+    }
+
+    fn solid_by_handle(&self, handle: u64) -> Result<Body, Refusal> {
+        self.solids
+            .get(&handle)
+            .cloned()
+            .ok_or_else(|| Refusal::failed(format!("no solid {handle}")))
+    }
+}
+
+/// One command handler in the dispatch table.
+#[derive(Clone, Copy)]
+pub struct Command {
+    /// Protocol command name.
+    pub name: &'static str,
+    /// Whether this adapter offers the command.
+    pub offered: bool,
+    /// Handler invoked for the command.
+    pub handler: fn(&mut Adapter, &Value) -> Reply,
+}
+
+fn not_implemented(_adapter: &mut Adapter, _request: &Value) -> Reply {
+    Reply::err(Refusal::unsupported(
+        "this function is not supported by the adapter",
+    ))
+}
+
+fn cmd_box(adapter: &mut Adapter, request: &Value) -> Reply {
+    let frame = match parse_frame(request) {
+        Ok(frame) => frame,
+        Err(error) => return Reply::err(error),
+    };
+    let size = match vec3_field(request, "size") {
+        Ok(size) => size,
+        Err(error) => return Reply::err(error),
+    };
+    if size.iter().any(|side| *side <= 0.0) {
+        return Reply::err(Refusal::invalid("box requires positive sides"));
+    }
+    match ocad_build::prim::box_solid([0.0; 3], size[0], size[1], size[2]) {
+        Ok(local) => Reply::ok(adapter.store(place(local, &frame))),
+        Err(error) => Reply::err(Refusal::failed(format!("box: {error}"))),
+    }
+}
+
+fn cmd_cylinder(adapter: &mut Adapter, request: &Value) -> Reply {
+    let frame = match parse_frame(request) {
+        Ok(frame) => frame,
+        Err(error) => return Reply::err(error),
+    };
+    let radius = match number_field(request, "radius") {
+        Ok(value) => value,
+        Err(error) => return Reply::err(error),
+    };
+    let height = match number_field(request, "height") {
+        Ok(value) => value,
+        Err(error) => return Reply::err(error),
+    };
+    if radius <= 0.0 {
+        return Reply::err(Refusal::invalid("cylinder requires a positive radius"));
+    }
+    if height <= 0.0 {
+        return Reply::err(Refusal::invalid("cylinder requires a positive height"));
+    }
+    match ocad_build::prim::cylinder_solid(radius, height) {
+        Ok(local) => Reply::ok(adapter.store(place(local, &frame))),
+        Err(error) => Reply::err(Refusal::failed(format!("cylinder: {error}"))),
+    }
+}
+
+fn cmd_sphere(adapter: &mut Adapter, request: &Value) -> Reply {
+    let frame = match parse_frame(request) {
+        Ok(frame) => frame,
+        Err(error) => return Reply::err(error),
+    };
+    let radius = match number_field(request, "radius") {
+        Ok(value) => value,
+        Err(error) => return Reply::err(error),
+    };
+    if radius <= 0.0 {
+        return Reply::err(Refusal::invalid("sphere requires a positive radius"));
+    }
+    match ocad_build::prim::sphere_solid(radius) {
+        Ok(local) => Reply::ok(adapter.store(place(local, &frame))),
+        Err(error) => Reply::err(Refusal::failed(format!("sphere: {error}"))),
+    }
+}
+
+fn cmd_torus(adapter: &mut Adapter, request: &Value) -> Reply {
+    let frame = match parse_frame(request) {
+        Ok(frame) => frame,
+        Err(error) => return Reply::err(error),
+    };
+    let major = match number_field(request, "major") {
+        Ok(value) => value,
+        Err(error) => return Reply::err(error),
+    };
+    let minor = match number_field(request, "minor") {
+        Ok(value) => value,
+        Err(error) => return Reply::err(error),
+    };
+    if minor <= 0.0 || major < minor {
+        return Reply::err(Refusal::invalid(
+            "torus requires major >= minor > 0, including the horn torus",
+        ));
+    }
+    match ocad_build::prim::torus_solid(major, minor) {
+        Ok(local) => Reply::ok(adapter.store(place(local, &frame))),
+        Err(error) => Reply::err(Refusal::failed(format!("torus: {error}"))),
+    }
+}
+
+fn cmd_cone(adapter: &mut Adapter, request: &Value) -> Reply {
+    let frame = match parse_frame(request) {
+        Ok(frame) => frame,
+        Err(error) => return Reply::err(error),
+    };
+    let bottom = match number_field(request, "bottom") {
+        Ok(value) => value,
+        Err(error) => return Reply::err(error),
+    };
+    let top = match number_field(request, "top") {
+        Ok(value) => value,
+        Err(error) => return Reply::err(error),
+    };
+    let height = match number_field(request, "height") {
+        Ok(value) => value,
+        Err(error) => return Reply::err(error),
+    };
+    if height <= 0.0 || bottom < 0.0 || top < 0.0 || (bottom == 0.0 && top == 0.0) {
+        return Reply::err(Refusal::invalid(
+            "cone requires positive height, non-negative radii and at least one nonzero radius",
+        ));
+    }
+    match ocad_build::prim::cone_solid(bottom, top, height) {
+        Ok(local) => Reply::ok(adapter.store(place(local, &frame))),
+        Err(error) => Reply::err(Refusal::failed(format!("cone: {error}"))),
+    }
+}
+
+fn boolean_command(adapter: &mut Adapter, request: &Value, op: ocad_modeling::BoolOp) -> Reply {
+    let a = match adapter.solid(request, "a") {
+        Ok(body) => body,
+        Err(error) => return Reply::err(error),
+    };
+    let b = match adapter.solid(request, "b") {
+        Ok(body) => body,
+        Err(error) => return Reply::err(error),
+    };
+    match ocad_modeling::boolean_with_builder(op, &a, &b, &adapter.tolerances) {
+        Ok(body) => Reply::ok(adapter.store(body)),
+        Err(error) => Reply::err(boolean_refusal(error)),
+    }
+}
+
+fn cmd_union(adapter: &mut Adapter, request: &Value) -> Reply {
+    boolean_command(adapter, request, ocad_modeling::BoolOp::Fuse)
+}
+
+fn cmd_intersection(adapter: &mut Adapter, request: &Value) -> Reply {
+    boolean_command(adapter, request, ocad_modeling::BoolOp::Common)
+}
+
+fn cmd_difference(adapter: &mut Adapter, request: &Value) -> Reply {
+    boolean_command(adapter, request, ocad_modeling::BoolOp::Cut)
+}
+
+fn handle_list(request: &Value, key: &str) -> Result<Vec<u64>, Refusal> {
+    let items = request
+        .get(key)
+        .and_then(Value::as_array)
+        .ok_or_else(|| Refusal::invalid(format!("`{key}` is not an array")))?;
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            integer(item)
+                .ok_or_else(|| Refusal::invalid(format!("`{key}[{index}]` is not a handle")))
+        })
+        .collect()
+}
+
+fn cmd_union_all(adapter: &mut Adapter, request: &Value) -> Reply {
+    let handles = match handle_list(request, "solids") {
+        Ok(handles) => handles,
+        Err(error) => return Reply::err(error),
+    };
+    if handles.len() < 2 {
+        return Reply::err(Refusal::invalid("union_all requires at least two solids"));
+    }
+    let mut result = match adapter.solid_by_handle(handles[0]) {
+        Ok(body) => body,
+        Err(error) => return Reply::err(error),
+    };
+    for &handle in &handles[1..] {
+        let body = match adapter.solid_by_handle(handle) {
+            Ok(body) => body,
+            Err(error) => return Reply::err(error),
+        };
+        result = match ocad_modeling::boolean_with_builder(
+            ocad_modeling::BoolOp::Fuse,
+            &result,
+            &body,
+            &adapter.tolerances,
+        ) {
+            Ok(body) => body,
+            Err(error) => return Reply::err(boolean_refusal(error)),
+        };
+    }
+    Reply::ok(adapter.store(result))
+}
+
+fn cmd_difference_all(adapter: &mut Adapter, request: &Value) -> Reply {
+    let mut result = match adapter.solid(request, "target") {
+        Ok(body) => body,
+        Err(error) => return Reply::err(error),
+    };
+    let tools = match handle_list(request, "tools") {
+        Ok(handles) => handles,
+        Err(error) => return Reply::err(error),
+    };
+    if tools.is_empty() {
+        return Reply::err(Refusal::invalid(
+            "difference_all requires at least one tool",
+        ));
+    }
+    for handle in tools {
+        let tool = match adapter.solid_by_handle(handle) {
+            Ok(body) => body,
+            Err(error) => return Reply::err(error),
+        };
+        result = match ocad_modeling::boolean_with_builder(
+            ocad_modeling::BoolOp::Cut,
+            &result,
+            &tool,
+            &adapter.tolerances,
+        ) {
+            Ok(body) => body,
+            Err(error) => return Reply::err(boolean_refusal(error)),
+        };
+    }
+    Reply::ok(adapter.store(result))
+}
+
+fn cmd_bounding_box(adapter: &mut Adapter, request: &Value) -> Reply {
+    let body = match adapter.solid(request, "s") {
+        Ok(body) => body,
+        Err(error) => return Reply::err(error),
+    };
+    let Some(bounds) =
+        ocad_topoalgo::body_bounds_tight(&body).or_else(|| ocad_topoalgo::body_bounds(&body))
+    else {
+        return Reply::err(Refusal::failed(
+            "bounding box: body has no bounded geometry",
+        ));
+    };
+    Reply::Ok(json!([
+        [bounds.min.x, bounds.min.y, bounds.min.z],
+        [bounds.max.x, bounds.max.y, bounds.max.z]
+    ]))
+}
+
+fn cmd_mesh(adapter: &mut Adapter, request: &Value) -> Reply {
+    let body = match adapter.solid(request, "s") {
+        Ok(body) => body,
+        Err(error) => return Reply::err(error),
+    };
+    let tolerance = match number_field(request, "tolerance") {
+        Ok(value) if value > 0.0 => value,
+        Ok(_) => return Reply::err(Refusal::invalid("mesh requires a positive tolerance")),
+        Err(error) => return Reply::err(error),
+    };
+    let params = ocad_tess::TessellationParams::new(tolerance, 0.5);
+    match ocad_tess::tessellate_body(&body, &params) {
+        Ok(mesh) => {
+            if let Some(failure) = mesh.errors.first() {
+                return Reply::err(Refusal::failed(format!(
+                    "mesh: face {:?}: {}",
+                    failure.face, failure.reason
+                )));
+            }
+            Reply::Ok(json!({
+                "positions": mesh.vertices,
+                "triangles": mesh.triangles,
+            }))
+        }
+        Err(error) => Reply::err(Refusal::failed(format!("mesh: {error}"))),
+    }
+}
+
+fn cmd_volume(adapter: &mut Adapter, request: &Value) -> Reply {
+    let body = match adapter.solid(request, "s") {
+        Ok(body) => body,
+        Err(error) => return Reply::err(error),
+    };
+    match body_volume(&body, &adapter.tolerances) {
+        Ok(volume) => Reply::Ok(json!(volume)),
+        Err(error) => Reply::err(error),
+    }
+}
+
+fn cmd_area(adapter: &mut Adapter, request: &Value) -> Reply {
+    let body = match adapter.solid(request, "s") {
+        Ok(body) => body,
+        Err(error) => return Reply::err(error),
+    };
+    match body_area(&body, &adapter.tolerances) {
+        Ok(area) => Reply::Ok(json!(area)),
+        Err(error) => Reply::err(error),
+    }
+}
+
+fn cmd_check(adapter: &mut Adapter, request: &Value) -> Reply {
+    let body = match adapter.solid(request, "s") {
+        Ok(body) => body,
+        Err(error) => return Reply::err(error),
+    };
+    let issues = check_body(&body, &adapter.tolerances);
+    Reply::Ok(json!(issues))
+}
+
+fn cmd_classify(adapter: &mut Adapter, request: &Value) -> Reply {
+    let body = match adapter.solid(request, "s") {
+        Ok(body) => body,
+        Err(error) => return Reply::err(error),
+    };
+    let points = match vec3_list(request, "points") {
+        Ok(points) => points,
+        Err(error) => return Reply::err(error),
+    };
+    let solids = body.topo().len_solids();
+    if solids == 0 {
+        let words: Vec<&str> = points.iter().map(|_| "out").collect();
+        return Reply::Ok(json!(words));
+    }
+    let t = adapter.tolerances;
+    let mut caches: Vec<ClassifyCache> = (0..solids).map(|_| ClassifyCache::new()).collect();
+    let mut words = Vec::with_capacity(points.len());
+    for point in &points {
+        let p = Point3::new(point[0], point[1], point[2]);
+        let mut inside = false;
+        let mut on_boundary = false;
+        for (index, cache) in caches.iter_mut().enumerate() {
+            match ocad_topoalgo::classify_point_cached(&body, SolidId(index as u32), p, &t, cache) {
+                Ok(PointClass::Inside) => {
+                    inside = true;
+                    break;
+                }
+                Ok(PointClass::OnBoundary) => on_boundary = true,
+                Ok(PointClass::Outside) => {}
+                Err(ClassifyError::Unsupported) => {
+                    return Reply::err(Refusal::unsupported(
+                        "classify is not supported for this solid",
+                    ));
+                }
+                Err(error) => {
+                    return Reply::err(Refusal::failed(format!("classify: {error}")));
+                }
+            }
+        }
+        words.push(if inside {
+            "in"
+        } else if on_boundary {
+            "on"
+        } else {
+            "out"
+        });
+    }
+    Reply::Ok(json!(words))
+}
+
+fn cmd_write_step(adapter: &mut Adapter, request: &Value) -> Reply {
+    let body = match adapter.solid(request, "s") {
+        Ok(body) => body,
+        Err(error) => return Reply::err(error),
+    };
+    if body.topo().len_solids() == 0 && body.topo().len_faces() == 0 {
+        return Reply::err(Refusal::failed("the empty solid has no STEP file"));
+    }
+    let options = ocad_step::StepWriteOptions::default();
+    match ocad_step::write_step(&[&body], &options) {
+        Ok(text) => Reply::Ok(json!(text)),
+        Err(error) => Reply::err(Refusal::failed(format!("STEP write: {error}"))),
+    }
+}
+
+fn cmd_read_step(adapter: &mut Adapter, request: &Value) -> Reply {
+    let Some(text) = request.get("text").and_then(Value::as_str) else {
+        return Reply::err(Refusal::invalid("`text` is not a string"));
+    };
+    match read_step_body(text, adapter.tolerances) {
+        Ok(body) => Reply::ok(adapter.store(body)),
+        Err(error) => Reply::err(error),
+    }
+}
+
+fn cmd_reset(adapter: &mut Adapter, _request: &Value) -> Reply {
+    adapter.reset();
+    Reply::Ok(Value::Null)
+}
+
+fn cmd_hello(adapter: &mut Adapter, _request: &Value) -> Reply {
+    Reply::Ok(adapter.hello().to_value())
+}
+
+/// The frozen dispatch table: every protocol function has an entry, and the
+/// `offered` flag is what `hello.supports` derives from.
+pub static COMMANDS: &[Command] = &[
+    Command {
+        name: "box",
+        offered: true,
+        handler: cmd_box,
+    },
+    Command {
+        name: "cylinder",
+        offered: true,
+        handler: cmd_cylinder,
+    },
+    Command {
+        name: "sphere",
+        offered: true,
+        handler: cmd_sphere,
+    },
+    Command {
+        name: "torus",
+        offered: true,
+        handler: cmd_torus,
+    },
+    Command {
+        name: "cone",
+        offered: true,
+        handler: cmd_cone,
+    },
+    Command {
+        name: "extrude",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "revolve",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "screw",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "loft",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "loft_through",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "sweep",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "sweep_path",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "slab",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "union",
+        offered: true,
+        handler: cmd_union,
+    },
+    Command {
+        name: "intersection",
+        offered: true,
+        handler: cmd_intersection,
+    },
+    Command {
+        name: "difference",
+        offered: true,
+        handler: cmd_difference,
+    },
+    Command {
+        name: "union_all",
+        offered: true,
+        handler: cmd_union_all,
+    },
+    Command {
+        name: "difference_all",
+        offered: true,
+        handler: cmd_difference_all,
+    },
+    Command {
+        name: "fillet",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "fillet_radii",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "fillet_variable",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "fillet_conic",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "fillet_g2",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "fillet_setback",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "fillet_setback_g2",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "fillet_faces",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "full_round",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "chamfer",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "chamfer_two",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "chamfer_distances",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "offset",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "offset_faces",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "delete_faces",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "move_faces",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "thicken",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "shell",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "draft",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "write_step",
+        offered: true,
+        handler: cmd_write_step,
+    },
+    Command {
+        name: "sew",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "read_step",
+        offered: true,
+        handler: cmd_read_step,
+    },
+    Command {
+        name: "volume",
+        offered: true,
+        handler: cmd_volume,
+    },
+    Command {
+        name: "area",
+        offered: true,
+        handler: cmd_area,
+    },
+    Command {
+        name: "classify",
+        offered: true,
+        handler: cmd_classify,
+    },
+    Command {
+        name: "closest",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "normal",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "curvature",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "check",
+        offered: true,
+        handler: cmd_check,
+    },
+    Command {
+        name: "centroid",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "inertia",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "distance",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "interference",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "betti",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "section_area",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "section",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "project",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "bounding_box",
+        offered: true,
+        handler: cmd_bounding_box,
+    },
+    Command {
+        name: "split",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "mesh",
+        offered: true,
+        handler: cmd_mesh,
+    },
+    Command {
+        name: "display",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "raycast",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "transform",
+        offered: false,
+        handler: not_implemented,
+    },
+    Command {
+        name: "affine",
+        offered: false,
+        handler: not_implemented,
+    },
+];
+
+/// Answers one parsed request through the dispatch table.
+pub fn dispatch(adapter: &mut Adapter, request: &Value) -> Reply {
+    let Some(command) = request.get("cmd").and_then(Value::as_str) else {
+        return Reply::err(Refusal::unsupported("unknown command `null`"));
+    };
+    match command {
+        "hello" => return cmd_hello(adapter, request),
+        "reset" => return cmd_reset(adapter, request),
+        _ => {}
+    }
+    match COMMANDS.iter().find(|entry| entry.name == command) {
+        Some(entry) if entry.offered => (entry.handler)(adapter, request),
+        Some(_) => Reply::err(Refusal::unsupported(format!(
+            "`{command}` is not supported by the adapter"
+        ))),
+        None => Reply::err(Refusal::unsupported(format!("unknown command `{command}`"))),
+    }
+}
+
+/// Handles one input line and returns the reply line (without the newline).
+pub fn handle_line(adapter: &mut Adapter, line: &str) -> String {
+    let reply = match serde_json::from_str::<Value>(line) {
+        Err(error) => Reply::err(Refusal::failed(format!("not JSON: {error}"))),
+        Ok(request) => match catch_unwind(AssertUnwindSafe(|| adapter.dispatch(&request))) {
+            Ok(reply) => reply,
+            Err(payload) => Reply::crash(panic_message(&payload)),
+        },
+    };
+    serde_json::to_string(&reply.to_value())
+        .unwrap_or_else(|_| "{\"err\":\"cannot encode reply\",\"kind\":\"failed\"}".to_string())
+}
+
+/// Answers lines until the reader closes. A panic becomes a `crash` reply;
+/// the worker carries on. Blank lines are answered as malformed requests.
+pub fn serve<R: BufRead, W: Write>(
+    adapter: &mut Adapter,
+    input: R,
+    output: &mut W,
+) -> io::Result<()> {
+    let quiet = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let result = (|| {
+        for line in input.lines() {
+            let line = line?;
+            let reply = handle_line(adapter, &line);
+            writeln!(output, "{reply}")?;
+            output.flush()?;
+        }
+        Ok(())
+    })();
+    std::panic::set_hook(quiet);
+    result
+}
+
+/// Serves the protocol on the process's stdin and stdout; stdin closing
+/// ends the worker with success.
+pub fn serve_stdio() -> io::Result<()> {
+    let mut adapter = Adapter::new();
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    serve(&mut adapter, stdin.lock(), &mut out)
+}
+
+/// The `conformance adapter` entry point: serves the protocol on stdin and
+/// stdout.
+pub fn run(args: &[String]) -> Result<(), String> {
+    if !args.is_empty() {
+        return Err(format!(
+            "usage: cargo xtask conformance adapter  (unknown argument {})",
+            args[0]
+        ));
+    }
+    serve_stdio().map_err(|error| format!("adapter io: {error}"))
+}
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| {
+            payload
+                .downcast_ref::<&str>()
+                .map(|text| (*text).to_string())
+        })
+        .unwrap_or_else(|| "panic".to_string())
+}
+
+fn integer(value: &Value) -> Option<u64> {
+    const MAX: u64 = 1 << 53;
+    if let Some(n) = value.as_u64() {
+        return (n <= MAX).then_some(n);
+    }
+    let d = value.as_f64()?;
+    (d >= 0.0 && d <= MAX as f64 && d.fract() == 0.0).then_some(d as u64)
+}
+
+fn number_field(request: &Value, key: &str) -> Result<f64, Refusal> {
+    request
+        .get(key)
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite())
+        .ok_or_else(|| Refusal::invalid(format!("`{key}` is not a finite number")))
+}
+
+fn vector(value: &Value, what: &str) -> Result<Vector3<f64>, Refusal> {
+    let Some(items) = value.as_array() else {
+        return Err(Refusal::invalid(format!("`{what}` is not an array")));
+    };
+    if items.len() != 3 {
+        return Err(Refusal::invalid(format!("`{what}` is not a 3-vector")));
+    }
+    let mut out = [0.0; 3];
+    for (slot, item) in out.iter_mut().zip(items) {
+        *slot = item
+            .as_f64()
+            .filter(|value| value.is_finite())
+            .ok_or_else(|| Refusal::invalid(format!("`{what}` holds a non-finite number")))?;
+    }
+    Ok(Vector3::new(out[0], out[1], out[2]))
+}
+
+fn vec3_field(request: &Value, key: &str) -> Result<[f64; 3], Refusal> {
+    let value = request
+        .get(key)
+        .ok_or_else(|| Refusal::invalid(format!("`{key}` is missing")))?;
+    let v = vector(value, key)?;
+    Ok([v[0], v[1], v[2]])
+}
+
+fn vec3_list(request: &Value, key: &str) -> Result<Vec<[f64; 3]>, Refusal> {
+    let value = request
+        .get(key)
+        .ok_or_else(|| Refusal::invalid(format!("`{key}` is missing")))?;
+    let items = value
+        .as_array()
+        .ok_or_else(|| Refusal::invalid(format!("`{key}` is not an array")))?;
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let v = vector(item, &format!("{key}[{index}]"))?;
+            Ok([v[0], v[1], v[2]])
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug)]
+struct Frame {
+    origin: Vector3<f64>,
+    x: Vector3<f64>,
+    y: Vector3<f64>,
+    z: Vector3<f64>,
+}
+
+fn parse_frame(request: &Value) -> Result<Frame, Refusal> {
+    let frame = request
+        .get("frame")
+        .ok_or_else(|| Refusal::invalid("`frame` is missing"))?;
+    let axis = |key: &str| -> Result<Vector3<f64>, Refusal> {
+        let value = frame
+            .get(key)
+            .ok_or_else(|| Refusal::invalid(format!("frame `{key}` is missing")))?;
+        let v = vector(value, &format!("frame.{key}"))?;
+        if (v.norm() - 1.0).abs() > 1.0e-7 {
+            return Err(Refusal::invalid(format!(
+                "frame axis `{key}` is not unit length"
+            )));
+        }
+        Ok(v)
+    };
+    let origin = {
+        let value = frame
+            .get("origin")
+            .ok_or_else(|| Refusal::invalid("frame `origin` is missing"))?;
+        vector(value, "frame.origin")?
+    };
+    let x = axis("x")?;
+    let y = axis("y")?;
+    let z = axis("z")?;
+    let near_zero = 1.0e-7;
+    if x.dot(&y).abs() > near_zero || x.dot(&z).abs() > near_zero || y.dot(&z).abs() > near_zero {
+        return Err(Refusal::invalid("frame axes are not orthogonal"));
+    }
+    if x.cross(&y).dot(&z) < 0.0 {
+        return Err(Refusal::invalid("frame axes are not right-handed"));
+    }
+    Ok(Frame { origin, x, y, z })
+}
+
+fn place(body: Body, frame: &Frame) -> Body {
+    let rotation = Matrix3::from_columns(&[frame.x, frame.y, frame.z]);
+    let rigid = Rigid3::new(rotation, frame.origin);
+    ocad_build::transformed_body(&body, &rigid)
+}
+
+fn boolean_refusal(error: ocad_modeling::BoolError) -> Refusal {
+    match error {
+        ocad_modeling::BoolError::UnsupportedGeometry(message) => Refusal::unsupported(message),
+        other => Refusal::failed(other.to_string()),
+    }
+}
+
+fn body_volume(body: &Body, t: &Tolerances) -> Result<f64, Refusal> {
+    let solids = body.topo().len_solids();
+    if solids == 0 {
+        if body.topo().len_faces() > 0 {
+            return Err(Refusal::failed("shape has no solid"));
+        }
+        return Ok(0.0);
+    }
+    let mut total = 0.0;
+    for index in 0..solids {
+        let value = ocad_topoalgo::solid_volume(body, SolidId(index as u32), t)
+            .map_err(|error| Refusal::failed(format!("volume: {error}")))?;
+        total += value;
+    }
+    Ok(total)
+}
+
+fn body_area(body: &Body, t: &Tolerances) -> Result<f64, Refusal> {
+    let solids = body.topo().len_solids();
+    if solids == 0 {
+        if body.topo().len_faces() > 0 {
+            return Err(Refusal::failed("shape has no solid"));
+        }
+        return Ok(0.0);
+    }
+    let mut total = 0.0;
+    for index in 0..solids {
+        let value = ocad_topoalgo::solid_area(body, SolidId(index as u32), t)
+            .map_err(|error| Refusal::failed(format!("area: {error}")))?;
+        total += value;
+    }
+    Ok(total)
+}
+
+fn check_body(body: &Body, t: &Tolerances) -> Vec<String> {
+    let mut issues = Vec::new();
+    let solids = body.topo().len_solids();
+    if solids == 0 {
+        if body.topo().len_faces() > 0 {
+            issues.push("shape has no solid".to_string());
+        }
+        return issues;
+    }
+    for index in 0..solids {
+        let solid = SolidId(index as u32);
+        let faces = match body.solid_faces(solid) {
+            Ok(faces) => faces,
+            Err(error) => {
+                issues.push(format!("solid {index}: {error}"));
+                continue;
+            }
+        };
+        let mut uses: BTreeMap<EdgeId, usize> = BTreeMap::new();
+        for face_use in faces {
+            let Some(loops) = body.topo().face_loops(face_use.face) else {
+                issues.push(format!(
+                    "solid {index}: face {} has no loops",
+                    face_use.face.0
+                ));
+                continue;
+            };
+            for loop_ in loops {
+                for use_ in &loop_.uses {
+                    let degenerate = body
+                        .edge(use_.edge)
+                        .is_ok_and(|geometry| geometry.degenerated);
+                    if !degenerate {
+                        *uses.entry(use_.edge).or_default() += 1;
+                    }
+                }
+            }
+        }
+        for (edge, count) in &uses {
+            if *count != 2 {
+                issues.push(format!("solid {index}: edge {} used {count} times", edge.0));
+                break;
+            }
+        }
+        match ocad_topoalgo::solid_volume(body, solid, t) {
+            Ok(volume) if volume.is_finite() && volume > 0.0 => {}
+            Ok(volume) => issues.push(format!("solid {index}: non-positive volume {volume}")),
+            Err(error) => issues.push(format!("solid {index}: volume: {error}")),
+        }
+    }
+    issues
+}
+
+fn read_step_body(text: &str, t: Tolerances) -> Result<Body, Refusal> {
+    let mut driver = ocad_step::Driver::new();
+    let mut mapper = ocad_step::GeometryMapper::new();
+    driver
+        .feed(text.as_bytes(), &mut mapper)
+        .map_err(|error| Refusal::failed(format!("STEP parse: {error}")))?;
+    driver
+        .finish(&mut mapper)
+        .map_err(|error| Refusal::failed(format!("STEP parse: {error}")))?;
+    let file = mapper
+        .finalize()
+        .map_err(|error| Refusal::failed(format!("STEP map: {error}")))?;
+    let mut bodies = Vec::new();
+    for solid in &file.solids {
+        let body = ocad_step::solid_body(&file, solid.id, &t)
+            .map_err(|error| Refusal::failed(format!("STEP body: {error}")))?;
+        bodies.push(body);
+    }
+    if bodies.is_empty() {
+        for model in &file.shell_models {
+            let body = ocad_step::shell_model_body(&file, model.id, &t)
+                .map_err(|error| Refusal::failed(format!("STEP body: {error}")))?;
+            bodies.push(body);
+        }
+    }
+    match bodies.len() {
+        0 => Err(Refusal::failed("STEP file holds no solid")),
+        1 => Ok(bodies.remove(0)),
+        _ => {
+            let mut combined = Body::new();
+            for body in &bodies {
+                append_body(&mut combined, body)?;
+            }
+            Ok(combined)
+        }
+    }
+}
+
+fn append_body(dst: &mut Body, src: &Body) -> Result<(), Refusal> {
+    let topo = src.topo();
+    let vertex_base = dst.topo().len_vertices() as u32;
+    let edge_base = dst.topo().len_edges() as u32;
+    let face_base = dst.topo().len_faces() as u32;
+    let shell_base = dst.topo().len_shells() as u32;
+    for index in 0..topo.len_vertices() {
+        let vertex = VertexId(index as u32);
+        let point = src
+            .point(vertex)
+            .map_err(|error| Refusal::failed(format!("STEP body: {error}")))?;
+        let tolerance = src.vertex_tolerance(vertex).unwrap_or(1.0e-7);
+        dst.add_vertex_with_tolerance(point, tolerance);
+    }
+    let vertex_map = |vertex: VertexId| VertexId(vertex_base + vertex.0);
+    let edge_map = |edge: EdgeId| EdgeId(edge_base + edge.0);
+    let face_map = |face: FaceId| FaceId(face_base + face.0);
+    let shell_map = |shell: ShellId| ShellId(shell_base + shell.0);
+    let map_loop = |loop_: &Loop| Loop {
+        uses: loop_
+            .uses
+            .iter()
+            .map(|use_| EdgeUse {
+                edge: edge_map(use_.edge),
+                sense: use_.sense,
+            })
+            .collect(),
+    };
+    for index in 0..topo.len_edges() {
+        let edge = EdgeId(index as u32);
+        let geometry = src
+            .edge(edge)
+            .map_err(|error| Refusal::failed(format!("STEP body: {error}")))?;
+        let start = topo
+            .edge_start(edge)
+            .ok_or_else(|| Refusal::failed("STEP body: edge has no start"))?;
+        let end = topo
+            .edge_end(edge)
+            .ok_or_else(|| Refusal::failed("STEP body: edge has no end"))?;
+        let added = if geometry.degenerated {
+            dst.add_degenerated_edge(vertex_map(start), geometry.tolerance)
+        } else {
+            dst.add_edge(
+                vertex_map(start),
+                vertex_map(end),
+                geometry.curve.clone(),
+                geometry.range,
+                geometry.tolerance,
+            )
+        };
+        if added.is_none() {
+            return Err(Refusal::failed("STEP body: cannot copy edge"));
+        }
+    }
+    for index in 0..topo.len_faces() {
+        let face = FaceId(index as u32);
+        let geometry = src
+            .face(face)
+            .map_err(|error| Refusal::failed(format!("STEP body: {error}")))?;
+        let loops = topo
+            .face_loops(face)
+            .unwrap_or(&[])
+            .iter()
+            .map(&map_loop)
+            .collect();
+        let new_face = dst.add_face(
+            loops,
+            geometry.surface.clone(),
+            geometry.sense,
+            geometry.tolerance,
+        );
+        if let Some(internal) = topo.face_internal_loops(face) {
+            for loop_ in internal {
+                dst.add_internal_loop(new_face, map_loop(loop_))
+                    .map_err(|error| Refusal::failed(format!("STEP body: {error}")))?;
+            }
+        }
+        dst.set_face_window(new_face, geometry.window)
+            .map_err(|error| Refusal::failed(format!("STEP body: {error}")))?;
+        dst.set_face_outer(new_face, geometry.outer.clone())
+            .map_err(|error| Refusal::failed(format!("STEP body: {error}")))?;
+        for pcurve in &geometry.pcurves {
+            let mapped = Pcurve {
+                edge: edge_map(pcurve.edge),
+                curve: pcurve.curve.clone(),
+                range: pcurve.range,
+                sense: pcurve.sense,
+            };
+            dst.add_face_pcurve(new_face, mapped)
+                .map_err(|error| Refusal::failed(format!("STEP body: {error}")))?;
+        }
+    }
+    for index in 0..topo.len_shells() {
+        let shell = ShellId(index as u32);
+        let faces = topo
+            .shell_faces(shell)
+            .unwrap_or(&[])
+            .iter()
+            .map(|use_| FaceUse {
+                face: face_map(use_.face),
+                sense: use_.sense,
+            })
+            .collect();
+        let tolerance = src.shell_tolerance(shell).unwrap_or(1.0e-7);
+        dst.add_shell(faces, tolerance);
+    }
+    for index in 0..topo.len_solids() {
+        let solid = SolidId(index as u32);
+        let shell = topo
+            .solid_shell(solid)
+            .ok_or_else(|| Refusal::failed("STEP body: solid has no shell"))?;
+        let voids = topo
+            .solid_voids(solid)
+            .unwrap_or(&[])
+            .iter()
+            .map(|void| shell_map(*void))
+            .collect();
+        dst.add_solid_with_voids(shell_map(shell), voids)
+            .ok_or_else(|| Refusal::failed("STEP body: cannot copy solid"))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn identity_frame() -> Value {
+        json!({
+            "origin": [0.0, 0.0, 0.0],
+            "x": [1.0, 0.0, 0.0],
+            "y": [0.0, 1.0, 0.0],
+            "z": [0.0, 0.0, 1.0],
+        })
+    }
+
+    fn ok_value(reply: Reply) -> Value {
+        match reply {
+            Reply::Ok(value) => value,
+            other => panic!("expected ok, got {other:?}"),
+        }
+    }
+
+    fn call(adapter: &mut Adapter, request: Value) -> Reply {
+        adapter.dispatch(&request)
+    }
+
+    #[test]
+    fn hello_and_supports_are_the_frozen_surface() {
+        assert_eq!(
+            SUPPORTED_FUNCTIONS,
+            &[
+                "box",
+                "cylinder",
+                "sphere",
+                "torus",
+                "cone",
+                "union",
+                "intersection",
+                "difference",
+                "union_all",
+                "difference_all",
+                "write_step",
+                "read_step",
+                "volume",
+                "area",
+                "classify",
+                "check",
+                "bounding_box",
+                "mesh",
+            ]
+        );
+        for name in SUPPORTED_FUNCTIONS {
+            assert!(
+                FUNCTIONS.contains(name),
+                "{name} not in the protocol surface"
+            );
+            let entry = COMMANDS
+                .iter()
+                .find(|entry| entry.name == *name)
+                .expect("supported function has a command entry");
+            assert!(entry.offered, "{name} entry must be offered");
+        }
+        assert_eq!(
+            COMMANDS.len(),
+            FUNCTIONS.len(),
+            "every protocol function has one dispatch entry"
+        );
+        for name in FUNCTIONS {
+            assert!(
+                COMMANDS.iter().any(|entry| entry.name == *name),
+                "{name} has no dispatch entry"
+            );
+        }
+        let mut adapter = Adapter::new();
+        let hello = ok_value(call(&mut adapter, json!({"cmd": "hello"})));
+        assert_eq!(hello["name"], KERNEL_NAME);
+        assert_eq!(hello["protocol"], PROTOCOL_VERSION);
+        assert_eq!(hello["configuration"], "");
+        assert_eq!(hello["supports"], json!(SUPPORTED_FUNCTIONS));
+        let supported: Vec<&str> = hello["supports"]
+            .as_array()
+            .expect("supports array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(supported, SUPPORTED_FUNCTIONS);
+    }
+
+    #[test]
+    fn unknown_and_unimplemented_commands_refuse_as_unsupported() {
+        let mut adapter = Adapter::new();
+        for request in [
+            json!({"cmd": "no_such_command"}),
+            json!({}),
+            json!({"cmd": "fillet", "s": 1, "edges": [], "radius": 1.0}),
+            json!({"cmd": "distance", "a": 1, "b": 2}),
+        ] {
+            match call(&mut adapter, request) {
+                Reply::Err(refusal) => assert_eq!(refusal.kind, RefusalKind::Unsupported),
+                other => panic!("expected unsupported, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_line_is_a_failed_refusal() {
+        let mut adapter = Adapter::new();
+        let line = handle_line(&mut adapter, "not json");
+        let value: Value = serde_json::from_str(&line).expect("reply is JSON");
+        assert_eq!(value["kind"], "failed");
+        assert!(value["err"].as_str().is_some());
+    }
+
+    #[test]
+    fn box_volume_area_check_and_reset() {
+        let mut adapter = Adapter::new();
+        let handle = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "box", "frame": identity_frame(), "size": [2.0, 3.0, 4.0]}),
+        ));
+        assert_eq!(handle, json!(1));
+        let volume = ok_value(call(&mut adapter, json!({"cmd": "volume", "s": 1})));
+        assert_eq!(volume.as_f64(), Some(24.0));
+        let area = ok_value(call(&mut adapter, json!({"cmd": "area", "s": 1})));
+        assert_eq!(area.as_f64(), Some(52.0));
+        let issues = ok_value(call(&mut adapter, json!({"cmd": "check", "s": 1})));
+        assert_eq!(issues, json!([]));
+        let reset = call(&mut adapter, json!({"cmd": "reset"}));
+        assert_eq!(reset, Reply::Ok(Value::Null));
+        match call(&mut adapter, json!({"cmd": "volume", "s": 1})) {
+            Reply::Err(refusal) => assert_eq!(refusal.kind, RefusalKind::Failed),
+            other => panic!("expected missing-solid failure, got {other:?}"),
+        }
+        let next = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "box", "frame": identity_frame(), "size": [1.0, 1.0, 1.0]}),
+        ));
+        assert_eq!(next, json!(2), "handles stay monotonic across reset");
+    }
+
+    #[test]
+    fn invalid_sizes_are_invalid_refusals() {
+        let mut adapter = Adapter::new();
+        for request in [
+            json!({"cmd": "box", "frame": identity_frame(), "size": [0.0, 1.0, 1.0]}),
+            json!({"cmd": "box", "frame": identity_frame(), "size": [1.0, -1.0, 1.0]}),
+            json!({"cmd": "cylinder", "frame": identity_frame(), "radius": 0.0, "height": 1.0}),
+            json!({"cmd": "cylinder", "frame": identity_frame(), "radius": 1.0, "height": -1.0}),
+            json!({"cmd": "sphere", "frame": identity_frame(), "radius": 0.0}),
+            json!({"cmd": "box", "frame": identity_frame(), "size": [1.0, 1.0]}),
+        ] {
+            match call(&mut adapter, request) {
+                Reply::Err(refusal) => assert_eq!(refusal.kind, RefusalKind::Invalid),
+                other => panic!("expected invalid refusal, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn box_pair_booleans_meet_the_closed_forms() {
+        let mut adapter = Adapter::new();
+        let _ = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "box", "frame": identity_frame(), "size": [4.0, 2.0, 2.0]}),
+        ));
+        let b_frame = json!({
+            "origin": [1.0, 0.5, 1.0],
+            "x": [1.0, 0.0, 0.0],
+            "y": [0.0, 1.0, 0.0],
+            "z": [0.0, 0.0, 1.0],
+        });
+        let _ = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "box", "frame": b_frame, "size": [2.0, 2.0, 2.0]}),
+        ));
+        let union = ok_value(call(&mut adapter, json!({"cmd": "union", "a": 1, "b": 2})));
+        let common = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "intersection", "a": 1, "b": 2}),
+        ));
+        let cut = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "difference", "a": 1, "b": 2}),
+        ));
+        let volume = |adapter: &mut Adapter, handle: Value| -> f64 {
+            ok_value(call(adapter, json!({"cmd": "volume", "s": handle})))
+                .as_f64()
+                .expect("volume number")
+        };
+        let (union, common, cut) = (
+            union.as_u64().expect("union handle"),
+            common.as_u64().expect("common handle"),
+            cut.as_u64().expect("cut handle"),
+        );
+        let v_union = volume(&mut adapter, json!(union));
+        let v_common = volume(&mut adapter, json!(common));
+        let v_cut = volume(&mut adapter, json!(cut));
+        let v_a = volume(&mut adapter, json!(1));
+        let v_b = volume(&mut adapter, json!(2));
+        assert!((v_a - 16.0).abs() < 1e-9);
+        assert!((v_b - 8.0).abs() < 1e-9);
+        assert!((v_common - 3.0).abs() < 1e-7, "common={v_common}");
+        assert!((v_union + v_common - v_a - v_b).abs() < 1e-7);
+        assert!((v_cut + v_common - v_a).abs() < 1e-7);
+        for handle in [union, common, cut] {
+            let issues = ok_value(call(&mut adapter, json!({"cmd": "check", "s": handle})));
+            assert_eq!(issues, json!([]), "result {handle} must be valid");
+        }
+        let points = json!([[0.5, 0.5, 0.5], [2.0, 1.0, 1.5], [10.0, 10.0, 10.0]]);
+        let sides = |adapter: &mut Adapter, handle: u64| -> Value {
+            ok_value(call(
+                adapter,
+                json!({"cmd": "classify", "s": handle, "points": points}),
+            ))
+        };
+        assert_eq!(sides(&mut adapter, union), json!(["in", "in", "out"]));
+        assert_eq!(sides(&mut adapter, common), json!(["out", "in", "out"]));
+        assert_eq!(sides(&mut adapter, cut), json!(["in", "out", "out"]));
+    }
+
+    #[test]
+    fn primitives_bounding_box_and_mesh() {
+        let mut adapter = Adapter::new();
+        let torus = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "torus", "frame": identity_frame(), "major": 10.0, "minor": 2.0}),
+        ));
+        let torus_volume = ok_value(call(&mut adapter, json!({"cmd": "volume", "s": torus})));
+        let expected = 2.0 * std::f64::consts::PI.powi(2) * 10.0 * 4.0;
+        assert!(
+            (torus_volume.as_f64().expect("torus volume") - expected).abs() < 1e-6,
+            "torus volume {torus_volume}"
+        );
+        let cone = ok_value(call(
+            &mut adapter,
+            json!({
+                "cmd": "cone",
+                "frame": identity_frame(),
+                "bottom": 5.0,
+                "top": 2.0,
+                "height": 10.0,
+            }),
+        ));
+        let cone_volume = ok_value(call(&mut adapter, json!({"cmd": "volume", "s": cone})));
+        let expected_cone = std::f64::consts::PI * 10.0 / 3.0 * (25.0 + 10.0 + 4.0);
+        assert!(
+            (cone_volume.as_f64().expect("cone volume") - expected_cone).abs() < 1e-6,
+            "cone volume {cone_volume}"
+        );
+        let prism = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "box", "frame": identity_frame(), "size": [10.0, 20.0, 30.0]}),
+        ));
+        let bounds = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "bounding_box", "s": prism}),
+        ));
+        assert_eq!(bounds, json!([[0.0, 0.0, 0.0], [10.0, 20.0, 30.0]]));
+        let mesh = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "mesh", "s": prism, "tolerance": 0.5}),
+        ));
+        assert_eq!(
+            mesh["triangles"].as_array().map(Vec::len),
+            Some(12),
+            "box mesh triangles"
+        );
+        let positions = mesh["positions"].as_array().expect("positions array");
+        assert!(positions.len() >= 8, "box mesh has at least eight vertices");
+    }
+
+    #[test]
+    fn boolean_all_folds_pairwise_boolean() {
+        let mut adapter = Adapter::new();
+        let _ = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "box", "frame": identity_frame(), "size": [10.0, 10.0, 10.0]}),
+        ));
+        let offset = json!({
+            "origin": [5.0, 0.0, 0.0],
+            "x": [1.0, 0.0, 0.0],
+            "y": [0.0, 1.0, 0.0],
+            "z": [0.0, 0.0, 1.0],
+        });
+        let _ = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "box", "frame": offset, "size": [10.0, 10.0, 10.0]}),
+        ));
+        let union = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "union_all", "solids": [1, 2]}),
+        ));
+        let volume = ok_value(call(&mut adapter, json!({"cmd": "volume", "s": union})));
+        assert!((volume.as_f64().expect("union volume") - 1500.0).abs() < 1e-7);
+        let cut = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "difference_all", "target": 1, "tools": [2]}),
+        ));
+        let volume = ok_value(call(&mut adapter, json!({"cmd": "volume", "s": cut})));
+        assert!((volume.as_f64().expect("cut volume") - 500.0).abs() < 1e-7);
+        for handle in [union, cut] {
+            let issues = ok_value(call(&mut adapter, json!({"cmd": "check", "s": handle})));
+            assert_eq!(issues, json!([]));
+        }
+    }
+
+    #[test]
+    fn step_round_trip_preserves_measurements() {
+        let mut adapter = Adapter::new();
+        let _ = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "box", "frame": identity_frame(), "size": [2.0, 3.0, 4.0]}),
+        ));
+        let text = ok_value(call(&mut adapter, json!({"cmd": "write_step", "s": 1})));
+        let text = text.as_str().expect("STEP text");
+        assert!(text.contains("ISO-10303-21"));
+        let handle = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "read_step", "text": text}),
+        ));
+        let handle = handle.as_u64().expect("read handle");
+        let volume = ok_value(call(&mut adapter, json!({"cmd": "volume", "s": handle})));
+        assert_eq!(volume.as_f64(), Some(24.0));
+        let area = ok_value(call(&mut adapter, json!({"cmd": "area", "s": handle})));
+        assert_eq!(area.as_f64(), Some(52.0));
+        let issues = ok_value(call(&mut adapter, json!({"cmd": "check", "s": handle})));
+        assert_eq!(issues, json!([]));
+    }
+
+    #[test]
+    fn serve_answers_lines_in_order() {
+        let input = Cursor::new(
+            "{\"cmd\":\"hello\"}\n{\"cmd\":\"box\",\"frame\":{\"origin\":[0,0,0],\"x\":[1,0,0],\"y\":[0,1,0],\"z\":[0,0,1]},\"size\":[1,1,1]}\n{\"cmd\":\"volume\",\"s\":1}\n",
+        );
+        let mut output = Vec::new();
+        let mut adapter = Adapter::new();
+        serve(&mut adapter, input, &mut output).expect("serve");
+        let text = String::from_utf8(output).expect("utf8");
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("reply json"))
+            .collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0]["ok"]["protocol"], PROTOCOL_VERSION);
+        assert_eq!(lines[1]["ok"], 1);
+        assert_eq!(lines[2]["ok"], 1.0);
+    }
+}

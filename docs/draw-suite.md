@@ -1588,18 +1588,61 @@ OCCT ChFi3d 同族, 新增 `chamfer_stripe.rs`:
   0.352 基线逐案 0 flipped; ocad-modeling 137 / ocad-draw 267 passed;
   新增折叠板壳回归测试。
 
-## 71. 2026-12-22 第六十九轮: props 重心升级为真面积分
+---
 
-0.350 折线均值 CG (自拟近似) 证实是 sequence 网格 26 例配对失败的阻塞
-项 (曲面面片偏差 ~0.037 > 容差 1e-2)。按 OCCT BRepGProp 面积分形态 +
-brepkit face_integrator 分类学重写 props 重心:
+## 71. 2026-12-23 圆角/倒角 DRAW 命令 API 与测试套件（O-401/O-402/O-406）
 
-- 棱: 弧长加权梯形; 平面面: 带符号鞋带多边形矩 (除数 3·Σcross——Σcross
-  是 2 倍面积, 本片抓到的差半 bug); 解析曲面: 48×48 Jacobian 网格积
-  分; 整周判定用绝对弧跨度和 (符号 winding 在我们环上抵消, 偏离记录);
-  window 为整周带权威跨度; 非解析退回边界均值。
-- CCH face 1 对照本机 DRAWEXE: 偏差 0.037 → 0.0032; ocad-draw 268
-  passed; chamfer 语料 155 ok / 0 flipped。
-- sequence 后续步骤仍断: 根因 = 首次 chamfer 重建后面序漂移 (参考原地
-  保序; 布尔重建任意序)。面序稳定化首版丢壳结构已回退, 下一片保结构
-  重排。
+状态: 2026-12-23 第一版 API 冻结，实现可就地空占位；先完成 DRAW 语料准备与测试套件，再逐项补实现。
+
+### 71.1 目标与顺序
+
+- `ocad-draw` 命令面（`blend`、`chamf`、`fillet2d`、`chamfer2d` 及其状态/辅助命令）先定型：类型、参数解析、错误文本与结果写入语义固定，未实现部分返回类型化占位错误，不静默返回原体。
+- 内核入口继续使用 `ocad-modeling` 的 `fillet`、`chamfer`、`chamfer_edges`、`ChamferSpec`、`ChamferRequest`；`ocad-draw` 只做参数/状态解析与子形状匹配。
+- 测试先行：先有 DRAW 语料钉子与原生网格（闭式体积/面积/长度、解析面保持、错误路径），后续实现替换占位时不得改变既有断言。
+
+### 71.2 `ocad-draw::blend` API（圆角）
+
+| API | 签名/字段 | 说明 |
+|---|---|---|
+| `FilletShape` | `enum { Rational, QuasiAngular, Polynomial }`，`parse(token)`, `label()` | `blend` 末尾 `R/Q/P` 表示；解析器对未知 token 取 `Rational`（参考行为） |
+| `BlendContinuity` | `enum { C0, C1, C2 }`，`parse(token)`, `label()` | `continuityblend` 的第二字符判定；默认 `C1` |
+| `BlendState` | `tolerance_angular/3d/2d()`, `fleche()`, `shape()`, `continuity()`, `application_angle()`, `set_shape`, `with_shape`, `configure_tolblend(ta,t3d,t2d,fl)`, `configure_continuity(token, angle)`, `describe_tolblend()`, `describe_continuity()` | `tolblend`/`continuityblend` 文件静态参数；默认 `1e-2, 1e-4, 1e-5, 1e-3`、`C1`、`1e-2`；挂在 `Session::blend` |
+| `FilletSelection` | `{ radius: f64, edge: Option<Body> }` | 一条 `blend` 选择：半径 + 解析到的边子体（名称无效为 `None`） |
+| `execute_blend` | `(target, &[FilletSelection], &BlendState) -> Result<Body, String>` | 统一执行入口：等半径且全部解析成功走 `ocad_modeling::fillet`；否则逐条走 `make_fillet` 局部回退；`state` 的 shape/continuity/tolerance 暂为占位（内核当前消费常半径 C1 rational） |
+| `blend` 命令 | `blend result shape rad1 edge1 ... [R/Q/P]` | 解析末尾形状选项、构造 `FilletSelection` 列表并调用 `execute_blend` |
+| `tolblend` | `tolblend [ta t3d t2d fl]` | 无参打印状态；4 参设置；其他 arity 返回空错误（参考 `return 1`） |
+| `continuityblend` | `continuityblend C0/C1/C2 [tangle]` | 无参打印；1/2 参设置（角度取绝对值）；多于 2 参报错 |
+| `bfuseblend` / `bcutblend` | `result shape1 shape2 radius [-d]` | 已注册命令面；当前 `boolean_blend` API 占位返回 `"boolean blend is not implemented"` |
+| `mkevol` / `updatevol` / `buildevol` | 参考 evolutive fillet 命令参数 | 已注册；O-403 变半径占位返回 `"<cmd> is not implemented"` |
+
+### 71.3 `ocad-draw::chamfer` API（倒角）
+
+| API | 签名/字段 | 说明 |
+|---|---|---|
+| `ChamferSpec` / `ChamferRequest` | 重导出 `ocad_modeling` 的类型 | `Symmetric` / `TwoDistances` / `DistanceAngle` 与参考面字段 |
+| `find_target_face` | `(body, face_shape) -> Option<FaceId>` | 按环几何签名匹配子形状参考面（与边 id 重映射无关） |
+| `parse_chamfer_requests` | `(session: &mut Session, target: &Body, tail: &[String]) -> Result<Vec<ChamferRequest>, String>` | 解析 `chamf` 选择尾（边/参考面/双距离/距离-角度），保留参考错误文本与重复边去重 |
+| `execute_chamfer` | `(target, &[ChamferRequest], &Tolerances) -> Result<Body, String>` | 调用 `ocad_modeling::chamfer_edges`，失败统一为 `"compute of chamfer failed"` |
+| `chamf` 命令 | `chamf result shape edge dist ...` | 空参返回帮助文本；`parse_chamfer_requests` + `execute_chamfer` 后写结果 |
+
+`fillet2d` / `chamfer2d`（O-406）继续作为公开命令入口，内部调用 `ocad_geomalgo::fillet_profile_2d`/`chamfer_profile_2d` 的现有实现，并纳入测试网格。
+
+### 71.4 测试套件与 DRAW 语料准备
+
+- **命令/API 单测**：
+  - `cargo test -p ocad-draw --lib blend`（含新增 `blend_state_api_and_parameter_commands`、`blend_command_api_fillets_a_box_and_keeps_stubs_typed`）
+  - `cargo test -p ocad-draw --lib chamfer`（含新增 `chamfer_parse_and_execute_api_contract`）
+  - `cargo test -p ocad-draw --lib fillet2d`
+- **原生网格**：
+  - `cargo run -q -p ocad-draw -- fillet [--filter NAME]`（`suite_blend.rs`：盒子单边圆角闭式体积、顺序圆角参考面积、2D 圆角线长、状态/占位错误）
+  - `cargo run -q -p ocad-draw -- chamfer [--filter NAME]`（对称/双距离/距离-角度倒角闭式体积、2D 倒角线长、帮助与错误路径）
+  - 两者也由 `cargo test -p ocad-draw --lib fillet_and_chamfer_suites_are_green` 运行。
+- **DRAW 语料钉子**：`cargo test -p ocad-draw --test corpus_case fillet_and_chamfer_slice_cases_run_clean` 固定 `blend/simple/{A1,A3}`、`chamfer/equal_dist/../data/simple/{A3,F3}`、`fillet2d/{fillet2d,chamfer2d}/A1`；其余组用 `cargo xtask draw-corpus run --filter <group>/<grid>` 扫。
+- **语料准备状态**：`tolblend`/`continuityblend`/`bfuseblend`/`bcutblend`/`mkevol`/`updatevol`/`buildevol` 已注册命令面（前两者可用，后五者为类型化占位）；`blend/simple` 与 `chamf` 的已有通过集不回归；`blend/tolblend_simple` 等网格可在 `tolblend` 状态落地后继续扫。
+
+### 71.5 已知缺口（后续实现，不改 API）
+
+1. `bfuseblend`/`bcutblend` 的布尔+截面边圆角算法（需布尔结果、截面边提取与逐实体圆角回退）。
+2. `mkevol`/`updatevol`/`buildevol` 变半径圆角（O-403）。
+3. `BlendState` 的 shape/continuity/tolerance 尚未传入 `ocad-modeling`（当前内核只有常半径 C1 rational 路径）；状态 API 与单测已冻结。
+4. `blend/tolblend_simple`、`blend/complex` 等剩余网格的驱动差异与建模缺口。

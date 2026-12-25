@@ -48,6 +48,62 @@ fn box_slice_cases_run_clean() {
     }
 }
 
+#[test]
+fn offset_slice_cases_run_clean() {
+    if let Some(reason) = missing_prerequisite() {
+        eprintln!("SKIP: {reason}");
+        return;
+    }
+    let root = tests_root().expect("checked above");
+    let pins: [(&str, &str, &str); 4] = [
+        ("offset", "shape_type_i", "E1"),
+        ("offset", "shape_type_i", "E2"),
+        ("offset", "shape_type_i", "E3"),
+        ("offset", "shape_type_i", "E4"),
+    ];
+    for (group, grid, case) in pins {
+        let rules = RuleSet::load(&root, group, grid);
+        let (_wrapper, report) = run_case(&root, group, grid, case);
+        assert_eq!(
+            classify(&report, &rules),
+            Verdict::Ok,
+            "{group}/{grid}/{case}: code={} stdout:\n{}\nstderr:\n{}",
+            report.code,
+            report.stdout,
+            report.stderr
+        );
+    }
+}
+
+#[test]
+fn fillet_and_chamfer_slice_cases_run_clean() {
+    if let Some(reason) = missing_prerequisite() {
+        eprintln!("SKIP: {reason}");
+        return;
+    }
+    let root = tests_root().expect("checked above");
+    let pins: [(&str, &str, &str); 6] = [
+        ("blend", "simple", "A1"),
+        ("blend", "simple", "A3"),
+        ("chamfer", "equal_dist", "../data/simple/A3"),
+        ("chamfer", "equal_dist", "../data/simple/F3"),
+        ("fillet2d", "fillet2d", "A1"),
+        ("fillet2d", "chamfer2d", "A1"),
+    ];
+    for (group, grid, case) in pins {
+        let rules = RuleSet::load(&root, group, grid);
+        let (_wrapper, report) = run_case(&root, group, grid, case);
+        assert_eq!(
+            classify(&report, &rules),
+            Verdict::Ok,
+            "{group}/{grid}/{case}: code={} stdout:\n{}\nstderr:\n{}",
+            report.code,
+            report.stdout,
+            report.stderr
+        );
+    }
+}
+
 /// Sweeps one group/grid when `OCAD_CORPUS_FILTER` names it; a no-op by
 /// default so the suite stays fast. Run e.g.
 /// `OCAD_CORPUS_FILTER=boolean/bfuse_simple cargo test -p ocad-draw --test corpus_case`.

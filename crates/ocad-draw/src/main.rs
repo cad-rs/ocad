@@ -9,11 +9,17 @@
 //!   volume identities, topology counts, orientation, rigid transforms.
 //! - `boolean` — the two-primitive boolean truth table (volume identities
 //!   per case; red until the known pipeline defects are fixed).
+//! - `offset` — the offset DRAW state machine and command grid with
+//!   closed-form volumes and analytic-preservation checks.
+//! - `fillet` / `chamfer` — the blend/chamfer DRAW command grid with
+//!   closed-form volumes, surface lengths and analytic-preservation checks.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use ocad_draw::{RunOptions, run_captured, suite_boolean, suite_geometry};
+use ocad_draw::{
+    RunOptions, run_captured, suite_blend, suite_boolean, suite_geometry, suite_offset,
+};
 
 fn usage() -> ! {
     eprintln!(
@@ -21,7 +27,10 @@ fn usage() -> ! {
          ocad-draw list-commands\n  \
          ocad-draw run <script.tcl> [--resources <DrawResources dir>] [--tclsh <exe>]\n  \
          ocad-draw geometry [--filter NAME]\n  \
-         ocad-draw boolean [--filter NAME]"
+         ocad-draw boolean [--filter NAME]\n  \
+         ocad-draw offset [--filter NAME]\n  \
+         ocad-draw fillet [--filter NAME]\n  \
+         ocad-draw chamfer [--filter NAME]"
     );
     std::process::exit(2)
 }
@@ -45,6 +54,30 @@ fn main() -> ExitCode {
             Err(code) => code,
         },
         "boolean" => match suite_filter(&rest).map(|f| suite_boolean::run(f.as_deref())) {
+            Ok(Ok(())) => ExitCode::SUCCESS,
+            Ok(Err(message)) => {
+                eprintln!("error: {message}");
+                ExitCode::FAILURE
+            }
+            Err(code) => code,
+        },
+        "offset" => match suite_filter(&rest).map(|f| suite_offset::run(f.as_deref())) {
+            Ok(Ok(())) => ExitCode::SUCCESS,
+            Ok(Err(message)) => {
+                eprintln!("error: {message}");
+                ExitCode::FAILURE
+            }
+            Err(code) => code,
+        },
+        "fillet" => match suite_filter(&rest).map(|f| suite_blend::run_fillet(f.as_deref())) {
+            Ok(Ok(())) => ExitCode::SUCCESS,
+            Ok(Err(message)) => {
+                eprintln!("error: {message}");
+                ExitCode::FAILURE
+            }
+            Err(code) => code,
+        },
+        "chamfer" => match suite_filter(&rest).map(|f| suite_blend::run_chamfer(f.as_deref())) {
             Ok(Ok(())) => ExitCode::SUCCESS,
             Ok(Err(message)) => {
                 eprintln!("error: {message}");

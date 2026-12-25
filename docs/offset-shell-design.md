@@ -616,15 +616,17 @@ pub enum SliceError {
 
 | # | 阶段 | 输入 | 输出 | 工具与算法 | 参考出处 | 本仓现状 |
 |---|---|---|---|---|---|---|
-| 1 | 预分析 | 原 B-rep、距离、join 种类、容差 | 边两侧相切块分类（切/凸/凹）、顶点类型、最大安全距离 | 相切角 + 曲率比较；折叠/塌缩先拒绝 | OCCT `Analyse`；brepkit `analyse`；SolidCore §4 | 部分（零散判定；缺口：系统性 analyse 阶段） |
-| 2 | 逐面偏移载体 | 每面定义曲面、带符号距离 | 偏移载体（解析闭式/认证网/组合定义）+ 规则性 | 解析闭式；样条 = S+dn 认证网（Greville + Elber–Cohen 界） | SolidCore §3；OCCT `BRepOffset_Offset` | ✓ |
-| 3 | 面延拓 | 偏移载体、邻边几何 | 延拓后可求值的面（reach 裕度） | reach = 一阶采样最大 + 1d；`Continuity::Ruled` 延拓；行宽收窄缩放 | SolidCore `reach.rs`；OCCT `EnLargeFace`（真实放大面） | 部分（±25% 窗口 + 端多项式；reach 公式未移植） |
-| 4 | 配对截面 Inter3d | 相邻面对延拓载体 | 截面曲线 + **双侧 pcurve**，入面级影像表 | 平面∩平面闭式；挤出对母线 2D 降维；一般对 SSI；连通性过滤 | OCCT `Tool::Inter3D`+`CheckIntersFF`；SMLib `BuildOffsetOfEdgeuses`；brepkit `inter3d` | 部分（快路径+挤出对+壁帽 ✓；一般对类型化拒斥） |
-| 5 | 顶点提取 Inter2d | 每面截面 pcurve 集 | 顶点（同面两截面 pcurve 的 2D 交；容差=3D 互距最大）+ 顶点影像表 | 2D-2D 求交（`Geom2dInt_GInter` 同类）；3D 已交对排除；相切交点接触规则 | OCCT `Inter2d::Compute`+`EdgeInter`；brepkit `inter2d`；SMLib `BuildOffsetOfVertex` | ✗（现为逐顶点角点解析；网络化提取待建——loft fixture 为入口） |
-| 6 | 边分割与环重建 | 限制边 + 截面边 + 顶点 | 每面保留区域闭环（pcurve 一致） | paves 分割；无效侧丢弃；塌缩面跨接配对 | OCCT 交线分割；SMLib `SyncronizeOffsetEdgeuses`；brepkit `loops` | 部分 |
-| 7 | 拓扑事件 | 中间态 | 塌缩面/面消亡/空腔处理 | lens/chamfer-strip 边事件；分支空胞证书 | SolidCore `extinct_branches` 等 | 部分（塌缩 round ✓） |
-| 8 | 装配 | 保留区域 | 壳/实体（含 void） | 缝合 + 定向；shell = 偏移体 ∪/− 原体布尔 | SMLib `StitchIntoSolid`；SolidCore §7 | ✓ 主干 |
-| 9 | 全局自交清理 | 结果体 | 合法体 | 自交检测与切除 | brepkit `self_int`；OCCT 的 `bDoSelfInt` 语义 | ✗（拒斥策略替代） |
+| 1 | 预分析 | 原 B-rep、距离、join 种类、容差 | 边两侧相切块分类（切/凸/凹）、顶点类型、最大安全距离 | 过程: 逐边/顶点分类 + 可偏移界；算法: 二面角 `α=atan2(abs(n_a×n_b), n_a·n_b)`、切向带阈值、材料侧见证凸凹判据、主曲率/`det(I−dW)>0` 界；工具: `classify_edges`/`vertex_sector`（行为参照 OCCT `BRepOffset_Analyse`、brepkit `analyse_edges`、SolidCore `certify_regular`） | OCCT `Analyse`；brepkit `analyse`；SolidCore §4 | 部分（`classify_edges` 已落；缺口 `vertex_sector`） |
+| 2 | 逐面偏移载体 | 每面定义曲面、带符号距离 | 偏移载体（解析闭式/认证网/组合定义）+ 规则性 | 过程: 面符号位移→同族闭式或 `S+dN` 定义/网→精度记录；算法: 解析同族映射（平面平移、柱/球 `r+d`、环 `minor+d`、锥 apex 与轴向参数平移）、形状算子导数、Greville 双三次插值 + Elber–Cohen 界 + `det(I−dW)>0`；工具: `offset_face`/`offset_sheet`、`OffsetNet`、`Surface::Offset`、`FacePlan`/`OffsetSheetRecord` | SolidCore §3；OCCT `BRepOffset_Offset` | ✓ |
+| 3 | 面延拓 | 偏移载体、邻边几何 | 延拓后可求值的面（reach 裕度） | 过程: 每边/角点求 reach→取最大 + 1d→延拓载体；算法: `reach=d·cot(α/2)`/一般 `β=(dG−c dF)/(1−c²)`、边 8 站采样 + 角点线性解、`Continuity::Ruled`/端多项式延拓、`shortest_across` 校验；工具: `edge_reach`（缺，现 ±25% 窗口 + 端多项式） | SolidCore `reach.rs`；OCCT `EnLargeFace`（真实放大面） | 部分（reach 公式未移植） |
+| 4 | 配对截面 Inter3d | 相邻面对延拓载体 | 截面曲线 + **双侧 pcurve**，入面级影像表 | 过程: 邻面对求交→3D 交线 + 双侧 pcurve→入影像表→连通性过滤；算法: 平面∩平面闭式、二次曲面闭式、挤出对母线 2D 降维、一般对 SSI 行走（域/网格种子 + Newton 校正）、按源边选分支；工具: `SectionStore`（缺）、`surface_foot_seeded`（缺）、现有平面/挤出/壁帽臂 | OCCT `Tool::Inter3D`+`CheckIntersFF`、`BRepAlgo_AsDes`；SMLib `BuildOffsetOfEdgeuses`/`SmSSIData`；brepkit `inter3d` | 部分（快路径+挤出对+壁帽 ✓；一般对类型化拒斥） |
+| 5 | 顶点提取 Inter2d | 每面截面 pcurve 集 | 顶点（同面两截面 pcurve 的 2D 交；容差=3D 互距最大）+ 顶点影像表 | 过程: 每面截面 pcurve 两两 2D 交→映射 3D→容差 `max(abs(P1−P),abs(P2−P),abs(P1−P2))`→写顶点影像；算法: 2D-2D 求交（细分 + 最近点残差归零/Newton）、3D 已交对排除、切向/退化接触规则；工具: `vertices_from_sections`（缺）、2D-2D 求交（部分） | OCCT `Inter2d::Compute`+`EdgeInter`（`Geom2dInt_GInter`）；brepkit `inter2d`；SMLib `BuildOffsetOfVertex` | ✗（现为逐顶点角点解析；网络化提取待建——loft fixture 为入口） |
+| 6 | 边分割与环重建 | 限制边 + 截面边 + 顶点 | 每面保留区域闭环（pcurve 一致） | 过程: 按顶点参数分割 paves→丢无效侧/域外段→接闭环(外+内)→定向并重建面；算法: 参数排序分割、2D 邻接环装配、有向面积定向、零长折叠、闭环校验；工具: `split_sections_at_vertices`（缺）+ 现有平面 Sharp 环重建 | OCCT 交线分割/`MakeLoops`；SMLib `SyncronizeOffsetEdgeuses`；brepkit `loops` | 部分 |
+| 7 | 拓扑事件 | 中间态 | 塌缩面/面消亡/空腔处理 | 过程: 检测并处理塌缩/消亡/翻面；算法: `SheetClass` 半径分类、lens 双边界环删除/跨接、strip 楔形 `n=a n1+b n2` 与 rails 交叉、分支空胞 Farkas 证书、薄特征/`max_safe`；工具: 塌缩 round 配对（现部分）+ 各事件工具 | SolidCore `empty_lens`/`eliminated_strip`/`extinct_branches` 等 | 部分（塌缩 round ✓） |
+| 8 | 装配 | 保留区域 | 壳/实体（含 void） | 过程: 保留面配壳/体→侧壁/step wall/apex cap/Round 管球→缝合/布尔→定向与校验；算法: 解析侧壁/管面/球帽、缝合容差、布尔差/并（`shell=原体−内偏体`）、闭合与体积校验、来源映射；工具: `offset_solid`/`shell`/`thicken` 装配主干、`BodyBuilder`/布尔 | SMLib `StitchIntoSolid`；SolidCore §7 | ✓ 主干 |
+| 9 | 全局自交清理 | 结果体 | 合法体 | 过程: 全局面片对扫描→按 `Trim`/`Decline` 处理→校验；算法: BVH/包围盒过滤 + SSI、源距离判据、沿交线切分重闭、绕数排列 S3/S4、`max_safe` 拒绝绑定实体；工具: `self_int_removal`（缺，现类型化拒斥） | brepkit `self_int`；OCCT 的 `bDoSelfInt` 语义 | ✗（拒斥策略替代） |
+
+**逐阶段过程、算法与参考工具类明细**（含 OCCT/SMLib/SolidCore/brepkit/popkern/cadrs 的类名与函数）见 `docs/offset-shell-survey.md` §2.8.1。
 
 **两套体系的取舍**：绕数单元体系（SolidCore S3–S5：片切分空间 → 绕数取胞 → 提取）把局部塌缩与全局自交统一成一个规则，是长期方向；本仓以交集合并体系落地（builder 已是此形状），绕数体系在阶段 9 需要时再上。
 
@@ -643,7 +645,9 @@ pub enum SliceError {
 
 | 内核 | 许可 | 档位 |
 |---|---|---|
-| SolidCore / SMLib(usd-brep) / cadrs / truck / Workpiece / fornjot | Apache-2.0 或 MIT/Apache 双许可 | **可移植**（保留署名；SolidCore 为缺口阶段的主移植参照） |
+| SolidCore / SMLib(usd-brep) | Apache-2.0 | **可移植**（保留署名/NOTICE；SolidCore 为缺口阶段的主移植参照） |
+| cadrs / truck / Workpiece / springrep / geop | MIT / Apache-2.0 双许可或 Apache-2.0 | 可移植（按需参考） |
+| fornjot | 0BSD | 可移植（极宽松；无偏移流水线，仅名录） |
 | OCCT | LGPL-2.1+例外 | 只读（行为规格后自实现） |
 | brepkit / popkern | **AGPL-3.0-only**（brepkit 另有商业授权） | 只读（与 OCCT 同档） |
 | opennurbs | McNeel 专有（openNURBS 许可） | 只读 |
@@ -656,7 +660,7 @@ pub enum SliceError {
 
 | 工具 | 签名（草案） | 阶段 | 状态 | 算法规格（自述） | 参照 |
 |---|---|---|---|---|---|
-| `classify_edges` | (body, plans, distance, tol) → `BTreeMap<EdgeId, EdgeSector>` | 1 | **规格已写** | **规格**：每条二流形边取边中点；两侧面的外法向（面自然法向 × 面方向）n_a、n_b；夹角 α = atan2(|n_a×n_b|, n_a·n_b)。相切带 = α 使偏移面在带内法向偏移位移 ≤ 线性容差的角度范围（sin(α/2)·|d| ≤ tol 的等价带）。凸凹判据的几何事实：一个扇区是凸的当且仅当**两面的材料都位于对方外法向之下**——检验点必须取每面自身区域内的材料点（外环顶点质心是该面的仿射组合，必落在面的凸包内）；凸 ⟺ 点·对面法向 < 0 对两侧都成立，任一侧不成立即非凸（材料越过对方法向）| 几何事实自述；行为域核对 OCCT Analyse（相切块）与 SolidCore 延拓语义 |
+| `classify_edges` | (body, plans, distance, tol) → `BTreeMap<EdgeId, EdgeSector>` | 1 | **规格已写** | **规格**：每条二流形边取边中点；两侧面的外法向（面自然法向 × 面方向）n_a、n_b；夹角 α = atan2(abs(n_a×n_b), n_a·n_b)。相切带 = α 使偏移面在带内法向偏移位移 ≤ 线性容差的角度范围（sin(α/2)·abs(d) ≤ tol 的等价带）。凸凹判据的几何事实：一个扇区是凸的当且仅当**两面的材料都位于对方外法向之下**——检验点必须取每面自身区域内的材料点（外环顶点质心是该面的仿射组合，必落在面的凸包内）；凸 ⟺ 点·对面法向 < 0 对两侧都成立，任一侧不成立即非凸（材料越过对方法向）| 几何事实自述；行为域核对 OCCT Analyse（相切块）与 SolidCore 延拓语义 |
 | `vertex_sector` | (edges at vertex) → Tangent/Convex/Concave/Mixed | 1 | **缺** | 顶点类由入射边类聚合 | 同上 |
 | `edge_reach` | (carrier_a, carrier_b, shared_edge) → f64 | 3 | **缺** | 斜接点一阶距离沿边采样 8 站取最大 + 1d（延拓再问一次、行宽收窄缩放） | SolidCore `reach.rs` 行为 |
 | `SectionStore` | 面级影像表：`(面,面) → Vec<Section{curve3d, pcurve_a, pcurve_b}>` | 4 | **缺** | AsDes 同构（BTreeMap 键序确定） | OCCT AsDes；SMLib SSIData |
@@ -687,6 +691,42 @@ pub enum SliceError {
 - S9 自交：v1 = 类型化拒斥。
 
 端到端目标：loft fixture（ruled 样条侧 + 平面帽）在九阶段骨架下走完 S1–S8（S4/S5 用 v1 最简实现），由类型化拒斥转为产出实体。
+
+### 6.10.1 ocad-draw 偏移工具 API 与测试套件（2026-12-23 定 API，先占位）
+
+DRAW 命令面是偏移流水线的驱动与验收入口；**先冻结 API，再补测试套件，实现可先占位**。模块 `ocad-draw/src/offset.rs` 公开以下 API（均带英文 doc）：
+
+| API | 签名 | 说明 |
+|---|---|---|
+| `OffsetMode` | `enum { Partial, Complete }`，`parse(token)`, `label()` | `offsetparameter` 的 `p`/`c`；默认 `Partial`（参考默认）。当前仅保存状态，Complete/Partial 的 S3/S4 差异为**预留占位**（统一偏移路径暂等价） |
+| `OffsetJoinMode` | `enum { Arc, Intersection, Tangent }`，`parse(token) -> Option<_>`, `label()`, `kernel_join() -> Result<OffsetJoin, String>` | `Arc→Round`、`Intersection→Sharp`；`Tangent` 可解析并保留在状态中，执行时返回类型化错误（未实现占位） |
+| `LoadedOffset` | `source()`, `distance()`, `bouchons() -> &[FaceId]`, `is_thicken()`, `face_offsets()`, `set_face_offset(face, d)` | `offsetload` 时即解析 bouchon 名称到 `FaceId`；空/无效名称忽略（参考行为），`bouchons` 非空即 thick-solid 模式 |
+| `OffsetState` | `tolerance()`, `mode()`, `join_mode()`, `remove_internal_edges()`, `loaded()`, `tolerances()`, `kernel_options() -> Result<OffsetOptions, String>`, `configure(...)`, `describe()` | `offsetparameter` 状态机；`configure` 保持参考行为（未知 join 保留原值；`p` 以外 token 为 Complete）；`remove_internal_edges` 先保存，S5 规范化时消费（**占位**） |
+| `OffsetExecution` | `{ body: Body, records: Vec<OffsetSheetRecord> }` | 一次执行的输出与来源记录（供 `history.rs` 的 Generated/Modified/IsDeleted 映射） |
+| `offset_whole` / `offset_whole_with_records` | `(source, distance, options, tolerances) -> Result<Body / (Body, records), String>` | 按体类别分派：solid → `offset_solid*`，单面 → `offset_face*`，其余 → `offset_sheet*` |
+| `execute_loaded` | `(loaded, options, tolerances) -> Result<OffsetExecution, String>` | 统一执行入口：thicken（`shell`，bouchons 为开口面）→ 逐面位移（`offset_per_face_with_records`）→ 整体偏移（`offset_whole_with_records`） |
+
+DRAW 命令映射（`offset.rs`，全部已注册于 `registry.rs`）：
+
+| 命令 | 参数（不含命令名） | 映射 |
+|---|---|---|
+| `offsetparameter` | `[tol inter join [remove]]` | 无参打印状态；`configure` 更新状态；`empty` 报语法错误 |
+| `offsetload` | `shape distance [bouchon...]` | 解析源与 bouchon 面，保存 `LoadedOffset` |
+| `offsetonface` | `face1 offset1 ...` | `find_face` 匹配源面后写 `face_offsets`（无效面忽略） |
+| `offsetperform` | `result` | `execute_loaded`；`history_needed` 时写 `OperationHistory::from_offset` |
+| `offsetshape` | `result shape offset [tol] [face...]` | 单面参数嗅探决定 tol/face 起点；无 face 走 `offset_whole`，有 face 走 `shell`（参考 closing faces 语义） |
+| `offsetcompshape` | `result shape offset [face...]` | 同上；Complete 模式标记当前为占位（统一路径） |
+| `thickshell` | `result shape offset [jointype [tol]]` | `offset_whole` + join 解析（`t` 执行拒绝） |
+| `mkoffsetshape` | `result shape offset [tol] [intersection] [selfint] [jointype] [removeint]` | 3 参数走 simple 路径（`offsetshapesimple`）；其余解析参数后 `offset_whole`，`join` 生效，intersection/selfint/remove 先记录占位 |
+| `offsetshapesimple` | `result shape offset [solid] [tol]` | 简单路径（当前映射 `Sharp`）；null shape/近零距离按参考返回文本不写结果 |
+| `unifysamedom` | `result shape` | `ocad-healing` 同域面合并（S5 兼容规范化入口） |
+
+测试套件（先完善、可随实现推进扩展）：
+
+- **命令/API 单测**：`cargo test -p ocad-draw --lib offset`（15 项，覆盖状态机解析/查询、API 访问器、`execute_loaded` 记录、bouchon/thicken、逐面、tangent/缺状态错误、参数形式与语法/空形状拒绝）。
+- **原生偏移网格**：`cargo run -q -p ocad-draw -- offset [--filter NAME]`（`suite_offset.rs`；14 项闭式体积/解析面保持/逐面/错误路径检查，可作 CI 步骤）。
+- **DRAW 语料钉子**：`cargo test -p ocad-draw --test corpus_case offset_slice_cases_run_clean` 固定 `offset/shape_type_i/E1..E4`；其余组用 `OCAD_CORPUS_FILTER=offset/<grid> cargo test -p ocad-draw --test corpus_case` 或 `cargo xtask draw-corpus run --filter offset/<grid>` 扫。
+- **已知占位/缺口**：`Complete/Partial` 语义、`RemoveInternalEdges` 未进入内核执行路径；`bsection` 固体-固体的实体交线仍未完整（影响部分 offset 语料 `end` 的零校验，非偏移命令本身）；`wire_*` 621 属 O-105 不并入。
 
 ---
 

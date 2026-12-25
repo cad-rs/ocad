@@ -16,11 +16,13 @@ use ocad_brep::{Body, Curve3, Surface};
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, ShellId, SolidId, VertexId};
 
+pub mod affine;
 pub mod edge_curve;
 pub mod nurbs;
 pub mod prim;
 mod scale;
 
+pub use affine::{TransformError, affine_body, similarity_body};
 pub use edge_curve::{EdgeCurve, Ranged};
 pub use nurbs::nurbs_convert_body;
 pub use scale::{ScaleError, scaled_body};

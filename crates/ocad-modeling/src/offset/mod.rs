@@ -447,7 +447,7 @@ pub fn max_safe_offset(
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-struct FacePlan {
+pub(crate) struct FacePlan {
     source_face: FaceId,
     source_geometry: FaceGeometry,
     face_use_sense: Sense,
@@ -1310,7 +1310,7 @@ fn face_surface_safe_distance(surface: &Surface, tolerances: &Tolerances) -> f64
 type PcurveCache = BTreeMap<(usize, EdgeId), (Curve2, (f64, f64))>;
 
 #[derive(Debug, Clone, Copy)]
-struct Incidence {
+pub(crate) struct Incidence {
     plan_index: usize,
     use_sense: Sense,
 }
@@ -2513,6 +2513,7 @@ fn offset_cap_of_plan(plan_index: usize, plan: &FacePlan) -> Option<OffsetCap> {
 /// The sector of an edge between its two faces at the offset distance:
 /// tangent faces keep tangent offsets; a convex sector mitres, a concave
 /// one self-intersects (the reference's pre-analysis).
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum EdgeSector {
     Tangent,
@@ -2526,6 +2527,7 @@ pub(crate) enum EdgeSector {
 /// angle moves the offsets by no more than the tolerance (sin of half the
 /// sector times the distance), and convexity reads whether the faces'
 /// material interior sits under both normals.
+#[allow(dead_code)]
 pub(crate) fn classify_edges(
     body: &Body,
     plans: &[FacePlan],

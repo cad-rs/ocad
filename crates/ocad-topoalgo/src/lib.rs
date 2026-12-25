@@ -19,6 +19,7 @@ mod pcurves;
 mod phases;
 mod process_de;
 pub mod projection;
+pub mod query;
 pub mod shrink;
 
 pub use crate::domain::{
@@ -49,4 +50,8 @@ pub use ocad_topo;
 pub use projection::{
     CurveImage, adjust_to_window, fit_target, image_deviation, point_to_uv, project_curve,
     surface_periods,
+};
+pub use query::{
+    Interference, QueryError, betti, centroid, closest_point, curvature_at, distance, inertia,
+    interference, normal_at, raycast, section, section_area,
 };

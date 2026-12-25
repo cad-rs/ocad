@@ -1098,6 +1098,41 @@ impl Registry {
                     handler: blend::blend,
                 },
                 Command {
+                    name: "bfuseblend",
+                    bind: Some(Bind::Arg),
+                    handler: blend::bfuseblend,
+                },
+                Command {
+                    name: "bcutblend",
+                    bind: Some(Bind::Arg),
+                    handler: blend::bcutblend,
+                },
+                Command {
+                    name: "tolblend",
+                    bind: None,
+                    handler: blend::tolblend,
+                },
+                Command {
+                    name: "continuityblend",
+                    bind: None,
+                    handler: blend::continuityblend,
+                },
+                Command {
+                    name: "mkevol",
+                    bind: None,
+                    handler: blend::mkevol,
+                },
+                Command {
+                    name: "updatevol",
+                    bind: None,
+                    handler: blend::updatevol,
+                },
+                Command {
+                    name: "buildevol",
+                    bind: None,
+                    handler: blend::buildevol,
+                },
+                Command {
                     name: "chamf",
                     bind: Some(Bind::Arg),
                     handler: chamfer::chamf,

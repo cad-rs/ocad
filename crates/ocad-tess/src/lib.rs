@@ -23,6 +23,7 @@ mod buffers;
 mod cache;
 mod cancel;
 mod cdt;
+mod display;
 mod edge;
 mod edge_sampler;
 mod face;
@@ -50,6 +51,7 @@ pub use buffers::{
 };
 pub use cache::{CacheStats, PrototypeId, TessellationCache};
 pub use cancel::CancelToken;
+pub use display::{BodyDisplay, DisplayEdge, DisplayError, DisplayFace, display_body};
 pub use edge_sampler::EdgeSampler;
 pub use lod::{LodSelector, TessellationPlan};
 pub use prepared::{FaceTaskOutput, PreparedTessellation, sample_edge_parameters};

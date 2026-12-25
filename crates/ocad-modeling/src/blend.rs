@@ -224,212 +224,6 @@ fn normalized_trimmed_body(body: &Body) -> Option<Body> {
 /// breadth-first over faces sharing an edge from the first selected-edge
 /// face, with each modified face's wire edges in its block-breadth-first
 /// order from the first split old edge. Edges are stored by first occurrence.
-/// Re-emits a chamfer result with its faces ordered like the target's:
-/// each target face maps to the result face carrying the same surface and
-/// sense (the trimmed original), and the genuinely new faces follow. The
-/// reference chamfer trims faces in place and appends the new ones, so
-/// this keeps the exploded face numbering stable across the corpus
-/// sequence steps. Loops (outer and internal) re-emit unchanged and the
-/// shells and solids rebuild over the remapped faces.
-/// Re-emits a chamfer result with its faces ordered like the target's:
-/// each target face maps to the result face carrying the same surface and
-/// sense (the trimmed original), and the genuinely new faces follow. The
-/// reference chamfer trims faces in place and appends the new ones, so
-/// this keeps the exploded face numbering stable across the corpus
-/// sequence steps. Loops (outer and internal) re-emit unchanged and the
-/// shells and solids rebuild over the remapped faces.
-pub(crate) fn stabilize_face_order(target: &Body, result: Body) -> Body {
-    let topo = result.topo();
-    let face_count = topo.len_faces() as usize;
-    if face_count == 0 {
-        return result;
-    }
-    let mut order: Vec<FaceId> = Vec::with_capacity(face_count);
-    let mut taken = vec![false; face_count];
-    for i in 0..target.topo().len_faces() as u32 {
-        let Ok(target_geometry) = target.face(FaceId(i)) else {
-            continue;
-        };
-        for (j, was_taken) in taken.iter_mut().enumerate() {
-            if *was_taken {
-                continue;
-            }
-            let Ok(geometry) = result.face(FaceId(j as u32)) else {
-                continue;
-            };
-            if geometry.surface == target_geometry.surface
-                && geometry.sense == target_geometry.sense
-            {
-                order.push(FaceId(j as u32));
-                *was_taken = true;
-                break;
-            }
-        }
-    }
-    for (j, was_taken) in taken.iter().enumerate() {
-        if !was_taken {
-            order.push(FaceId(j as u32));
-        }
-    }
-    let base = Tolerances {
-        linear: 1.0e-7,
-        angular: 1.0e-6,
-    };
-    let mut builder = BodyBuilder::new();
-    // The vertices and edges copy first; the re-emitted loops reference
-    // the new arena ids (dangling old ids would pass add_face_unchecked
-    // and break every downstream walker). Vertices copy in index order,
-    // so old vertex ids stay valid.
-    for k in 0..topo.len_vertices() as u32 {
-        if let Ok(point) = result.point(VertexId(k)) {
-            builder.add_vertex(point);
-        }
-    }
-    let mut edges: Vec<Option<EdgeId>> = vec![None; topo.len_edges() as usize];
-    for k in 0..topo.len_edges() as u32 {
-        let old = EdgeId(k);
-        let Ok(edge_geometry) = result.edge(old) else {
-            continue;
-        };
-        let (Some(vs), Some(ve)) = (topo.edge_start(old), topo.edge_end(old)) else {
-            continue;
-        };
-        let tolerances = Tolerances {
-            linear: edge_geometry.tolerance.max(base.linear),
-            angular: base.angular,
-        };
-        if edge_geometry.degenerated {
-            if let Ok(degenerated) = builder.add_degenerated_edge(VertexId(vs.0), &tolerances) {
-                edges[k as usize] = Some(degenerated);
-            }
-            continue;
-        }
-        if let Ok(new_edge) = builder.add_edge_unchecked(
-            edge_geometry.curve.clone(),
-            edge_geometry.range,
-            vs,
-            ve,
-            tolerances.linear,
-        ) {
-            edges[k as usize] = Some(new_edge);
-        }
-    }
-    let remap = |use_: &EdgeUse| -> EdgeUse {
-        EdgeUse {
-            edge: edges[use_.edge.0 as usize].unwrap_or(use_.edge),
-            sense: use_.sense,
-        }
-    };
-    for old_face in &order {
-        let Ok(geometry) = result.face(*old_face) else {
-            continue;
-        };
-        let loops: Vec<Loop> = topo
-            .face_loops(*old_face)
-            .unwrap_or(&[])
-            .iter()
-            .map(|loop_| Loop {
-                uses: loop_.uses.iter().map(&remap).collect(),
-            })
-            .collect();
-        let face = builder.add_face_unchecked(
-            geometry.surface.clone(),
-            geometry.sense,
-            loops,
-            &Tolerances {
-                linear: geometry.tolerance.max(base.linear),
-                angular: base.angular,
-            },
-        );
-        if builder.set_face_window(face, geometry.window).is_err() {
-            return result;
-        }
-        if builder
-            .set_face_outer(face, geometry.outer.clone())
-            .is_err()
-        {
-            return result;
-        }
-        if let Some(internal) = topo.face_internal_loops(*old_face) {
-            for loop_ in internal {
-                let remapped = Loop {
-                    uses: loop_.uses.iter().map(&remap).collect(),
-                };
-                if builder.add_internal_loop(face, remapped).is_err() {
-                    return result;
-                }
-            }
-        }
-        for pcurve in &geometry.pcurves {
-            let Some(new_edge) = edges[pcurve.edge.0 as usize] else {
-                continue;
-            };
-            if builder
-                .add_face_pcurve_with_sense(
-                    face,
-                    new_edge,
-                    pcurve.curve.clone(),
-                    pcurve.range,
-                    pcurve.sense,
-                )
-                .is_err()
-            {
-                return result;
-            }
-        }
-    }
-    for i in 0..topo.len_shells() {
-        let Some(faces) = topo.shell_faces(ShellId(i as u32)) else {
-            return result;
-        };
-        let remapped = faces
-            .iter()
-            .map(|use_| {
-                let position = order
-                    .iter()
-                    .position(|face| *face == use_.face)
-                    .unwrap_or(use_.face.0 as usize);
-                FaceUse {
-                    face: FaceId(position as u32),
-                    sense: use_.sense,
-                }
-            })
-            .collect::<Vec<_>>();
-        let tolerance = result
-            .shell_tolerance(ShellId(i as u32))
-            .unwrap_or(base.linear);
-        if builder
-            .add_shell(
-                remapped,
-                &Tolerances {
-                    linear: tolerance,
-                    angular: base.angular,
-                },
-            )
-            .is_err()
-        {
-            return result;
-        }
-    }
-    for i in 0..topo.len_solids() {
-        let Some(shell) = topo.solid_shell(SolidId(i as u32)) else {
-            return result;
-        };
-        let Some(voids) = topo.solid_voids(SolidId(i as u32)) else {
-            return result;
-        };
-        if builder
-            .add_solid_with_voids(ShellId(shell.0 as u32), voids.to_vec())
-            .is_err()
-        {
-            return result;
-        }
-    }
-    let mut out = builder.build();
-    out.orientation = result.orientation;
-    out
-}
-
 pub(crate) fn reorder_reference_body(
     body: &Body,
     sources: &[&Body],
@@ -1242,6 +1036,146 @@ pub fn fillet(
     })
 }
 
+/// Per-edge constant-radius fillets, with one radius per selected edge.
+///
+/// API placeholder: the signature is frozen for the conformance adapter and
+/// the SolidCraft backend, and the call returns [`BlendError::Unsupported`]
+/// until unequal-radius corner blending is implemented.
+pub fn fillet_radii(
+    body: &Body,
+    edges: &[EdgeId],
+    radii: &[f64],
+    tolerances: &Tolerances,
+) -> Result<Body, BlendError> {
+    let _ = (body, edges, radii, tolerances);
+    Err(BlendError::Unsupported(
+        "per-edge fillet radii are not implemented".to_string(),
+    ))
+}
+
+/// A fillet along one edge whose radius varies linearly from `r_from` at
+/// the end nearest `from` to `r_to` at the other end.
+///
+/// API placeholder: returns [`BlendError::Unsupported`] until variable-radius
+/// blends are implemented.
+pub fn fillet_variable(
+    body: &Body,
+    edge: EdgeId,
+    from: Point3<f64>,
+    r_from: f64,
+    r_to: f64,
+    tolerances: &Tolerances,
+) -> Result<Body, BlendError> {
+    let _ = (body, edge, from, r_from, r_to, tolerances);
+    Err(BlendError::Unsupported(
+        "variable-radius fillets are not implemented".to_string(),
+    ))
+}
+
+/// A conic-section fillet sized by its setback and shoulder ratio `rho`.
+///
+/// API placeholder: returns [`BlendError::Unsupported`] until conic blends are
+/// implemented.
+pub fn fillet_conic(
+    body: &Body,
+    edges: &[EdgeId],
+    setback: f64,
+    rho: f64,
+    tolerances: &Tolerances,
+) -> Result<Body, BlendError> {
+    let _ = (body, edges, setback, rho, tolerances);
+    Err(BlendError::Unsupported(
+        "conic-section fillets are not implemented".to_string(),
+    ))
+}
+
+/// A curvature-continuous round sized by its tangent offset and center radius.
+///
+/// API placeholder: returns [`BlendError::Unsupported`] until curvature-continuous
+/// blends are implemented.
+pub fn fillet_g2(
+    body: &Body,
+    edges: &[EdgeId],
+    offset: f64,
+    center: f64,
+    tolerances: &Tolerances,
+) -> Result<Body, BlendError> {
+    let _ = (body, edges, offset, center, tolerances);
+    Err(BlendError::Unsupported(
+        "curvature-continuous fillets are not implemented".to_string(),
+    ))
+}
+
+/// A fillet that stops `setback` short of a three-edge corner and closes the
+/// corner with one smooth patch.
+///
+/// API placeholder: returns [`BlendError::Unsupported`] until set-back corner
+/// patches are implemented.
+pub fn fillet_setback(
+    body: &Body,
+    edges: &[EdgeId],
+    radius: f64,
+    setback: f64,
+    tolerances: &Tolerances,
+) -> Result<Body, BlendError> {
+    let _ = (body, edges, radius, setback, tolerances);
+    Err(BlendError::Unsupported(
+        "set-back corner fillets are not implemented".to_string(),
+    ))
+}
+
+/// The curvature-continuous variant of [`fillet_setback`].
+///
+/// API placeholder: returns [`BlendError::Unsupported`] until curvature-continuous
+/// set-back corners are implemented.
+pub fn fillet_setback_g2(
+    body: &Body,
+    edges: &[EdgeId],
+    radius: f64,
+    setback: f64,
+    tolerances: &Tolerances,
+) -> Result<Body, BlendError> {
+    let _ = (body, edges, radius, setback, tolerances);
+    Err(BlendError::Unsupported(
+        "curvature-continuous set-back corner fillets are not implemented".to_string(),
+    ))
+}
+
+/// A rolling-ball fillet between two faces that need not share an edge.
+///
+/// API placeholder: returns [`BlendError::Unsupported`] until face-to-face
+/// rolling-ball blends are implemented.
+pub fn fillet_faces(
+    body: &Body,
+    face_a: FaceId,
+    face_b: FaceId,
+    radius: f64,
+    tolerances: &Tolerances,
+) -> Result<Body, BlendError> {
+    let _ = (body, face_a, face_b, radius, tolerances);
+    Err(BlendError::Unsupported(
+        "face-to-face fillets are not implemented".to_string(),
+    ))
+}
+
+/// A full round that replaces `middle` and joins it smoothly to `side_a` and
+/// `side_b`.
+///
+/// API placeholder: returns [`BlendError::Unsupported`] until full-round blends
+/// are implemented.
+pub fn full_round(
+    body: &Body,
+    side_a: FaceId,
+    middle: FaceId,
+    side_b: FaceId,
+    tolerances: &Tolerances,
+) -> Result<Body, BlendError> {
+    let _ = (body, side_a, middle, side_b, tolerances);
+    Err(BlendError::Unsupported(
+        "full-round blends are not implemented".to_string(),
+    ))
+}
+
 /// Builds a chamfer along `edges` (O-402, first slice).
 pub fn chamfer(
     body: &Body,
@@ -1276,16 +1210,14 @@ pub fn chamfer(
         let geometry = target.edge(*edge).ok()?;
         geometry.curve.point(geometry.range.0).ok()
     });
-    blend_dispatch(target, edges, BlendSpec::Chamfer(spec), tolerances)
-        .map(|result| {
-            reorder_reference_body(
-                &result,
-                &[target],
-                start.map(|face| (0, face)),
-                selected_start,
-            )
-        })
-        .map(|result| stabilize_face_order(target, result))
+    blend_dispatch(target, edges, BlendSpec::Chamfer(spec), tolerances).map(|result| {
+        reorder_reference_body(
+            &result,
+            &[target],
+            start.map(|face| (0, face)),
+            selected_start,
+        )
+    })
 }
 
 /// Builds chamfers along independently parameterized edges.
@@ -1368,15 +1300,14 @@ pub fn chamfer_edges(
         .filter(|edge| !is_curved(target, *edge))
         .collect();
     if curved.is_empty() || straight.is_empty() {
-        let blended = single_pass(
+        return single_pass(
             target,
             &edges,
             BlendSpec::Chamfer(first.spec),
             &plan,
             start.map(|face| (0, face)),
             selected_start,
-        )?;
-        return Ok(stabilize_face_order(target, blended));
+        );
     }
     // Mixed curved/straight selection: the rim and sector paths run on the
     // curved picks first — as one call when their specs agree, sequentially
@@ -1466,15 +1397,14 @@ pub fn chamfer_edges(
         let geometry = after_curved.edge(*edge).ok()?;
         geometry.curve.point(geometry.range.0).ok()
     });
-    let blended = single_pass(
+    single_pass(
         &after_curved,
         &remapped,
         BlendSpec::Chamfer(first.spec),
         &straight_plan,
         straight_start.map(|face| (0, face)),
         straight_hint,
-    )?;
-    Ok(stabilize_face_order(target, blended))
+    )
 }
 
 /// Strips trimmed/offset wrappers down to the bare carrier.
@@ -2611,11 +2541,11 @@ fn try_blend_revolved_rims(
         || body.topo().len_shells() != 1
         || !(3..=5).contains(&body.topo().len_faces())
     {
-        return { chamfer_debug(|| "RIM gate decline".to_string()); Ok(None) };
+        return Ok(None);
     }
     let solid = body.solid(SolidId(0)).map_err(|_| BlendError::Missing)?;
     if !solid.voids.is_empty() {
-        return { chamfer_debug(|| "RIM gate decline".to_string()); Ok(None) };
+        return Ok(None);
     }
     let shell_faces = body
         .solid_faces(SolidId(0))
@@ -2637,7 +2567,7 @@ fn try_blend_revolved_rims(
         }
     }
     if cap_faces.len() != 2 || candidates.is_empty() {
-        return { chamfer_debug(|| "RIM gate decline".to_string()); Ok(None) };
+        return Ok(None);
     }
     let mut edge_faces: BTreeMap<EdgeId, BTreeSet<FaceId>> = BTreeMap::new();
     for use_ in shell_faces {
@@ -2655,7 +2585,7 @@ fn try_blend_revolved_rims(
         }
     }
     if edge_faces.len() != body.topo().len_edges() {
-        return { chamfer_debug(|| "RIM gate decline".to_string()); Ok(None) };
+        return Ok(None);
     }
     for &edge in &selected {
         if !edge_faces.contains_key(&edge) {
@@ -2691,13 +2621,7 @@ fn try_blend_revolved_rims(
         let mut bottom_blend = parsed.existing_bottom;
         if bottom_selected {
             let (wall_distance, cap_distance) =
-                rim_distances(spec, wall_face, parsed.low_cap_face, &bottom_section, tol)
-                    .map_err(|e| {
-                        chamfer_debug(|| format!(
-                            "RIM decline low cap: {e}"
-                        ));
-                        e
-                    })?;
+                rim_distances(spec, wall_face, parsed.low_cap_face, &bottom_section, tol)?;
             bottom_blend = Some(if matches!(spec, BlendSpec::Fillet { .. }) {
                 RimBlend::Fillet {
                     radius: wall_distance,
@@ -2712,13 +2636,7 @@ fn try_blend_revolved_rims(
         let mut top_blend = parsed.existing_top;
         if top_selected {
             let (wall_distance, cap_distance) =
-                rim_distances(spec, wall_face, parsed.top_cap_face, &top_section, tol)
-                    .map_err(|e| {
-                        chamfer_debug(|| format!(
-                            "RIM decline top cap: {e}"
-                        ));
-                        e
-                    })?;
+                rim_distances(spec, wall_face, parsed.top_cap_face, &top_section, tol)?;
             top_blend = Some(if matches!(spec, BlendSpec::Fillet { .. }) {
                 RimBlend::Fillet {
                     radius: wall_distance,
@@ -2963,13 +2881,7 @@ fn try_blend_apex_cone_rim(
         height: rim_axial,
     };
     let section = rim_section(wall, true);
-    let (wall_distance, cap_distance) = rim_distances(spec, wall_face, cap_face, &section, tol)
-        .map_err(|e| {
-            chamfer_debug(|| format!(
-                "RIM decline section: {e}"
-            ));
-            e
-        })?;
+    let (wall_distance, cap_distance) = rim_distances(spec, wall_face, cap_face, &section, tol)?;
     let blend = if matches!(spec, BlendSpec::Fillet { .. }) {
         RimBlend::Fillet {
             radius: wall_distance,
@@ -11184,13 +11096,7 @@ fn try_blend_revolved_sector_apex_rim(
         height,
     };
     let section = rim_section(wall, false);
-    let (wall_distance, cap_distance) = rim_distances(spec, wall_face, cap_face, &section, tol)
-        .map_err(|e| {
-            chamfer_debug(|| format!(
-                "RIM decline section: {e}"
-            ));
-            e
-        })?;
+    let (wall_distance, cap_distance) = rim_distances(spec, wall_face, cap_face, &section, tol)?;
     let blend = if matches!(spec, BlendSpec::Fillet { .. }) {
         RimBlend::Fillet {
             radius: wall_distance,
@@ -34728,16 +34634,7 @@ fn try_blend_planar_chamfer_plan(
 /// to the reference's one-line text, so reasons are only observable here).
 pub(crate) fn chamfer_debug(message: impl FnOnce() -> String) {
     if std::env::var_os("OCAD_CHAMF_DEBUG").is_some() {
-        let text = message();
-        eprintln!("{text}");
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/ocad_chamf_debug.log")
-        {
-            use std::io::Write;
-            let _ = writeln!(file, "{text}");
-        }
+        eprintln!("{}", message());
     }
 }
 

@@ -19,13 +19,16 @@ pub mod builder;
 pub(crate) mod chamfer_stripe;
 pub(crate) mod lower_dim;
 pub mod offset;
+pub mod operations;
 pub mod pcurve;
 pub mod port;
 pub mod slice;
 pub mod trace;
 
 pub use blend::{
-    BlendError, ChamferRequest, ChamferSpec, chamfer, chamfer_edges, fillet, vertex_chamfer,
+    BlendError, ChamferRequest, ChamferSpec, chamfer, chamfer_edges, fillet, fillet_conic,
+    fillet_faces, fillet_g2, fillet_radii, fillet_setback, fillet_setback_g2, fillet_variable,
+    full_round, vertex_chamfer,
 };
 pub use boolean::{BoolError, BoolOp, boolean};
 pub use builder::{
@@ -37,5 +40,9 @@ pub use offset::{
     max_safe_offset, offset_by_spec, offset_face, offset_face_with_records, offset_per_face,
     offset_per_face_with_records, offset_sheet, offset_sheet_with_records, offset_solid,
     offset_solid_with_records, shell, thicken,
+};
+pub use operations::{
+    ExtrudeOptions, LoftOptions, OperationError, Profile, SweepOptions, delete_faces, draft,
+    extrude, loft, move_faces, revolve, screw, sweep,
 };
 pub use slice::{Keep, SliceError, SliceResult, SliceTool, slice};

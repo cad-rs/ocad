@@ -16,6 +16,9 @@
 //! - `bench-corpus`: fetch, catalog and diff the shared B-rep benchmark case snapshots.
 //! - `bool-bench`: fetch, catalog and diff the boolean benchmark datasets and baseline.
 //! - `fixture-corpus`: fetch, catalog and diff the small BRep/STEP fixture snapshots.
+//! - `dodgy-corpus`: fetch, catalog, diff and parse the negative STEP-defect corpus.
+//! - `goldens-corpus`: fetch, catalog and diff selected SolidCore goldens fixture units.
+//! - `solidcraft-corpus`: fetch, catalog and diff SolidCraft naming/gate corpus snapshots.
 //! - `mfcad-corpus`: metadata catalog and subset extract for the MFCAD label corpus.
 //! - `mesh-corpus`: fetch, catalog and diff the mesh fixture snapshots.
 //! - `hlr-cases`: compare ocad-hlr screen curve lengths per visibility/kind with OCCT DRAWEXE.
@@ -36,11 +39,14 @@ mod bench_support;
 mod bool_bench;
 mod bool_corpus;
 mod conformance;
+mod conformance_adapter;
 mod corpus_common;
+mod dodgy_corpus;
 mod draw_corpus;
 mod fixture_corpus;
 mod gen_builder_tests;
 mod gen_pf_tests;
+mod goldens_corpus;
 mod hlr_cases;
 mod hlr_draw;
 mod mesh_bin;
@@ -51,6 +57,7 @@ mod probe_ext;
 mod probe_intss;
 mod probe_nurbs;
 mod ref_topology;
+mod solidcraft_corpus;
 mod ssi_corpus;
 mod ssi_score;
 mod step_assembly_bench;
@@ -351,6 +358,18 @@ fn main() -> ExitCode {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             fixture_corpus::run(&rest)
         }
+        Some("dodgy-corpus") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            dodgy_corpus::run(&rest)
+        }
+        Some("goldens-corpus") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            goldens_corpus::run(&rest)
+        }
+        Some("solidcraft-corpus") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            solidcraft_corpus::run(&rest)
+        }
         Some("mfcad-corpus") => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             mfcad_corpus::run(&rest)
@@ -373,7 +392,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: cargo xtask <layers|ci|audit-step|align-props|gen-ref-topology|align-nbshapes|gen-pf-tests|gen-builder-tests|ssi-corpus|bool-corpus|step-corpus|step-heal|step-inspect|step-bench|assembly-bench|step-assembly-bench|conformance|bench-corpus|bool-bench|fixture-corpus|mfcad-corpus|mesh-corpus|hlr-cases|hlr-draw|draw-corpus>  (ocad-draw runs standalone: cargo run -p ocad-draw -- <geometry|boolean|run|list-commands>)"
+                "usage: cargo xtask <layers|ci|audit-step|align-props|gen-ref-topology|align-nbshapes|gen-pf-tests|gen-builder-tests|ssi-corpus|bool-corpus|step-corpus|step-heal|step-inspect|step-bench|assembly-bench|step-assembly-bench|conformance|bench-corpus|bool-bench|fixture-corpus|dodgy-corpus|goldens-corpus|solidcraft-corpus|mfcad-corpus|mesh-corpus|hlr-cases|hlr-draw|draw-corpus>  (ocad-draw runs standalone: cargo run -p ocad-draw -- <geometry|boolean|run|list-commands>)"
             );
             return ExitCode::from(2);
         }

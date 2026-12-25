@@ -278,6 +278,8 @@ pub struct Session {
     pub shape_length_override: HashMap<String, f64>,
     /// Offset command state machine (`offsetparameter`/`offsetload`/...).
     pub(crate) offset: crate::offset::OffsetState,
+    /// Blend parameter state (`tolblend`/`continuityblend`).
+    pub(crate) blend: crate::blend::BlendState,
     /// Whether operation handlers prepare history for `savehistory`
     /// (the reference's `setfillhistory` switch).
     pub history_needed: bool,
@@ -319,6 +321,7 @@ impl Session {
             wire_shapes: HashSet::new(),
             shape_length_override: HashMap::new(),
             offset: crate::offset::OffsetState::default(),
+            blend: crate::blend::BlendState::default(),
             history_needed: true,
             history: None,
             histories: HashMap::new(),

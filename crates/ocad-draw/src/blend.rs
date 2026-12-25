@@ -17,6 +17,298 @@ use ocad_topo::{EdgeId, EdgeUse, Loop, Sense, VertexId};
 use crate::bodies::{cylinder_body, finish};
 use crate::session::{Session, real};
 
+/// Fillet surface representation selected by the trailing `blend` option.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FilletShape {
+    /// Rational representation (the default).
+    #[default]
+    Rational,
+    /// Quasi-angular representation (`Q`).
+    QuasiAngular,
+    /// Polynomial representation (`P`).
+    Polynomial,
+}
+
+impl FilletShape {
+    /// Parses the trailing representation token (`Q`/`P`; anything else is
+    /// rational, matching the reference option handling).
+    #[must_use]
+    pub fn parse(token: &str) -> Self {
+        if token.eq_ignore_ascii_case("Q") {
+            Self::QuasiAngular
+        } else if token.eq_ignore_ascii_case("P") {
+            Self::Polynomial
+        } else {
+            Self::Rational
+        }
+    }
+
+    /// The DRAW option spelling.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rational => "R",
+            Self::QuasiAngular => "Q",
+            Self::Polynomial => "P",
+        }
+    }
+}
+
+/// Blend continuity selected by `continuityblend`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BlendContinuity {
+    /// Position continuity (`C0`).
+    C0,
+    /// Tangent continuity (`C1`, the reference default).
+    #[default]
+    C1,
+    /// Curvature continuity (`C2`).
+    C2,
+}
+
+impl BlendContinuity {
+    /// Parses the continuity token by its second character (`C0`/`C1`/`C2`;
+    /// the default arm selects `C1`, matching the reference command).
+    #[must_use]
+    pub fn parse(token: &str) -> Self {
+        match token.chars().nth(1) {
+            Some('0') => Self::C0,
+            Some('2') => Self::C2,
+            _ => Self::C1,
+        }
+    }
+
+    /// The DRAW label.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::C0 => "C0",
+            Self::C1 => "C1",
+            Self::C2 => "C2",
+        }
+    }
+}
+
+/// Persistent DRAW blend parameters (`tolblend` / `continuityblend`).
+#[derive(Debug, Clone)]
+pub struct BlendState {
+    tolerance_angular: f64,
+    tolerance_3d: f64,
+    tolerance_2d: f64,
+    fleche: f64,
+    shape: FilletShape,
+    continuity: BlendContinuity,
+    application_angle: f64,
+}
+
+impl Default for BlendState {
+    fn default() -> Self {
+        Self {
+            tolerance_angular: 1.0e-2,
+            tolerance_3d: 1.0e-4,
+            tolerance_2d: 1.0e-5,
+            fleche: 1.0e-3,
+            shape: FilletShape::Rational,
+            continuity: BlendContinuity::C1,
+            application_angle: 1.0e-2,
+        }
+    }
+}
+
+impl BlendState {
+    /// Angular tolerance.
+    #[must_use]
+    pub fn tolerance_angular(&self) -> f64 {
+        self.tolerance_angular
+    }
+
+    /// 3D tolerance.
+    #[must_use]
+    pub fn tolerance_3d(&self) -> f64 {
+        self.tolerance_3d
+    }
+
+    /// 2D tolerance.
+    #[must_use]
+    pub fn tolerance_2d(&self) -> f64 {
+        self.tolerance_2d
+    }
+
+    /// Approximation fleche.
+    #[must_use]
+    pub fn fleche(&self) -> f64 {
+        self.fleche
+    }
+
+    /// Fillet surface representation.
+    #[must_use]
+    pub fn shape(&self) -> FilletShape {
+        self.shape
+    }
+
+    /// Blend continuity.
+    #[must_use]
+    pub fn continuity(&self) -> BlendContinuity {
+        self.continuity
+    }
+
+    /// Continuity application angle tolerance.
+    #[must_use]
+    pub fn application_angle(&self) -> f64 {
+        self.application_angle
+    }
+
+    /// Sets the surface representation.
+    pub fn set_shape(&mut self, shape: FilletShape) {
+        self.shape = shape;
+    }
+
+    /// Returns a copy with the given surface representation.
+    #[must_use]
+    pub fn with_shape(&self, shape: FilletShape) -> Self {
+        let mut copy = self.clone();
+        copy.shape = shape;
+        copy
+    }
+
+    /// Applies the four `tolblend` parameters in reference order:
+    /// angular, 3D, 2D, fleche.
+    pub fn configure_tolblend(
+        &mut self,
+        tolerance_angular: f64,
+        tolerance_3d: f64,
+        tolerance_2d: f64,
+        fleche: f64,
+    ) {
+        self.tolerance_angular = tolerance_angular;
+        self.tolerance_3d = tolerance_3d;
+        self.tolerance_2d = tolerance_2d;
+        self.fleche = fleche;
+    }
+
+    /// Applies the `continuityblend` arguments.
+    pub fn configure_continuity(&mut self, token: &str, application_angle: Option<f64>) {
+        if let Some(angle) = application_angle {
+            self.application_angle = angle.abs();
+        }
+        self.continuity = BlendContinuity::parse(token);
+    }
+
+    /// The `tolblend` no-argument report.
+    #[must_use]
+    pub fn describe_tolblend(&self) -> String {
+        format!(
+            "tolerance ang : {}\ntolerance 3d  : {}\ntolerance 2d  : {}\nfleche        : {}\ntolblend {} {} {} {}\n",
+            self.tolerance_angular,
+            self.tolerance_3d,
+            self.tolerance_2d,
+            self.fleche,
+            self.tolerance_angular,
+            self.tolerance_3d,
+            self.tolerance_2d,
+            self.fleche
+        )
+    }
+
+    /// The `continuityblend` no-argument report.
+    #[must_use]
+    pub fn describe_continuity(&self) -> String {
+        format!(
+            "tolerance angular of approximation  : {}\ninternal continuity                 : {}\n",
+            self.application_angle,
+            self.continuity.label()
+        )
+    }
+}
+
+/// One parsed `blend` selection: a fillet radius and the selected edge
+/// sub-shape (`None` when the name did not resolve to an edge body).
+#[derive(Debug, Clone)]
+pub struct FilletSelection {
+    /// Requested fillet radius.
+    pub radius: f64,
+    /// Selected edge sub-shape.
+    pub edge: Option<Body>,
+}
+
+/// Applies parsed `blend` selections to a target body.
+///
+/// Equal-radius selections route to the exact kernel fillet engine; otherwise
+/// each selection is applied in order with the local corner-block fallback.
+/// `state` records the DRAW `tolblend`/`continuityblend` settings; the current
+/// kernel consumes constant-radius C1 rational blends, while the remaining
+/// settings are recorded placeholders.
+///
+/// # Errors
+///
+/// Returns a command-level error string when no selection resolves an edge
+/// or the blend fails.
+pub fn execute_blend(
+    target: &Body,
+    selections: &[FilletSelection],
+    state: &BlendState,
+) -> Result<Body, String> {
+    let _ = state;
+    if selections.is_empty() {
+        return Err("blend: no edge to fillet".to_string());
+    }
+    if let Some(first) = selections.first() {
+        let radius = first.radius;
+        let all_same = selections
+            .iter()
+            .all(|selection| selection.radius == radius);
+        let resolved: Option<Vec<ocad_topo::EdgeId>> = selections
+            .iter()
+            .map(|selection| {
+                selection
+                    .edge
+                    .as_ref()
+                    .and_then(|shape| find_target_edge(target, shape))
+            })
+            .collect();
+        if all_same && radius.is_finite() && radius > 0.0 {
+            if let Some(edges) = resolved {
+                if !edges.is_empty() {
+                    let tol = crate::bodies::t();
+                    if let Ok(result) = ocad_modeling::fillet(target, &edges, radius, &tol) {
+                        return Ok(result);
+                    }
+                }
+            }
+        }
+    }
+    // Earlier selected edges can consume a later one through tangent-chain
+    // propagation; skip a later edge that was present initially and is now
+    // covered by the blended result.
+    let initially_present: Vec<bool> = selections
+        .iter()
+        .map(|selection| {
+            selection
+                .edge
+                .as_ref()
+                .is_some_and(|shape| find_target_edge(target, shape).is_some())
+        })
+        .collect();
+    let mut result = target.clone();
+    let mut applied = false;
+    for (index, selection) in selections.iter().enumerate() {
+        if let Some(edge_shape) = &selection.edge {
+            if applied
+                && initially_present[index]
+                && find_target_edge(&result, edge_shape).is_none()
+            {
+                continue;
+            }
+            result = make_fillet(&result, edge_shape, selection.radius)?;
+            applied = true;
+        }
+    }
+    if !applied {
+        return Err("blend: no edge to fillet".to_string());
+    }
+    Ok(result)
+}
+
 fn unwrap_curve(curve: &Curve3) -> &Curve3 {
     match curve {
         Curve3::Trimmed(trimmed) => unwrap_curve(&trimmed.basis),
@@ -644,69 +936,117 @@ pub fn blend(session: &mut Session, args: &[String]) -> Result<String, String> {
     let Some(target) = session.shape(&args[1]) else {
         return Err("Syntax error".to_string());
     };
+    let mut end = args.len();
+    let mut state = session.blend.clone();
+    if end % 2 == 1 {
+        if let Some(last) = args.last() {
+            if last.eq_ignore_ascii_case("Q")
+                || last.eq_ignore_ascii_case("P")
+                || last.eq_ignore_ascii_case("R")
+            {
+                state.set_shape(FilletShape::parse(last));
+                end -= 1;
+            }
+        }
+    }
     let mut selections = Vec::new();
     let mut i = 2usize;
-    while i + 1 < args.len() {
+    while i + 1 < end {
         let radius = real(session, &args[i]).map_err(|_| "Syntax error".to_string())?;
         let edge_shape = session
             .shape(&args[i + 1])
             .filter(|shape| shape.topo().len_edges() > 0);
-        selections.push((radius, edge_shape));
+        selections.push(FilletSelection {
+            radius,
+            edge: edge_shape,
+        });
         i += 2;
     }
-    if let Some((radius, _)) = selections.first() {
-        let radius = *radius;
-        let all_same = selections.iter().all(|(r, _)| *r == radius);
-        let resolved: Option<Vec<ocad_topo::EdgeId>> = selections
-            .iter()
-            .map(|(_, shape)| {
-                shape
-                    .as_ref()
-                    .and_then(|shape| find_target_edge(&target, shape))
-            })
-            .collect();
-        if all_same && radius.is_finite() && radius > 0.0 {
-            if let Some(edges) = resolved {
-                if !edges.is_empty() {
-                    let tol = crate::bodies::t();
-                    if let Ok(result) = ocad_modeling::fillet(&target, &edges, radius, &tol) {
-                        session.set_shape(&args[0], result);
-                        return Ok(String::new());
-                    }
-                }
-            }
-        }
-    }
-    // Earlier selected edges can consume a later one through tangent-chain
-    // propagation; skip a later edge that was present initially and is now
-    // covered by the blended result.
-    let initially_present: Vec<bool> = selections
-        .iter()
-        .map(|(_, shape)| {
-            shape
-                .as_ref()
-                .is_some_and(|shape| find_target_edge(&target, shape).is_some())
-        })
-        .collect();
-    let mut result = target.clone();
-    let mut applied = false;
-    for (index, (radius, edge_shape)) in selections.iter().enumerate() {
-        if let Some(edge_shape) = edge_shape {
-            if applied
-                && initially_present[index]
-                && find_target_edge(&result, edge_shape).is_none()
-            {
-                continue;
-            }
-            result = make_fillet(&result, edge_shape, *radius)?;
-            applied = true;
-        }
-    }
-    if !applied {
-        return Err("blend: no edge to fillet".to_string());
-    }
+    let result = execute_blend(&target, &selections, &state)?;
     session.set_shape(&args[0], result);
     Ok(String::new())
+}
+
+/// `tolblend [ta t3d t2d fl]`: prints or sets the blend tolerances.
+pub fn tolblend(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.is_empty() {
+        return Ok(session.blend.describe_tolblend());
+    }
+    if args.len() != 4 {
+        return Err(String::new());
+    }
+    let tolerance_angular = real(session, &args[0])?;
+    let tolerance_3d = real(session, &args[1])?;
+    let tolerance_2d = real(session, &args[2])?;
+    let fleche = real(session, &args[3])?;
+    session
+        .blend
+        .configure_tolblend(tolerance_angular, tolerance_3d, tolerance_2d, fleche);
+    Ok(String::new())
+}
+
+/// `continuityblend C0/C1/C2 [tangle]`: prints or sets blend continuity.
+pub fn continuityblend(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.is_empty() {
+        return Ok(session.blend.describe_continuity());
+    }
+    if args.len() > 2 {
+        return Err(String::new());
+    }
+    let application_angle = if args.len() == 2 {
+        Some(real(session, &args[1])?)
+    } else {
+        None
+    };
+    session
+        .blend
+        .configure_continuity(&args[0], application_angle);
+    Ok(String::new())
+}
+
+/// Shared API placeholder for `bfuseblend`/`bcutblend`: boolean blend is
+/// exposed at the command layer but its implementation is not present yet.
+///
+/// # Errors
+///
+/// Always returns the typed not-implemented placeholder text.
+pub fn boolean_blend(session: &mut Session, args: &[String], fuse: bool) -> Result<String, String> {
+    let _ = (session, args, fuse);
+    Err("boolean blend is not implemented".to_string())
+}
+
+/// `bfuseblend result shape1 shape2 radius [-d]`.
+pub fn bfuseblend(session: &mut Session, args: &[String]) -> Result<String, String> {
+    boolean_blend(session, args, true)
+}
+
+/// `bcutblend result shape1 tool radius [-d]`.
+pub fn bcutblend(session: &mut Session, args: &[String]) -> Result<String, String> {
+    boolean_blend(session, args, false)
+}
+
+/// Shared placeholder for the evolutive fillet command family
+/// (`mkevol`/`updatevol`/`buildevol`, variable radius O-403).
+fn evolutive_fillet_placeholder(command: &str) -> Result<String, String> {
+    Err(format!("{command} is not implemented"))
+}
+
+/// `mkevol result object [R/Q/P]`: starts an evolutive fillet (placeholder).
+pub fn mkevol(session: &mut Session, args: &[String]) -> Result<String, String> {
+    let _ = (session, args);
+    evolutive_fillet_placeholder("mkevol")
+}
+
+/// `updatevol edge u1 rad1 u2 rad2 ...` (placeholder).
+pub fn updatevol(session: &mut Session, args: &[String]) -> Result<String, String> {
+    let _ = (session, args);
+    evolutive_fillet_placeholder("updatevol")
+}
+
+/// `buildevol`: ends an evolutive fillet (placeholder).
+pub fn buildevol(session: &mut Session, args: &[String]) -> Result<String, String> {
+    let _ = (session, args);
+    evolutive_fillet_placeholder("buildevol")
 }
 
 #[cfg(test)]
@@ -4363,5 +4703,116 @@ mod tests {
             let check = crate::checks::checkshape(&mut s, &["result".into()]).unwrap();
             assert!(check.contains("valid"), "checkshape={check}");
         }
+    }
+    #[test]
+    fn blend_state_api_and_parameter_commands() {
+        let mut session = Session::new();
+        assert_eq!(session.blend.tolerance_angular(), 1.0e-2);
+        assert_eq!(session.blend.tolerance_3d(), 1.0e-4);
+        assert_eq!(session.blend.tolerance_2d(), 1.0e-5);
+        assert_eq!(session.blend.fleche(), 1.0e-3);
+        assert_eq!(session.blend.shape(), FilletShape::Rational);
+        assert_eq!(session.blend.continuity(), BlendContinuity::C1);
+        assert_eq!(session.blend.application_angle(), 1.0e-2);
+
+        let report = tolblend(&mut session, &[]).unwrap();
+        assert!(
+            report.contains("tolblend 0.01 0.0001 0.00001 0.001"),
+            "{report}"
+        );
+        let words = |items: &[&str]| -> Vec<String> {
+            items.iter().map(|item| (*item).to_string()).collect()
+        };
+        tolblend(&mut session, &words(&["0.02", "2e-4", "2e-5", "2e-3"])).unwrap();
+        assert_eq!(session.blend.tolerance_angular(), 0.02);
+        assert_eq!(session.blend.tolerance_3d(), 2.0e-4);
+        assert_eq!(session.blend.tolerance_2d(), 2.0e-5);
+        assert_eq!(session.blend.fleche(), 2.0e-3);
+        assert!(tolblend(&mut session, &words(&["1", "2"])).is_err());
+
+        let report = continuityblend(&mut session, &[]).unwrap();
+        assert!(
+            report.contains("internal continuity                 : C1"),
+            "{report}"
+        );
+        continuityblend(&mut session, &words(&["C2", "0.05"])).unwrap();
+        assert_eq!(session.blend.continuity(), BlendContinuity::C2);
+        assert!((session.blend.application_angle() - 0.05).abs() < 1.0e-12);
+        continuityblend(&mut session, &words(&["CX"])).unwrap();
+        assert_eq!(session.blend.continuity(), BlendContinuity::C1);
+        assert!(continuityblend(&mut session, &words(&["C1", "0.1", "extra"])).is_err());
+
+        assert_eq!(FilletShape::parse("q"), FilletShape::QuasiAngular);
+        assert_eq!(FilletShape::parse("P"), FilletShape::Polynomial);
+        assert_eq!(FilletShape::parse("R"), FilletShape::Rational);
+        assert_eq!(BlendContinuity::parse("C0"), BlendContinuity::C0);
+        assert_eq!(BlendContinuity::parse("C2"), BlendContinuity::C2);
+        assert_eq!(BlendContinuity::parse("C1"), BlendContinuity::C1);
+    }
+
+    #[test]
+    fn blend_command_api_fillets_a_box_and_keeps_stubs_typed() {
+        let mut session = Session::new();
+        crate::commands::box_cmd(
+            &mut session,
+            &["s".into(), "10".into(), "10".into(), "10".into()],
+        )
+        .unwrap();
+        explode(&mut session, &["s".into(), "E".into()]).unwrap();
+        let target = session.shape("s").unwrap();
+        let edge = session.shape("s_1").unwrap();
+        let state = BlendState::default();
+        let body = execute_blend(
+            &target,
+            &[FilletSelection {
+                radius: 1.0,
+                edge: Some(edge),
+            }],
+            &state,
+        )
+        .unwrap();
+        let volume =
+            ocad_topoalgo::solid_volume(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        let expected = 1000.0 - 10.0 * (1.0 - std::f64::consts::PI / 4.0);
+        assert!((volume - expected).abs() < 1.0e-6, "{volume} vs {expected}");
+
+        blend(
+            &mut session,
+            &[
+                "result".into(),
+                "s".into(),
+                "1".into(),
+                "s_1".into(),
+                "Q".into(),
+            ],
+        )
+        .unwrap();
+        assert!(session.shape("result").is_some());
+
+        assert!(
+            bfuseblend(&mut session, &[])
+                .unwrap_err()
+                .contains("not implemented")
+        );
+        assert!(
+            bcutblend(&mut session, &[])
+                .unwrap_err()
+                .contains("not implemented")
+        );
+        assert!(
+            mkevol(&mut session, &[])
+                .unwrap_err()
+                .contains("not implemented")
+        );
+        assert!(
+            updatevol(&mut session, &[])
+                .unwrap_err()
+                .contains("not implemented")
+        );
+        assert!(
+            buildevol(&mut session, &[])
+                .unwrap_err()
+                .contains("not implemented")
+        );
     }
 }

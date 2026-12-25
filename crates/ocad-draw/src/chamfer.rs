@@ -7,7 +7,9 @@ use nalgebra::Point3;
 
 use ocad_brep::{Body, Curve3};
 use ocad_kernel::precision::LINEAR;
-use ocad_modeling::{ChamferRequest, ChamferSpec, chamfer_edges};
+use ocad_math::Tolerances;
+use ocad_modeling::chamfer_edges;
+pub use ocad_modeling::{ChamferRequest, ChamferSpec};
 use ocad_topo::{FaceId, Loop, Sense};
 
 use crate::bodies::t;
@@ -89,7 +91,10 @@ fn signatures_match(a: &[UseSignature], b: &[UseSignature]) -> bool {
         )
 }
 
-fn find_target_face(body: &Body, face_shape: &Body) -> Option<FaceId> {
+/// Resolves a reference-face sub-shape against the target by geometric loop
+/// signature (independent of arena edge ids after sub-shape extraction).
+#[must_use]
+pub fn find_target_face(body: &Body, face_shape: &Body) -> Option<FaceId> {
     let child = face_shape.face(FaceId(0)).ok()?;
     let child_loops = face_shape.topo().face_loops(FaceId(0))?;
     let child_signature: Vec<Vec<UseSignature>> = child_loops
@@ -124,37 +129,36 @@ fn find_target_face(body: &Body, face_shape: &Body) -> Option<FaceId> {
     None
 }
 
-/// `chamf newname shape edge dist [edge face dist1 dist2 | edge face A dist angle] ...`
-pub fn chamf(session: &mut Session, args: &[String]) -> Result<String, String> {
-    if args.is_empty() {
-        return Ok(" help for chamf : \n   Construction by equal distances from edge          :  chamf newname shape edge dist\n   Construction by two distances from edge            :  chamf newname shape edge face dist1 dist2\n   Construction by distance from edge and given angle :  chamf newname shape edge face A dist angle\n".to_string());
-    }
-    if args.len() < 4 {
-        return Err(String::new());
-    }
-    let result_name = args[0].clone();
-    let Some(target) = session.shape(&args[1]) else {
-        return Err(String::new());
-    };
-
+/// Parses the `chamf` selection tail (arguments after `result shape`) into
+/// typed [`ChamferRequest`] values.
+///
+/// # Errors
+///
+/// Returns the reference command errors for malformed selections, unresolved
+/// edges, faces or parameters, or no usable edge.
+pub fn parse_chamfer_requests(
+    session: &mut Session,
+    target: &Body,
+    tail: &[String],
+) -> Result<Vec<ChamferRequest>, String> {
     let mut requests: Vec<ChamferRequest> = Vec::new();
     let mut seen_edges = BTreeSet::new();
-    let mut i = 2usize;
-    while i + 1 < args.len() {
-        let Some(edge_shape) = session.shape(&args[i]).filter(is_edge_shape) else {
+    let mut i = 0usize;
+    while i + 1 < tail.len() {
+        let Some(edge_shape) = session.shape(&tail[i]).filter(is_edge_shape) else {
             return Err(String::new());
         };
-        let Some(edge) = crate::blend::find_target_edge(&target, &edge_shape) else {
+        let Some(edge) = crate::blend::find_target_edge(target, &edge_shape) else {
             return Err(String::new());
         };
-        let face_candidate = session.shape(&args[i + 1]).filter(is_face_shape);
+        let face_candidate = session.shape(&tail[i + 1]).filter(is_face_shape);
         if let Some(face_shape) = face_candidate {
-            if i + 3 < args.len() {
-                let reference_face = find_target_face(&target, &face_shape);
-                let (spec, stride) = if args[i + 2].eq_ignore_ascii_case("A") && i + 4 < args.len()
+            if i + 3 < tail.len() {
+                let reference_face = find_target_face(target, &face_shape);
+                let (spec, stride) = if tail[i + 2].eq_ignore_ascii_case("A") && i + 4 < tail.len()
                 {
-                    let distance = real(session, &args[i + 3])?;
-                    let angle_deg = real(session, &args[i + 4])?;
+                    let distance = real(session, &tail[i + 3])?;
+                    let angle_deg = real(session, &tail[i + 4])?;
                     let angle = angle_deg * std::f64::consts::PI / 180.0;
                     let valid = distance.is_finite()
                         && distance > LINEAR
@@ -164,8 +168,8 @@ pub fn chamf(session: &mut Session, args: &[String]) -> Result<String, String> {
                     let spec = valid.then_some(ChamferSpec::DistanceAngle { distance, angle });
                     (spec, 5usize)
                 } else {
-                    let distance1 = real(session, &args[i + 2])?;
-                    let distance2 = real(session, &args[i + 3])?;
+                    let distance1 = real(session, &tail[i + 2])?;
+                    let distance2 = real(session, &tail[i + 3])?;
                     let valid = distance1.is_finite()
                         && distance1 > LINEAR
                         && distance2.is_finite()
@@ -187,7 +191,7 @@ pub fn chamf(session: &mut Session, args: &[String]) -> Result<String, String> {
                 return Err(String::new());
             }
         } else {
-            let distance = real(session, &args[i + 1])?;
+            let distance = real(session, &tail[i + 1])?;
             if distance.is_finite() && distance > LINEAR && seen_edges.insert(edge) {
                 requests.push(ChamferRequest {
                     edge,
@@ -201,8 +205,37 @@ pub fn chamf(session: &mut Session, args: &[String]) -> Result<String, String> {
     if requests.is_empty() {
         return Err("No suitable edges to chamfer".to_string());
     }
-    let result = chamfer_edges(&target, &requests, &t())
-        .map_err(|_| "compute of chamfer failed".to_string())?;
+    Ok(requests)
+}
+
+/// Executes typed chamfer requests through the kernel.
+///
+/// # Errors
+///
+/// Returns the reference command failure text when the kernel refuses the
+/// chamfer.
+pub fn execute_chamfer(
+    target: &Body,
+    requests: &[ChamferRequest],
+    tolerances: &Tolerances,
+) -> Result<Body, String> {
+    chamfer_edges(target, requests, tolerances).map_err(|_| "compute of chamfer failed".to_string())
+}
+
+/// `chamf newname shape edge dist [edge face dist1 dist2 | edge face A dist angle] ...`
+pub fn chamf(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.is_empty() {
+        return Ok(" help for chamf : \n   Construction by equal distances from edge          :  chamf newname shape edge dist\n   Construction by two distances from edge            :  chamf newname shape edge face dist1 dist2\n   Construction by distance from edge and given angle :  chamf newname shape edge face A dist angle\n".to_string());
+    }
+    if args.len() < 4 {
+        return Err(String::new());
+    }
+    let result_name = args[0].clone();
+    let Some(target) = session.shape(&args[1]) else {
+        return Err(String::new());
+    };
+    let requests = parse_chamfer_requests(session, &target, &args[2..])?;
+    let result = execute_chamfer(&target, &requests, &t())?;
     session.set_shape(&result_name, result);
     Ok(String::new())
 }
@@ -254,7 +287,7 @@ mod tests {
         let mut session = Session::new();
         commands::box_cmd(&mut session, &args(&["b", "0", "0", "0", "10", "10", "10"])).unwrap();
         let target = session.shape("b").unwrap();
-        session.set_shape("Ed", target);
+        session.set_shape("Ed", target.clone());
         shapes::explode(&mut session, &args(&["b", "F"])).unwrap();
         shapes::explode(&mut session, &args(&["Ed", "E"])).unwrap();
         let edge = edge_named_for_segment(&session, "Ed", [0.0, 0.0, 0.0], [0.0, 0.0, 10.0]);
@@ -276,7 +309,7 @@ mod tests {
         let mut session = Session::new();
         commands::box_cmd(&mut session, &args(&["b", "0", "0", "0", "10", "10", "10"])).unwrap();
         let target = session.shape("b").unwrap();
-        session.set_shape("Ed", target);
+        session.set_shape("Ed", target.clone());
         shapes::explode(&mut session, &args(&["Ed", "E"])).unwrap();
         shapes::explode(&mut session, &args(&["b", "F"])).unwrap();
         // Extracted face sub-shapes renumber their edges to a compact range;
@@ -294,5 +327,24 @@ mod tests {
                 "reference face {name} did not resolve"
             );
         }
+    }
+    #[test]
+    fn chamfer_parse_and_execute_api_contract() {
+        let mut session = Session::new();
+        commands::box_cmd(&mut session, &args(&["b", "0", "0", "0", "10", "10", "10"])).unwrap();
+        let target = session.shape("b").unwrap();
+        session.set_shape("Ed", target.clone());
+        shapes::explode(&mut session, &args(&["Ed", "E"])).unwrap();
+        shapes::explode(&mut session, &args(&["b", "F"])).unwrap();
+        let edge = edge_named_for_segment(&session, "Ed", [0.0, 0.0, 0.0], [0.0, 0.0, 10.0]);
+        let requests = parse_chamfer_requests(&mut session, &target, &args(&[&edge, "1"])).unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].spec, ChamferSpec::Symmetric(1.0));
+        let out = execute_chamfer(&target, &requests, &t()).unwrap();
+        let volume = ocad_topoalgo::solid_volume(&out, SolidId(0), &t()).unwrap();
+        assert!((volume - 995.0).abs() < 1.0e-6, "{volume}");
+        assert!(parse_chamfer_requests(&mut session, &target, &args(&["missing", "1"])).is_err());
+        let face = session.shape("b_1").unwrap();
+        assert!(find_target_face(&target, &face).is_some());
     }
 }

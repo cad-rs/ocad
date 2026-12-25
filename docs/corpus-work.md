@@ -337,6 +337,20 @@ cargo xtask bool-corpus diff   --old DIR --new DIR [--out FILE]
 - 决定/偏差:
 ```
 
+### 2026-12-23 brep-conformance adapter API 冻结与最小 family
+
+- 命令: `cargo test -p xtask conformance` (12 passed, 其中 adapter 8 + runner helper 2 + 原有 2); `cargo run -q -p xtask -- conformance adapter` (JSON-line 协议入口, stdin/stdout); `cargo run -q -p xtask -- conformance run --out temp/corpus/conformance/report/box-box-local.json` (60 案, seed 1; 实跑另加 `--seed 2 --count 12` 12/12 pass).
+- 结果:
+  - 协议调查: 线协议版本为 **1.1.0** (`protocol/src/lib.rs` `PROTOCOL_VERSION` 与 `doc/api.md` 均如此); 快照 `summary.json` 的 `protocol_version=2.0.1` 是 `protocol/Cargo.toml` 的包版本, 不是线版本. 线格式: 一行一个 JSON 请求 `{"cmd":...}`; 回复 `{"ok":value}` / `{"err":reason,"kind":"unsupported"|"invalid"|"failed"}` / `{"crash":message}`; 会话命令 `hello`/`reset`; solid 存 worker 内以正整数句柄引用, `hello.supports` 列本 adapter 提供的函数.
+  - Adapter API 冻结 (`xtask/src/conformance_adapter.rs`): `FUNCTIONS` 列协议 1.1.0 全部 60 个函数名; `COMMANDS` 为静态 dispatch 表 (`name`/`offered`/`handler`), 未提供函数也占表项并返回统一 `unsupported` 拒绝; `RefusalKind`/`Refusal`/`Reply`/`Hello`/`Adapter` 类型; 错误 JSON 行回复 `failed`, panic 被捕获为 `crash` 后 worker 继续; 句柄跨 `reset` 单调递增. 当前 `SUPPORTED_FUNCTIONS` 18 个: `box`/`cylinder`/`sphere`/`torus`/`cone`/`union`/`intersection`/`difference`/`union_all`/`difference_all`/`volume`/`area`/`classify`/`check`/`bounding_box`/`mesh`/`write_step`/`read_step`; 构造器支持任意右手正交 frame (经 `ocad_build::transformed_body`), 尺寸/半径/高度 ≤0 或缺字段返回 `invalid`; 布尔错误中 `UnsupportedGeometry` 映射 `unsupported`, 其余映射 `failed`; `write_step`/`read_step` 复用 `ocad-step` (读回多 solid 经 `Body` 公共 API 合并), 与 `step-corpus` 同层.
+  - 最小 family (`box-box`, 本地生成 60 案, seed 1; 盒 lo 0..10 step 0.5 / size 1..10 step 0.5): **60 pass / 0 fail / 0 refused / 0 unsupported / 0 crash**. 每案 27 项多面检查 (按 contract 子集): B0 操作数闭式体积/面积 (4), B1 7 个对象 `check` 空 issues (7), B2 交集体积+面积闭式 (2), B3 inclusion–exclusion (1), B4 两向差集恒等式 (2), B5 `a∩b`/`b∩a` 体积一致 (1), B6 刚体旋转 (z 轴 0.5 rad)+平移后重造操作数并求交, 体积不变 (1), B7 布尔不改操作数 (体积/面积/check 位一致, 2), B9 96 个 Halton 点 `classify` 对照解析内外 (union/intersection/difference, 3, 实测 0 错), B17 并集 STEP round-trip 有效+体积+面积 (3), B20 同输入求交两次位一致 (1). 实测 B3/B4/B5 残差 ~1e-13, B6 ~1e-12; 60 案 debug 二进制约 7.3 s.
+- 产物: `xtask/src/conformance_adapter.rs` (新增), `xtask/src/conformance.rs` (增 `adapter`/`run` 子命令与 box-box 本地 runner + 单测), `xtask/src/main.rs` (注册 `conformance_adapter` module); 报告 `temp/corpus/conformance/report/box-box-local.json` (git 忽略).
+- 决定/偏差:
+  - `ocad-draw` 保持仅 DRAW 工具, conformance adapter/runner 全部放 `xtask` (规则 1, 用户重申); 与 `step-corpus` 同在 xtask 且复用 `ocad-step`.
+  - 当前 runner 为本地最小 family (自生成种子 + contract 子集多面检查), **不执行**上游 suite 二进制/评分器, 不复制 suite 代码/数据; 上游 results format 1 全字段导出、`--family` 全量驱动与其余 family 留待后续切片.
+  - 已知缺口: 单调用超时控制未接 (上游默认 120s), `distance`/`betti`/`centroid`/`inertia`/`transform` 等查询未实现 (返回 `unsupported`), 圆角/倒角/偏移/壳/放样/扫掠等函数未接线; `check` 为内核自有闭壳/体积/边使用检查, 尚非完整 reference 检查器. 2026-12-25 扩到 18 个: 增加 `torus`/`cone`/`union_all`/`difference_all`/`bounding_box`/`mesh`; 对应内核 API 占位与 `ocad-modeling`/`ocad-topoalgo`/`ocad-build`/`ocad-tess` 的 stub 已落, 本轮只接线已有真实实现的函数.
+  - 验证边界: `cargo clippy -p xtask --no-deps --all-targets -- -D warnings -A missing_docs` 仅被并行会话 `xtask/src/step_coverage.rs` 既有未使用项 (`canon`/`OCCT_ABSTRACT_SUPERTYPES`/`OCCT_DATA_ONLY`) 阻塞, 本任务新增/修改文件无诊断; 未触碰并行改动.
+
 ## 10. 开放问题
 
 1. ✅ 已定 (2026-12-14): 评分器首版用 Rust 重写; Python 只用于 schema 调查.
@@ -471,7 +485,7 @@ cargo test --release -p solidcore-ops --test kernel_cases -- --ignored
 
 - 当前快照: `suite=3.0.2`, `contract=3.0.2`, `protocol=2.0.1`, `results_format=1`; `family_blocks=433`, `family_cases=5050`, `extra_cases=86` (TRANSFORMS 40 + STRETCHES 30 + TRANSFORM_LIMITS 16), `base_cases=5136`, `nist_cases=33`, `cases_with_nist=5169` (与官方站点 5,169 一致); 注册内核 9 个; NIST `validation.json` 33 个文件中 15 个带自报 volume/area.
 - `kernels.tsv`: 内核/版本/许可/源仓库/adapter 仓库与 commit; `families.tsv`: family 名/kind (family/feature/numbered)/version/count; `summary.json` 含完整 family 列表与 NIST 文件清单.
-- 用途: 这是最终验收面的跟踪器, **不是当前 runner**: 上游通过 JSON-line adapter 驱动 (协议版本写在 `protocol/Cargo.toml`); 待核心建模面具备后写私有 adapter (规则 5.7/6: 不把 suite 代码/数据复制进发布物), 并按 `--family` 选择先跑解析几何/布尔/STEP 子集; `diff` 负责监测 suite/协议/内核注册表/family 计数变化.
+- 用途: 这是最终验收面的跟踪器; 上游通过 JSON-line adapter 驱动 (线协议版本为 `protocol/src/lib.rs` 的 **1.1.0** 与 `doc/api.md`; 本表 `protocol=2.0.1` 取自 `protocol/Cargo.toml` 的包版本, 不是线版本); 私有 adapter 已以 `cargo xtask conformance adapter` 落地 (规则 5.7/6: 不把 suite 代码/数据复制进发布物), 并以 `cargo xtask conformance run` 跑通本地最小 `box-box` family (60/60 pass, 每案 B0/B1/B2/B3/B4/B5/B6/B7/B9/B17/B20 多面检查; 见 §9 2026-12-23 记录); 剩余函数逐 family 接线后再按 `--family` 扩到解析几何/布尔/STEP 子集; `diff` 负责监测 suite/协议/内核注册表/family 计数变化.
 
 ### 13.3 bench-corpus (brep-bench 全量目录)
 
@@ -520,12 +534,17 @@ cargo test --release -p solidcore-ops --test kernel_cases -- --ignored
 | `bool-corpus` | 完成 (fetch/report/diff) | rig 394 tracked 布尔调用 + 116 boolean_tagged; pin_tests 1,327; brep-bench 布尔元数据 | `cargo xtask bool-corpus ...` |
 | `ssi-corpus` | 初版 (fetch/list/run/score; 生产代码稳定后重跑) | 119 案 | `cargo xtask ssi-corpus ...` |
 | `step-corpus` | 完成 (fetch/report/diff/import 诊断/mesh 评分) | 27 STEP 部件 (20 truth) + NIST 33; import: 27/27 解析映射, 30/30 solid 建体成功 + 1/1 壳模型片体 (`bowl_01` 5 面); `--nist`: 33/33 解析映射, 32/32 solid 成功 + 31/31 壳模型片体 (一文件纯三角化无 B-rep); mesh: 27×4 档 **108/108 通过** (生成 76/76 + freeform 4/4 + shop 28/28, 见 §13.1), `--nist` 参考网格评分 33/33 可评分 (11/33 全过, 余为结构性缺口, 见 §13.1), `.bin` 可导出 | `cargo xtask step-corpus ...` |
-| `conformance` | 完成跟踪 (fetch/report/diff; adapter 待内核能力) | suite 3.0.2, 5,169 cases, 9 内核 | `cargo xtask conformance ...` |
+| `conformance` | 跟踪 + adapter + 最小本地 runner (fetch/report/diff/adapter/run) | suite 3.0.2, 5,169 cases, 9 内核; 本地 box-box 60/60 pass (27 检查/案, 见 §9 2026-12-23) | `cargo xtask conformance ...` |
 | `bench-corpus` | 完成 (fetch/report/diff) | 612 案 / 23 类; 595 settled | `cargo xtask bench-corpus ...` |
 | `bool-bench` | 完成 (fetch/report/diff/fetch-data) | 690 数据集条目, 1,902 baseline 案 | `cargo xtask bool-bench ...` |
 | `fixture-corpus` | 完成 (fetch/report/diff) | usd-brep 31 brep + 29 期望; springrep 26 文件; cadrs 810 夹具 | `cargo xtask fixture-corpus ...` |
 | `mfcad-corpus` | 完成 (fetch/report/diff/extract) | tree 30,983 文件: 15,488 STEP + 15,488 label; 子集抽取验证 | `cargo xtask mfcad-corpus ...` |
 | `mesh-corpus` | 完成 (fetch/report/diff) | Manifold 55 网格夹具 (34.1 MB) | `cargo xtask mesh-corpus ...` |
+| `dodgy-corpus` | 新增 (fetch/report/diff/parse) | pin `2a27aed219fb`; 3,368 目录条目 (19 节/15 taxonomy), 3,801 fixture 文件 (2,566 个 STEP 目录条目), 12.4 MB; `parse` 用 `ocad-step` 语法读取 `step-examples`/`step-controls` 并记录 ok/error/panic | `cargo xtask dodgy-corpus ...` |
+| `goldens-corpus` | 新增 (fetch/report/diff) | pin `7fd9f5195cc2`; 默认 9 个数学 fixture unit, 23 JSON / 5,445 案 / 4.1 MB; goldens 输出只作差分不作真值 | `cargo xtask goldens-corpus ...` |
+| `solidcraft-corpus` | 新增 (fetch/report/diff) | pin SolidCraft v0.60.2 `f4a4d7659666`; 198 个命名设计 (192 文件 + 6 内嵌样本), 1,202 个 kernel rig case / 19 area, 17 个 known-failing, external corpus 1 source/20 files; gate 源文件哈希 | `cargo xtask solidcraft-corpus ...` |
+
+**2026-12-25 对照 §15.2 的补充**: 第 1–3 项里已有 `conformance` adapter/最小 `box-box` runner、`bench-corpus` 目录、`step-corpus` (27 部件 + NIST 33)、`bool-bench` (含 FreeCAD/KiCad 数据清单)、`ssi-corpus` 与 `fixture-corpus`; 缺口的三个语料源现补为 `dodgy-corpus` (负向 STEP 回归)、`goldens-corpus` (SolidCore 数学夹具选摘) 与 `solidcraft-corpus` (命名/精度门输入目录). 仍未做执行适配: `brep-bench` 的按案构造器/runner、`conformance` 除 `box-box` 外的 family、SolidCraft 两道门的实际 `Backend` 适配与 SolidCraft 构建; 这些留给后续内核能力/适配切片.
 
 **P2/P3 语料覆盖**: P2 (Workpiece 基准、usd-brep、springrep、cadrs 夹具) 与 P3 (FreeCAD/KiCad 经 bool-bench 清单、MFCAD 元数据/子集、Manifold 网格夹具) 均已工具化; truck 无静态夹具、geop 配方由 NIST/bool-bench 覆盖, 不单列工具.
 **仍待内核能力的下游项**: W-6.0 的网格评分 (等 `ocad-tess` 实现; 目前只做 import 诊断), W-6.1 conformance adapter, W-6.2 bench 构造器; ABC/CADEvolve/商业数据继续搁置. 所有工具不默认进 `cargo xtask ci`, 上游更新用 §13 的 `fetch --rev main` → `report` → `diff` 手动循环.
@@ -627,6 +646,8 @@ cargo test --release -p solidcore-ops --test kernel_cases -- --ignored
   定位。
 - 剩余: 球-球/球-柱区域 (gen_cases sph_region 形, solidcore
   patches/coincide.rs 认证参数反求), c5 NURBS quilt, 拆分推广 (0.61 (一))。
+
+### 2026-12-16 W-1.2d (sphere×sphere 闭式臂, I48)
 
 - 命令: `cargo xtask ssi-corpus run --jobs 4 --timeout 120`; `score --tol
   1e-6 --jobs 8 --report temp/corpus/ssi/reports/i48_final.json`。
@@ -835,3 +856,98 @@ cargo test --release -p solidcore-ops --test kernel_cases -- --ignored
   微边跳过; 同域面判定要求真实同载体并采用球面内部有向见证.
 - 回归: simple 三网格 80/0/3, 68/0/42, 76/0/26.
 - 剩余: B6/B7 结果边闭合; C2/C4-C7 空结果.
+
+
+---
+
+## 14. CAD 操作测试语料总览（2026-12-23 整理）
+
+本节汇总当前可用的 CAD 操作测试语料，按四层关联：**DRAW 兼容语料**、**ocad-draw 原生网格**、**crate 内单测/黄金用例**、**外部独立真值语料**（详见 §12/§13 与 `docs/draw-suite.md`）。规模来自本机参考语料快照（`~/works/OCCT/tests`，`cargo xtask draw-corpus list --stats`，2026-12-23）与本仓测试代码；状态以文档最新记录与本轮抽查为准。
+
+### 14.1 分层与统一入口
+
+| 层 | 内容 | 真值/判定 | 入口 |
+|---|---|---|---|
+| A. DRAW 兼容语料 | 参考 `tests/<group>/<grid>/<case>` 原样脚本，快照共 **21,071** 次 | 脚本内 `checkprops`/`checknbshapes`/`checkshape`/`checkmaxtol`/`bsection`、`parse.rules`；可选 `topology_ref` JSON 注入 | `cargo xtask draw-corpus {list,run,report,diff}`；`cargo test -p ocad-draw --test corpus_case`（pinned slice 或 `OCAD_CORPUS_FILTER` sweep） |
+| B. ocad-draw 原生网格 | 表驱动闭式网格，不依赖 tclsh/外部数据 | 闭式体积/面积/长度、解析面保持、拓扑与错误路径 | `cargo run -q -p ocad-draw -- {geometry,boolean,offset,fillet,chamfer} [--filter NAME]`；对应 `suite_*.rs` 也由 `cargo test -p ocad-draw --lib` 执行 |
+| C. crate 内单测/黄金用例 | `ocad-modeling::{offset,blend,chamfer_stripe}`、`ocad-geom`、`ocad-geomalgo`、`ocad-brep` 等 `#[test]` | 闭式公式、不变量、解析类型保持、确定性、错误类型 | `cargo test -p <crate> --lib <filter>`（如 `offset`/`blend`/`chamfer`） |
+| D. 外部独立真值语料 | brep-conformance、brep-bench、kernel rig、SSI corpus、step-conformance、bool-bench、fixture/MFCAD/mesh 等（§12/§13） | 闭式 volume/area、契约条款、独立交线/网格/文件事实 | `cargo xtask {conformance,bench-corpus,bool-corpus,bool-bench,ssi-corpus,step-corpus,fixture-corpus,mfcad-corpus,mesh-corpus}`；多数为跟踪/目录工具，执行适配待接 |
+
+统一命令：
+
+```text
+cargo xtask draw-corpus list [--filter <group[/grid[/case-prefix]]>] [--stats]
+cargo xtask draw-corpus run --filter <group[/grid[/case-prefix]]> --out <report.json> [--jobs N]
+cargo xtask draw-corpus report --input <report.json> [--cases]
+cargo xtask draw-corpus diff --before <a.json> --after <b.json>
+OCAD_CORPUS_FILTER=<group/grid> cargo test -p ocad-draw --test corpus_case corpus_grid_sweep -- --nocapture
+cargo run -q -p ocad-draw -- geometry | boolean | offset | fillet | chamfer [--filter NAME]
+```
+
+### 14.2 CAD 操作与语料对照
+
+| 操作 | DRAW 组与规模（grids / cases） | 主命令 | 本仓测试入口/登记 | 已知状态与缺口 |
+|---|---|---|---|---|
+| **布尔** | `boolean` 35 / 4,093：`bcommon_*` 251、`bcut_*` 433、`bfuse_*` 295、`bop*` 2,304、`*_2d` 684、`bsection` 164、`bopsection` 48、辅助 1,272（`cells_test` 68、`history` 9、`splitter` 12、`volumemaker` 74、`gdml_*` 351 等） | `bcommon`/`bcut`/`bfuse`/`boptuc`/`bop*`/`bopcurves`/`bsection`/`bopsection`/`bbop`/`buildbop`/`clear/options` 等 | 原生 `ocad-draw boolean`（当前 11 pass / 1 fail：`cyl_fuse_cyl_disjoint` 已知红）；`box_slice_cases_run_clean` 钉 `bfuse_simple/E2`、`bcut_simple/G7`；外部 `bool-corpus`/`bool-bench`/`brep-conformance` | simple 直接网格基线全绿（`bcommon_simple 83/83`、`bcut_simple 110/110`、`bfuse_simple 102/102`）；2D 无 fail；`*_complex` 同域/球面/退化部分挂账；`cells/splitter/removefeatures` 等有命令或语义缺口 |
+| **圆角（blend）** | `blend` 7 / 475：`simple` 226、`complex` 64、`encoderegularity` 7、`bfuseblend` 16、`buildevol` 98、`tolblend_simple` 55、`tolblend_buildvol` 9 | `blend result shape rad edge ... [R/Q/P]`、`tolblend`、`continuityblend`、`bfuseblend`/`bcutblend`、`mkevol`/`updatevol`/`buildevol` | 原生 `ocad-draw fillet`（4 项闭式/状态/占位错误）+ `suite_blend.rs`；`blend.rs` 73 单测；钉子 `blend/simple/{A1,A3}`；API 见 `docs/draw-suite.md` §71 | `blend/simple` 记录 215 ok / 5 failed / 1 skipped（5 个已登记 stock-divergence）；`complex`/`buildevol`/`tolblend_*` 大部分未通；变半径与 `bfuseblend/bcutblend`、`tolblend/continuityblend` 状态入模型为占位 |
+| **倒角（chamfer）** | `chamfer` 9 / 279（`equal_dist`/`dist_dist`/`dist_angle` 各 49、`*_complex` 各 22、`*_sequence` 各 22）；`boolean/bcutblend` 1 | `chamf result shape edge ...`（对称/双距离/距离-角度，多边逐条）、`chamfer2d` | 原生 `ocad-draw chamfer`（5 项闭式/帮助/错误）；`chamfer.rs` API 单测；钉子 `chamfer/equal_dist/../data/simple/{A3,F3}`；API 见 `docs/draw-suite.md` §71 | 最新记录 155 ok / 106 failed / 18 skipped；剩余开放壳/样条/曲面棱与 CCH 孔件；顺序网格共享边传播暂回退待期望协调 |
+| **2D 圆角/倒角** | `fillet2d` 2 / 10（`fillet2d` 9 + `chamfer2d` 1） | `fillet2d`/`chamfer2d` | 原生 `ocad-draw fillet`/`chamfer` 的 2D 用例；`fillet2d.rs` 6 单测；钉子 `fillet2d/{fillet2d,chamfer2d}/A1` | 记录 10/10 通过；仅解析直线/圆弧、两线性边倒角，非解析曲线/闭合整圆未接入 |
+| **偏移/加厚/抽壳** | `offset` 21 / 2,006：主组 `shape_type_i` 57、`faces_type_i` 119、`_a` 25、`compshape` 7、`shape` 4、`bugs` 14、`with_intersect` 240、`shape_type_i_c` 803、`_multi` 40、`simple` 76；O-105 `wire_*` 621 另排期 | `offsetparameter`/`offsetload`/`offsetonface`/`offsetperform`/`offsetshape`/`offsetcompshape`/`thickshell`/`mkoffsetshape`/`offsetshapesimple`/`unifysamedom` | 原生 `ocad-draw offset`（14 项）；`offset.rs` 15 单测 + history 单测；钉子 `offset/shape_type_i/E1..E4`；设计/API 见 `docs/offset-shell-design.md` §6.9/§6.10.1 | 本次抽查 `shape_type_i` 4/57（E1–E4 绿；其余 `UnresolvedVertex`/`SelfIntersects`/朝向及 `bsection` 固体形式阻挡）、`faces_type_i` 22/119、`with_intersect_20` 全 data-skip；`shape_type_i_c`/`multi` 待 S3/S4 与逐面网络；`wire_*` 跳过 |
+| **扫掠/螺旋** | `pipe` 3 / 332（`specific` 260、`standard` 58、`bugs` 14）；`helix` 1 / 56 | `pipe`、`mksweep`/`setsweep`/`addsweep`/`buildsweep`、`helix`、`revol` | `pipe.rs`/`surfaces.rs`/`revol.rs` 单测；`docs/draw-suite.md` §50/§58 等 | 部分专项/标准网格有通过记录；通用扫掠/多边/辅助轮廓按 draw-suite 后续轮次 |
+| **放样/贯截/演生** | `thrusection` 7 / 416（`not_solids` 206、`specific` 120、`solids` 9 + locked）；`evolved` 2 / 26（`evolved` 3、`voluved` 23） | `thrusections`、`evolved`、`mkevol/updatevol/buildevol`、`tcopy/renamevar` 等 | `loft.rs`（`thrusections`）、`surfaces.rs`、`transform.rs` 单测；`docs/draw-suite.md` | `thrusections` 已接入；`evolved/voluved` 与 `buildevol` 族未实现（占位/命令缺口） |
+| **特征/棱柱/旋转/拔模** | `feat` 5 / 304（`featprism` 138、`featrevol` 78、`featlf` 40、`featdprism` 35、`featrf` 13）；`prism` 1；`draft` 1 / 113 | `prism`/`revol`、`featprism/featrevol/featlf/featdprism/featrf`、`featperform`、`draft`/`depouille` | `primitives.rs`/`revol.rs`/`topology.rs`/`surfaces.rs`/`transform.rs`；`docs/draw-suite.md` | `prism`/`revol`/`draft` 按文档覆盖；`feat*` 族多数未接线或命令缺口 |
+| **几何/求交/极值/投影/面构造** | `geometry` 16 / 232；`lowalgos` 14 / 350（`intss` 211、`extcc` 52、`classifier` 15 等）；`nproject` 10；`prj` 76；`cr` 21；`mkface` 7 / 165 | `intersect`/`intss`/`extcc`/`extcs`/`extss`/`intcs`、`project`/`nproject`、2D 求交/GCC、`mkedge/mkface/mkplane/prism/revol/trim/convert/offset`（几何载体） | 原生 `ocad-draw geometry`（36/0）；`ocad-geomalgo`/`ocad-draw` 单测；`docs/tech-selection.md` §25–§84；外部 SSI corpus（§5） | 解析/样条求交、极值、2D 求交、投影按 tech-selection 切片推进；SSI 外部 119 案工具已备、待生产代码全量评分 |
+| **缝合/修复/面构造** | `sewing` 3 / 700；`heal` 29 / 2,741；`mkface` 165（见上） | `sewing`、`fixshape`/`fixwgaps`/`fixsmall*`、`sameparameter`、`unifysamedom`、`settolerance`、`split*` 等 | `sewing.rs`/`shapes.rs`/`checks.rs`/`topology_ref.rs`、`ocad-healing` 单测 | 覆盖按 draw-suite/tech-selection；`heal` 的 `split_*`/`surface_to_*` 属几何转换工具；外部 fixture/step 语料见 §12/§13 |
+| **HLR/网格/显示** | `hlr` 2 / 170；`mesh` 6 / 699；`perf` 11 / 145；`v3d` 403、`vselect` 189、`opengl*` 512 等 | `hlr`/`hprj`/`hlrtype`、`incmesh`/`mesh`、拾取/包围盒命令 | `ocad-hlr`/`ocad-tess` 单测；`cargo xtask hlr-draw`；draw-suite 记录 | HLR 按 tech-selection §110；网格质量/共享边细化按 ocad-tess 跟踪；显示/选择类多为 no-op 或 viewer skip |
+| **数据交换/文档/历史缺陷**（非建模操作） | `de` 1,084、`de_mesh` 117、`de_wrapper` 49、`caf` 258、`xcaf` 521、`xml` 86、`gdt` 96、`metadata` 17、`persist` 27、`demo` 35、`bugs` 4,245、`opengl*` 等 | 由 Step/Caf/XCAF/Mesh 与 `ocad-step`/`ocad-assembly` 覆盖 | `docs/step-maturity.md`、`docs/corpus-work.md`、相关 crate 单测/xtask | 不属于 O-2xx/4xx/5xx CAD 操作；`bugs/*` 为跨操作历史缺陷库（`modalg_*` 多为建模，`heal` 为修复等） |
+
+### 14.3 语料钉子与原生网格现状
+
+- 钉子（`crates/ocad-draw/tests/corpus_case.rs`）：`boolean/bfuse_simple/E2`、`boolean/bcut_simple/G7`、`offset/shape_type_i/{E1..E4}`、`blend/simple/{A1,A3}`、`chamfer/equal_dist/../data/simple/{A3,F3}`、`fillet2d/{fillet2d,chamfer2d}/A1`。
+- 原生网格（本轮实测）：`geometry` 36/0、`boolean` 11/1（`cyl_fuse_cyl_disjoint` 已知红）、`offset` 14/0、`fillet` 4/0、`chamfer` 5/0。
+- 单元测试规模（本轮核对）：`ocad-draw` `offset.rs` 15、`blend.rs` 73、`chamfer.rs` 3、`fillet2d.rs` 6；`ocad-modeling` 与 `ocad-geomalgo` 按 `offset`/`blend`/`chamfer` 过滤运行。
+- 下一步：先补命令面（`draw-corpus report` 的 `skipped=command/data` 分项）、修 `cyl_fuse_cyl_disjoint`、把 `BlendState` 接入建模内核并补布尔混合/变半径占用、按九阶段推进偏移 S3/S4；O-601 切片专用 DRAW 用例待建。
+
+
+---
+
+## 15. 其他开源 CAD 内核的 CAD 操作测试方法（2026-12-23 调研）
+
+> 结论先说：**DRAW 只是参考内核的一层**。其他开源内核普遍组合了「数据驱动操作语料 + 属性/不变量测试 + 真实文件回归夹具 + 跨内核一致性基准 + 差分/golden + 压力扫描 + 变异/失败复现」等多层；其中不少语料本仓已经调研并有目录工具（§12/§13），只是还没有 runner/adapter 接入，所以在 §14 的“已接入测试”里不显眼。
+
+### 15.1 逐项目核对（本地只读快照）
+
+| 项目 | 测试分层与做法 | 规模/证据（快照） | 对 ocad 的启示 |
+|---|---|---|---|
+| **OCCT** | ① **DRAW 脚本语料**：Tcl 脚本原样执行，脚本内用 `checkprops`/`checknbshapes`/`checkshape`/`checkmaxtol`/`checkview` 断言；② **C++ GTest**：每个算法模块的 `GTests/` 目录做 API/单元/参数化断言；③ perf/性能脚本；④ DRAW 下按 `tests/<group>/<grid>/<case>` 分组，`parse.rules` 判 good/bad | DRAW 快照 40 组 **21,071** 次（`draw-corpus list --stats`）；`src/**/GTests` 有 **54** 个目录、**518** 个 `.cxx`（如 `TKOffset/GTests/BRepOffset_MakeOffset_Test.cxx`、`TKBO/GTests/BRepAlgoAPI_*`） | DRAW 不是唯一层：GTest 提供比 DRAW 更细的 API/参数化用例；两边都应作为行为规格来源（只读） |
+| **SolidCore / SMLib** | ① **kernel rig 数据驱动操作语料**：每个条目记录操作、操作数 B-rep record、参数、期望值/refusal，按 area 分类，带 `known_failing.json` 与单个 case 复放；runner `solidcore-ops/tests/kernel_cases.rs`；② **goldens**：大量固定/生成的输出快照用于**差分/夜间回归**（不是真值）；③ **不变量/证书**：文档与测试直接验证闭式、正则性/误差界；④ **mutation testing**：`scripts/mutants.sh` 以 `cargo-mutants` + goldens 两层测漏（`docs/mutation-testing.md`）；⑤ **failure code + reducer**：稳定 failure code、参数/几何复放、最小化（`docs/failure-codes-and-reproduction.md`）；⑥ 操作 gallery 由测试生成 | kernel rig **1,319** 条（19 个 area：fillets 388、booleans 178、ladder 170、sweeps 106、shell 95、sheet-metal 78 等，条目内带闭式/独立期望）；goldens 固定 163,535 + 生成 ≥362,000（§2）；`crates/goldens` 与 `crates/solidcore/tests/kernel_cases/README.md` | **操作级闭式期望语料**（非脚本）是最值得引入的形态；golden 只作差分不做真值；failure replay/reducer 与 mutation 是后续质量层 |
+| **cadrs** | ① `crates/*/tests` 大量 Rust 集成测试；② `tests/data` 混有 B-rep/STEP 夹具；③ `scenarios/` 的 `.ron` 场景（app/工作流）；④ `proptest` 属性测试（NURBS/构造器/reader fuzz，带子进程超时与 `PROPTEST_CASES`）；⑤ `determinism.rs` 位一致/多线程确定性；⑥ `fingerprint.rs` 指纹；⑦ `conformance_booleans.rs` 从 brep-conformance 失败归约的回归；⑧ `tools/occt_bench` 与参考内核对拍；⑨ 生成的 fillet/chamfer 测试（`chamfer_generated.rs`） | kernel 测试文件 **100** 个（含子目录 212）、`tests/data` **86** 文件、`scenarios` **527** 个 `.ron`、`fixtures` **71** 文件；`cadrs_kernel/tests/{conformance_booleans,fuzz_readers,determinism,fingerprint,chamfer_generated}.rs` | 属性测试 + 确定性/指纹 + 从跨内核失败归约的回归，都是低成本高收益层；`scenarios` 体现工作流级测试 |
+| **brepkit** | ① 模块单测 + crate 集成测试（大量按几何场景命名的回归文件）；② **proptest** 属性测试（数学/拓扑/布尔/操作）+ 提交 `.proptest-regressions`；③ **golden 文件**（`*.golden`）字节/文本稳定；④ **parity** 测试与 `brepjs` 对参考内核的 head-to-head benchmark；⑤ **ready-repro** `#[ignore]` 测试（接受条件写成断言）；⑥ criterion benches；⑦ wasm contract tests；⑧ 回归夹具三级 doctrine：最小图元重建 → STEP 夹具（验证解析面 round-trip）→ arena `.bin` 夹具；断言测量值而非内部拓扑布局 | 测试文件 **520** 个（`crates/operations/tests` 343 个）、`#[test]` 约 6.6k、proptest 分布在 math/operations/heal/io 等多 crate、`tests/golden/data` 8 个 `.golden`、`parity_boolean_{planar,curved,empty}.rs`、`proptest_operations.rs` | 回归夹具三级 doctrine 与 `#[ignore]` ready-repro 很实用；`cargo test` 显示 ignored 数作为 known-open repro，不删除 |
+| **springrep** | ① 大量 Rust 集成测试（按几何场景命名），构造小图元后断言**精确体积/面积 + `check::check` + watertight + history 命名**；② `tests/fixtures` 手工/脚本生成的 STEP 夹具（带 NOTICE）；③ 发布并维护 **brep-conformance** 跨内核一致性套件（无内核输出真值，闭式/契约条款判定） | tests **88** 文件、`#[test]` 约 **2,027**、`tests/fixtures` **26** 文件；`tests/booleans.rs` 等；brep-conformance 套件（Workpiece 快照 2.0.1 全量 3,650 案；§12 记录新版本 5,169 案） | 其测试即“闭式期望 + 结构检查 + 命名”三件套；brep-conformance 的最直接推动者，值得优先接 adapter |
+| **Workpiece** | ① 单元/操作测试共享 `ops/testing`；② **外部基准自评**：`bench/boolean`（1,917 案：手写闭式 + brep-bench 移植 + 675 公共 STEP 导入/切割）、`bench/conformance`（brep-conformance adapter）、`bench/cad-vs-cad`；③ `docs/benchmarks/results.json` 与脚本可复现；④ 失败按 pass/refused/wrong/crashed 四分 | brep-conformance 快照 **3,650/3,650**（含 33 NIST）；boolean bench 1,917（1,902 pass / 12 refused / 3 wrong）；step-conformance **105/108**（`temp/face-window-survey/repos/Workpiece/docs/benchmarks/README.md`、`bench/`） | 说明“外部语料 adapter + 可复现脚本 + 结果 JSON”是成熟做法；闭式/契约判定优于单一参考输出 |
+| **geop** | ① 精确区间算术基础 + 三值比较；② 每操作 crate 的 `regression_tests.rs`（每个真实缺陷一个可复现 Rust 测试，不提交 `.geop` 夹具而是重建）；③ `stress_tests.rs` 对盒子/柱/球的整/钻/槽/台阶/凸台等所有边和面遍历 fillet/shell，首次跑出 5 个手工未覆盖 bug；④ `editor_tests.rs` 驱动前端动作（New/Click/Hover/Drag/Seek）；⑤ 慢测试 `#[ignore = "slow: ..."]`、快速代表子集入默认；⑥ 断言不变量/宽度界而非仅采样 | `ops/*/src/regression_tests.rs` **16** 个、`stress_tests.rs` **3** 个、全仓 `#[test]` 约 **2,173**；`AGENTS.md` 测试纪律；`docs/smlib-comparison` | **遍历所有边/面的压力扫** 与“拒绝或产出合法体”纪律非常适合 offset/fillet/chamfer 早期；每个真实缺陷一个快速回归 + 慢组合 ignored |
+| **popkern** | ① 大量自动化测试与 kernel 自校验；② 测试套件生成 gallery；每个渲染必须过 **kernel validation + watertight tessellation + STEP round-trip** 才计数；③ 与 OpenCASCADE 在可比案例上交叉核对；④ 说明 fuzz booleans/fillets/healing 作为后续重点 | `tests/fixtures` **36** 文件（STEP + setup TOML）；README 自述“thousands of automated tests”、gallery 来自测试、OCCT 对照；`#[test]` 搜索约 11.9k（含生成/常量表） | 结果三重门（validity + watertight + STEP roundtrip）是操作回归的强基线；交叉核对参考内核 |
+| **truck** | ① 几何/网格各 crate 的集成测试；② **proptest** 属性测试（曲线/曲面/变换/网格体积等） | `truck-geometry`/`truck-meshalgo` 测试文件约 **70**，`proptest`/`property_test` 使用约 **160** 处 | 纯几何层的属性测试成本低，可先在 ocad-geom/ocad-topoalgo 落地 |
+| **外部基准（已在 §12/§13 调研，工具已建但 adapter 待接）** | brep-conformance（5,169 案，类别含 booleans 1,253、constructions 448、queries 320、modify 612、fillets 627、chamfers 171、step 163、parts 56，版本 2.0.1 口径）、brep-bench（598 案：offset 63、shell 51、fillet 46、chamfer 41、boolean 37、thicken 24 等，闭式 volume/area）、kernel rig（1,317 条，995 带体积）、Workpiece bool-bench（690 数据集/1,902 baseline）、SSI corpus（119）、step-conformance（108 格）、fixture/MFCAD/mesh 等 | 当前仅 `cargo xtask` 目录/跟踪/差分；**尚无运行 adapter** | 这就是“除 DRAW 外看起来没有”的原因：语料和工具在，执行接入未做；应优先把 brep-conformance/brep-bench 的 ACL 子集接成可运行门 |
+
+### 15.2 ocad 当前缺口与建议落地顺序
+
+1. **P0：接 brep-conformance adapter（收益最大）**  
+   按 §13.2 的 JSON-line `Kernel` 协议实现 `ocad` adapter，先跑解析几何/布尔/圆角/倒角/构造类（`booleans`/`constructions`/`fillets`/`chamfers`/`queries`/`modify` 的 ACL 子集），闭式/契约判定，结果写 `docs/corpus-work.md` §9/§13 与 `docs/draw-suite.md`。当前 `cargo xtask conformance` 已能 pin/列目录。
+2. **P0：接 brep-bench 分组用例**  
+   已有 `bench-corpus` 目录（598 案、23 组）；先做 `boolean` 37、`fillet` 46、`chamfer` 41、`offset` 63、`shell` 51、`thicken` 24 的构造器/真值 runner（闭式 volume/area），作为独立于参考 DRAW 的外部行为基准。
+3. **P1：属性/不变量测试（成本低、覆盖广）**  
+   在 `ocad-modeling`/`ocad-topoalgo` 增加 `proptest`（或 table-driven 随机种子）：
+   - 布尔守恒 `V(A)+V(B)=V(A∪B)+V(A∩B)`、交换律、`A∪A=A`、`A∩A=A`、Cut 与补集恒等；
+   - 刚体/相似变换保体积面积、求交/极值对偶、NURBS 求值/导数守恒、tolerance 单调性；
+   - reader/STEP 解析的 no-panic/no-hang 属性（引入超时子进程，借鉴 cadrs `fuzz_readers.rs`）。
+4. **P1：压力扫（geop 式）**  
+   对盒子/圆柱/球/锥/环面及钻孔/凸台/开口组合，遍历全部边/面执行 fillet/chamfer/offset，判定“返回类型化拒绝或合法闭合体，无 panic/无静默坏体”；慢组合标 `#[ignore = "slow: ..."]`，默认跑代表子集。可直接暴露 `UnresolvedVertex`/`SelfIntersects` 等偏移当前缺口。
+5. **P1：回归夹具与 golden/确定性**  
+   借鉴 brepkit 三级夹具：最小图元重建 → STEP 夹具（解析面可 round-trip）→ 二进制/arena 夹具；未修缺陷以 `#[ignore = "open: ..."]` 保留验收断言；增加确定性/指纹测试（同输入 bit 一致、多线程一致、STEP 往返），goldens 只作差分不作真值。
+6. **P2：操作级闭式语料与失败复现**  
+   等 B-rep record 读取就绪后，接入/选摘 SolidCore kernel rig（1,319 条；先 fillet/boolean/shell/sweep 的解析面子集）；移植 failure code + 单 case 复放/reducer 思路；mutation testing 作为夜间/维护者可选门。
+7. **P2：性能基准**  
+   把 `perf/*` 与自建大模型（带孔板/圆角盒/圆柱筒/自由曲面/装配）纳入 `xtask bench`，记录时间/内存/确定性；与 brep-bench 结果对照（需 adapter）。
+
+> 结论：ocad 不是“只有 DRAW”，而是已有 `DRAW + 三重原生网格 + crate 单测` 作为**已接入层**，`brep-conformance / brep-bench / kernel rig / bool-bench / SSI / step-conformance` 作为**已调研/已工具化但未接入层**；补齐 P0 的 adapter 与 P1 的属性/压力扫后，CAD 操作测试面才与其他开源内核相当。
