@@ -119,6 +119,7 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "centroid",
     "inertia",
     "betti",
+    "section_area",
     "bounding_box",
     "split",
     "mesh",
@@ -797,6 +798,92 @@ fn cmd_raycast(adapter: &mut Adapter, request: &Value) -> Reply {
     }
 }
 
+/// The area of the faces of `body` that lie in the plane through `origin`
+/// square to the unit `normal`.
+fn area_in_plane(
+    body: &Body,
+    origin: Point3<f64>,
+    normal: Vector3<f64>,
+    t: &Tolerances,
+) -> Result<f64, Refusal> {
+    let mut total = 0.0;
+    for index in 0..body.topo().len_faces() {
+        let face = FaceId(index as u32);
+        let geometry = body
+            .face(face)
+            .map_err(|error| Refusal::failed(format!("section area: {error}")))?;
+        let Some(plane) = ocad_topoalgo::domain::geometric_plane(&geometry.surface) else {
+            continue;
+        };
+        let along = plane.normal().normalize();
+        if along.cross(&normal).norm() > 1.0e-9
+            || (plane.origin() - origin).dot(&normal).abs() > t.linear
+        {
+            continue;
+        }
+        let use_ = FaceUse {
+            face,
+            sense: ocad_topo::Sense::Forward,
+        };
+        total += ocad_topoalgo::face_area(body, &use_, t)
+            .map_err(|error| Refusal::failed(format!("section area: {error}")))?;
+    }
+    Ok(total)
+}
+
+fn cmd_section_area(adapter: &mut Adapter, request: &Value) -> Reply {
+    let body = match adapter.solid(request, "s") {
+        Ok(body) => body,
+        Err(error) => return Reply::err(error),
+    };
+    let origin = match vec3_field(request, "origin") {
+        Ok(origin) => Point3::from(origin),
+        Err(error) => return Reply::err(error),
+    };
+    let normal = match vec3_field(request, "normal") {
+        Ok(normal) => Vector3::from(normal),
+        Err(error) => return Reply::err(error),
+    };
+    let Some(unit) = normal.try_normalize(f64::MIN_POSITIVE) else {
+        return Reply::err(Refusal::invalid("`normal` is the zero vector"));
+    };
+    if body.topo().len_solids() == 0 {
+        return Reply::Ok(json!(0.0));
+    }
+    let t = adapter.tolerances;
+    let tool = ocad_modeling::SliceTool::Plane {
+        origin,
+        normal: unit,
+    };
+    // The cut is all of the plane the solid holds: on a ledge the wider
+    // side's cap carries the ledge, so the larger of the two caps answers.
+    let area = match ocad_modeling::slice(&body, tool, ocad_modeling::Keep::Both, &t) {
+        Ok(result) => {
+            let mut largest = 0.0f64;
+            for piece in [result.front, result.behind].into_iter().flatten() {
+                match area_in_plane(&piece, origin, unit, &t) {
+                    Ok(area) => largest = largest.max(area),
+                    Err(error) => return Reply::err(error),
+                }
+            }
+            largest
+        }
+        Err(ocad_modeling::SliceError::ToolDoesNotDivide) => {
+            match area_in_plane(&body, origin, unit, &t) {
+                Ok(area) => area,
+                Err(error) => return Reply::err(error),
+            }
+        }
+        Err(ocad_modeling::SliceError::NotSolid) => {
+            return Reply::err(Refusal::unsupported(
+                "section_area takes a single closed solid for now",
+            ));
+        }
+        Err(error) => return Reply::err(Refusal::failed(format!("section area: {error}"))),
+    };
+    Reply::Ok(json!(area))
+}
+
 fn cmd_split(adapter: &mut Adapter, request: &Value) -> Reply {
     let body = match adapter.solid(request, "s") {
         Ok(body) => body,
@@ -1260,8 +1347,8 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "section_area",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_section_area,
     },
     Command {
         name: "section",
@@ -1755,6 +1842,7 @@ mod tests {
                 "centroid",
                 "inertia",
                 "betti",
+                "section_area",
                 "bounding_box",
                 "split",
                 "mesh",
@@ -2286,6 +2374,39 @@ mod tests {
             json!({"cmd": "raycast", "s": prism, "rays": [[[-5, 10, 15], [1, 0, 0]], [[5, 10, -1], [0, 0, 3]]]}),
         ));
         assert_eq!(many, json!([[5.0, 15.0], [1.0, 31.0]]));
+    }
+
+    #[test]
+    fn section_areas_meet_the_closed_forms() {
+        let mut adapter = Adapter::new();
+        let prism = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "box", "frame": identity_frame(), "size": [10.0, 20.0, 30.0]}),
+        ));
+        let area = |adapter: &mut Adapter, s: &Value, origin: Value, normal: Value| -> f64 {
+            number(
+                adapter,
+                json!({"cmd": "section_area", "s": s, "origin": origin, "normal": normal}),
+            )
+        };
+        let mid = area(&mut adapter, &prism, json!([0, 0, 15]), json!([0, 0, 1]));
+        assert!((mid - 200.0).abs() < 1e-9, "mid {mid}");
+        let top = area(&mut adapter, &prism, json!([0, 0, 30]), json!([0, 0, -2]));
+        assert!((top - 200.0).abs() < 1e-9, "top {top}");
+        let miss = area(&mut adapter, &prism, json!([0, 0, 31]), json!([0, 0, 1]));
+        assert_eq!(miss, 0.0);
+        let rod = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "cylinder", "frame": identity_frame(), "radius": 3.0, "height": 8.0}),
+        ));
+        let axial = area(&mut adapter, &rod, json!([0, 0, 0]), json!([1, 0, 0]));
+        assert!((axial - 48.0).abs() < 1e-7, "axial {axial}");
+        let ball = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "sphere", "frame": identity_frame(), "radius": 3.0}),
+        ));
+        let cap = area(&mut adapter, &ball, json!([0, 0, 1]), json!([0, 0, 1]));
+        assert!((cap - std::f64::consts::PI * 8.0).abs() < 1e-7, "cap {cap}");
     }
 
     #[test]

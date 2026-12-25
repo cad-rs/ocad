@@ -365,6 +365,7 @@ cargo xtask bool-corpus diff   --old DIR --new DIR [--out FILE]
 - 慢测试 (debug 实测): `ocad-topoalgo/tests/pf_staged.rs` 502 s、`ocad-modeling/tests/builder_staged.rs` 347 s (两者都是逐阶段比对参考实现内部状态)、`ocad-draw` 三个圆角面积参考测试 70–105 s、`ocad-tess` 两个测试 45–89 s. 已标 `#[ignore = "slow: ..."]`, 由新增的 `cargo xtask ci --full` (`--include-ignored`) 运行; 两个外部文件探针在未设 `OCAD_BOOL_PROBE` 时直接返回, 使 `--full` 不依赖外部数据. 规则写入 `AGENTS.md` 规则 8.
 - 现有失败 (与本片无关, 在改动之前的代码上同样存在): `ocad-modeling` lib 3 个 (`blend::cone_rim_tests::sequential_cone_rim_blends_preserve_existing_and_new`、`offset::tests::sharp_offset_of_bezier_prism_mitres_with_caps`、`offset::tests::sharp_offset_of_bezier_slab_resolves_spline_caps`), `ocad-geomalgo` lib 1 个 (`param_surface::tests::parallel_extruded_circles_march_the_two_lens_rulings`), `ocad-draw` lib 2 个. 另外 stable 1.101 的 clippy 在 `ocad-modeling` (7 处 `needless_range_loop`)、`ocad-geom` (1 处测试模块之后的条目) 与 `xtask/src/step_coverage.rs` (未使用的变量与常量) 报错, 所以 `cargo xtask ci` 在当前 stable 上不通过, 待单独修.
 - 产物: `crates/ocad-topoalgo/src/query.rs`; `xtask/src/conformance_adapter.rs`; `xtask/src/main.rs` (`ci --full`); 上述测试文件的 `#[ignore]`.
+- 补充 (同日): `section_area` 接线 (25 → **26 / 60**), 在 adapter 里组合 `slice` 与 `face_area`: 两块各取落在切平面上的面积, 取较大者 (台阶面处切取较宽一侧, 顶面处切取顶面); 平面没切到实体时取实体自身落在平面上的面. `ocad-topoalgo::query::section_area` 占位接口在依赖方向上够不到 `ocad-modeling` 的 slice, 暂不动, ❓ 待定是移到 `ocad-modeling` 还是删除.
 
 ## 10. 开放问题
 
