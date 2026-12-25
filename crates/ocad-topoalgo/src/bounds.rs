@@ -190,6 +190,46 @@ fn face_edge_bounds(
     accumulator.bounds()
 }
 
+/// Conservative bounds of a set of faces: their vertices, their edges and
+/// their carriers restricted by those edges. `None` when a face has no
+/// bounded geometry.
+pub(crate) fn faces_bounds(body: &Body, faces: &[FaceId]) -> Option<BodyBounds> {
+    let topo = body.topo();
+    let mut accumulator = Accumulator::default();
+    for &face in faces {
+        let geometry = body.face(face).ok()?;
+        let mut edges = Accumulator::default();
+        for loop_ in topo.face_loops(face)? {
+            for use_ in &loop_.uses {
+                let edge = body.edge(use_.edge).ok()?;
+                if let Some(start) = topo.edge_start(use_.edge)
+                    && !edges.include_point(body.point(start).ok()?)
+                {
+                    return None;
+                }
+                if edge.degenerated {
+                    continue;
+                }
+                if !ConservativeBounds::curve_bounds(&edge.curve, edge.range, 0, &mut edges) {
+                    return None;
+                }
+            }
+        }
+        let face_edges = edges.bounds();
+        if let Some(bounds) = face_edges
+            && !accumulator.include_bounds(bounds)
+        {
+            return None;
+        }
+        let surface =
+            ConservativeBounds::surface_bounds(&geometry.surface, geometry.window, face_edges, 0)?;
+        if !accumulator.include_bounds(surface) {
+            return None;
+        }
+    }
+    accumulator.bounds()
+}
+
 /// Conservative axis-aligned bounds of `body`, or `None` when the body has no
 /// bounded geometry or contains a carrier without a conservative bound.
 pub fn body_bounds(body: &Body) -> Option<BodyBounds> {

@@ -116,8 +116,12 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "area",
     "classify",
     "check",
+    "centroid",
+    "inertia",
+    "betti",
     "bounding_box",
     "mesh",
+    "transform",
 ];
 
 /// Why a kernel declined a request.
@@ -698,6 +702,130 @@ fn cmd_classify(adapter: &mut Adapter, request: &Value) -> Reply {
     Reply::Ok(json!(words))
 }
 
+fn query_refusal(error: ocad_topoalgo::QueryError) -> Refusal {
+    match error {
+        ocad_topoalgo::QueryError::InvalidInput { .. } => Refusal::invalid(error.to_string()),
+        ocad_topoalgo::QueryError::NotImplemented { .. }
+        | ocad_topoalgo::QueryError::UnsupportedGeometry { .. } => {
+            Refusal::unsupported(error.to_string())
+        }
+    }
+}
+
+fn cmd_centroid(adapter: &mut Adapter, request: &Value) -> Reply {
+    let body = match adapter.solid(request, "s") {
+        Ok(body) => body,
+        Err(error) => return Reply::err(error),
+    };
+    match ocad_topoalgo::centroid(&body, &adapter.tolerances) {
+        Ok(Some(point)) => Reply::Ok(json!([point.x, point.y, point.z])),
+        Ok(None) => Reply::Ok(Value::Null),
+        Err(error) => Reply::err(query_refusal(error)),
+    }
+}
+
+fn cmd_inertia(adapter: &mut Adapter, request: &Value) -> Reply {
+    let body = match adapter.solid(request, "s") {
+        Ok(body) => body,
+        Err(error) => return Reply::err(error),
+    };
+    match ocad_topoalgo::inertia(&body, &adapter.tolerances) {
+        Ok(tensor) => {
+            let rows: Vec<[f64; 3]> = (0..3)
+                .map(|row| [tensor[(row, 0)], tensor[(row, 1)], tensor[(row, 2)]])
+                .collect();
+            Reply::Ok(json!(rows))
+        }
+        Err(error) => Reply::err(query_refusal(error)),
+    }
+}
+
+fn cmd_betti(adapter: &mut Adapter, request: &Value) -> Reply {
+    let body = match adapter.solid(request, "s") {
+        Ok(body) => body,
+        Err(error) => return Reply::err(error),
+    };
+    match ocad_topoalgo::betti(&body, &adapter.tolerances) {
+        Ok(counts) => Reply::Ok(json!(counts)),
+        Err(error) => Reply::err(query_refusal(error)),
+    }
+}
+
+/// The `[M | t]` rows of a `Number[3][4]` field.
+fn placement_field(request: &Value, key: &str) -> Result<(Matrix3<f64>, Vector3<f64>), Refusal> {
+    let rows = request
+        .get(key)
+        .and_then(Value::as_array)
+        .filter(|rows| rows.len() == 3)
+        .ok_or_else(|| Refusal::invalid(format!("`{key}` is not three rows")))?;
+    let mut linear = Matrix3::zeros();
+    let mut translation = Vector3::zeros();
+    for (row, values) in rows.iter().enumerate() {
+        let values = values
+            .as_array()
+            .filter(|values| values.len() == 4)
+            .ok_or_else(|| Refusal::invalid(format!("`{key}[{row}]` is not four numbers")))?;
+        for (column, value) in values.iter().enumerate() {
+            let number = value
+                .as_f64()
+                .filter(|number| number.is_finite())
+                .ok_or_else(|| {
+                    Refusal::invalid(format!("`{key}[{row}][{column}]` is not a finite number"))
+                })?;
+            if column < 3 {
+                linear[(row, column)] = number;
+            } else {
+                translation[row] = number;
+            }
+        }
+    }
+    Ok((linear, translation))
+}
+
+/// Similarity tolerance of the protocol: `|M^T M - c^2 I| <= 1e-8 c^2`.
+const SIMILARITY_TOLERANCE: f64 = 1.0e-8;
+
+fn cmd_transform(adapter: &mut Adapter, request: &Value) -> Reply {
+    let body = match adapter.solid(request, "s") {
+        Ok(body) => body,
+        Err(error) => return Reply::err(error),
+    };
+    let (linear, translation) = match placement_field(request, "matrix") {
+        Ok(placement) => placement,
+        Err(error) => return Reply::err(error),
+    };
+    let gram = linear.transpose() * linear;
+    let scale_squared = gram.trace() / 3.0;
+    if !(scale_squared.is_finite() && scale_squared > 0.0) {
+        return Reply::err(Refusal::invalid("the transform matrix is singular"));
+    }
+    if (gram - Matrix3::identity() * scale_squared).norm() > SIMILARITY_TOLERANCE * scale_squared {
+        return Reply::err(Refusal::invalid("the transform matrix is not a similarity"));
+    }
+    if linear.determinant() < 0.0 {
+        return Reply::err(Refusal::unsupported(
+            "mirror similarities are not supported yet",
+        ));
+    }
+    if (scale_squared.sqrt() - 1.0).abs() > SIMILARITY_TOLERANCE {
+        return Reply::err(Refusal::unsupported(
+            "scaling similarities are not supported yet",
+        ));
+    }
+    // The nearest rotation, from the polar factor of `M`.
+    let rotation = if (gram - Matrix3::identity()).norm() <= f64::EPSILON {
+        linear
+    } else {
+        let svd = linear.svd(true, true);
+        match (svd.u, svd.v_t) {
+            (Some(u), Some(v_t)) => u * v_t,
+            _ => return Reply::err(Refusal::failed("the rotation has no polar factor")),
+        }
+    };
+    let rigid = Rigid3::new(rotation, translation);
+    Reply::ok(adapter.store(ocad_build::transformed_body(&body, &rigid)))
+}
+
 fn cmd_write_step(adapter: &mut Adapter, request: &Value) -> Reply {
     let body = match adapter.solid(request, "s") {
         Ok(body) => body,
@@ -1010,13 +1138,13 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "centroid",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_centroid,
     },
     Command {
         name: "inertia",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_inertia,
     },
     Command {
         name: "distance",
@@ -1030,8 +1158,8 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "betti",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_betti,
     },
     Command {
         name: "section_area",
@@ -1075,8 +1203,8 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "transform",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_transform,
     },
     Command {
         name: "affine",
@@ -1527,8 +1655,12 @@ mod tests {
                 "area",
                 "classify",
                 "check",
+                "centroid",
+                "inertia",
+                "betti",
                 "bounding_box",
                 "mesh",
+                "transform",
             ]
         );
         for name in SUPPORTED_FUNCTIONS {
@@ -1807,6 +1939,204 @@ mod tests {
         assert_eq!(area.as_f64(), Some(52.0));
         let issues = ok_value(call(&mut adapter, json!({"cmd": "check", "s": handle})));
         assert_eq!(issues, json!([]));
+    }
+
+    fn frame_at(origin: [f64; 3]) -> Value {
+        json!({
+            "origin": origin,
+            "x": [1.0, 0.0, 0.0],
+            "y": [0.0, 1.0, 0.0],
+            "z": [0.0, 0.0, 1.0],
+        })
+    }
+
+    fn number(adapter: &mut Adapter, request: Value) -> f64 {
+        ok_value(call(adapter, request))
+            .as_f64()
+            .expect("number reply")
+    }
+
+    /// Volume, first moment and second moment about the world origin, as
+    /// the contract reads them back from `centroid` and `inertia`.
+    fn raw_moments(adapter: &mut Adapter, handle: u64) -> (f64, Vector3<f64>, Matrix3<f64>) {
+        let volume = number(adapter, json!({"cmd": "volume", "s": handle}));
+        let c = ok_value(call(adapter, json!({"cmd": "centroid", "s": handle})));
+        let c = Vector3::new(
+            c[0].as_f64().expect("x"),
+            c[1].as_f64().expect("y"),
+            c[2].as_f64().expect("z"),
+        );
+        let j = ok_value(call(adapter, json!({"cmd": "inertia", "s": handle})));
+        let mut tensor = Matrix3::zeros();
+        for row in 0..3 {
+            for column in 0..3 {
+                tensor[(row, column)] = j[row][column].as_f64().expect("entry");
+            }
+        }
+        let spread = Matrix3::identity() * (tensor.trace() / 2.0) - tensor;
+        (volume, c * volume, spread + c * c.transpose() * volume)
+    }
+
+    #[test]
+    fn centroid_inertia_and_betti_meet_the_closed_forms() {
+        let mut adapter = Adapter::new();
+        let prism = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "box", "frame": identity_frame(), "size": [10.0, 20.0, 30.0]}),
+        ));
+        let c = ok_value(call(&mut adapter, json!({"cmd": "centroid", "s": prism})));
+        for (got, want) in c.as_array().expect("point").iter().zip([5.0, 10.0, 15.0]) {
+            assert!((got.as_f64().expect("coordinate") - want).abs() < 1e-9);
+        }
+        let j = ok_value(call(&mut adapter, json!({"cmd": "inertia", "s": prism})));
+        for (k, want) in [650000.0, 500000.0, 250000.0].into_iter().enumerate() {
+            assert!(
+                (j[k][k].as_f64().expect("moment") - want).abs() < 1e-6,
+                "{j}"
+            );
+        }
+        assert_eq!(
+            ok_value(call(&mut adapter, json!({"cmd": "betti", "s": prism}))),
+            json!([1, 0, 0])
+        );
+
+        let plate = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "box", "frame": identity_frame(), "size": [10.0, 10.0, 10.0]}),
+        ));
+        let rod = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "cylinder", "frame": frame_at([5.0, 5.0, -5.0]), "radius": 2.0, "height": 20.0}),
+        ));
+        let holed = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "difference", "a": plate, "b": rod}),
+        ));
+        assert_eq!(
+            ok_value(call(&mut adapter, json!({"cmd": "betti", "s": holed}))),
+            json!([1, 1, 0])
+        );
+        let (volume, first, _) = raw_moments(&mut adapter, holed.as_u64().expect("handle"));
+        let expected = 1000.0 - std::f64::consts::PI * 4.0 * 10.0;
+        assert!((volume - expected).abs() < 1e-7, "holed volume {volume}");
+        assert!((first / volume - Vector3::new(5.0, 5.0, 5.0)).norm() < 1e-9);
+
+        let ball = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "sphere", "frame": frame_at([10.0, 5.0, 5.0]), "radius": 4.0}),
+        ));
+        let half = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "intersection", "a": plate, "b": ball}),
+        ));
+        let (volume, first, _) = raw_moments(&mut adapter, half.as_u64().expect("handle"));
+        let expected = 2.0 / 3.0 * std::f64::consts::PI * 64.0;
+        assert!(
+            (volume - expected).abs() < 1e-7,
+            "half ball volume {volume}"
+        );
+        let centroid = first / volume;
+        assert!(
+            (centroid - Vector3::new(10.0 - 1.5, 5.0, 5.0)).norm() < 1e-9,
+            "half ball centroid {centroid:?}"
+        );
+    }
+
+    #[test]
+    fn boolean_moments_add_up_as_volumes_do() {
+        let mut adapter = Adapter::new();
+        let a = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "box", "frame": identity_frame(), "size": [10.0, 10.0, 10.0]}),
+        ))
+        .as_u64()
+        .expect("handle");
+        let b = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "cylinder", "frame": frame_at([7.0, 4.0, 5.0]), "radius": 4.0, "height": 9.0}),
+        ))
+        .as_u64()
+        .expect("handle");
+        let mut result = |op: &str| -> u64 {
+            ok_value(call(&mut adapter, json!({"cmd": op, "a": a, "b": b})))
+                .as_u64()
+                .expect("handle")
+        };
+        let (union, common, cut) = (
+            result("union"),
+            result("intersection"),
+            result("difference"),
+        );
+        let ma = raw_moments(&mut adapter, a);
+        let mb = raw_moments(&mut adapter, b);
+        let mu = raw_moments(&mut adapter, union);
+        let mi = raw_moments(&mut adapter, common);
+        let md = raw_moments(&mut adapter, cut);
+        let bound_first = 1e-6;
+        let bound_second = 1e-5;
+        assert!((mu.0 + mi.0 - ma.0 - mb.0).abs() < 1e-7);
+        assert!(
+            (mu.1 + mi.1 - ma.1 - mb.1).norm() < bound_first,
+            "B11 first"
+        );
+        assert!(
+            (mu.2 + mi.2 - ma.2 - mb.2).norm() < bound_second,
+            "B11 second"
+        );
+        assert!((md.1 + mi.1 - ma.1).norm() < bound_first, "B11 cut first");
+        assert!((md.2 + mi.2 - ma.2).norm() < bound_second, "B11 cut second");
+    }
+
+    #[test]
+    fn transform_moves_rigidly_and_refuses_the_rest() {
+        let mut adapter = Adapter::new();
+        let prism = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "box", "frame": identity_frame(), "size": [10.0, 20.0, 30.0]}),
+        ));
+        let turned = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "transform", "s": prism, "matrix": [[0, -1, 0, 5], [1, 0, 0, 0], [0, 0, 1, 1]]}),
+        ));
+        let volume = number(&mut adapter, json!({"cmd": "volume", "s": turned}));
+        assert!((volume - 6000.0).abs() < 1e-9);
+        let c = ok_value(call(&mut adapter, json!({"cmd": "centroid", "s": turned})));
+        for (got, want) in c.as_array().expect("point").iter().zip([-5.0, 5.0, 16.0]) {
+            assert!(
+                (got.as_f64().expect("coordinate") - want).abs() < 1e-9,
+                "{c}"
+            );
+        }
+        assert_eq!(
+            ok_value(call(&mut adapter, json!({"cmd": "check", "s": turned}))),
+            json!([])
+        );
+        for (matrix, kind) in [
+            (
+                json!([[-1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]]),
+                RefusalKind::Unsupported,
+            ),
+            (
+                json!([[2, 0, 0, 0], [0, 2, 0, 0], [0, 0, 2, 0]]),
+                RefusalKind::Unsupported,
+            ),
+            (
+                json!([[1, 1, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]]),
+                RefusalKind::Invalid,
+            ),
+            (
+                json!([[1, 0, 0], [0, 1, 0], [0, 0, 1]]),
+                RefusalKind::Invalid,
+            ),
+        ] {
+            match call(
+                &mut adapter,
+                json!({"cmd": "transform", "s": prism, "matrix": matrix}),
+            ) {
+                Reply::Err(refusal) => assert_eq!(refusal.kind, kind, "{matrix}"),
+                other => panic!("expected a refusal for {matrix}, got {other:?}"),
+            }
+        }
     }
 
     #[test]

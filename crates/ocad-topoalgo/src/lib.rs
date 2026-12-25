@@ -14,6 +14,7 @@ mod ff;
 pub mod ledger;
 mod make_blocks;
 pub mod measure;
+mod moments;
 mod pairscan;
 mod pcurves;
 mod phases;

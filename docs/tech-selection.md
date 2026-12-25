@@ -3105,3 +3105,27 @@ bool 12/12, 哨兵全绿. 测量层 ocad-topoalgo 零改动, 语料门与 pin �
 
 - 参考面积积分：`BRepGProp_Gauss.cxx` `Compute`（L534-1103）与 `BRepGProp_Face.cxx`（L164-470、L650-760）在面参数域内按 Gauss 节点求积并沿边界 pcurve 组织积分，节点落在面参数域内部，避免在参数化退化边界点上求逆度量。本仓 `ocad-topoalgo/src/measure.rs` 的 `spline_boundary_integral`、`bilinear_face_volume` 与 `offset_face_integral` 用 Green 边界线积分，边界 Gauss 节点落在表面 Jacobian 行列式为零的退化边界/极点时，`(u' , v')` 的逆度量无定义；参考等价处理是忽略这些零测度且无定义的点而不是拒绝整个面的面积。现三个边界积分分支在 `!det.is_finite() || det <= 1e-30` 时跳过该节点。
 - 验证：`boolean/bcut_complex/Q9` **1 passed**（面积 57618.4 与参考一致；此前 `checkprops` 报 `measurement does not support this geometry`）。`ocad-geomalgo --lib` 116、`ocad-topoalgo --lib` 118、`ocad-modeling --lib` 142、`ocad-draw --lib brep_reader` 3 全部通过，clippy/fmt 通过。
+
+## 179. 体积矩 (质心、惯量) 与 Betti 数：brep-conformance G1 第一片 (2026-12-25)
+
+### 179.1 参考 (规则 6, 只读)
+
+- 路线沿用本文 §166/§178 已核对的参考形态: 面积分化为面参数域内的 Gauss 求积并沿边界组织 (参考 `BRepGProp_Gauss`/`BRepGProp_Face` 的边界加载; 体积矩对应参考的 `BRepGProp_Vinert` 系列). 本片没有重读 OCCT 源码, 也没有新查宽松协议实现; ❓ 待补: SolidCore / springrep 的质量属性实现 (只读, 宽松许可, 规则 6 要求至少对照两家).
+- 恒等式是标准的散度定理: 以 `q = p - c` 计, `div(q) = 3`、`div(q q_i) = 4 q_i`、`div(q q_i q_j) = 5 q_i q_j`, 所以体积、一阶矩、二阶矩都是边界上 `(q . n)` 乘 0..2 次单项式的面积分. 被积函数与 contract 对 B10–B12 的读法一致 (`doc/contract.md` "Moments and distance": 按世界原点的原始矩 `∭ r dV`、`∭ r rᵀ dV` 判定).
+- Betti 数: 闭壳的亏格由 Euler–Poincaré `V − E + F − R = 2(1 − g)` 得出 (退化极点边不计, `R` 为内环数); 空间中实体的 `b1` 为全部壳亏格之和 (Alexander 对偶), `b2` 为空腔数. 这是教科书结论, 无对应参考实现.
+
+### 179.2 设计与有意的偏离
+
+- 新模块 `ocad-topoalgo/src/moments.rs`: 每个面一次 Green 边界积分, 10 个分量 (体积、3 个一阶、6 个二阶) 共享求值. 内层沿一个参数自适应 Gauss (16 点面板, 按 π/8 初分, 样条按节点分段, 二分到相邻两层吻合 1e-13), 外层用 `measure::boundary_edge_quadrature` 的边节点.
+- 自检: 每个壳的 0 阶分量必须在 `1e-7 × Σ|面体积|` 内复现 `measure::face_volume` 的精确体积, 否则拒绝 (`UnsupportedGeometry`). 展开或朝向出错时误差是整个面的体积量级, 能被抓住; 两种求积的正常差异远低于这个界.
+- uv 展开规则: 每个节点以前一个节点为锚 (不反求边端点, 极点处 u 无定义). 退化极点边只当作"此处有极点"的标记, 不像 `torus_loop_integral` 那样固定走整周期: 布尔结果里球的极点边在 uv 中只跨半周 (轮缘过两极时), 按整周期算会多计一块 (adapter 单测的盒∩球半球曾因此偏到 3 倍). 退化边、边在极点结束、或边在两个节点之间穿过极点时, 都补一段极点段, 起止取两侧相邻节点的 u, 方向取"面在环左侧" (面 sense 反向则取反); 两侧是同一条缝边 (一去一回夹着极点) 时补整周期. 环在 u 上不绕圈时取 u 原函数, 否则取 v 原函数; 有边穿过极点时优先取 v 原函数 (u 原函数沿该边间断); u 上有净绕圈时在材料一侧的 v 端点补隐含极点段 (要求该端点确是奇点). 只有退化边或顶点环的面按整张曲面积分.
+- 外层套内层自适应时 (整域面、极点段) 外层改用固定复合规则: 内层结果在 1e-13 量级上不随外层变量光滑, 外层自适应会无限二分. 另设每次查询 2000 万次求值的预算, 超出即拒绝而不是挂起 worker.
+- Betti: 多个实体只有在保守包围盒相隔大于线性容差时才分开计数; 共享顶点或包围盒相碰时拒绝 (contract 规定相碰的块算一块, 本片判定不了接触就不给答案). 每条非退化边在壳内必须恰好用两次, 否则拒绝.
+- `transform`: 本片只做刚体 (正交、det = +1、比例 1), 取 `M` 的极分解作最近旋转; 镜像与缩放按协议返回 `unsupported` (套件改用 stand-in), 非相似矩阵返回 `invalid`.
+
+### 179.3 实现与验证
+
+- 代码: `crates/ocad-topoalgo/src/{moments.rs, query.rs, bounds.rs, lib.rs}`; `xtask/src/conformance_adapter.rs` 接线 `centroid`/`inertia`/`betti`/`transform`, 协议函数接线 19 → 23 / 60.
+- 单测: `ocad-topoalgo` 新增 box/圆柱/球/环面/锥台的质心与二阶矩闭式解 (相对 1e-10)、刚体运动后质心、协议示例 (10×20×30 盒: 质心 [5,10,15], 惯量对角 [650000, 500000, 250000])、Betti; adapter 新增带孔板 Betti [1,1,0] 与质心、盒∩球半球质心 `x = 10 − 3r/8`、盒/圆柱并交差的 B11 可加性 (一阶 < 1e-6, 二阶 < 1e-5)、刚体 transform 与三类拒绝.
+- 语料探查 (套件手写 STEP 夹具 18 个, `read_step` 后查询): 质心有答 12 个 (含整球 [0,0,0]、半球 x = 1.875 = 3R/8 两类极点情形), 拒绝 2 个 (`slab-top-still-row`: 退化样条行处本积分偏 1.5e-5, 自检拒绝; `void-outside-its-shell`: 非法实体), 其余 4 个为空实体 (`null`).
+- 本地 `conformance run --family box-box` 仍 60/60. `conformance step` 为 16/18, 两个失败 (`cone-as-one-face-and-its-base` 判为 InvertedSolid、`lens-prism-faces` 面积差 1.13e-3) 在本片之前的 HEAD 上同样存在, 与本片无关, 待查.

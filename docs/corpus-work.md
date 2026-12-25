@@ -351,6 +351,13 @@ cargo xtask bool-corpus diff   --old DIR --new DIR [--out FILE]
   - 本地 runner 自生成种子 + contract 子集多面检查, 不执行上游 suite 二进制/评分器, 不复制 suite 代码/数据; 上游 results format 1 全字段导出与 `--family` 全量驱动留待后续切片.
   - 已知缺口: 单调用超时控制未接 (上游默认 120s), `distance`/`betti`/`centroid`/`inertia`/`transform` 等函数未实现 (返回 `unsupported`), 圆角/倒角/偏移/壳/放样/扫掠等未接线; `sew` 已于 2026-12-24 接入 (`ocad_healing::sew`). 2026-12-25 扩到 19 个; `torus` 的 horn torus 与 `cone` 的等半径/底端尖锥仍受 `prim` 限制, 对应 case 会返回 `failed`.
 
+### 2026-12-25 G1 第一片: 质心、惯量、Betti 与刚体 transform
+
+- 命令: `cargo test -p ocad-topoalgo --lib -- moments query`; `cargo test -p xtask -- conformance_adapter`; `cargo xtask conformance run` (box-box 60 案); `cargo xtask conformance step`; 夹具查询探针 (scratchpad 脚本, `read_step` 后发 `volume`/`centroid`/`betti`, 不入库).
+- 结果: adapter 接线 19 → **23 / 60** (`centroid`、`inertia`、`betti`、`transform`). box-box 本地 **60/60** 不变. 18 个手写 STEP 夹具上质心有答 12、拒绝 2、空实体 4 (详见 `docs/tech-selection.md` §179.3). `conformance step` 为 **16/18**: `cone-as-one-face-and-its-base` (InvertedSolid) 与 `lens-prism-faces` (面积差 1.13e-3) 在本片之前的 HEAD 上同样失败, 是 12-24 之后引入的回退, 待查.
+- 产物: `crates/ocad-topoalgo/src/moments.rs` (新增), `query.rs`/`bounds.rs`/`lib.rs`; `xtask/src/conformance_adapter.rs`.
+- 决定/偏差: 矩积分对每个壳用精确体积自检, 不一致即拒绝 (协议: 不返回已知可能错的结果). 超时由套件客户端执行 (contract "Time": 每次调用 120 s, 超时换 worker), adapter 不另设超时, 改为积分内部的求值预算. `transform` 只做刚体, 镜像与缩放留下一片 (需要逐类改写曲面参数化与面 sense). 本地 box-box runner 还没有 B10–B12 的矩检查, 留待补.
+
 ## 10. 开放问题
 
 1. ✅ 已定 (2026-12-14): 评分器首版用 Rust 重写; Python 只用于 schema 调查.

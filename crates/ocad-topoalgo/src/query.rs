@@ -2,13 +2,21 @@
 //! sections, topology counts, normals, curvatures and ray meetings.
 //!
 //! These signatures are the kernel-side API for the conformance adapter,
-//! the shared benchmark runner and the SolidCraft backend adapter. Each call
-//! currently returns [`QueryError::NotImplemented`] with the query name until
-//! its implementation lands; no query panics or returns a guessed value.
+//! the shared benchmark runner and the SolidCraft backend adapter. A query
+//! whose implementation has not landed returns
+//! [`QueryError::NotImplemented`] with the query name; no query panics or
+//! returns a guessed value. `centroid`, `inertia` and `betti` are
+//! implemented.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use nalgebra::{Matrix3, Point3, Vector3};
 use ocad_brep::Body;
 use ocad_math::Tolerances;
+use ocad_topo::{FaceId, ShellId, SolidId, VertexId};
+
+use crate::bounds::{BodyBounds, faces_bounds};
+use crate::moments::{MomentError, VolumeMoments, body_moments};
 
 /// Typed failures of the body-level queries.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -42,22 +50,63 @@ pub struct Interference {
     pub gap: f64,
 }
 
-/// The balance point of a body, or `None` for an empty body.
-///
-/// API placeholder: returns [`QueryError::NotImplemented`] until the volume
-/// moments implementation lands.
-pub fn centroid(body: &Body, tolerances: &Tolerances) -> Result<Option<Point3<f64>>, QueryError> {
-    let _ = (body, tolerances);
-    Err(QueryError::NotImplemented { query: "centroid" })
+impl From<MomentError> for QueryError {
+    fn from(error: MomentError) -> Self {
+        QueryError::UnsupportedGeometry {
+            reason: error.reason(),
+        }
+    }
 }
 
-/// The second-moment matrix of a body about its centroid.
+/// The moments of `body` about the centre of its bounds, `None` for a body
+/// with no solid. Taking them about a nearby point keeps the second moments
+/// clear of the cancellation a far origin brings.
+fn moments_about_bounds(
+    body: &Body,
+    tolerances: &Tolerances,
+) -> Result<Option<VolumeMoments>, QueryError> {
+    if body.topo().len_solids() == 0 {
+        return Ok(None);
+    }
+    let reference = crate::bounds::body_bounds(body)
+        .filter(BodyBounds::is_valid)
+        .map_or(Point3::origin(), |bounds| {
+            nalgebra::center(&bounds.min, &bounds.max)
+        });
+    let moments = body_moments(body, reference, tolerances)?;
+    if !(moments.volume.is_finite() && moments.volume > 0.0) {
+        return Err(QueryError::UnsupportedGeometry {
+            reason: format!("the body encloses no positive volume ({})", moments.volume),
+        });
+    }
+    Ok(Some(moments))
+}
+
+/// The balance point of a body of uniform density, `integral p dV / V`, or
+/// `None` for a body with no solid.
 ///
-/// API placeholder: returns [`QueryError::NotImplemented`] until the volume
-/// moments implementation lands.
+/// The volume moments come from the divergence theorem over every shell,
+/// each face integral reduced to its boundary by Green's theorem; a shell
+/// whose integrated volume does not reproduce its exact volume is refused
+/// as [`QueryError::UnsupportedGeometry`].
+pub fn centroid(body: &Body, tolerances: &Tolerances) -> Result<Option<Point3<f64>>, QueryError> {
+    Ok(moments_about_bounds(body, tolerances)?
+        .map(|moments| moments.reference + moments.first / moments.volume))
+}
+
+/// The inertia tensor of a body of uniform density 1 about its centroid,
+/// `integral (|d|^2 I - d d^T) dV` with `d = p - centroid`, in length^5.
+/// Every entry is zero for a body with no solid.
+///
+/// Shares the moment integration and its refusal rule with [`centroid`].
 pub fn inertia(body: &Body, tolerances: &Tolerances) -> Result<Matrix3<f64>, QueryError> {
-    let _ = (body, tolerances);
-    Err(QueryError::NotImplemented { query: "inertia" })
+    let Some(moments) = moments_about_bounds(body, tolerances)? else {
+        return Ok(Matrix3::zeros());
+    };
+    let offset = moments.first / moments.volume;
+    let spread = moments.second - offset * offset.transpose() * moments.volume;
+    let tensor = Matrix3::identity() * spread.trace() - spread;
+    Ok((tensor + tensor.transpose()) * 0.5)
 }
 
 /// The least distance between two bodies, their interiors included.
@@ -97,13 +146,148 @@ pub fn interference(
     })
 }
 
-/// Betti numbers `[b0, b1, b2]`: pieces, tunnels and voids.
+/// Betti numbers `[b0, b1, b2]` of the body's solid set: pieces, tunnels
+/// and voids.
 ///
-/// API placeholder: returns [`QueryError::NotImplemented`] until the topology
-/// count lands.
+/// Each closed shell's genus follows from its Euler characteristic
+/// `V - E + F - R` (collapsed pole edges left out, `R` the inner loops), and
+/// for a solid in space the tunnels number the genera of all its shells
+/// together. Pieces that touch count as one piece; separate solids are
+/// counted apart only when their bounds keep them apart by more than the
+/// linear tolerance, and the query refuses solids it cannot tell apart.
 pub fn betti(body: &Body, tolerances: &Tolerances) -> Result<[u64; 3], QueryError> {
-    let _ = (body, tolerances);
-    Err(QueryError::NotImplemented { query: "betti" })
+    let topo = body.topo();
+    let solids = topo.len_solids();
+    let unsupported = |reason: &str| QueryError::UnsupportedGeometry {
+        reason: reason.to_string(),
+    };
+    let mut tunnels = 0u64;
+    let mut voids = 0u64;
+    let mut solid_faces: Vec<Vec<FaceId>> = Vec::with_capacity(solids);
+    let mut solid_vertices: Vec<Vec<VertexId>> = Vec::with_capacity(solids);
+    for index in 0..solids {
+        let data = body
+            .solid(SolidId(index as u32))
+            .map_err(|_| unsupported("a solid of the body has no shell"))?;
+        let mut faces = Vec::new();
+        let mut vertices = Vec::new();
+        for shell in std::iter::once(data.shell).chain(data.voids.iter().copied()) {
+            let count = shell_counts(body, shell)?;
+            tunnels += count.genus;
+            faces.extend(count.faces);
+            vertices.extend(count.vertices);
+        }
+        voids += data.voids.len() as u64;
+        solid_faces.push(faces);
+        solid_vertices.push(vertices);
+    }
+    if solids > 1 {
+        let mut owner: BTreeMap<u32, usize> = BTreeMap::new();
+        for (index, vertices) in solid_vertices.iter().enumerate() {
+            for vertex in vertices {
+                if let Some(&other) = owner.get(&vertex.0)
+                    && other != index
+                {
+                    return Err(unsupported(
+                        "solids of the body share a vertex, so their contact is undecided",
+                    ));
+                }
+                owner.insert(vertex.0, index);
+            }
+        }
+        let bounds = solid_faces
+            .iter()
+            .map(|faces| faces_bounds(body, faces))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| unsupported("a solid of the body has no conservative bounds"))?;
+        let margin = tolerances.linear.max(0.0);
+        for (index, a) in bounds.iter().enumerate() {
+            for b in &bounds[index + 1..] {
+                if boxes_meet(&a.expanded(margin), b) {
+                    return Err(unsupported(
+                        "separate solids of the body may touch, so their pieces are undecided",
+                    ));
+                }
+            }
+        }
+    }
+    Ok([solids as u64, tunnels, voids])
+}
+
+fn boxes_meet(a: &BodyBounds, b: &BodyBounds) -> bool {
+    a.min.x <= b.max.x
+        && b.min.x <= a.max.x
+        && a.min.y <= b.max.y
+        && b.min.y <= a.max.y
+        && a.min.z <= b.max.z
+        && b.min.z <= a.max.z
+}
+
+/// The genus of one closed shell with the faces and vertices it uses.
+struct ShellCounts {
+    genus: u64,
+    faces: Vec<FaceId>,
+    vertices: Vec<VertexId>,
+}
+
+fn shell_counts(body: &Body, shell: ShellId) -> Result<ShellCounts, QueryError> {
+    let topo = body.topo();
+    let unsupported = |reason: &str| QueryError::UnsupportedGeometry {
+        reason: reason.to_string(),
+    };
+    let uses = topo
+        .shell_faces(shell)
+        .ok_or_else(|| unsupported("a shell of the body has no faces"))?;
+    let mut faces = Vec::with_capacity(uses.len());
+    let mut inner_loops = 0i64;
+    let mut edge_uses: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut vertices: BTreeSet<u32> = BTreeSet::new();
+    for use_ in uses {
+        faces.push(use_.face);
+        let loops = topo
+            .face_loops(use_.face)
+            .ok_or_else(|| unsupported("a face of the body has no loops"))?;
+        if loops.is_empty() {
+            return Err(unsupported(
+                "a face without boundary loops has no Euler count",
+            ));
+        }
+        inner_loops += loops.len() as i64 - 1;
+        for loop_ in loops {
+            for edge_use in &loop_.uses {
+                let edge = edge_use.edge;
+                for vertex in [topo.edge_start(edge), topo.edge_end(edge)]
+                    .into_iter()
+                    .flatten()
+                {
+                    vertices.insert(vertex.0);
+                }
+                let collapsed = body
+                    .edge(edge)
+                    .map_err(|_| unsupported("an edge of the body has no geometry"))?
+                    .degenerated;
+                if !collapsed {
+                    *edge_uses.entry(edge.0).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    if edge_uses.values().any(|&count| count != 2) {
+        return Err(unsupported(
+            "a shell edge is not used exactly twice, so the shell is open or non-manifold",
+        ));
+    }
+    let euler = vertices.len() as i64 - edge_uses.len() as i64 + faces.len() as i64 - inner_loops;
+    if euler > 2 || (2 - euler) % 2 != 0 {
+        return Err(QueryError::UnsupportedGeometry {
+            reason: format!("a shell has Euler characteristic {euler}, not a closed surface's"),
+        });
+    }
+    Ok(ShellCounts {
+        genus: ((2 - euler) / 2) as u64,
+        faces,
+        vertices: vertices.into_iter().map(VertexId).collect(),
+    })
 }
 
 /// Area of the solid cut by the plane through `origin` with normal `normal`.
@@ -183,7 +367,58 @@ mod tests {
     use super::*;
 
     fn sample_box() -> Result<Body, String> {
-        ocad_build::prim::box_solid([0.0; 3], 10.0, 10.0, 10.0).map_err(|error| error.to_string())
+        sample_box_sized([0.0; 3], [10.0, 10.0, 10.0])
+    }
+
+    fn sample_box_sized(origin: [f64; 3], size: [f64; 3]) -> Result<Body, String> {
+        ocad_build::prim::box_solid(origin, size[0], size[1], size[2])
+            .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn box_centroid_and_inertia_meet_the_protocol_example() -> Result<(), String> {
+        let body = sample_box_sized([0.0; 3], [10.0, 20.0, 30.0])?;
+        let t = Tolerances::spike();
+        let c = centroid(&body, &t)
+            .map_err(|e| e.to_string())?
+            .ok_or("box has a centroid")?;
+        assert!(
+            (c - Point3::new(5.0, 10.0, 15.0)).norm() < 1e-9,
+            "centroid {c:?}"
+        );
+        let j = inertia(&body, &t).map_err(|e| e.to_string())?;
+        let expected = Matrix3::from_diagonal(&Vector3::new(650000.0, 500000.0, 250000.0));
+        assert!((j - expected).norm() < 1e-6, "inertia {j}");
+        Ok(())
+    }
+
+    #[test]
+    fn empty_body_has_no_centroid_and_zero_inertia() -> Result<(), String> {
+        let t = Tolerances::spike();
+        let empty = Body::new();
+        assert_eq!(centroid(&empty, &t).map_err(|e| e.to_string())?, None);
+        assert_eq!(
+            inertia(&empty, &t).map_err(|e| e.to_string())?,
+            Matrix3::zeros()
+        );
+        assert_eq!(betti(&empty, &t).map_err(|e| e.to_string())?, [0, 0, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn betti_counts_pieces_tunnels_and_voids() -> Result<(), String> {
+        let t = Tolerances::spike();
+        let cube = sample_box()?;
+        assert_eq!(betti(&cube, &t).map_err(|e| e.to_string())?, [1, 0, 0]);
+        let ring = ocad_build::prim::torus_solid(10.0, 2.0).map_err(|e| e.to_string())?;
+        assert_eq!(betti(&ring, &t).map_err(|e| e.to_string())?, [1, 1, 0]);
+        let ball = ocad_build::prim::sphere_solid(3.0).map_err(|e| e.to_string())?;
+        assert_eq!(betti(&ball, &t).map_err(|e| e.to_string())?, [1, 0, 0]);
+        let rod = ocad_build::prim::cylinder_solid(2.0, 5.0).map_err(|e| e.to_string())?;
+        assert_eq!(betti(&rod, &t).map_err(|e| e.to_string())?, [1, 0, 0]);
+        let cone = ocad_build::prim::cone_solid(3.0, 0.0, 5.0).map_err(|e| e.to_string())?;
+        assert_eq!(betti(&cone, &t).map_err(|e| e.to_string())?, [1, 0, 0]);
+        Ok(())
     }
 
     #[test]
@@ -192,14 +427,6 @@ mod tests {
         let tolerances = Tolerances::spike();
         let point = Point3::new(5.0, 5.0, 5.0);
         let direction = Vector3::z();
-        assert!(matches!(
-            centroid(&body, &tolerances),
-            Err(QueryError::NotImplemented { query: "centroid" })
-        ));
-        assert!(matches!(
-            inertia(&body, &tolerances),
-            Err(QueryError::NotImplemented { query: "inertia" })
-        ));
         assert!(matches!(
             distance(&body, &body, &tolerances),
             Err(QueryError::NotImplemented { query: "distance" })
@@ -213,10 +440,6 @@ mod tests {
             Err(QueryError::NotImplemented {
                 query: "interference"
             })
-        ));
-        assert!(matches!(
-            betti(&body, &tolerances),
-            Err(QueryError::NotImplemented { query: "betti" })
         ));
         assert!(matches!(
             section_area(&body, point, direction, &tolerances),
