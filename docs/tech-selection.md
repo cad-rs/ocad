@@ -3156,7 +3156,7 @@ bool 12/12, 哨兵全绿. 测量层 ocad-topoalgo 零改动, 语料门与 pin �
 
 - 拉伸 (O-201) 的拓扑形态是 B-rep 扫掠的标准做法: 轮廓面作底盖 (反向), 平移像作顶盖, 轮廓每条边扫出一面侧壁, 相邻侧壁共用端点扫出的侧棱. 本仓已有同一形态的两处实现: `ocad-step` 的 `extruded_solid_from_profile` (STEP `EXTRUDED_AREA_SOLID`) 与 DRAW `prism`; 宽松协议实现中 truck 的 `builder::tsweep` 也是 "底盖反向 + 顶盖 + 逐边侧壁" (本片未重读其源码, 只核对了形态). 本片没有复用 `ocad-step` 那份, 因为它在分层的顶层 (需求第 6 章), 建模层不能依赖它; 输入也不同 (它扫已有的面体, 这里从协议的二维轮廓起建).
 - 按点命名边与面: 协议用 "点所在的边/面" 指名 (protocol `fillet`、`chamfer`、`shell` 等的文档). 机制取最近者: 边用 `ocad_geom::project::curve_closest_point` (§28 的曲线投影), 面用 §179.4 的面内足点; 都只在距离不超过给定范围时才算命名到.
-- 点分类的提速 (见 180.2 末两条) 用两条成法, 都不是新发明: 有理 B 样条在权重为正时整片落在控制点的凸包内 (强凸包性质, Piegl & Tiller《The NURBS Book》第 4 章), 所以控制点的包围盒是曲面的保守界; OCCT 的实体分类 (`BRepClass3d_SolidExplorer` 按面保存包围盒、射线不碰盒的面直接跳过, `IntCurvesFace_Intersector` 每个面只建一次采样多面体并在各次求交中复用) 也是 "按面预建一次、逐点复用". 本片未重读 OCCT 源码 (本地已无副本), 只按其公开的结构说明对照.
+- 点分类的提速 (见 180.2 末两条) 用两条成法, 都不是新发明: 有理 B 样条在权重为正时整片落在控制点的凸包内 (强凸包性质, Piegl & Tiller《The NURBS Book》第 4 章), 所以控制点的包围盒是曲面的保守界; OCCT 的实体分类也是 "按面预建一次、逐点复用" (2026-12-26 补核, OCCT `bac8398` 的源码, 见 §183.1 的取法): `BRepClass3d_SolidExplorer::InitShape` 为每个面建一个 `IntCurvesFace_Intersector` 存进 `myMapOfInter`, 各次射线复用; 该求交器在构造时为曲面建一次采样多面体, 每条射线先求直线与多面体包围盒的交段 (`Intf_Tool::LinBox`), 没有交段就直接返回. 更正: 原稿写的是 "SolidExplorer 按面保存包围盒、射线不碰盒的面直接跳过", 与源码不符, `BRepClass3d_SolidExplorer::RejectFace` 恒返回 false; 面级的包围盒剔除做在求交器里. 另外, 边界邻近的判定用的是边与顶点包围盒的 UB 树 (`myTree`, `ClassifyUVPoint`).
 
 ### 180.2 设计与有意的偏离
 
@@ -3226,4 +3226,30 @@ run c 全套 68 分钟. 按测试累计操作耗时排序, 布尔占 123 分钟�
 
 - 打孔基准: 64 刀 16.4 s → 3.4 s, 第 64 刀 670 ms → 97 ms. 各步依次: 跳过圆盘单元 9.3 s, 扫描线上限 6.9 s, 两处投影预筛 5.1 s 与 3.4 s.
 - 全套 (run d): 68 → 55 分钟, 用例操作的线程时间 123 → 81 分钟, 超时的用例 5 例. 远离原点的锥/柱、打孔网格逐个切、一圈销钉等测试不再在最慢之列.
-- ❓ 留给后续: `holes-in-one-operation` 一次 400 个孔仍超时 (逐个切总计约 100 s 以上). 工具两两分离时先拼成一体再切一刀的原型在 `temp/fuse-disjoint.patch`; 在 debug 下它随孔数约按 n^1.5 增长, 是否胜过逐个切, 要在 release 下实测后再定. 长链布尔里单次超时的 2 例尚未定位. 浮点逐位读入后, 4 个退化用例 (等径圆柱交叉、沿接缝切球等) 的结果随输入最后一位翻转, 是内核在退化情形下的稳健性问题.
+- ❓ 留给后续: (已在 §183 解决: `holes-in-one-operation` 一次 400 个孔的超时, 以及同一次运行里长链布尔的 2 例超时.) 浮点逐位读入后, 4 个退化用例 (等径圆柱交叉、沿接缝切球等) 的结果随输入最后一位翻转, 是内核在退化情形下的稳健性问题.
+
+## 183. 多工具一刀切与组壳阶段的平方级开销 (2026-12-26)
+
+§182 之后, 一次打 400 个孔的 `booleans/patterns/holes-in-one-operation` 仍然超时: adapter 的 `difference_all` 逐个切, 第 k 刀要处理已经带 k 个孔的板, 合计在 120 s 上限以上.
+
+### 183.1 参考 (规则 6, 只读)
+
+- 源码: OCCT `bac8398` (GitHub `Open-Cascade-SAS/OCCT`, 2026-12-23), 浅克隆并只检出 `TKBO/{BOPAlgo,BOPTools,BRepAlgoAPI,IntTools}`、`TKTopAlgo/{BRepClass,BRepClass3d,IntCurvesFace}`, 放在 git 忽略的 `temp/occt-ref/`, 只读. LGPL, 只参考, 不复制代码.
+- 一次运算带多个工具是布尔算法的常规形态: `BRepAlgoAPI_BooleanOperation::SetTools` 接受一组工具, `BOPAlgo_BOP` 的文档写明 CUT 是 "subtraction of one group from the other", 一并求交、一并分类, 不逐个工具重算. 这里更保守: 只在工具两两被包围盒间隙证明分离时才合并, 合并就是拷贝 (与布尔快速路径里两个分离实体相并的 `merged_disjoint` 相同), 不需要任何求交.
+- 组壳阶段的几处缓存与 OCCT 同构: `BOPAlgo_Tools.cxx` 里每个实体的边-面映射只在第一次用到时建一次 (`if (aMEFDS.IsEmpty()) TopExp::MapShapesAndAncestors(...)`), 再传给每个候选面的 `BOPTools_AlgoTools::IsInternalFace`; 分类前先用顶点包围盒与实体包围盒排除 (`myBoxS.IsOut`). 整个运算共用一个 `IntTools_Context`, 它按面缓存二维面分类器 (`myFClass2dMap`)、按实体缓存实体分类器 (`SolidClassifier`)、按面和曲线缓存投影器; 本片的共用 `ClassifyCache` 与按面记忆的 `FaceDomainCache` 对应这两项.
+
+### 183.2 设计
+
+- 内核新增 `ocad_modeling::fuse_disjoint`: 两个以上实体, 各自是一个无空腔的实体、只由直线和圆围成, 而且两两的包围盒都有正间隙时, 拷贝成一个实体 (一个壳里多个闭合分量), 照快速路径的惯例做一次 `validate`; 否则返回 `None`. 两两检查按 x 排序后扫描.
+- adapter: `difference_all` 在工具两两分离时先合并, 再与目标做一次切削; 合并不成立或这一刀失败时, 退回逐个切. `union_all` 在全部分离时直接返回合并结果.
+- 合并后的一刀在组壳阶段暴露了几处与面数成平方的开销, 都改成每次构造只算一次 (结果不变):
+  - 内部面判定: 每个候选面都把自身一侧全部面的边重建一遍 (`is_internal_face` 的 `edge_map`, `compute_state_face` 的 `solid_edges`), 现在每侧建一次; 每次对草稿实体的点分类都新建空缓存, 现在每侧共用一个 `ClassifyCache`.
+  - 壳朝向的投票: 每取一个样点都克隆整个融合体的几何, 现在每侧克隆一次, 每个壳加成其中的一个实体.
+  - 边上的方向测试: 大面的参数包围盒、边界折线 (非周期曲面上与起点无关) 和面域表 (`FaceDomainCache`) 按 (面, 朝向) 记忆. 其中面域表是大头: 带裁剪边的平面面走扫掠面域路径, 无缓存时每次判定都把全部 400 个孔环重新离散一遍.
+- 平面面的面内判定 (内核, `domain::point_in_domain`) 加了边的包围盒预筛: 平面的 uv 是线性的, 边的保守包围盒 (`ocad_topoalgo::curve_bounds`, 原 `bounds` 里的保守曲线界公开出来) 投到 uv 后仍是保守界; 离点超过容差的边不算边界距离, 不碰 +u 射线的边不数穿越. ocad-modeling 里 §182 的段包围盒也改用这个函数.
+
+### 183.3 实现与验证
+
+- 单测: 三个分离的盒子合并为一个实体、体积为和; 面贴面的盒子与单个实体不合并; 40×40×5 的板被 9 根合并的圆柱一刀切, 与逐个切的体积 (闭式) 和面数相同; adapter 端 4 根分离的圆柱一刀切 (体积闭式, `check` 为空)、两根重叠的圆柱退回逐个切 (体积等于两柱并集在板厚内的部分)、`union_all` 分离实体直接合并.
+- 400 孔基准 (套件用例单独回放): 修复前超时 (> 120 s); 一刀切初版 41 s; 依次去掉 `edge_map` 重建与几何克隆 33 s, 共用分类缓存 14.9 s, 记忆包围盒与折线 13.5 s, 记忆面域表 6.4 s. 逐个切 64 孔的基准 3.4 s → 2.6 s.
+- 官方成绩 (run e, `docs/conformance-results/2026-12-26e-linux-x86_64.md`): pass 2,089 → 2,094 (+5, 全部是 `holes-in-one-operation`, 现 9/9), 其余测试不变, crash 0; 超时用例 5 → 0; 全套 53 分钟.

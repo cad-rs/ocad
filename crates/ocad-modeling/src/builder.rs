@@ -811,6 +811,61 @@ struct FaceBounds {
     v: (f64, f64),
 }
 
+/// A face's boundary loops as uv polylines, shared between the tests.
+type UvPolylines = std::rc::Rc<Vec<Vec<(f64, f64)>>>;
+
+/// What the internal-face tests already found of each face occurrence in
+/// one build: its uv bounds, its boundary polylines where the carrier is not
+/// periodic (only then are they the same from every starting point), and
+/// its domain tables for membership tests. Each samples every edge of every
+/// loop, and the tests asked again for the same big face (a plate drilled
+/// with hundreds of holes) at each of its edges.
+#[derive(Default)]
+struct FaceMemo {
+    bounds: std::cell::RefCell<BTreeMap<(FaceId, bool), Option<FaceBounds>>>,
+    polylines: std::cell::RefCell<BTreeMap<(FaceId, bool), UvPolylines>>,
+    domains: std::cell::RefCell<ocad_topoalgo::FaceDomainCache>,
+}
+
+fn memo_face_uv_bounds(
+    memo: &FaceMemo,
+    body: &Body,
+    def: &FaceDef,
+    face: FaceId,
+    flip: bool,
+) -> Option<FaceBounds> {
+    if let Some(known) = memo.bounds.borrow().get(&(face, flip)) {
+        return *known;
+    }
+    let bounds = face_uv_bounds(body, def, flip);
+    memo.bounds.borrow_mut().insert((face, flip), bounds);
+    bounds
+}
+
+/// [`face_boundary_polylines`] from `near`, kept for a face whose carrier
+/// has no period.
+fn memo_face_boundary_polylines(
+    memo: &FaceMemo,
+    body: &Body,
+    def: &FaceDef,
+    face: FaceId,
+    flip: bool,
+    near: (f64, f64),
+) -> UvPolylines {
+    let (pu, pv) = ocad_topoalgo::projection::surface_periods(&def.surface);
+    if pu > 0.0 || pv > 0.0 {
+        return std::rc::Rc::new(face_boundary_polylines(body, def, flip, near));
+    }
+    if let Some(known) = memo.polylines.borrow().get(&(face, flip)) {
+        return known.clone();
+    }
+    let polylines = std::rc::Rc::new(face_boundary_polylines(body, def, flip, near));
+    memo.polylines
+        .borrow_mut()
+        .insert((face, flip), polylines.clone());
+    polylines
+}
+
 fn face_uv_bounds(body: &Body, def: &FaceDef, flip: bool) -> Option<FaceBounds> {
     let (pu, pv) = ocad_topoalgo::projection::surface_periods(&def.surface);
     let mut lo_u = f64::INFINITY;
@@ -961,6 +1016,7 @@ fn min_step_3d(
     base_edge: EdgeId,
     entries: &[FaceOcc],
     p: Point3<f64>,
+    memo: &FaceMemo,
 ) -> (f64, bool) {
     let tol_e = body
         .edge(base_edge)
@@ -1008,7 +1064,7 @@ fn min_step_3d(
         let Some(def) = faces.get(&occ.face) else {
             continue;
         };
-        let Some(bounds) = face_uv_bounds(body, def, occ.flip) else {
+        let Some(bounds) = memo_face_uv_bounds(memo, body, def, occ.face, occ.flip) else {
             continue;
         };
         let du = bounds.u.1 - bounds.u.0;
@@ -1052,13 +1108,19 @@ fn project_to_plane(p: Point3<f64>, origin: Point3<f64>, normal: Vector3<f64>) -
     p - normal * (p - origin).dot(&normal)
 }
 
-fn uv_in_on_face(body: &Body, face: FaceId, uv: (f64, f64), face_tol: f64) -> bool {
+fn uv_in_on_face(
+    body: &Body,
+    face: FaceId,
+    uv: (f64, f64),
+    face_tol: f64,
+    memo: &FaceMemo,
+) -> bool {
     let t = Tolerances {
         linear: face_tol,
         angular: 0.0,
     };
     matches!(
-        ocad_topoalgo::point_in_domain(body, face, uv.0, uv.1, &t),
+        memo.domains.borrow_mut().point_in_domain(body, face, uv.0, uv.1, &t),
         Ok(side) if side != ocad_topoalgo::DomainSide::Outside
     )
 }
@@ -1292,19 +1354,21 @@ fn loop_uv_shifts(surface: &Surface, poly: &[(f64, f64)], near: (f64, f64)) -> V
 
 /// The reference hatch fallback: walk the face boundary along the boundary
 /// edge's inward normal to the first exit and return an interior sample.
+#[allow(clippy::too_many_arguments)]
 fn point_in_face_by_edge(
     body: &Body,
     def: &FaceDef,
-    flip: bool,
+    (face, flip): (FaceId, bool),
     edge: EdgeId,
     edge_dir: bool,
     t: f64,
     step: f64,
+    memo: &FaceMemo,
 ) -> Option<((f64, f64), Point3<f64>)> {
     let ((u0, v0), (du_dir, dv_dir)) = edge_uv_direction(body, def, flip, edge, edge_dir, t)?;
-    let polylines = face_boundary_polylines(body, def, flip, (u0, v0));
+    let polylines = memo_face_boundary_polylines(memo, body, def, face, flip, (u0, v0));
     let mut exit: Option<f64> = None;
-    for poly in &polylines {
+    for poly in polylines.iter() {
         for (shift_u, shift_v) in loop_uv_shifts(&def.surface, poly, (u0, v0)) {
             for pair in poly.windows(2) {
                 let a = (pair[0].0 + shift_u, pair[0].1 + shift_v);
@@ -1354,6 +1418,7 @@ fn get_approx_normal_to_face_on_edge(
     edge_dir: bool,
     t: f64,
     step: f64,
+    memo: &FaceMemo,
 ) -> (bool, Point3<f64>, Vector3<f64>) {
     let near_res = point_near_edge_base(body, def, flip, edge, edge_dir, t, step);
     let Some((base_uv, base_p)) = near_res else {
@@ -1364,8 +1429,10 @@ fn get_approx_normal_to_face_on_edge(
     let mut uv = base_uv;
     let mut p3 = base_p;
     let mut ok = true;
-    if !uv_in_on_face(body, face, uv, def.tolerance) {
-        if let Some((uv2, p2)) = point_in_face_by_edge(body, def, flip, edge, edge_dir, t, step) {
+    if !uv_in_on_face(body, face, uv, def.tolerance, memo) {
+        if let Some((uv2, p2)) =
+            point_in_face_by_edge(body, def, (face, flip), edge, edge_dir, t, step, memo)
+        {
             uv = uv2;
             p3 = p2;
         } else {
@@ -1470,6 +1537,7 @@ fn get_face_dir(
     small_faces: bool,
     dt: f64,
     bounds: FaceBounds,
+    memo: &FaceMemo,
 ) -> FaceDirResult {
     let mut dn =
         face_normal_at_edge(body, def, flip, edge, t_param).unwrap_or(Vector3::new(0.0, 0.0, 1.0));
@@ -1485,8 +1553,9 @@ fn get_face_dir(
         found = find_point_in_face(def, bounds, p, &mut db, &mut px, dt, edge_tol);
     }
     if !found {
-        let (ok, px_approx, dn_approx) =
-            get_approx_normal_to_face_on_edge(body, def, face, flip, edge, edge_dir, t_param, dt);
+        let (ok, px_approx, dn_approx) = get_approx_normal_to_face_on_edge(
+            body, def, face, flip, edge, edge_dir, t_param, dt, memo,
+        );
         dn = dn_approx;
         px = project_to_plane(px_approx, p, tangent);
         let v = px - p;
@@ -1524,6 +1593,7 @@ fn is_internal_face_edge(
     f1_dir: bool,
     f2: FaceOcc,
     f2_dir: bool,
+    memo: &FaceMemo,
 ) -> u8 {
     let (Some(def_cand), Some(def_f1), Some(def_f2)) = (
         faces.get(&candidate.face),
@@ -1550,8 +1620,8 @@ fn is_internal_face_edge(
     let tangent_for = |dir: bool| if dir { tangent } else { -tangent };
     let base_tangent = tangent_for(f1_dir);
     let entries = [(candidate, def_cand, cand_dir), (f2, def_f2, f2_dir)];
-    let (dt3d, small_faces) = min_step_3d(body, faces, f1, edge, &[candidate, f2], p);
-    let bounds_f1 = match face_uv_bounds(body, def_f1, f1.flip) {
+    let (dt3d, small_faces) = min_step_3d(body, faces, f1, edge, &[candidate, f2], p, memo);
+    let bounds_f1 = match memo_face_uv_bounds(memo, body, def_f1, f1.face, f1.flip) {
         Some(b) => b,
         None => return 2,
     };
@@ -1570,6 +1640,7 @@ fn is_internal_face_edge(
         small_faces,
         dt3d,
         bounds_f1,
+        memo,
     );
     let dtf_vec = dir1.dn.cross(&dir1.dbf);
     let dtf_len = dtf_vec.norm();
@@ -1581,7 +1652,7 @@ fn is_internal_face_edge(
     let mut ret = true;
     let mut f_off: Option<FaceOcc> = None;
     for (occ, def, dir) in entries {
-        let bounds = match face_uv_bounds(body, def, occ.flip) {
+        let bounds = match memo_face_uv_bounds(memo, body, def, occ.face, occ.flip) {
             Some(b) => b,
             None => {
                 ret = false;
@@ -1603,6 +1674,7 @@ fn is_internal_face_edge(
             small_faces,
             dt3d,
             bounds,
+            memo,
         );
         let mut angle = angle_with_ref(dir1.dbf, res.dbf, dtf);
         if angle.abs() < PRECISION_ANGULAR {
@@ -1696,35 +1768,29 @@ fn compute_state_face(
     body: &Body,
     faces: &BTreeMap<FaceId, FaceDef>,
     candidate: FaceOcc,
-    solid_faces: &[FaceOcc],
+    solid_edges: &OccurrenceEdges,
     draft_body: Option<&Body>,
+    draft_cache: &mut ClassifyCache,
 ) -> bool {
     let Some(def) = faces.get(&candidate.face) else {
         return false;
     };
-    let mut solid_edges: BTreeSet<EdgeId> = BTreeSet::new();
-    for occ in solid_faces {
-        let Some(df) = faces.get(&occ.face) else {
-            continue;
-        };
-        for (edge, _) in occurrence_edge_uses(df, occ.flip) {
-            solid_edges.insert(edge);
-        }
-    }
-    let classify = |p: Point3<f64>| -> Option<PointClass> {
+    // The draft solid's face tables are built once for every candidate of
+    // the side (a fresh cache per probe prepared every face of the draft
+    // again: most of a cut through a plate of hundreds of holes).
+    let mut classify = |p: Point3<f64>| -> Option<PointClass> {
         let draft = draft_body?;
         let tol = Tolerances {
             linear: PRECISION_CONFUSION,
             angular: 0.0,
         };
-        let mut cache = ClassifyCache::new();
-        classify_point_cached(draft, SolidId(0), p, &tol, &mut cache).ok()
+        classify_point_cached(draft, SolidId(0), p, &tol, draft_cache).ok()
     };
     for (edge, _) in occurrence_edge_uses(def, candidate.flip) {
         if body.edge(edge).is_ok_and(|g| g.degenerated) {
             continue;
         }
-        if solid_edges.contains(&edge) {
+        if solid_edges.contains_key(&edge) {
             continue;
         }
         let Ok(eg) = body.edge(edge) else {
@@ -1744,20 +1810,29 @@ fn compute_state_face(
     false
 }
 
-#[allow(clippy::too_many_arguments)]
-/// The reference internal-face test: try shared-edge angle tests, then fall
-/// back to classifying a point of the face against the draft solid.
-fn is_internal_face(
-    body: &Body,
-    faces: &BTreeMap<FaceId, FaceDef>,
-    candidate: FaceOcc,
-    solid_faces: &[FaceOcc],
-    draft_body: Option<&Body>,
-) -> bool {
-    let Some(def) = faces.get(&candidate.face) else {
-        return false;
-    };
-    let mut edge_map: BTreeMap<EdgeId, Vec<(FaceOcc, bool)>> = BTreeMap::new();
+/// `faces` added to `body` as one shell and the solid it bounds, for point
+/// probes against that shell alone.
+fn add_probe_solid(body: &mut Body, faces: &[(FaceId, bool)], tolerance: f64) -> Option<SolidId> {
+    let uses: Vec<FaceUse> = faces
+        .iter()
+        .map(|(face, _)| FaceUse {
+            face: *face,
+            sense: Sense::Forward,
+        })
+        .collect();
+    let shell = body.add_shell(uses, tolerance);
+    body.add_solid(shell)
+}
+
+/// Each edge of a solid's face occurrences, with the occurrences that use
+/// it and their directions, in occurrence order.
+type OccurrenceEdges = BTreeMap<EdgeId, Vec<(FaceOcc, bool)>>;
+
+/// The [`OccurrenceEdges`] of `solid_faces`: built once per solid and read
+/// for every candidate face, where building it per candidate made the
+/// internal-face test quadratic in the operands' face count.
+fn occurrence_edges(faces: &BTreeMap<FaceId, FaceDef>, solid_faces: &[FaceOcc]) -> OccurrenceEdges {
+    let mut edge_map: OccurrenceEdges = BTreeMap::new();
     for &occ in solid_faces {
         let Some(df) = faces.get(&occ.face) else {
             continue;
@@ -1766,6 +1841,24 @@ fn is_internal_face(
             edge_map.entry(edge).or_default().push((occ, dir));
         }
     }
+    edge_map
+}
+
+#[allow(clippy::too_many_arguments)]
+/// The reference internal-face test: try shared-edge angle tests, then fall
+/// back to classifying a point of the face against the draft solid.
+fn is_internal_face(
+    body: &Body,
+    faces: &BTreeMap<FaceId, FaceDef>,
+    candidate: FaceOcc,
+    edge_map: &OccurrenceEdges,
+    draft_body: Option<&Body>,
+    draft_cache: &mut ClassifyCache,
+    memo: &FaceMemo,
+) -> bool {
+    let Some(def) = faces.get(&candidate.face) else {
+        return false;
+    };
     for (edge, cand_dir) in occurrence_edge_uses(def, candidate.flip) {
         if body.edge(edge).is_ok_and(|g| g.degenerated) {
             continue;
@@ -1781,14 +1874,18 @@ fn is_internal_face(
             if edge_occurrence_dirs(df1, f1.flip, edge).len() <= 1 {
                 continue;
             }
-            is_internal_face_edge(body, faces, candidate, edge, cand_dir, f1, true, f1, false)
+            is_internal_face_edge(
+                body, faces, candidate, edge, cand_dir, f1, true, f1, false, memo,
+            )
         } else if list.len() == 2 {
             let (f1, d1) = list[0];
             let (f2, d2) = list[1];
             if f1.face == f2.face && f1.flip == f2.flip {
-                is_internal_face_edge(body, faces, candidate, edge, cand_dir, f1, true, f2, false)
+                is_internal_face_edge(
+                    body, faces, candidate, edge, cand_dir, f1, true, f2, false, memo,
+                )
             } else {
-                is_internal_face_edge(body, faces, candidate, edge, cand_dir, f1, d1, f2, d2)
+                is_internal_face_edge(body, faces, candidate, edge, cand_dir, f1, d1, f2, d2, memo)
             }
         } else {
             continue;
@@ -1799,7 +1896,7 @@ fn is_internal_face(
             _ => continue,
         }
     }
-    compute_state_face(body, faces, candidate, solid_faces, draft_body)
+    compute_state_face(body, faces, candidate, edge_map, draft_body, draft_cache)
 }
 
 fn classify_point_in_shell(
@@ -2446,6 +2543,9 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
         // (the reference ClassifyFaces / IsInternalFace test). Faces already
         // present in the draft solid (same-domain welds) are skipped by the
         // face-set filter of the reference.
+        let self_edges = occurrence_edges(&rep_faces, &self_occurrences);
+        let mut draft_cache = ClassifyCache::new();
+        let bounds_memo = FaceMemo::default();
         for img in mapped.iter().filter(|img| img.side == other_side) {
             if self_faces.contains(&img.face) {
                 continue;
@@ -2458,8 +2558,10 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
                 &face_geometry,
                 &rep_faces,
                 candidate,
-                &self_occurrences,
+                &self_edges,
                 draft_body.as_ref(),
+                &mut draft_cache,
+                &bounds_memo,
             ) {
                 push_occurrence((img.face, false), &mut occurrences);
                 push_occurrence((img.face, true), &mut occurrences);
@@ -2480,24 +2582,10 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
             &section_edges,
             Some(&occurrence_sides),
         );
-        let mut point_in_faces = |faces: &[(FaceId, bool)], p: Point3<f64>| -> bool {
-            let mut tmp = face_geometry.clone();
-            let uses: Vec<FaceUse> = faces
-                .iter()
-                .map(|(face, _)| FaceUse {
-                    face: *face,
-                    sense: Sense::Forward,
-                })
-                .collect();
-            let shell = tmp.add_shell(uses, t.linear);
-            if tmp.add_solid(shell).is_none() {
-                return false;
-            }
-            matches!(
-                classify_point_cached(&tmp, SolidId(0), p, t, &mut geometry_cache),
-                Ok(PointClass::Inside)
-            )
-        };
+        // One copy of the face geometry carries each shell as a solid of its
+        // own for the orientation probes; a copy per probe point cost the
+        // whole body's geometry each time.
+        let mut probe_body = face_geometry.clone();
         crate::trace!(
             "cells",
             "{side:?}: {} occurrences, {} shells",
@@ -2544,6 +2632,15 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
             let extent = (hi - lo).norm();
             let eps = (extent * 1.0e-3).max(t.linear * 100.0);
             let p_out = sample + eps * normal;
+            let solid = add_probe_solid(&mut probe_body, &shell, t.linear);
+            let mut point_in_faces = |_: &[(FaceId, bool)], p: Point3<f64>| -> bool {
+                solid.is_some_and(|solid| {
+                    matches!(
+                        classify_point_cached(&probe_body, solid, p, t, &mut geometry_cache),
+                        Ok(PointClass::Inside)
+                    )
+                })
+            };
             let first_inward = point_in_faces(&shell, p_out);
             let mut votes_in = 0usize;
             let mut votes_out = 0usize;

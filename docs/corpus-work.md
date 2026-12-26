@@ -431,6 +431,8 @@ cargo xtask bool-corpus diff   --old DIR --new DIR [--out FILE]
 - 第三次成绩 (2026-12-26, run c): 41/60 个协议函数, 全套 67.8 分钟, pass 2,033 (39.6%), fail 1,068, refused 300, unsupported 1,726, crash 0; 见 `docs/conformance-results/2026-12-26c-linux-x86_64.md`.
 - 找慢点 (2026-12-26): 结果 JSON 里每个用例有 `time_ms`, 每个操作有 `ms`, 按测试累计就能排出最慢的测试; 要看检查阶段的查询, 用上面的 `--log` 按命令累计. 一次调用超时后 runner 会杀掉 worker, 这个用例此后的操作全记为超时, 所以按用例数 (`result == "timeout"`) 数更准.
 - 第四次成绩 (2026-12-26, run d): pass 2,089 (40.7%), fail 1,007, refused 303, unsupported 1,732, crash 0; 全套 55 分钟, 超时 5 例; 见 `docs/conformance-results/2026-12-26d-linux-x86_64.md`.
+- 第五次成绩 (2026-12-26, run e): pass 2,094 (40.8%), 无超时, 全套 53 分钟; 见 `docs/conformance-results/2026-12-26e-linux-x86_64.md`.
+- 参考源码 (2026-12-26): OCCT `bac8398` 的布尔与分类相关包 (`TKBO/{BOPAlgo,BOPTools,BRepAlgoAPI,IntTools}`、`TKTopAlgo/{BRepClass,BRepClass3d,IntCurvesFace}`) 浅克隆在 `temp/occt-ref/occt`, 只读; 取法: `git clone --depth 1 --filter=blob:none --sparse https://github.com/Open-Cascade-SAS/OCCT.git` 后 `git sparse-checkout set <包路径...>`. 规则 6 的引用一律对照这份源码, 写明文件与函数.
 
 ## 10. 开放问题
 

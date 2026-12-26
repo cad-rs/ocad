@@ -32,7 +32,7 @@ pub use blend::{
     fillet_faces, fillet_g2, fillet_radii, fillet_setback, fillet_setback_g2, fillet_variable,
     full_round, vertex_chamfer,
 };
-pub use boolean::{BoolError, BoolOp, boolean};
+pub use boolean::{BoolError, BoolOp, boolean, fuse_disjoint};
 pub use builder::{
     Builder, STAGE_ORDER, StageSnapshot, boolean_with_builder, section_with_builder,
     section_with_builder_ff,

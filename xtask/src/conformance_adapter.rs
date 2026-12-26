@@ -560,6 +560,19 @@ fn cmd_union_all(adapter: &mut Adapter, request: &Value) -> Reply {
     if handles.len() < 2 {
         return Reply::err(Refusal::invalid("union_all requires at least two solids"));
     }
+    // Solids proved apart fuse by copying, with no section work at all.
+    let solids: Result<Vec<Body>, Refusal> = handles
+        .iter()
+        .map(|&handle| adapter.solid_by_handle(handle))
+        .collect();
+    let solids = match solids {
+        Ok(solids) => solids,
+        Err(error) => return Reply::err(error),
+    };
+    let refs: Vec<&Body> = solids.iter().collect();
+    if let Ok(Some(fused)) = ocad_modeling::fuse_disjoint(&refs, &adapter.tolerances) {
+        return Reply::ok(adapter.store(fused));
+    }
     let mut result = match adapter.solid_by_handle(handles[0]) {
         Ok(body) => body,
         Err(error) => return Reply::err(error),
@@ -595,6 +608,28 @@ fn cmd_difference_all(adapter: &mut Adapter, request: &Value) -> Reply {
         return Reply::err(Refusal::invalid(
             "difference_all requires at least one tool",
         ));
+    }
+    // Tools proved apart from one another cut as one: a single section
+    // pass over the target, not one per tool over a target grown by every
+    // hole before it. Where that cut declines, the tools cut one by one.
+    let bodies: Result<Vec<Body>, Refusal> = tools
+        .iter()
+        .map(|&handle| adapter.solid_by_handle(handle))
+        .collect();
+    let bodies = match bodies {
+        Ok(bodies) => bodies,
+        Err(error) => return Reply::err(error),
+    };
+    let refs: Vec<&Body> = bodies.iter().collect();
+    if let Ok(Some(fused)) = ocad_modeling::fuse_disjoint(&refs, &adapter.tolerances)
+        && let Ok(body) = ocad_modeling::boolean_with_builder(
+            ocad_modeling::BoolOp::Cut,
+            &result,
+            &fused,
+            &adapter.tolerances,
+        )
+    {
+        return Reply::ok(adapter.store(body));
     }
     for handle in tools {
         let tool = match adapter.solid_by_handle(handle) {
@@ -2718,6 +2753,73 @@ mod tests {
             last = handle_line(&mut reader, &request.to_string());
         }
         assert_eq!(last, json!({ "ok": c }).to_string());
+    }
+
+    /// Tools apart from one another cut as one and solids apart fuse by
+    /// copying; tools that overlap still cut one by one. Each result is the
+    /// same solid either way.
+    #[test]
+    fn many_tools_apart_cut_at_once_and_overlapping_ones_in_turn() {
+        let mut adapter = Adapter::new();
+        let plate = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "box", "frame": identity_frame(), "size": [40.0, 40.0, 5.0]}),
+        ));
+        let rod = |adapter: &mut Adapter, x: f64, y: f64| {
+            ok_value(call(
+                adapter,
+                json!({"cmd": "cylinder", "radius": 2.0, "height": 7.0, "frame": {
+                    "origin": [x, y, -1.0], "x": [1.0, 0.0, 0.0], "y": [0.0, 1.0, 0.0],
+                    "z": [0.0, 0.0, 1.0]}}),
+            ))
+        };
+        let apart: Vec<Value> = (0..4)
+            .map(|k| {
+                rod(
+                    &mut adapter,
+                    10.0 + 20.0 * (k / 2) as f64,
+                    10.0 + 20.0 * (k % 2) as f64,
+                )
+            })
+            .collect();
+        let drilled = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "difference_all", "target": plate, "tools": apart}),
+        ));
+        let rod_volume = std::f64::consts::PI * 4.0 * 5.0;
+        let volume = number(&mut adapter, json!({"cmd": "volume", "s": drilled}));
+        assert!(
+            (volume - (8000.0 - 4.0 * rod_volume)).abs() < 1e-7,
+            "{volume}"
+        );
+        let issues = ok_value(call(&mut adapter, json!({"cmd": "check", "s": drilled})));
+        assert_eq!(issues, json!([]));
+        // Two rods that overlap: the cut runs one tool at a time.
+        let overlapping = vec![rod(&mut adapter, 10.0, 10.0), rod(&mut adapter, 11.0, 10.0)];
+        let notched = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "difference_all", "target": plate, "tools": overlapping}),
+        ));
+        let union = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "union", "a": overlapping[0], "b": overlapping[1]}),
+        ));
+        let union_volume = number(&mut adapter, json!({"cmd": "volume", "s": union}));
+        let volume = number(&mut adapter, json!({"cmd": "volume", "s": notched}));
+        assert!(
+            (volume - (8000.0 - union_volume * 5.0 / 7.0)).abs() < 1e-6,
+            "{volume}"
+        );
+        // Solids apart fuse by copying.
+        let fused = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "union_all", "solids": apart}),
+        ));
+        let volume = number(&mut adapter, json!({"cmd": "volume", "s": fused}));
+        assert!(
+            (volume - 4.0 * std::f64::consts::PI * 4.0 * 7.0).abs() < 1e-7,
+            "{volume}"
+        );
     }
 
     #[test]

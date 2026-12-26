@@ -408,6 +408,62 @@ fn merged_disjoint(a: &Body, b: &Body) -> Result<Body, BoolError> {
     Ok(body)
 }
 
+/// Bodies proved apart from one another, fused into one body over one
+/// shell with no section work, as two apart operands fuse (`Ok(None)`
+/// unless there are two bodies or more, each one solid with no cavity and
+/// bounded by lines and circles, and every pair's bounds clear by a gap).
+///
+/// A cut by many disjoint tools, as a plate drilled with a pattern of
+/// holes, is one cut by their fusion: one section pass over the target
+/// instead of one per tool, each pass over a target that has grown by
+/// every hole before it.
+pub fn fuse_disjoint(bodies: &[&Body], t: &Tolerances) -> Result<Option<Body>, BoolError> {
+    if bodies.len() < 2 {
+        return Ok(None);
+    }
+    let mut boxes = Vec::with_capacity(bodies.len());
+    for body in bodies {
+        let one_solid = body.topo().len_solids() == 1
+            && body
+                .solid(SolidId(0))
+                .is_ok_and(|solid| solid.voids.is_empty());
+        let Some(bounds) = one_solid.then(|| operand_bounds(body)).flatten() else {
+            return Ok(None);
+        };
+        boxes.push(bounds);
+    }
+    // A sweep along x: once a box starts past another's end, every later
+    // box does too, and clears it on x.
+    let mut order: Vec<usize> = (0..boxes.len()).collect();
+    order.sort_by(|&i, &j| boxes[i].0.x.total_cmp(&boxes[j].0.x).then(i.cmp(&j)));
+    for (k, &i) in order.iter().enumerate() {
+        for &j in &order[k + 1..] {
+            if boxes[j].0.x - boxes[i].1.x > t.linear {
+                break;
+            }
+            if !aabbs_clear_gap(boxes[i], boxes[j], t.linear) {
+                return Ok(None);
+            }
+        }
+    }
+    let mut body = Body::new();
+    let mut uses = Vec::new();
+    let mut tolerance: f64 = 0.0;
+    for operand in bodies {
+        uses.extend(append_operand(&mut body, operand, false)?);
+        let solid = operand.solid(SolidId(0)).map_err(|_| BoolError::Missing)?;
+        let shell = operand
+            .shell_tolerance(solid.shell)
+            .map_err(|_| BoolError::Missing)?;
+        tolerance = tolerance.max(shell);
+    }
+    let shell = body.add_shell(uses, tolerance);
+    body.add_solid(shell)
+        .ok_or_else(|| BoolError::InvalidResult("fused solid rejected".into()))?;
+    validate(&body, t, false)?;
+    Ok(Some(body))
+}
+
 /// The coarser of the two operands' solid shell tolerances (a copy or a
 /// merge inherits the coarser of the shells it carries).
 fn operand_shell_tolerance(a: &Body, b: &Body) -> Result<f64, BoolError> {
@@ -10119,50 +10175,14 @@ mod same_domain_tests {
 }
 
 /// Builds the builder-stage piece table from a finished split engine.
-/// A box holding the curve over `[lo, hi]`: exact for a line segment, the
-/// whole conic for a circle or ellipse, the control net for a spline (its
-/// convex hull holds it, weights being positive); `None` for other curves.
+/// A box holding the curve over `[lo, hi]`, where its type gives one
+/// ([`ocad_topoalgo::curve_bounds`]).
 pub(crate) fn curve_span_box(
     curve: &Curve3,
     lo: f64,
     hi: f64,
 ) -> Option<(Point3<f64>, Point3<f64>)> {
-    let around =
-        |center: Point3<f64>, extent: Vector3<f64>| Some((center - extent, center + extent));
-    let conic = |x: Vector3<f64>, y: Vector3<f64>, a: f64, b: f64| {
-        Vector3::from_fn(|i, _| (a * x[i]).hypot(b * y[i]))
-    };
-    match curve {
-        Curve3::Line(line) => {
-            let (p, q) = (line.point(lo), line.point(hi));
-            Some((p.inf(&q), p.sup(&q)))
-        }
-        Curve3::Circle(circle) => around(
-            circle.center(),
-            conic(
-                circle.x_dir(),
-                circle.y_dir(),
-                circle.radius(),
-                circle.radius(),
-            ),
-        ),
-        Curve3::Ellipse(ellipse) => around(
-            ellipse.center(),
-            conic(
-                ellipse.x_dir(),
-                ellipse.y_dir(),
-                ellipse.major_radius(),
-                ellipse.minor_radius(),
-            ),
-        ),
-        Curve3::Spline(spline) => {
-            let mut points = spline.controls().iter().map(|c| Point3::new(c.x, c.y, c.z));
-            let first = points.next()?;
-            Some(points.fold((first, first), |(low, high), p| (low.inf(&p), high.sup(&p))))
-        }
-        Curve3::Trimmed(trimmed) => curve_span_box(&trimmed.basis, lo, hi),
-        _ => None,
-    }
+    ocad_topoalgo::curve_bounds(curve, (lo, hi)).map(|bounds| (bounds.min, bounds.max))
 }
 
 pub(crate) fn split_table_to_split(
@@ -10791,5 +10811,84 @@ mod table_split {
             }
         }
         Ok(split)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod fuse_disjoint_tests {
+    use super::*;
+    use ocad_build::prim::{box_solid, cylinder_solid};
+    use ocad_build::transformed_body;
+    use ocad_math::Rigid3;
+
+    fn volume(body: &Body, t: &Tolerances) -> f64 {
+        ocad_topoalgo::solid_volume(body, SolidId(0), t).unwrap()
+    }
+
+    /// A rod of radius 2 through a plate 5 thick, standing at `(x, y)`.
+    fn rod(x: f64, y: f64) -> Body {
+        let rod = cylinder_solid(2.0, 7.0).unwrap();
+        transformed_body(
+            &rod,
+            &Rigid3::new(nalgebra::Matrix3::identity(), Vector3::new(x, y, -1.0)),
+        )
+    }
+
+    #[test]
+    fn apart_bodies_fuse_by_copying_and_touching_ones_do_not() {
+        let t = Tolerances::spike();
+        let boxes: Vec<Body> = (0..3)
+            .map(|i| box_solid([3.0 * i as f64, 0.0, 0.0], 2.0, 2.0, 2.0).unwrap())
+            .collect();
+        let refs: Vec<&Body> = boxes.iter().collect();
+        let fused = fuse_disjoint(&refs, &t)
+            .unwrap()
+            .expect("three boxes apart");
+        assert_eq!(fused.topo().len_solids(), 1);
+        assert!((volume(&fused, &t) - 24.0).abs() < 1e-9);
+        // Boxes that meet face to face are not proved apart.
+        let touching = [
+            box_solid([0.0; 3], 2.0, 2.0, 2.0).unwrap(),
+            box_solid([2.0, 0.0, 0.0], 2.0, 2.0, 2.0).unwrap(),
+        ];
+        let refs: Vec<&Body> = touching.iter().collect();
+        assert!(fuse_disjoint(&refs, &t).unwrap().is_none());
+        assert!(fuse_disjoint(&refs[..1], &t).unwrap().is_none(), "one body");
+    }
+
+    /// The suite's `booleans/patterns/holes-in-one-operation` in small: a
+    /// plate cut by a grid of rods at once, through their fusion, is the
+    /// plate cut by each in turn.
+    #[test]
+    fn a_plate_cut_by_fused_rods_is_the_plate_cut_by_each() {
+        let t = Tolerances::spike();
+        let plate = box_solid([0.0; 3], 40.0, 40.0, 5.0).unwrap();
+        let rods: Vec<Body> = (0..9)
+            .map(|k| rod(6.0 + 12.0 * (k / 3) as f64, 6.0 + 12.0 * (k % 3) as f64))
+            .collect();
+        let refs: Vec<&Body> = rods.iter().collect();
+        let tool = fuse_disjoint(&refs, &t).unwrap().expect("rods apart");
+        let at_once = crate::builder::boolean_with_builder(BoolOp::Cut, &plate, &tool, &t).unwrap();
+        let mut in_turn = plate.clone();
+        for rod in &rods {
+            in_turn = crate::builder::boolean_with_builder(BoolOp::Cut, &in_turn, rod, &t).unwrap();
+        }
+        let want = 40.0 * 40.0 * 5.0 - 9.0 * std::f64::consts::PI * 4.0 * 5.0;
+        assert!(
+            (volume(&at_once, &t) - want).abs() < 1e-7,
+            "{}",
+            volume(&at_once, &t)
+        );
+        assert!(
+            (volume(&in_turn, &t) - want).abs() < 1e-7,
+            "{}",
+            volume(&in_turn, &t)
+        );
+        assert_eq!(
+            at_once.topo().len_faces(),
+            in_turn.topo().len_faces(),
+            "the same faces either way"
+        );
     }
 }

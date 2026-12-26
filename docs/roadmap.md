@@ -42,7 +42,7 @@
 
 | 项 | 现状 | 主要差距 |
 |---|---|---|
-| brep-conformance | adapter (`xtask/src/conformance_adapter.rs`) 接线 41/60 个协议函数 (2026-12-25 G1 补 `centroid`/`inertia`/`betti`/`transform` (刚体、镜像、缩放)/`raycast`/`split`/`section_area`/`closest`/`normal`/`curvature`/`distance`/`interference`/`section`/`display`/`project`; 2026-12-26 补 `extrude`/`fillet`/`chamfer`/`chamfer_two`/`chamfer_distances`/`offset`/`shell`); 本地自写 box-box family 60/60; 套件手写 STEP 夹具 16/18 (两个失败是 12-24 之后的回退); 第一份官方成绩 (2026-12-26, 不含 NIST) pass 1,165 (22.7%); **最新 (run d, 2026-12-26): 5,136 例, pass 2,089 (40.7%), fail 1,007, refused 303, unsupported 1,732, crash 0, 全套 55 分钟** (`docs/conformance-results/`) | 其余 19 个函数; B1 合法性、B18 未拒的非法输入等失败 (见成绩摘要的先修方向) |
+| brep-conformance | adapter (`xtask/src/conformance_adapter.rs`) 接线 41/60 个协议函数 (2026-12-25 G1 补 `centroid`/`inertia`/`betti`/`transform` (刚体、镜像、缩放)/`raycast`/`split`/`section_area`/`closest`/`normal`/`curvature`/`distance`/`interference`/`section`/`display`/`project`; 2026-12-26 补 `extrude`/`fillet`/`chamfer`/`chamfer_two`/`chamfer_distances`/`offset`/`shell`); 本地自写 box-box family 60/60; 套件手写 STEP 夹具 16/18 (两个失败是 12-24 之后的回退); 第一份官方成绩 (2026-12-26, 不含 NIST) pass 1,165 (22.7%); **最新 (run e, 2026-12-26): 5,136 例, pass 2,094 (40.8%), fail 1,007, refused 303, unsupported 1,732, crash 0, 无超时, 全套 53 分钟** (`docs/conformance-results/`) | 其余 19 个函数; B1 合法性、B18 未拒的非法输入等失败 (见成绩摘要的先修方向) |
 | SolidCraft | `ocad-adapt` 空壳; `cargo xtask solidcraft-corpus` 编目 v0.60.2 的语料 | 前置条件全缺 (下三行); 版本要重新固定 |
 | 命名 | 建模操作不输出溯源 (`ocad-modeling` 里没有溯源类型); `ocad` 门面是空壳 | N-02、N-09、N-10、N-12 |
 | 容差 | `ocad-math` 有 `Tolerances`; 没有每实体偏差字段, 没有策略接口 | TL-01、TL-02、TL-03 |

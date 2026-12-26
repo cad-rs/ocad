@@ -230,6 +230,17 @@ pub(crate) fn faces_bounds(body: &Body, faces: &[FaceId]) -> Option<BodyBounds> 
     accumulator.bounds()
 }
 
+/// A box that holds `curve` over `range`: exact for a line segment, the
+/// whole conic for a circle or ellipse, the control net for a spline (its
+/// convex hull holds it, weights being positive), and the basis's box grown
+/// by the distance for an offset curve; `None` where no such box is known.
+pub fn curve_bounds(curve: &Curve3, range: (f64, f64)) -> Option<BodyBounds> {
+    let mut out = Accumulator::default();
+    include_curve(curve, range, 0, &mut out)
+        .then(|| out.bounds())
+        .flatten()
+}
+
 /// Conservative axis-aligned bounds of `body`, or `None` when the body has no
 /// bounded geometry or contains a carrier without a conservative bound.
 pub fn body_bounds(body: &Body) -> Option<BodyBounds> {

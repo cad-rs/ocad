@@ -31,7 +31,7 @@ pub use crate::domain::{
     surface_param_spans, surface_to_uv, surface_to_uv_seeded, swept_loop_density_integral,
     swept_ray_carrier_hits, swept_surface_distance, uv_to_surface_point,
 };
-pub use bounds::{BodyBounds, body_bounds, body_bounds_tight};
+pub use bounds::{BodyBounds, body_bounds, body_bounds_tight, curve_bounds};
 pub use classify::{
     ClassifyCache, ClassifyError, PointClass, RayFaceHit, RayFaceHits, SplineRayGrid,
     classify_point, classify_point_cached, classify_point_in_body, ray_face_hits,

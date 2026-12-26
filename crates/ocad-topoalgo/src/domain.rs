@@ -1970,30 +1970,65 @@ fn point_in_domain_impl(
         let domain = SweptFaceDomain::new(body, face)?;
         return domain.classify(u, v, t);
     }
+    // On a plane the uv frame is linear, so an edge's box carried into uv
+    // bounds its uv image: an edge whose box lies farther than the tolerance
+    // from the point holds no boundary point near it, and one whose box
+    // misses the +u ray crosses it nowhere. A face with hundreds of holes
+    // otherwise measured every hole for every point.
+    let plane = match &geometry.surface {
+        Surface::Plane(plane) => Some(plane),
+        _ => None,
+    };
+    let reach = 10.0 * t.linear.max(1.0e-12);
     for uses in loops {
         for use_ in &uses.uses {
             let edge_geometry = body.edge(use_.edge).map_err(|_| DomainError::Missing)?;
+            let (mut near, mut on_ray) = (true, true);
+            if let Some(plane) = plane
+                && let Some(bounds) =
+                    crate::bounds::curve_bounds(&edge_geometry.curve, edge_geometry.range)
+            {
+                let span = |axis: Vector3<f64>| {
+                    let mut low = -plane.origin().coords.dot(&axis);
+                    let mut high = low;
+                    for i in 0..3 {
+                        let (a, b) = (axis[i] * bounds.min[i], axis[i] * bounds.max[i]);
+                        low += a.min(b);
+                        high += a.max(b);
+                    }
+                    (low - reach, high + reach)
+                };
+                let (u0, u1) = span(plane.u_dir());
+                let (v0, v1) = span(plane.v_dir());
+                let level = v >= v0 && v <= v1;
+                near = level && u >= u0 && u <= u1;
+                on_ray = level && u <= u1;
+            }
             // Boundary proximity first: within tolerance of the uv image
             // means the point is on the face boundary.
-            let dist = edge_uv_distance(
-                &geometry.surface,
-                &edge_geometry.curve,
-                edge_geometry.range,
-                u,
-                v,
-                t,
-            )?;
-            if dist <= t.linear {
-                return Ok(DomainSide::OnBoundary);
+            if near {
+                let dist = edge_uv_distance(
+                    &geometry.surface,
+                    &edge_geometry.curve,
+                    edge_geometry.range,
+                    u,
+                    v,
+                    t,
+                )?;
+                if dist <= t.linear {
+                    return Ok(DomainSide::OnBoundary);
+                }
             }
-            crossings += count_ray_crossing(
-                &geometry.surface,
-                &edge_geometry.curve,
-                edge_geometry.range,
-                u,
-                v,
-                t,
-            )?;
+            if on_ray {
+                crossings += count_ray_crossing(
+                    &geometry.surface,
+                    &edge_geometry.curve,
+                    edge_geometry.range,
+                    u,
+                    v,
+                    t,
+                )?;
+            }
         }
     }
     if crossings % 2 == 1 {
