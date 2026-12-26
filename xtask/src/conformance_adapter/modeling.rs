@@ -154,6 +154,11 @@ fn profile_segment(segment: &Value) -> Result<Curve2, Refusal> {
 
 /// The wire `profile` on the frame's xy plane.
 fn profile_field(request: &Value, frame: &Frame) -> Result<Profile, Refusal> {
+    profile_on(request, frame, frame.y)
+}
+
+/// The request's `profile` drawn on the plane of the frame's x and `up`.
+fn profile_on(request: &Value, frame: &Frame, up: Vector3<f64>) -> Result<Profile, Refusal> {
     let loops = request
         .get("profile")
         .and_then(Value::as_array)
@@ -169,9 +174,31 @@ fn profile_field(request: &Value, frame: &Frame) -> Result<Profile, Refusal> {
                 .collect::<Result<Vec<_>, _>>()
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let plane = Plane::try_new(Point3::from(frame.origin), frame.x, frame.y)
+    let plane = Plane::try_new(Point3::from(frame.origin), frame.x, up)
         .map_err(|_| Refusal::invalid("the frame's axes span no plane"))?;
     Ok(Profile::new(plane, loops))
+}
+
+pub(super) fn cmd_revolve(adapter: &mut Adapter, request: &Value) -> Reply {
+    making(adapter, request, |adapter, request| {
+        let frame = parse_frame(request)?;
+        let angle = number_field(request, "angle")?;
+        if angle.is_nan() || angle <= 0.0 || angle > std::f64::consts::TAU * (1.0 + 1.0e-12) {
+            return Err(Refusal::invalid("revolve requires 0 < angle ≤ 2π"));
+        }
+        // The profile's first coordinate runs out along x, its second along
+        // z; the turn is right-handed about z, from x toward y, which on a
+        // mirrored frame is the right-handed turn about x × y.
+        let profile = profile_on(request, &frame, frame.z)?;
+        ocad_modeling::revolve(
+            &profile,
+            Point3::from(frame.origin),
+            frame.x.cross(&frame.y),
+            angle.min(std::f64::consts::TAU),
+            &adapter.tolerances,
+        )
+        .map_err(operation_refusal)
+    })
 }
 
 pub(super) fn cmd_extrude(adapter: &mut Adapter, request: &Value) -> Reply {
@@ -411,6 +438,52 @@ mod tests {
         let spline = json!({"cmd": "extrude", "frame": frame(), "height": 1.0,
             "profile": [[{"spline": {"degree": 3, "knots": [], "ctrl": []}}]]});
         assert_eq!(refused(&mut adapter, spline), RefusalKind::Unsupported);
+    }
+
+    /// The protocol's lathe: the example ring, a ball from a half disc and
+    /// its axis, the same ring about the world x axis and turned half way,
+    /// each a valid solid of the Pappus volume; a profile across the axis is
+    /// invalid.
+    #[test]
+    fn revolved_profiles_are_valid_solids_of_revolution() {
+        let mut adapter = Adapter::new();
+        let ring = json!([[{"line": [[5.0, 0.0], [8.0, 0.0]]}, {"line": [[8.0, 0.0], [8.0, 4.0]]},
+            {"line": [[8.0, 4.0], [5.0, 4.0]]}, {"line": [[5.0, 4.0], [5.0, 0.0]]}]]);
+        let s = ok(
+            &mut adapter,
+            json!({"cmd": "revolve", "frame": frame(), "profile": ring, "angle": 2.0 * PI}),
+        );
+        valid(&mut adapter, &s);
+        close(volume(&mut adapter, &s), PI * (64.0 - 25.0) * 4.0);
+        let ball = json!([[{"arc": {"center": [0.0, 0.0], "radius": 2.0, "start": -PI / 2.0,
+            "sweep": PI}}, {"line": [[0.0, 2.0], [0.0, -2.0]]}]]);
+        let s = ok(
+            &mut adapter,
+            json!({"cmd": "revolve", "frame": frame(), "profile": ball, "angle": 2.0 * PI}),
+        );
+        valid(&mut adapter, &s);
+        close(volume(&mut adapter, &s), 32.0 * PI / 3.0);
+        let about_x = json!({"origin": [1.0, 2.0, 3.0], "x": [0.0, 1.0, 0.0],
+            "y": [0.0, 0.0, 1.0], "z": [1.0, 0.0, 0.0]});
+        let s = ok(
+            &mut adapter,
+            json!({"cmd": "revolve", "frame": about_x, "profile": ring, "angle": 2.0 * PI}),
+        );
+        valid(&mut adapter, &s);
+        close(volume(&mut adapter, &s), PI * (64.0 - 25.0) * 4.0);
+        let bounds = ok(&mut adapter, json!({"cmd": "bounding_box", "s": s}));
+        assert_eq!(bounds, json!([[1.0, -6.0, -5.0], [5.0, 10.0, 11.0]]));
+        let half = ok(
+            &mut adapter,
+            json!({"cmd": "revolve", "frame": frame(), "profile": ring, "angle": PI}),
+        );
+        valid(&mut adapter, &half);
+        close(volume(&mut adapter, &half), PI * (64.0 - 25.0) * 2.0);
+        let across = json!([[{"line": [[-1.0, 0.0], [2.0, 0.0]]}, {"line": [[2.0, 0.0], [2.0, 1.0]]},
+            {"line": [[2.0, 1.0], [-1.0, 1.0]]}, {"line": [[-1.0, 1.0], [-1.0, 0.0]]}]]);
+        let request =
+            json!({"cmd": "revolve", "frame": frame(), "profile": across, "angle": 2.0 * PI});
+        assert_eq!(refused(&mut adapter, request), RefusalKind::Invalid);
     }
 
     #[test]

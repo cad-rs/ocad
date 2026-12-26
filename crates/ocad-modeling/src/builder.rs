@@ -2841,6 +2841,7 @@ fn build_boolean_result(fuse: &FuseBuild, op: BoolOp, t: &Tolerances) -> Result<
                     &BTreeSet::new(),
                     None,
                 );
+                let mut shells: Vec<FaceList> = Vec::new();
                 for component in components {
                     let mut seen = BTreeSet::new();
                     let shell: Vec<(FaceId, bool)> = component
@@ -2853,8 +2854,9 @@ fn build_boolean_result(fuse: &FuseBuild, op: BoolOp, t: &Tolerances) -> Result<
                     for &(face, flip) in &shell {
                         selected_faces.entry(face).or_insert(flip);
                     }
-                    shell_groups.push((shell, Vec::new()));
+                    shells.push(shell);
                 }
+                shell_groups.extend(attach_voids(fuse, shells, t));
             }
         }
         BoolOp::Cut | BoolOp::Common => {
@@ -3031,6 +3033,95 @@ fn build_boolean_result(fuse: &FuseBuild, op: BoolOp, t: &Tolerances) -> Result<
             .map_err(|e| BoolError::InvalidResult(format!("result solid rejected: {e}")))?;
     }
     Ok(builder.build())
+}
+
+/// One shell's face occurrences, each face with whether it is flipped.
+type ShellFaces = Vec<(FaceId, bool)>;
+
+/// A solid's outer shell and its cavities.
+type ShellGroup = (ShellFaces, Vec<ShellFaces>);
+
+/// The fused result's shells as solids: an inward shell (its signed volume
+/// negative, a cavity wall) becomes a void of the smallest outward shell
+/// that holds it, as the general fuse attaches its cells' cavities; every
+/// other shell bounds a solid of its own. Without this a cavity of an
+/// operand, kept by a union with a body inside it (a ball in a hollow box),
+/// came out as a solid of negative volume.
+fn attach_voids(fuse: &FuseBuild, shells: Vec<ShellFaces>, t: &Tolerances) -> Vec<ShellGroup> {
+    let volume = |shell: &[(FaceId, bool)]| -> Option<f64> {
+        shell.iter().try_fold(0.0, |sum, &(face, flip)| {
+            let use_ = FaceUse {
+                face,
+                sense: if flip {
+                    Sense::Reversed
+                } else {
+                    Sense::Forward
+                },
+            };
+            ocad_topoalgo::face_volume(&fuse.body, &use_, t)
+                .ok()
+                .map(|v| sum + v)
+        })
+    };
+    let volumes: Vec<Option<f64>> = shells.iter().map(|shell| volume(shell)).collect();
+    if !volumes.iter().any(|v| v.is_some_and(|v| v < 0.0)) {
+        return shells
+            .into_iter()
+            .map(|shell| (shell, Vec::new()))
+            .collect();
+    }
+    let mut probe = fuse.body.clone();
+    let solids: Vec<Option<SolidId>> = shells
+        .iter()
+        .zip(&volumes)
+        .map(|(shell, v)| {
+            v.is_some_and(|v| v > 0.0)
+                .then(|| add_probe_solid(&mut probe, shell, t.linear))
+                .flatten()
+        })
+        .collect();
+    let mut cache = ClassifyCache::new();
+    let mut voids: Vec<Vec<usize>> = vec![Vec::new(); shells.len()];
+    let mut attached = vec![false; shells.len()];
+    for (index, shell) in shells.iter().enumerate() {
+        if !volumes[index].is_some_and(|v| v < 0.0) {
+            continue;
+        }
+        let Some(sample) = shell
+            .first()
+            .and_then(|(face, _)| fuse.faces.get(face))
+            .map(|def| def.sample)
+        else {
+            continue;
+        };
+        let holder = solids
+            .iter()
+            .enumerate()
+            .filter_map(|(i, solid)| Some((i, (*solid)?)))
+            .filter(|&(_, solid)| {
+                matches!(
+                    classify_point_cached(&probe, solid, sample, t, &mut cache),
+                    Ok(PointClass::Inside)
+                )
+            })
+            .min_by(|a, b| {
+                let (va, vb) = (volumes[a.0].unwrap_or(0.0), volumes[b.0].unwrap_or(0.0));
+                va.total_cmp(&vb).then(a.0.cmp(&b.0))
+            });
+        if let Some((holder, _)) = holder {
+            voids[holder].push(index);
+            attached[index] = true;
+        }
+    }
+    let mut groups = Vec::new();
+    for (index, shell) in shells.iter().enumerate() {
+        if attached[index] {
+            continue;
+        }
+        let cavities = voids[index].iter().map(|&v| shells[v].clone()).collect();
+        groups.push((shell.clone(), cavities));
+    }
+    groups
 }
 
 /// Whether two face images with equal edge sets are the same domain. The

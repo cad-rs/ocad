@@ -314,8 +314,11 @@ fn nearest_feet(
     point: Point3<f64>,
     tolerances: &Tolerances,
 ) -> Result<Vec<crate::nearest::FaceFoot>, QueryError> {
-    let mut feet = crate::nearest::face_feet(body, point, tolerances)?;
-    feet.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+    // Every caller reads the nearest foot, or the feet within ten times the
+    // linear tolerance of it: faces farther than that need no search.
+    let margin = 100.0 * tolerances.linear.max(1.0e-12);
+    let mut feet = crate::nearest::near_face_feet(body, point, margin, tolerances)?;
+    feet.sort_by(|a, b| a.distance.total_cmp(&b.distance).then(a.face.cmp(&b.face)));
     Ok(feet)
 }
 
@@ -604,6 +607,26 @@ pub fn raycast(
     direction: Vector3<f64>,
     tolerances: &Tolerances,
 ) -> Result<Vec<f64>, QueryError> {
+    raycast_cached(
+        body,
+        origin,
+        direction,
+        tolerances,
+        &mut crate::classify::ClassifyCache::new(),
+    )
+}
+
+/// [`raycast`] backed by a per-body cache of the faces' ray tables, for a
+/// caller casting many rays at one body: each spline face's seed grid and
+/// each swept face's domain are built once, not once per ray (a filleted
+/// part took some 60 ms a ray).
+pub fn raycast_cached(
+    body: &Body,
+    origin: Point3<f64>,
+    direction: Vector3<f64>,
+    tolerances: &Tolerances,
+    cache: &mut crate::classify::ClassifyCache,
+) -> Result<Vec<f64>, QueryError> {
     let length = direction.norm();
     if !(length.is_finite() && length > 0.0) || !origin.coords.iter().all(|c| c.is_finite()) {
         return Err(QueryError::InvalidInput {
@@ -627,10 +650,20 @@ pub fn raycast(
     }
     let mut distances = Vec::new();
     for face in faces {
-        let hits = crate::classify::ray_face_hits(body, FaceId(face), origin, unit, tolerances)
-            .map_err(|error| QueryError::UnsupportedGeometry {
-                reason: format!("ray against face {face}: {error}"),
-            })?;
+        let unsupported = |error: crate::classify::ClassifyError| QueryError::UnsupportedGeometry {
+            reason: format!("ray against face {face}: {error}"),
+        };
+        let (swept, grid) = cache.ray_tables(body, FaceId(face)).map_err(unsupported)?;
+        let hits = crate::classify::ray_face_hits_prepared(
+            body,
+            FaceId(face),
+            origin,
+            unit,
+            tolerances,
+            swept,
+            grid,
+        )
+        .map_err(unsupported)?;
         for hit in hits.hits {
             if hit.side != crate::domain::DomainSide::Outside && hit.distance >= -tolerances.linear
             {

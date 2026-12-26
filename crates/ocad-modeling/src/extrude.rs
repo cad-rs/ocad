@@ -33,13 +33,13 @@ use ocad_topo::{EdgeId, EdgeUse, FaceUse, Loop, Sense, VertexId};
 
 use crate::operations::{ExtrudeOptions, OperationError, Profile};
 
-mod region;
+pub(crate) mod region;
 
 const TAU: f64 = std::f64::consts::TAU;
 
 /// One profile segment in the extrusion frame's `(x, y)` coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Piece {
+pub(crate) enum Piece {
     /// From `a` to `b`.
     Line { a: Point2<f64>, b: Point2<f64> },
     /// From the angle `start` about `center`, turning `sweep` radians,
@@ -53,7 +53,7 @@ enum Piece {
 }
 
 impl Piece {
-    fn start(&self) -> Point2<f64> {
+    pub(crate) fn start(&self) -> Point2<f64> {
         match *self {
             Piece::Line { a, .. } => a,
             Piece::Arc {
@@ -65,7 +65,7 @@ impl Piece {
         }
     }
 
-    fn end(&self) -> Point2<f64> {
+    pub(crate) fn end(&self) -> Point2<f64> {
         match *self {
             Piece::Line { b, .. } => b,
             Piece::Arc {
@@ -132,13 +132,13 @@ impl Piece {
     }
 }
 
-fn invalid(reason: impl Into<String>) -> OperationError {
+pub(crate) fn invalid(reason: impl Into<String>) -> OperationError {
     OperationError::InvalidInput {
         reason: reason.into(),
     }
 }
 
-fn unsupported(reason: impl Into<String>) -> OperationError {
+pub(crate) fn unsupported(reason: impl Into<String>) -> OperationError {
     OperationError::UnsupportedGeometry {
         reason: reason.into(),
     }
@@ -198,7 +198,10 @@ fn piece(segment: &Curve2) -> Result<Piece, OperationError> {
 
 /// The loops as pieces in the extrusion frame, the outer turned
 /// counter-clockwise and the holes clockwise.
-fn oriented_loops(profile: &Profile, flip: bool) -> Result<Vec<Vec<Piece>>, OperationError> {
+pub(crate) fn oriented_loops(
+    profile: &Profile,
+    flip: bool,
+) -> Result<Vec<Vec<Piece>>, OperationError> {
     let mut loops = Vec::with_capacity(profile.loops.len());
     for (index, segments) in profile.loops.iter().enumerate() {
         if segments.is_empty() {
@@ -225,7 +228,7 @@ fn oriented_loops(profile: &Profile, flip: bool) -> Result<Vec<Vec<Piece>>, Oper
 }
 
 /// The size of the profile, for its closure tolerance.
-fn extent(loops: &[Vec<Piece>]) -> f64 {
+pub(crate) fn extent(loops: &[Vec<Piece>]) -> f64 {
     let mut size: f64 = 0.0;
     for p in loops.iter().flatten() {
         let a = p.start();
@@ -240,15 +243,15 @@ fn extent(loops: &[Vec<Piece>]) -> f64 {
 }
 
 /// The extrusion frame: profile origin, in-plane axes, and normal.
-struct Frame {
-    origin: Point3<f64>,
-    x: Vector3<f64>,
-    y: Vector3<f64>,
-    z: Vector3<f64>,
+pub(crate) struct Frame {
+    pub(crate) origin: Point3<f64>,
+    pub(crate) x: Vector3<f64>,
+    pub(crate) y: Vector3<f64>,
+    pub(crate) z: Vector3<f64>,
 }
 
 impl Frame {
-    fn at(&self, p: Point2<f64>, lift: Vector3<f64>) -> Point3<f64> {
+    pub(crate) fn at(&self, p: Point2<f64>, lift: Vector3<f64>) -> Point3<f64> {
         self.origin + p.x * self.x + p.y * self.y + lift
     }
 
@@ -272,7 +275,7 @@ fn built(error: ocad_build::BuildError) -> OperationError {
 }
 
 /// One segment's edge on the cap at `lift`.
-fn cap_edge(
+pub(crate) fn cap_edge(
     b: &mut BodyBuilder,
     frame: &Frame,
     piece: &Piece,
@@ -316,7 +319,7 @@ fn cap_edge(
     }
 }
 
-fn used(edge: EdgeId, forward: bool) -> EdgeUse {
+pub(crate) fn used(edge: EdgeId, forward: bool) -> EdgeUse {
     EdgeUse {
         edge,
         sense: if forward {

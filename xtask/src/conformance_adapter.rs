@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 mod modeling;
 use modeling::{
     cmd_chamfer, cmd_chamfer_distances, cmd_chamfer_two, cmd_extrude, cmd_fillet, cmd_offset,
-    cmd_shell,
+    cmd_revolve, cmd_shell,
 };
 
 /// The protocol version this adapter speaks: `hello` reports it.
@@ -111,6 +111,7 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "torus",
     "cone",
     "extrude",
+    "revolve",
     "union",
     "intersection",
     "difference",
@@ -1096,13 +1097,19 @@ fn cmd_betti(adapter: &mut Adapter, request: &Value) -> Reply {
 fn cast_ray(
     adapter: &Adapter,
     body: &Body,
-    origin: &Value,
-    direction: &Value,
+    (origin, direction): (&Value, &Value),
+    cache: &mut ClassifyCache,
 ) -> Result<Vec<f64>, Refusal> {
     let origin = vector(origin, "origin")?;
     let direction = vector(direction, "direction")?;
-    ocad_topoalgo::raycast(body, Point3::from(origin), direction, &adapter.tolerances)
-        .map_err(query_refusal)
+    ocad_topoalgo::raycast_cached(
+        body,
+        Point3::from(origin),
+        direction,
+        &adapter.tolerances,
+        cache,
+    )
+    .map_err(query_refusal)
 }
 
 fn cmd_raycast(adapter: &mut Adapter, request: &Value) -> Reply {
@@ -1115,13 +1122,16 @@ fn cmd_raycast(adapter: &mut Adapter, request: &Value) -> Reply {
             return Reply::err(Refusal::invalid("`rays` is not an array"));
         };
         let mut answers = Vec::with_capacity(rays.len());
+        // One cache for every ray of the request: the faces' ray tables
+        // are built once.
+        let mut cache = ClassifyCache::new();
         for (index, ray) in rays.iter().enumerate() {
             let Some([origin, direction]) = ray.as_array().map(Vec::as_slice) else {
                 return Reply::err(Refusal::invalid(format!(
                     "`rays[{index}]` is not an origin and a direction"
                 )));
             };
-            match cast_ray(adapter, &body, origin, direction) {
+            match cast_ray(adapter, &body, (origin, direction), &mut cache) {
                 Ok(distances) => answers.push(distances),
                 Err(error) => return Reply::err(error),
             }
@@ -1131,7 +1141,12 @@ fn cmd_raycast(adapter: &mut Adapter, request: &Value) -> Reply {
     let (Some(origin), Some(direction)) = (request.get("origin"), request.get("direction")) else {
         return Reply::err(Refusal::invalid("`origin` and `direction` are required"));
     };
-    match cast_ray(adapter, &body, origin, direction) {
+    match cast_ray(
+        adapter,
+        &body,
+        (origin, direction),
+        &mut ClassifyCache::new(),
+    ) {
         Ok(distances) => Reply::Ok(json!(distances)),
         Err(error) => Reply::err(error),
     }
@@ -1605,8 +1620,8 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "revolve",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_revolve,
     },
     Command {
         name: "screw",
@@ -2343,6 +2358,7 @@ mod tests {
                 "torus",
                 "cone",
                 "extrude",
+                "revolve",
                 "union",
                 "intersection",
                 "difference",

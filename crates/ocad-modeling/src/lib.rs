@@ -24,6 +24,7 @@ pub mod offset;
 pub mod operations;
 pub mod pcurve;
 pub mod port;
+pub(crate) mod revolve;
 pub mod slice;
 pub mod trace;
 

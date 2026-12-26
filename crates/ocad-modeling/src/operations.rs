@@ -99,10 +99,14 @@ pub fn extrude(
     crate::extrude::extrude_profile(profile, direction, distance, options, tolerances)
 }
 
-/// Revolves a planar profile about an axis by `angle` radians.
+/// Revolves a planar profile about an axis by `angle` radians, turning
+/// right-handed about `axis_dir`.
 ///
-/// API placeholder: returns [`OperationError::NotImplemented`] until the
-/// revolution implementation lands.
+/// The profile's plane must hold the axis, its `u` measured out from the
+/// axis and its `v` along it, and the profile must not cross the axis. A
+/// whole turn of straight segments and circle arcs is built, with planar,
+/// cylindrical, conical, spherical and toroidal faces; a part turn returns
+/// [`OperationError::UnsupportedGeometry`] in this slice.
 pub fn revolve(
     profile: &Profile,
     axis_origin: Point3<f64>,
@@ -110,10 +114,7 @@ pub fn revolve(
     angle: f64,
     tolerances: &Tolerances,
 ) -> Result<Body, OperationError> {
-    let _ = (profile, axis_origin, axis_dir, angle, tolerances);
-    Err(OperationError::NotImplemented {
-        operation: "revolve",
-    })
+    crate::revolve::revolve_profile(profile, axis_origin, axis_dir, angle, tolerances)
 }
 
 /// Sweeps a planar profile along a path of curve segments.
@@ -247,6 +248,7 @@ mod tests {
             extrude(&profile, Vector3::z(), 5.0, &options, &tolerances),
             Err(OperationError::UnsupportedGeometry { .. })
         ));
+        // The sample profile's plane does not hold the z axis.
         assert!(matches!(
             revolve(
                 &profile,
@@ -255,9 +257,7 @@ mod tests {
                 std::f64::consts::TAU,
                 &tolerances
             ),
-            Err(OperationError::NotImplemented {
-                operation: "revolve"
-            })
+            Err(OperationError::UnsupportedGeometry { .. })
         ));
         assert!(matches!(
             sweep(&profile, &[], &SweepOptions::default(), &tolerances),

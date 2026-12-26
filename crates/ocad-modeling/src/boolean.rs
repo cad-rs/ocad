@@ -5722,52 +5722,68 @@ fn face_uv_pieces_raw(
                     vertex_uv.entry(piece.ends.0).or_default().push(piece.uv.0);
                     vertex_uv.entry(piece.ends.1).or_default().push(piece.uv.1);
                 }
+                // The face's window in its own parameters: the boundary
+                // loops' range.
+                let mut window_lo = (f64::INFINITY, f64::INFINITY);
+                let mut window_hi = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+                for &(start, len) in &loop_ranges {
+                    for p in &pieces[start..start + len] {
+                        window_lo.0 = window_lo.0.min(p.uv.0.0).min(p.uv.1.0);
+                        window_hi.0 = window_hi.0.max(p.uv.0.0).max(p.uv.1.0);
+                        window_lo.1 = window_lo.1.min(p.uv.0.1).min(p.uv.1.1);
+                        window_hi.1 = window_hi.1.max(p.uv.0.1).max(p.uv.1.1);
+                    }
+                }
                 for section in &mut sections {
                     let mut shift = (0.0, 0.0);
                     let mut found = (false, false);
-                    for (vertex, uv) in [
-                        (section.ends.0, section.uv.0),
-                        (section.ends.1, section.uv.1),
-                    ] {
-                        let Some(candidates) = vertex_uv.get(&vertex) else {
+                    // A section ends on boundary vertices; each image of an
+                    // end vertex offers a whole-period shift. A vertex on a
+                    // seam has an image on each side of the window, and the
+                    // section belongs on the side its middle lies on: the
+                    // shift that brings the middle into the window wins,
+                    // the least shift among those, and the least of all
+                    // where none does (a section crossing a seam of a torus
+                    // otherwise met its own vertex on the far copy).
+                    for axis in 0..2 {
+                        let period = if axis == 0 { period_u } else { period_v };
+                        if period <= 0.0 {
                             continue;
-                        };
-                        let axis_shift =
-                            |candidate: &(f64, f64), axis: f64, period: f64| -> Option<f64> {
-                                if period <= 0.0 {
-                                    return None;
-                                }
-                                let (raw, target) = if axis == 0.0 {
-                                    (uv.0, candidate.0)
-                                } else {
-                                    (uv.1, candidate.1)
-                                };
-                                Some(((target - raw) / period).round() * period)
+                        }
+                        let pick = |uv: (f64, f64)| if axis == 0 { uv.0 } else { uv.1 };
+                        let (lo, hi) = (pick(window_lo), pick(window_hi));
+                        let middle = 0.5 * (pick(section.uv.0) + pick(section.uv.1));
+                        let slack = 1.0e-9 * period;
+                        let mut best: Option<(bool, f64)> = None;
+                        for (vertex, uv) in [
+                            (section.ends.0, section.uv.0),
+                            (section.ends.1, section.uv.1),
+                        ] {
+                            let Some(candidates) = vertex_uv.get(&vertex) else {
+                                continue;
                             };
-                        if period_u > 0.0 && !found.0 {
-                            let mut best: Option<f64> = None;
                             for candidate in candidates {
-                                if let Some(k) = axis_shift(candidate, 0.0, period_u) {
-                                    if best.is_none_or(|b| k.abs() < b.abs()) {
-                                        best = Some(k);
+                                let k = ((pick(*candidate) - pick(uv)) / period).round() * period;
+                                let inside = lo.is_finite()
+                                    && middle + k >= lo - slack
+                                    && middle + k <= hi + slack;
+                                let better = match best {
+                                    None => true,
+                                    Some((was_inside, was)) => {
+                                        (inside && !was_inside)
+                                            || (inside == was_inside && k.abs() < was.abs())
                                     }
+                                };
+                                if better {
+                                    best = Some((inside, k));
                                 }
-                            }
-                            if let Some(k) = best {
-                                shift.0 = k;
-                                found.0 = true;
                             }
                         }
-                        if period_v > 0.0 && !found.1 {
-                            let mut best: Option<f64> = None;
-                            for candidate in candidates {
-                                if let Some(k) = axis_shift(candidate, 1.0, period_v) {
-                                    if best.is_none_or(|b| k.abs() < b.abs()) {
-                                        best = Some(k);
-                                    }
-                                }
-                            }
-                            if let Some(k) = best {
+                        if let Some((_, k)) = best {
+                            if axis == 0 {
+                                shift.0 = k;
+                                found.0 = true;
+                            } else {
                                 shift.1 = k;
                                 found.1 = true;
                             }
@@ -10857,6 +10873,50 @@ mod fuse_disjoint_tests {
         assert!(fuse_disjoint(&refs[..1], &t).unwrap().is_none(), "one body");
     }
 
+    /// The suite's `booleans/sequences/separate-islands`: a box hollowed by
+    /// a ball, united with a smaller ball inside the hollow, is two solids,
+    /// the box keeping its cavity and the small ball apart within it.
+    #[test]
+    fn a_ball_united_inside_a_hollow_box_leaves_the_cavity_a_void() {
+        use ocad_build::prim::sphere_solid;
+        let t = Tolerances::spike();
+        let side = 10.436472246484787;
+        let at = |body: Body, p: [f64; 3]| {
+            transformed_body(
+                &body,
+                &Rigid3::new(nalgebra::Matrix3::identity(), Vector3::from(p)),
+            )
+        };
+        let half = 0.5 * side;
+        let hollow = crate::builder::boolean_with_builder(
+            BoolOp::Cut,
+            &box_solid([0.0; 3], side, side, side).unwrap(),
+            &at(sphere_solid(4.07805566793262).unwrap(), [half, half, half]),
+            &t,
+        )
+        .unwrap();
+        let ball = at(
+            sphere_solid(2.8327081804556293).unwrap(),
+            [5.577788463353158, 6.038462847555064, half],
+        );
+        let united =
+            crate::builder::boolean_with_builder(BoolOp::Fuse, &hollow, &ball, &t).unwrap();
+        assert_eq!(united.topo().len_solids(), 2);
+        let mut total = 0.0;
+        let mut cavities = 0;
+        for index in 0..2 {
+            let solid = SolidId(index);
+            let v = ocad_topoalgo::solid_volume(&united, solid, &t).unwrap();
+            assert!(v > 0.0, "solid {index} has volume {v}");
+            total += v;
+            cavities += united.solid(solid).unwrap().voids.len();
+        }
+        assert_eq!(cavities, 1);
+        let want = side.powi(3) - 4.0 / 3.0 * std::f64::consts::PI * 4.07805566793262f64.powi(3)
+            + 4.0 / 3.0 * std::f64::consts::PI * 2.8327081804556293f64.powi(3);
+        assert!((total - want).abs() < 1e-6 * want, "{total} against {want}");
+    }
+
     /// The suite's `booleans/patterns/holes-in-one-operation` in small: a
     /// plate cut by a grid of rods at once, through their fusion, is the
     /// plate cut by each in turn.
@@ -10889,6 +10949,73 @@ mod fuse_disjoint_tests {
             at_once.topo().len_faces(),
             in_turn.topo().len_faces(),
             "the same faces either way"
+        );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod torus_seam_tests {
+    use super::*;
+    use ocad_build::prim::{box_solid, torus_solid};
+    use ocad_build::transformed_body;
+    use ocad_math::Rigid3;
+
+    /// The suite's `constructions/revolve` torus against a tilted cube: the
+    /// cube's faces cut the tube in closed curves that cross the torus's
+    /// seam. The common, cut and fuse agree with each other and with the
+    /// torus (the common was empty while those sections met their seam
+    /// vertex on the far copy of the seam).
+    #[test]
+    fn sections_across_a_torus_seam_split_the_torus() {
+        let t = Tolerances::spike();
+        let torus = transformed_body(
+            &torus_solid(5.493746163317891, 1.568872122642143).unwrap(),
+            &Rigid3::new(
+                nalgebra::Matrix3::identity(),
+                Vector3::new(0.0, 0.0, 1.9687037021686375),
+            ),
+        );
+        let x = Vector3::new(0.6515690154686249, 0.744233499422302, -0.1468819812600624);
+        let y = Vector3::new(
+            1.3877787807814457e-17,
+            -0.19362515331812552,
+            -0.981075583226151,
+        );
+        let z = Vector3::new(
+            -0.7585893606433239,
+            0.6392384518629699,
+            -0.12616015051745255,
+        );
+        let cube = transformed_body(
+            &box_solid([0.0; 3], 12.0, 12.0, 12.0).unwrap(),
+            &Rigid3::new(
+                nalgebra::Matrix3::from_columns(&[x, y, z]),
+                Vector3::new(-4.209440382795163, -3.050827731523169, 8.686552051416683),
+            ),
+        );
+        let volume = |op: BoolOp| -> f64 {
+            let body = crate::builder::boolean_with_builder(op, &torus, &cube, &t).unwrap();
+            (0..body.topo().len_solids())
+                .map(|i| ocad_topoalgo::solid_volume(&body, SolidId(i as u32), &t).unwrap())
+                .sum()
+        };
+        let ring =
+            2.0 * std::f64::consts::PI.powi(2) * 5.493746163317891 * 1.568872122642143f64.powi(2);
+        let (common, cut, fuse) = (
+            volume(BoolOp::Common),
+            volume(BoolOp::Cut),
+            volume(BoolOp::Fuse),
+        );
+        // The suite samples the common at 118.66 ± 14.9.
+        assert!((common - 118.66).abs() < 14.9, "common {common}");
+        assert!(
+            (common + cut - ring).abs() < 1e-6 * ring,
+            "{common} + {cut} against {ring}"
+        );
+        assert!(
+            (fuse - (ring + 1728.0 - common)).abs() < 1e-6 * fuse,
+            "fuse {fuse}"
         );
     }
 }

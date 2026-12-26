@@ -60,6 +60,7 @@ pub(crate) fn solid_faces(body: &Body) -> Result<Vec<FaceId>, MomentError> {
 }
 
 /// The nearest point of every face of the body's solids to `p`.
+#[cfg(test)]
 pub(crate) fn face_feet(
     body: &Body,
     p: Point3<f64>,
@@ -69,6 +70,47 @@ pub(crate) fn face_feet(
         .into_iter()
         .map(|face| face_foot(body, face, p, tolerances))
         .collect()
+}
+
+/// The feet of `p` on every face that can lie within `margin` of the
+/// nearest foot, in no particular order. Faces are taken in order of their
+/// conservative box's distance from `p`, and the search stops at the first
+/// box farther than the nearest foot so far plus `margin`: no face beyond
+/// it can come nearer. A face with no box is always searched. A filleted
+/// part asked for normals at hundreds of boundary points otherwise searched
+/// every blend patch for each.
+pub(crate) fn near_face_feet(
+    body: &Body,
+    p: Point3<f64>,
+    margin: f64,
+    tolerances: &Tolerances,
+) -> Result<Vec<FaceFoot>, MomentError> {
+    let mut order: Vec<(f64, FaceId)> = solid_faces(body)?
+        .into_iter()
+        .map(|face| {
+            let gap = crate::bounds::faces_bounds(body, &[face]).map_or(0.0, |b| {
+                let d = Vector3::new(
+                    (b.min.x - p.x).max(p.x - b.max.x).max(0.0),
+                    (b.min.y - p.y).max(p.y - b.max.y).max(0.0),
+                    (b.min.z - p.z).max(p.z - b.max.z).max(0.0),
+                );
+                d.norm()
+            });
+            (gap, face)
+        })
+        .collect();
+    order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let mut nearest = f64::INFINITY;
+    let mut feet = Vec::new();
+    for (gap, face) in order {
+        if gap > nearest + margin {
+            break;
+        }
+        let foot = face_foot(body, face, p, tolerances)?;
+        nearest = nearest.min(foot.distance);
+        feet.push(foot);
+    }
+    Ok(feet)
 }
 
 fn surface_of(body: &Body, face: FaceId) -> Result<Surface, MomentError> {
@@ -418,6 +460,37 @@ mod tests {
         feet.into_iter()
             .min_by(|a, b| a.distance.total_cmp(&b.distance))
             .expect("a face")
+    }
+
+    /// The pruned search finds the nearest foot, and every foot near it,
+    /// that the search over every face does, on and off a body of curved
+    /// and flat faces.
+    #[test]
+    fn the_pruned_foot_search_keeps_the_nearest_feet() {
+        let t = Tolerances::spike();
+        let rod = ocad_build::prim::cylinder_solid(2.0, 5.0).unwrap();
+        let margin = 100.0 * t.linear;
+        for p in [
+            Point3::new(2.0, 0.0, 2.5),
+            Point3::new(0.0, 0.0, 5.0),
+            Point3::new(2.0, 0.0, 5.0),
+            Point3::new(3.0, 1.0, 7.0),
+            Point3::new(0.5, 0.2, 1.0),
+            Point3::new(-9.0, 4.0, -3.0),
+        ] {
+            let all = face_feet(&rod, p, &t).unwrap();
+            let near = near_face_feet(&rod, p, margin, &t).unwrap();
+            let least = |feet: &[FaceFoot]| {
+                feet.iter()
+                    .map(|f| f.distance)
+                    .fold(f64::INFINITY, f64::min)
+            };
+            let d = least(&all);
+            assert_eq!(least(&near), d, "{p:?}");
+            for foot in all.iter().filter(|f| f.distance <= d + margin) {
+                assert!(near.contains(foot), "{p:?}: {foot:?} pruned");
+            }
+        }
     }
 
     #[test]

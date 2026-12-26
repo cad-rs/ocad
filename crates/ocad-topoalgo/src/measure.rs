@@ -1392,6 +1392,10 @@ pub fn solid_volume(body: &Body, solid: SolidId, t: &Tolerances) -> Result<f64, 
     Ok(total)
 }
 
+/// How near the apex, along the axis and relative to the apex's distance
+/// from the origin, a cone point counts as the apex itself.
+const APEX_V: f64 = 1.0e-12;
+
 /// Exact unsigned area of one face: planes sum their loops' signed uv
 /// areas (holes enter negative), cylinder walls scale the same sum by the
 /// radius (`dA = R du dv`). The absolute value makes the result
@@ -1507,8 +1511,15 @@ pub fn face_area(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, Me
                             .point(param)
                             .map_err(|_| MeasureError::Missing)?;
                         let (raw_u, raw_v) = surface_to_uv(&surface, p).map_err(domain_map)?;
+                        // At the apex `u` means nothing: a step into or out
+                        // of it runs along a ruling at constant `u`, and the
+                        // potential vanishes there, so it adds nothing (the
+                        // apex's own `u` would add a spurious turn).
+                        let at_apex = |vv: f64| vv.abs() <= APEX_V * (1.0 + s.apex().coords.norm());
                         match prev {
                             None => prev = Some((raw_u, raw_v)),
+                            Some((pu, _)) if at_apex(raw_v) => prev = Some((pu, raw_v)),
+                            Some((_, pv)) if at_apex(pv) => prev = Some((raw_u, raw_v)),
                             Some((pu, pv)) => {
                                 let u = raw_u + ((pu - raw_u) / tau).round() * tau;
                                 let pot = |vv: f64| 0.5 * scale * vv * vv.abs();

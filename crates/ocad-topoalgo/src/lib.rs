@@ -57,6 +57,6 @@ pub use projection::{
 };
 pub use query::{
     Interference, MassMoments, QueryError, betti, centroid, closest_point, curvature_at, distance,
-    edge_at, face_at, inertia, interference, mass_moments, normal_at, raycast, section,
-    section_area,
+    edge_at, face_at, inertia, interference, mass_moments, normal_at, raycast, raycast_cached,
+    section, section_area,
 };

@@ -267,7 +267,7 @@ fn interleave(a: [Vector2<f64>; 2], b: [Vector2<f64>; 2]) -> bool {
 
 /// Refuses a profile whose loops cross or run along each other or
 /// themselves, or whose hole lies outside its outline.
-pub(super) fn check_region(loops: &[Vec<Piece>], tol: f64) -> Result<(), OperationError> {
+pub(crate) fn check_region(loops: &[Vec<Piece>], tol: f64) -> Result<(), OperationError> {
     let pieces: Vec<(usize, usize)> = loops
         .iter()
         .enumerate()

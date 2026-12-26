@@ -404,6 +404,70 @@ fn edge_usage(body: &Body) -> BTreeMap<EdgeId, Vec<(FaceId, Sense)>> {
     usage
 }
 
+/// For each face, whether every shell it bounds stays one connected set of
+/// faces through the shell's two-use edges alone. OCCT's shell check splits
+/// a shell at its edges of three or more faces the same way
+/// (`BRepCheck_Shell::Closed`, `NbConnectedSet`) and finds it invalid only
+/// when that leaves more than one set: then the multi-use edges join
+/// separate pieces that belong in separate shells.
+fn shells_whole_through_simple_edges(
+    body: &Body,
+    usage: &BTreeMap<EdgeId, Vec<(FaceId, Sense)>>,
+) -> BTreeMap<FaceId, bool> {
+    let topo = body.topo();
+    let mut whole: BTreeMap<FaceId, bool> = BTreeMap::new();
+    for index in 0..topo.len_shells() {
+        let Some(uses) = topo.shell_faces(ocad_topo::ShellId(index as u32)) else {
+            continue;
+        };
+        let faces: Vec<FaceId> = uses.iter().map(|use_| use_.face).collect();
+        let slot: BTreeMap<FaceId, usize> = faces
+            .iter()
+            .enumerate()
+            .map(|(i, &face)| (face, i))
+            .collect();
+        let mut parent: Vec<usize> = (0..faces.len()).collect();
+        fn root(parent: &mut [usize], mut i: usize) -> usize {
+            while parent[i] != i {
+                parent[i] = parent[parent[i]];
+                i = parent[i];
+            }
+            i
+        }
+        for edge_uses in usage.values() {
+            let [(a, _), (b, _)] = edge_uses[..] else {
+                continue;
+            };
+            if let (Some(&i), Some(&j)) = (slot.get(&a), slot.get(&b)) {
+                let (ri, rj) = (root(&mut parent, i), root(&mut parent, j));
+                parent[ri] = rj;
+            }
+        }
+        let first = (!faces.is_empty()).then(|| root(&mut parent, 0));
+        let connected = (0..faces.len()).all(|i| Some(root(&mut parent, i)) == first);
+        for &face in &faces {
+            let entry = whole.entry(face).or_insert(true);
+            *entry &= connected;
+        }
+    }
+    whole
+}
+
+/// Whether an edge of three or more face uses is where a solid touches
+/// itself: as many uses run along the edge as against it (each pair of
+/// faces meeting there closes as a two-use edge would), and every shell
+/// its faces bound is whole without it (see
+/// [`shells_whole_through_simple_edges`]). The protocol's solid sets touch
+/// themselves along curves this way, four faces meeting at the edge.
+fn touching_edge(uses: &[(FaceId, Sense)], whole: &BTreeMap<FaceId, bool>) -> bool {
+    let forward = uses.iter().filter(|(_, sense)| sense.is_forward()).count();
+    uses.len() % 2 == 0
+        && 2 * forward == uses.len()
+        && uses
+            .iter()
+            .all(|(face, _)| whole.get(face).copied().unwrap_or(false))
+}
+
 fn edge_endpoint_gap(body: &Body, edge: EdgeId) -> Option<f64> {
     let geometry = body.edge(edge).ok()?;
     if geometry.degenerated {
@@ -753,6 +817,7 @@ pub fn analyze(body: &Body, options: &HealingOptions) -> HealingAnalysis {
     let topo = body.topo();
     let t = options.tolerances;
     let usage = edge_usage(body);
+    let whole = shells_whole_through_simple_edges(body, &usage);
     let mut defects = Vec::new();
     for index in 0..topo.len_edges() {
         let edge = EdgeId(index as u32);
@@ -769,10 +834,12 @@ pub fn analyze(body: &Body, options: &HealingOptions) -> HealingAnalysis {
                 uses: uses.len(),
             });
         } else if uses.len() > 2 {
-            defects.push(Defect::NonManifoldEdge {
-                edge,
-                uses: uses.len(),
-            });
+            if !touching_edge(uses, &whole) {
+                defects.push(Defect::NonManifoldEdge {
+                    edge,
+                    uses: uses.len(),
+                });
+            }
         } else if uses[0].1 == uses[1].1 {
             defects.push(Defect::UnmatchedEdgeOrientation { edge });
         }
@@ -3524,6 +3591,152 @@ mod tests {
             t.linear,
         );
         body
+    }
+
+    /// A body of planar polygons over `points`: each face's indices run
+    /// counter-clockwise about its outward normal, faces sharing a pair of
+    /// points share that edge, and all faces form one shell and one solid.
+    fn polyhedron(points: &[[f64; 3]], faces: &[Vec<usize>]) -> Body {
+        let t = Tolerances::spike();
+        let mut body = Body::new();
+        let vertices: Vec<_> = points
+            .iter()
+            .map(|p| body.add_vertex(Point3::from(*p)))
+            .collect();
+        let mut edges: BTreeMap<(usize, usize), EdgeId> = BTreeMap::new();
+        let mut face_uses = Vec::new();
+        for face in faces {
+            let n = face.len();
+            let mut uses = Vec::with_capacity(n);
+            let mut normal = Vector3::zeros();
+            for k in 0..n {
+                let (i, j) = (face[k], face[(k + 1) % n]);
+                let (a, b) = (Point3::from(points[i]), Point3::from(points[j]));
+                normal += a.coords.cross(&b.coords);
+                let forward = !edges.contains_key(&(j, i));
+                let edge = *edges
+                    .entry(if forward { (i, j) } else { (j, i) })
+                    .or_insert_with(|| {
+                        let line = Line3::try_new(a, (b - a).normalize()).unwrap();
+                        body.add_edge(
+                            vertices[i],
+                            vertices[j],
+                            Curve3::Line(line),
+                            (0.0, (b - a).norm()),
+                            t.linear,
+                        )
+                        .unwrap()
+                    });
+                uses.push(EdgeUse {
+                    edge,
+                    sense: if forward {
+                        Sense::Forward
+                    } else {
+                        Sense::Reversed
+                    },
+                });
+            }
+            let origin = Point3::from(points[face[0]]);
+            let u = (Point3::from(points[face[1]]) - origin).normalize();
+            let v = normal.normalize().cross(&u);
+            let plane = Plane::try_new(origin, u, v).unwrap();
+            let id = body.add_face(vec![Loop { uses }], Surface::Plane(plane), true, t.linear);
+            face_uses.push(FaceUse {
+                face: id,
+                sense: Sense::Forward,
+            });
+        }
+        let shell = body.add_shell(face_uses, t.linear);
+        body.add_solid(shell);
+        body
+    }
+
+    /// The prism of height 1 over a closed outline of `points.len()` corners
+    /// `loop_` (indices into the outline, counter-clockwise; a corner may
+    /// recur where the outline passes it twice).
+    fn prism(outline: &[[f64; 2]], loop_: &[usize]) -> Body {
+        let m = outline.len();
+        let mut points: Vec<[f64; 3]> = outline.iter().map(|p| [p[0], p[1], 0.0]).collect();
+        points.extend(outline.iter().map(|p| [p[0], p[1], 1.0]));
+        let mut faces = vec![
+            loop_.iter().rev().copied().collect::<Vec<_>>(),
+            loop_.iter().map(|&i| i + m).collect(),
+        ];
+        for k in 0..loop_.len() {
+            let (i, j) = (loop_[k], loop_[(k + 1) % loop_.len()]);
+            faces.push(vec![i, j, j + m, i + m]);
+        }
+        polyhedron(&points, &faces)
+    }
+
+    fn non_manifold(body: &Body) -> usize {
+        analyze(body, &HealingOptions::new(Tolerances::spike()))
+            .defects
+            .iter()
+            .filter(|d| matches!(d, Defect::NonManifoldEdge { .. }))
+            .count()
+    }
+
+    /// Two unit cubes meeting only along the upright edge `x = y = 1`. As
+    /// one prism the solid touches itself there, four walls meeting at one
+    /// edge, and is valid (the protocol's solid sets touch themselves along
+    /// curves; OCCT's shell check accepts it, the shell staying connected
+    /// through its other edges). As two cubes in one shell, joined by that
+    /// edge alone, the shell falls apart without it, and is not valid.
+    #[test]
+    fn an_edge_where_a_solid_touches_itself_is_valid_and_one_joining_two_pieces_is_not() {
+        let outline = [
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [1.0, 1.0],
+            [2.0, 1.0],
+            [2.0, 2.0],
+            [1.0, 2.0],
+            [0.0, 1.0],
+        ];
+        let pinched = prism(&outline, &[0, 1, 2, 3, 4, 5, 2, 6]);
+        assert_eq!(non_manifold(&pinched), 0);
+        assert!(analyze(&pinched, &HealingOptions::new(Tolerances::spike())).is_valid());
+        let cube = |x: f64, y: f64| -> (Vec<[f64; 3]>, Vec<Vec<usize>>) {
+            let p: Vec<[f64; 3]> = (0..8)
+                .map(|k| {
+                    [
+                        x + (k & 1) as f64,
+                        y + ((k >> 1) & 1) as f64,
+                        ((k >> 2) & 1) as f64,
+                    ]
+                })
+                .collect();
+            let f = vec![
+                vec![0, 2, 3, 1],
+                vec![4, 5, 7, 6],
+                vec![0, 1, 5, 4],
+                vec![2, 6, 7, 3],
+                vec![0, 4, 6, 2],
+                vec![1, 3, 7, 5],
+            ];
+            (p, f)
+        };
+        let (mut points, mut faces) = cube(0.0, 0.0);
+        let (other_points, other_faces) = cube(1.0, 1.0);
+        // The second cube's corners at x = y = 1 are the first's at (1, 1).
+        let mut index = Vec::new();
+        for p in &other_points {
+            match points.iter().position(|q| q == p) {
+                Some(i) => index.push(i),
+                None => {
+                    points.push(*p);
+                    index.push(points.len() - 1);
+                }
+            }
+        }
+        faces.extend(
+            other_faces
+                .iter()
+                .map(|f| f.iter().map(|&i| index[i]).collect()),
+        );
+        let joined = polyhedron(&points, &faces);
+        assert_eq!(non_manifold(&joined), 1);
     }
 
     fn unit_square() -> [Point3<f64>; 4] {

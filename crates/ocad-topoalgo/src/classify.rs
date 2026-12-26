@@ -903,6 +903,30 @@ impl ClassifyCache {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// The face's ray tables (its swept-face domain and spline seed grid,
+    /// where its carrier takes one), built on first use.
+    pub(crate) fn ray_tables(
+        &mut self,
+        body: &Body,
+        face: FaceId,
+    ) -> Result<(Option<&SweptFaceDomain>, Option<&SplineRayGrid>), ClassifyError> {
+        if let std::collections::btree_map::Entry::Vacant(slot) = self.swept.entry(face) {
+            slot.insert(SweptFaceDomain::prepare_for_face(body, face).map_err(domain_map)?);
+        }
+        if !self.splines.contains_key(&face)
+            && let Ok(geometry) = body.face(face)
+            && let ocad_brep::Surface::Spline(spline) = &geometry.surface
+        {
+            self.splines.insert(face, SplineFaceTables::new(spline));
+        }
+        Ok((
+            self.swept.get(&face).and_then(Option::as_ref),
+            self.splines
+                .get(&face)
+                .and_then(|tables| tables.grid.as_ref()),
+        ))
+    }
 }
 
 /// Classifies a point against the solid bounded by one closed shell.
@@ -1248,6 +1272,41 @@ mod tests {
             .unwrap();
         let solid = b.add_solid(shell).unwrap();
         (b.build(), solid)
+    }
+
+    /// Rays down through the spline-topped cube's bump, all cast with one
+    /// cache: each meets the patch at the bump's height and the floor at
+    /// z = 0, the same distances a fresh cache per ray gives.
+    #[test]
+    fn rays_through_a_spline_top_agree_with_one_cache_and_fresh_ones() {
+        use nalgebra::Vector4;
+        let heights = [[1.0, 1.0, 1.0], [1.0, 1.5, 1.0], [1.0, 1.0, 1.0]];
+        let mut controls = Vec::new();
+        for (j, row) in heights.iter().enumerate() {
+            for (i, &z) in row.iter().enumerate() {
+                controls.push(Vector4::new(0.5 * i as f64, 0.5 * j as f64, z, 1.0));
+            }
+        }
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let bump =
+            ocad_geom::BSplineSurface::try_new(2, 2, knots.clone(), knots, controls).unwrap();
+        let (body, _) = cube_with_top(Some(bump));
+        let t = tols();
+        let top = |x: f64, y: f64| 1.0 + 0.5 * (2.0 * x * (1.0 - x)) * (2.0 * y * (1.0 - y));
+        let mut cache = ClassifyCache::new();
+        for i in (1..10).step_by(2) {
+            for j in (1..10).step_by(2) {
+                let (x, y) = (0.1 * i as f64, 0.1 * j as f64);
+                let origin = Point3::new(x, y, 3.0);
+                let down = -Vector3::z();
+                let shared = crate::raycast_cached(&body, origin, down, &t, &mut cache).unwrap();
+                let fresh = crate::raycast(&body, origin, down, &t).unwrap();
+                assert_eq!(shared, fresh, "ray at ({x}, {y})");
+                assert_eq!(shared.len(), 2, "ray at ({x}, {y}): {shared:?}");
+                assert!((shared[0] - (3.0 - top(x, y))).abs() < 1.0e-7, "{shared:?}");
+                assert!((shared[1] - 3.0).abs() < 1.0e-9, "{shared:?}");
+            }
+        }
     }
 
     /// A cube whose top bulges as a biquadratic patch: one cache serves
