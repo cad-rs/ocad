@@ -103,10 +103,12 @@ pub fn extrude(
 /// right-handed about `axis_dir`.
 ///
 /// The profile's plane must hold the axis, its `u` measured out from the
-/// axis and its `v` along it, and the profile must not cross the axis. A
-/// whole turn of straight segments and circle arcs is built, with planar,
-/// cylindrical, conical, spherical and toroidal faces; a part turn returns
-/// [`OperationError::UnsupportedGeometry`] in this slice.
+/// axis and its `v` along it, and the profile must not cross the axis.
+/// Straight segments and circle arcs are turned, a whole turn or part of
+/// one, into planar, cylindrical, conical, spherical and toroidal faces; a
+/// part turn keeps the profile at both ends as end faces. An arc whose
+/// circle crosses the axis (a spindle torus) returns
+/// [`OperationError::UnsupportedGeometry`].
 pub fn revolve(
     profile: &Profile,
     axis_origin: Point3<f64>,

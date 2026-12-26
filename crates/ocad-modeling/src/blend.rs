@@ -49,6 +49,8 @@ use ocad_geom::{Circle3, Cone, Cylinder, Ellipse3, Line3, Plane, Sphere, Torus};
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, ShellId, SolidId, VertexId};
 
+mod tool;
+
 /// Blend operation failures.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum BlendError {
@@ -2312,6 +2314,11 @@ fn blend_planar_or_edge_cut(
                 return Ok(result);
             }
             if let Ok(Some(result)) = try_blend_planar_chamfer_plan(body, edges, spec, plan, t) {
+                return Ok(result);
+            }
+            if matches!(error, BlendError::Unsupported(_))
+                && let Ok(Some(result)) = tool::try_blend_by_tool(body, edges, spec, plan, t)
+            {
                 return Ok(result);
             }
             Err(error)
@@ -20200,8 +20207,7 @@ fn try_blend_patch_network(
                             continue;
                         }
                         let extension = data.extensions[end][side].ok_or(BlendError::Missing)?;
-                        for index in 0..n_uses {
-                            let edge_use = &old_loop.uses[index];
+                        for (index, edge_use) in old_loop.uses.iter().enumerate().take(n_uses) {
                             if edge_use.edge != data.edge {
                                 continue;
                             }
@@ -20224,8 +20230,7 @@ fn try_blend_patch_network(
                     }
                     if plan.third_face == face {
                         let arc_edge = data.boundary[end][0].edge;
-                        for index in 0..n_uses {
-                            let edge_use = &old_loop.uses[index];
+                        for (index, edge_use) in old_loop.uses.iter().enumerate().take(n_uses) {
                             if collapsed_edges.contains(&edge_use.edge) {
                                 continue;
                             }
@@ -21942,8 +21947,7 @@ fn try_blend_patch_corner(
                     continue;
                 }
                 let extension = extension_edges[edge_index][side].ok_or(BlendError::Missing)?;
-                for index in 0..n_uses {
-                    let edge_use = &old_loop.uses[index];
+                for (index, edge_use) in old_loop.uses.iter().enumerate().take(n_uses) {
                     if edge_use.edge != data.edge {
                         continue;
                     }
@@ -21969,8 +21973,7 @@ fn try_blend_patch_corner(
                     continue;
                 }
                 let v = data.free_vertex;
-                for index in 0..n_uses {
-                    let edge_use = &old_loop.uses[index];
+                for (index, edge_use) in old_loop.uses.iter().enumerate().take(n_uses) {
                     if collapsed_edges.contains(&edge_use.edge) {
                         continue;
                     }
@@ -24697,8 +24700,7 @@ fn try_blend_trihedral_corner(
                     continue;
                 }
                 let extension = extension_edges[edge_index][side].ok_or(BlendError::Missing)?;
-                for index in 0..n_uses {
-                    let edge_use = &old_loop.uses[index];
+                for (index, edge_use) in old_loop.uses.iter().enumerate().take(n_uses) {
                     if edge_use.edge != data.edge {
                         continue;
                     }
@@ -24727,8 +24729,7 @@ fn try_blend_trihedral_corner(
                     let side_edge = data.side_edges[side].ok_or(BlendError::Missing)?;
                     let closure = closure_slot.as_ref().ok_or(BlendError::Missing)?;
                     let mut inserted = false;
-                    for index in 0..n_uses {
-                        let edge_use = &old_loop.uses[index];
+                    for (index, edge_use) in old_loop.uses.iter().enumerate().take(n_uses) {
                         if collapsed_edges.contains(&edge_use.edge) {
                             continue;
                         }
@@ -24762,8 +24763,7 @@ fn try_blend_trihedral_corner(
             if let (Some(mixed), Some(top_arc)) = (&mixed_toric, &mixed_top_arc) {
                 if face == mixed.opposite_face {
                     let mut inserted = false;
-                    for index in 0..n_uses {
-                        let edge_use = &old_loop.uses[index];
+                    for (index, edge_use) in old_loop.uses.iter().enumerate().take(n_uses) {
                         if collapsed_edges.contains(&edge_use.edge) {
                             continue;
                         }
@@ -24814,8 +24814,7 @@ fn try_blend_trihedral_corner(
                     continue;
                 }
                 let v = data.free_vertex;
-                for index in 0..n_uses {
-                    let edge_use = &old_loop.uses[index];
+                for (index, edge_use) in old_loop.uses.iter().enumerate().take(n_uses) {
                     if collapsed_edges.contains(&edge_use.edge) {
                         continue;
                     }
@@ -25915,8 +25914,7 @@ fn try_blend_open_circle_torus(
             } else {
                 None
             } {
-                for index in 0..n_uses {
-                    let edge_use = &old_loop.uses[index];
+                for (index, edge_use) in old_loop.uses.iter().enumerate().take(n_uses) {
                     if edge_use.edge != edge {
                         continue;
                     }
@@ -25953,8 +25951,7 @@ fn try_blend_open_circle_torus(
                     continue;
                 }
                 let v = if end_index == 0 { start_v } else { end_v };
-                for index in 0..n_uses {
-                    let edge_use = &old_loop.uses[index];
+                for (index, edge_use) in old_loop.uses.iter().enumerate().take(n_uses) {
                     if collapsed_edges.contains(&edge_use.edge) {
                         continue;
                     }
@@ -27652,8 +27649,7 @@ fn try_blend_smooth_chain(
                 .filter(|connector| connector.support_face == face)
             {
                 let mut inserted = false;
-                for use_index in 0..n_uses {
-                    let edge_use = &old_loop.uses[use_index];
+                for (use_index, edge_use) in old_loop.uses.iter().enumerate().take(n_uses) {
                     if edge_use.edge != connector.old_edge {
                         continue;
                     }
@@ -27692,8 +27688,7 @@ fn try_blend_smooth_chain(
                     continue;
                 }
                 let mut inserted = false;
-                for use_index in 0..n_uses {
-                    let edge_use = &old_loop.uses[use_index];
+                for (use_index, edge_use) in old_loop.uses.iter().enumerate().take(n_uses) {
                     let side_prev = if third.side_edges[0] == Some(edge_use.edge) {
                         Some(0usize)
                     } else if third.side_edges[1] == Some(edge_use.edge) {
@@ -28590,8 +28585,7 @@ fn try_blend_open_curved_edge(
                     continue;
                 }
                 let mut inserted = false;
-                for use_index in 0..n_uses {
-                    let edge_use = &old_loop.uses[use_index];
+                for (use_index, edge_use) in old_loop.uses.iter().enumerate().take(n_uses) {
                     let old_start = body.topo().edge_start(edge_use.edge);
                     let old_end = body.topo().edge_end(edge_use.edge);
                     let directed_end = if edge_use.sense.is_forward() {
@@ -30193,8 +30187,7 @@ fn try_blend_open_curved_general(
                         path.push((closure.edge, Sense::Reversed));
                     }
                     let mut inserted = false;
-                    for use_index in 0..n_uses {
-                        let edge_use = &old_loop.uses[use_index];
+                    for (use_index, edge_use) in old_loop.uses.iter().enumerate().take(n_uses) {
                         if edge_use.edge != edge_prev && edge_use.edge != edge_next {
                             continue;
                         }
@@ -30238,8 +30231,7 @@ fn try_blend_open_curved_general(
                         *end.fan_edges.last().ok_or(BlendError::Missing)?
                     };
                     let mut inserted = false;
-                    for use_index in 0..n_uses {
-                        let edge_use = &old_loop.uses[use_index];
+                    for (use_index, edge_use) in old_loop.uses.iter().enumerate().take(n_uses) {
                         if edge_use.edge != edge && edge_use.edge != fan_edge {
                             continue;
                         }
@@ -33712,8 +33704,7 @@ fn try_blend_developable_line(
                     }
                     let old_vertex = if end_index == 0 { start_v } else { end_v };
                     let extension = extension_edges[end_index][side].ok_or(BlendError::Missing)?;
-                    for index in 0..n_uses {
-                        let edge_use = &old_loop.uses[index];
+                    for (index, edge_use) in old_loop.uses.iter().enumerate().take(n_uses) {
                         if edge_use.edge != edge {
                             continue;
                         }
@@ -33743,8 +33734,7 @@ fn try_blend_developable_line(
                     continue;
                 }
                 let v = if end_index == 0 { start_v } else { end_v };
-                for index in 0..n_uses {
-                    let edge_use = &old_loop.uses[index];
+                for (index, edge_use) in old_loop.uses.iter().enumerate().take(n_uses) {
                     if collapsed_edges.contains(&edge_use.edge) {
                         continue;
                     }
@@ -36333,8 +36323,7 @@ fn blend_planar(
         for old_loop in &frec.loops {
             let n_uses = old_loop.uses.len();
             let mut segs: Vec<DirectedSeg> = Vec::new();
-            for index in 0..n_uses {
-                let edge_use = &old_loop.uses[index];
+            for (index, edge_use) in old_loop.uses.iter().enumerate().take(n_uses) {
                 let edge = edge_use.edge;
                 let rec = edge_recs.get(&edge).ok_or(BlendError::Missing)?;
                 let (vs, ve) = directed_vertices(rec.start, rec.end, edge_use.sense);

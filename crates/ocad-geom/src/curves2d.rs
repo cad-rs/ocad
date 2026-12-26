@@ -343,87 +343,6 @@ pub fn offset2_point(basis: &Curve2, u: f64, distance: f64) -> Point2<f64> {
     p + n * (distance / norm)
 }
 
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
-    use super::*;
-
-    /// The 2D offset normal (T.y, -T.x) is the CLOCKWISE rotation of the
-    /// tangent — OUTER for a CCW circle (reference anchor: r=20 offset +10
-    /// measures 188.4956).
-    #[test]
-    fn offset_normal_is_the_clockwise_rotation() {
-        let c = Circle2::try_new(Point2::origin(), Vector2::new(1.0, 0.0), None, 20.0).unwrap();
-        let ccw = Curve2::Circle(c);
-        let p = offset2_point(&ccw, 0.0, 10.0);
-        // At u=0 the circle point is (20, 0); the offset lands at (30, 0).
-        assert!(
-            (p.x - 30.0).abs() < 1e-9 && (p.y - 0.0).abs() < 1e-9,
-            "{p:?}"
-        );
-        // The offset carrier evaluates through the same formula.
-        let off = Curve2::Offset(Box::new(OffsetCurve2 {
-            basis: ccw.clone(),
-            distance: 10.0,
-        }));
-        let op = off.point(0.0);
-        assert!((op.x - 30.0).abs() < 1e-9);
-        // A negative distance steps inward.
-        let inn = offset2_point(&ccw, 0.0, -10.0);
-        assert!((inn.x - 10.0).abs() < 1e-9);
-    }
-
-    /// The trimmed 2D carrier with sense=false flips the derivative sign
-    /// (the reference's trim reverses for U1 > U2) while the points stay.
-    #[test]
-    fn trimmed_reversal_flips_derivatives_only() {
-        let line = Line2::try_new(Point2::origin(), Vector2::new(1.0, 0.0)).unwrap();
-        let forward = Curve2::Trimmed(Box::new(TrimmedCurve2 {
-            basis: Curve2::Line(line.clone()),
-            u1: 0.0,
-            u2: 5.0,
-            sense: true,
-        }));
-        let reversed = Curve2::Trimmed(Box::new(TrimmedCurve2 {
-            basis: Curve2::Line(line),
-            u1: 5.0,
-            u2: 0.0,
-            sense: false,
-        }));
-        // This runtime's trimmed carrier: the window (u1, u2) stays in
-        // BASIS parameters (the reference's trimmed carrier does not
-        // re-base) and sense=false is the reversed
-        // TRAVERSAL flag — evaluation stays at the basis parameter, only
-        // the derivative direction flips (the converted/length consumers
-        // read exactly these two).
-        assert_eq!(forward.point(2.0), Point2::new(2.0, 0.0));
-        assert_eq!(reversed.point(2.0), Point2::new(2.0, 0.0));
-        let df = forward.derivative(2.0);
-        assert_eq!(df, Vector2::new(1.0, 0.0));
-        assert_eq!(reversed.derivative(2.0), -df);
-    }
-
-    #[test]
-    fn line_and_circle_evaluate_and_differentiate() {
-        let line = Line2::try_new(Point2::new(1.0, 2.0), Vector2::new(3.0, 0.0)).unwrap();
-        assert_eq!(line.point(2.0), Point2::new(3.0, 2.0));
-        assert_eq!(line.derivative(), Vector2::new(1.0, 0.0));
-        assert_eq!(line.second_derivative(), Vector2::zeros());
-
-        let circle = Circle2::try_new(Point2::origin(), Vector2::new(2.0, 0.0), None, 5.0).unwrap();
-        assert_eq!(circle.point(0.0), Point2::new(5.0, 0.0));
-        // The deterministic trig carries ~1 ulp at the quadrant points.
-        let quarter = circle.point(std::f64::consts::FRAC_PI_2);
-        assert!((quarter.x - 0.0).abs() < 1e-12 && (quarter.y - 5.0).abs() < 1e-12);
-        // The derivative turns with the tangent; the second derivative
-        // points inward with magnitude r^2.
-        let tangent = circle.derivative(0.0);
-        assert!((tangent.x - 0.0).abs() < 1e-12 && (tangent.y - 5.0).abs() < 1e-12);
-        let inward = circle.second_derivative(0.0);
-        assert!((inward.x + 5.0).abs() < 1e-12 && (inward.y - 0.0).abs() < 1e-12);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // 2D conics — the carrier forms of the reference geometry grids
 // ---------------------------------------------------------------------------
@@ -743,5 +662,86 @@ impl Hyperbola2 {
             major_radius: self.major_radius,
             minor_radius: self.minor_radius,
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    /// The 2D offset normal (T.y, -T.x) is the CLOCKWISE rotation of the
+    /// tangent — OUTER for a CCW circle (reference anchor: r=20 offset +10
+    /// measures 188.4956).
+    #[test]
+    fn offset_normal_is_the_clockwise_rotation() {
+        let c = Circle2::try_new(Point2::origin(), Vector2::new(1.0, 0.0), None, 20.0).unwrap();
+        let ccw = Curve2::Circle(c);
+        let p = offset2_point(&ccw, 0.0, 10.0);
+        // At u=0 the circle point is (20, 0); the offset lands at (30, 0).
+        assert!(
+            (p.x - 30.0).abs() < 1e-9 && (p.y - 0.0).abs() < 1e-9,
+            "{p:?}"
+        );
+        // The offset carrier evaluates through the same formula.
+        let off = Curve2::Offset(Box::new(OffsetCurve2 {
+            basis: ccw.clone(),
+            distance: 10.0,
+        }));
+        let op = off.point(0.0);
+        assert!((op.x - 30.0).abs() < 1e-9);
+        // A negative distance steps inward.
+        let inn = offset2_point(&ccw, 0.0, -10.0);
+        assert!((inn.x - 10.0).abs() < 1e-9);
+    }
+
+    /// The trimmed 2D carrier with sense=false flips the derivative sign
+    /// (the reference's trim reverses for U1 > U2) while the points stay.
+    #[test]
+    fn trimmed_reversal_flips_derivatives_only() {
+        let line = Line2::try_new(Point2::origin(), Vector2::new(1.0, 0.0)).unwrap();
+        let forward = Curve2::Trimmed(Box::new(TrimmedCurve2 {
+            basis: Curve2::Line(line.clone()),
+            u1: 0.0,
+            u2: 5.0,
+            sense: true,
+        }));
+        let reversed = Curve2::Trimmed(Box::new(TrimmedCurve2 {
+            basis: Curve2::Line(line),
+            u1: 5.0,
+            u2: 0.0,
+            sense: false,
+        }));
+        // This runtime's trimmed carrier: the window (u1, u2) stays in
+        // BASIS parameters (the reference's trimmed carrier does not
+        // re-base) and sense=false is the reversed
+        // TRAVERSAL flag — evaluation stays at the basis parameter, only
+        // the derivative direction flips (the converted/length consumers
+        // read exactly these two).
+        assert_eq!(forward.point(2.0), Point2::new(2.0, 0.0));
+        assert_eq!(reversed.point(2.0), Point2::new(2.0, 0.0));
+        let df = forward.derivative(2.0);
+        assert_eq!(df, Vector2::new(1.0, 0.0));
+        assert_eq!(reversed.derivative(2.0), -df);
+    }
+
+    #[test]
+    fn line_and_circle_evaluate_and_differentiate() {
+        let line = Line2::try_new(Point2::new(1.0, 2.0), Vector2::new(3.0, 0.0)).unwrap();
+        assert_eq!(line.point(2.0), Point2::new(3.0, 2.0));
+        assert_eq!(line.derivative(), Vector2::new(1.0, 0.0));
+        assert_eq!(line.second_derivative(), Vector2::zeros());
+
+        let circle = Circle2::try_new(Point2::origin(), Vector2::new(2.0, 0.0), None, 5.0).unwrap();
+        assert_eq!(circle.point(0.0), Point2::new(5.0, 0.0));
+        // The deterministic trig carries ~1 ulp at the quadrant points.
+        let quarter = circle.point(std::f64::consts::FRAC_PI_2);
+        assert!((quarter.x - 0.0).abs() < 1e-12 && (quarter.y - 5.0).abs() < 1e-12);
+        // The derivative turns with the tangent; the second derivative
+        // points inward with magnitude r^2.
+        let tangent = circle.derivative(0.0);
+        assert!((tangent.x - 0.0).abs() < 1e-12 && (tangent.y - 5.0).abs() < 1e-12);
+        let inward = circle.second_derivative(0.0);
+        assert!((inward.x + 5.0).abs() < 1e-12 && (inward.y - 0.0).abs() < 1e-12);
     }
 }

@@ -1379,7 +1379,7 @@ fn cmd_split(adapter: &mut Adapter, request: &Value) -> Reply {
         Ok(normal) => Vector3::from(normal),
         Err(error) => return Reply::err(error),
     };
-    if !(normal.norm() > 0.0) {
+    if normal.norm().is_nan() || normal.norm() <= 0.0 {
         return Reply::err(Refusal::invalid("`normal` is the zero vector"));
     }
     let (front, behind) = if body.topo().len_solids() == 0 {
@@ -1984,23 +1984,56 @@ fn serve_stdio(log: Option<std::fs::File>) -> io::Result<()> {
 
 /// The `conformance adapter` entry point: serves the protocol on stdin and
 /// stdout. `--log FILE` appends a line per request to `FILE` (see
-/// [`serve`]).
+/// [`serve`]); `--trace CHANNELS` writes the kernel's trace channels
+/// (comma separated, `all` for every one) to stderr.
 pub fn run(args: &[String]) -> Result<(), String> {
-    let usage =
-        |what: &str| format!("usage: cargo xtask conformance adapter [--log FILE]  ({what})");
-    let log = match args {
-        [] => None,
-        [flag, path] if flag == "--log" => Some(
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .map_err(|error| format!("cannot open the log {path}: {error}"))?,
-        ),
-        [flag] if flag == "--log" => return Err(usage("--log needs a file")),
-        _ => return Err(usage(&format!("unknown argument {}", args[0]))),
+    let usage = |what: &str| {
+        format!("usage: cargo xtask conformance adapter [--log FILE] [--trace CHANNELS]  ({what})")
     };
+    let mut log = None;
+    let mut rest = args;
+    while let [flag, tail @ ..] = rest {
+        let Some((value, tail)) = tail.split_first() else {
+            return Err(usage(&format!("{flag} needs a value")));
+        };
+        match flag.as_str() {
+            "--log" => {
+                log = Some(
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(value)
+                        .map_err(|error| format!("cannot open the log {value}: {error}"))?,
+                );
+            }
+            "--trace" => install_trace(value),
+            _ => return Err(usage(&format!("unknown argument {flag}"))),
+        }
+        rest = tail;
+    }
     serve_stdio(log).map_err(|error| format!("adapter io: {error}"))
+}
+
+/// Routes the kernel's trace channels named in `spec` to stderr (the
+/// kernel holds no I/O of its own; see `ocad_modeling::trace`).
+fn install_trace(spec: &str) {
+    static CHANNELS: std::sync::OnceLock<std::collections::BTreeSet<String>> =
+        std::sync::OnceLock::new();
+    let _ = CHANNELS.set(
+        spec.split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(String::from)
+            .collect(),
+    );
+    let _ = ocad_modeling::trace::set_sink(ocad_modeling::trace::TraceSink {
+        enabled: |channel| {
+            CHANNELS
+                .get()
+                .is_some_and(|names| names.contains("all") || names.contains(channel))
+        },
+        write: |channel, line| eprintln!("[{channel}] {line}"),
+    });
 }
 
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
@@ -3488,7 +3521,10 @@ mod tests {
             .map(|face| mesh_volume(&face["positions"], &face["triangles"]))
             .sum();
         assert!((volume - 6000.0).abs() < 1e-9, "display volume {volume}");
-        for (bottom, top, exact) in [(3.0, 0.0, 47.12388980384690), (3.0, 1.0, 68.06784082777885)] {
+        for (bottom, top, exact) in [
+            (3.0, 0.0, 47.123_889_803_846_9),
+            (3.0, 1.0, 68.06784082777885),
+        ] {
             let cone = ok_value(call(
                 &mut adapter,
                 json!({"cmd": "cone", "frame": identity_frame(), "bottom": bottom, "top": top, "height": 5.0}),

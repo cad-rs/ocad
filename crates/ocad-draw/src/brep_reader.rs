@@ -2171,10 +2171,13 @@ mod tests {
     /// chain order.
     #[test]
     fn restores_the_classifier_corpus_sample() {
-        let text = std::fs::read_to_string(
-            "/Users/alex/works/opencascade-dataset-7.9.0/brep/buc60609a.brep",
-        )
-        .expect("corpus dataset present");
+        // The reference dataset is external data: without it configured
+        // the test has nothing to read.
+        let Some(root) = crate::corpus::data_root() else {
+            return;
+        };
+        let text =
+            std::fs::read_to_string(root.join("brep/buc60609a.brep")).expect("dataset sample");
         let body = read_brep_body(&text).unwrap();
         let topo = body.topo();
         assert_eq!(topo.len_vertices(), 3, "vertices");
@@ -2350,8 +2353,10 @@ So
 
     #[test]
     fn restores_distinct_vertex_records_within_overlapping_tolerances() {
-        let text = std::fs::read_to_string("/Users/alex/works/opencascade-dataset-7.9.0/brep/b201")
-            .expect("corpus dataset present");
+        let Some(root) = crate::corpus::data_root() else {
+            return;
+        };
+        let text = std::fs::read_to_string(root.join("brep/b201")).expect("dataset sample");
         let body = read_brep_body(&text).unwrap();
         let topo = body.topo();
         let mut low = None;

@@ -6051,7 +6051,7 @@ mod tests {
             &tolerances,
         );
         match solution {
-            Some((point, params)) => {
+            Some((_, params)) => {
                 assert!(params[0] > 1.5, "wall a param {}", params[0]);
                 assert!(params[1] < 0.25, "wall b param {}", params[1]);
             }
@@ -6370,7 +6370,6 @@ mod tests {
         profile_ranges: &[(f64, f64)],
         height: f64,
     ) -> Body {
-        let tolerances = tols();
         let zmin = Plane::try_new(
             Point3::new(0.0, 0.0, 0.0),
             Vector3::new(0.0, 1.0, 0.0),
