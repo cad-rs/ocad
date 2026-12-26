@@ -8398,6 +8398,30 @@ mod solid_tests {
     }
 
     #[test]
+    fn open_shell_thicker_than_the_part_leaves_no_cavity() {
+        // Walls of 5 inside a 4 x 3 x 2 box open at its top: the inward
+        // offsets cross over and the turned-out tool misses the box.
+        let box_body = box_solid([0.0, 0.0, 0.0], 4.0, 3.0, 2.0).unwrap();
+        let top = (0..box_body.topo().len_faces() as u32)
+            .map(FaceId)
+            .find(|&face| {
+                matches!(&box_body.face(face).unwrap().surface,
+                    Surface::Plane(plane) if (plane.origin().z - 2.0).abs() < 1e-12
+                        && plane.normal().z.abs() > 0.5)
+            })
+            .unwrap();
+        for thickness in [1.5, 5.0] {
+            let error = shell(&box_body, &[top], thickness, &shell_options(), &tols()).unwrap_err();
+            assert!(
+                matches!(error, OffsetError::NoCavity { .. }),
+                "{thickness}: {error:?}"
+            );
+        }
+        let hollowed = shell(&box_body, &[top], 0.25, &shell_options(), &tols()).unwrap();
+        assert!((volume(&hollowed) - (24.0 - 3.5 * 2.5 * 1.75)).abs() < 1.0e-6);
+    }
+
+    #[test]
     fn offset_per_face_coplanar_sheet_builds_a_step_wall() {
         let tolerances = tols();
         let a = Point3::new(0.0, 0.0, 0.0);

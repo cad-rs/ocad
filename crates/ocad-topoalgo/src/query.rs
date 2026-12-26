@@ -6,8 +6,8 @@
 //! whose implementation has not landed returns
 //! [`QueryError::NotImplemented`] with the query name; no query panics or
 //! returns a guessed value. `centroid`, `inertia`, `betti`, `raycast`,
-//! `closest_point`, `normal_at`, `curvature_at` and `distance` are
-//! implemented.
+//! `closest_point`, `normal_at`, `curvature_at`, `distance`, and the
+//! naming lookups `edge_at` and `face_at` are implemented.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -222,6 +222,61 @@ pub fn closest_point(
         .ok_or_else(|| QueryError::UnsupportedGeometry {
             reason: "the body has no boundary face".to_string(),
         })
+}
+
+/// The edge of `body` nearest `point`, when it passes within `reach` of it:
+/// how a caller names an edge by a point on it. Ties go to the lower id.
+pub fn edge_at(
+    body: &Body,
+    point: Point3<f64>,
+    reach: f64,
+) -> Result<Option<ocad_topo::EdgeId>, QueryError> {
+    if !(reach.is_finite() && reach >= 0.0) {
+        return Err(QueryError::InvalidInput {
+            reason: "the reach must be finite and not negative".to_string(),
+        });
+    }
+    let mut best: Option<(f64, ocad_topo::EdgeId)> = None;
+    for index in 0..body.topo().len_edges() as u32 {
+        let edge = ocad_topo::EdgeId(index);
+        // A collapsed edge has no curve: it names a point, not an edge.
+        let Ok(geometry) = body.edge(edge) else {
+            continue;
+        };
+        let (lo, hi) = geometry.range;
+        if hi.partial_cmp(&lo) != Some(std::cmp::Ordering::Greater) {
+            continue;
+        }
+        let Ok((_, gap)) =
+            ocad_geom::project::curve_closest_point(&geometry.curve, (lo, hi), point)
+        else {
+            continue;
+        };
+        if gap <= reach && best.is_none_or(|(least, _)| gap < least) {
+            best = Some((gap, edge));
+        }
+    }
+    Ok(best.map(|(_, edge)| edge))
+}
+
+/// The face of `body`'s solids nearest `point`, when it lies within `reach`
+/// of it: how a caller names a face by a point on it. Ties go to the lower
+/// id.
+pub fn face_at(
+    body: &Body,
+    point: Point3<f64>,
+    reach: f64,
+    tolerances: &Tolerances,
+) -> Result<Option<FaceId>, QueryError> {
+    if !(reach.is_finite() && reach >= 0.0) {
+        return Err(QueryError::InvalidInput {
+            reason: "the reach must be finite and not negative".to_string(),
+        });
+    }
+    Ok(nearest_feet(body, point, tolerances)?
+        .first()
+        .filter(|foot| foot.distance <= reach)
+        .map(|foot| foot.face))
 }
 
 /// The face feet of `point`, nearest first.
@@ -585,6 +640,75 @@ mod tests {
         let j = inertia(&body, &t).map_err(|e| e.to_string())?;
         let expected = Matrix3::from_diagonal(&Vector3::new(650000.0, 500000.0, 250000.0));
         assert!((j - expected).norm() < 1e-6, "inertia {j}");
+        Ok(())
+    }
+
+    #[test]
+    fn points_name_the_edge_and_face_they_lie_on() -> Result<(), String> {
+        let body = sample_box_sized([0.0; 3], [4.0, 3.0, 2.0])?;
+        let t = Tolerances::spike();
+        let edge = edge_at(&body, Point3::new(4.0, 3.0, 1.0), 1.0e-6)
+            .map_err(|e| e.to_string())?
+            .ok_or("a point on the box's vertical edge names it")?;
+        let geometry = body.edge(edge).map_err(|e| e.to_string())?;
+        for at in [geometry.range.0, geometry.range.1] {
+            let p = geometry.curve.point(at).map_err(|e| e.to_string())?;
+            assert!(
+                (p.x - 4.0).abs() < 1e-12 && (p.y - 3.0).abs() < 1e-12,
+                "{p:?}"
+            );
+        }
+        let none = edge_at(&body, Point3::new(2.0, 1.5, 2.0), 1.0e-6).map_err(|e| e.to_string())?;
+        assert_eq!(none, None, "the middle of the top face is on no edge");
+        let face = face_at(&body, Point3::new(2.0, 1.5, 2.0), 1.0e-6, &t)
+            .map_err(|e| e.to_string())?
+            .ok_or("a point on the top face names it")?;
+        let normal = normal_at(&body, Point3::new(2.0, 1.5, 2.0), &t).map_err(|e| e.to_string())?;
+        assert_eq!(normal.map(|n| n.z > 0.5), Some(true));
+        let top = body.face(face).map_err(|e| e.to_string())?;
+        let ocad_brep::Surface::Plane(plane) = &top.surface else {
+            return Err("the top face is planar".to_string());
+        };
+        assert!((plane.origin().z - 2.0).abs() < 1e-12);
+        let off =
+            face_at(&body, Point3::new(2.0, 1.5, 3.0), 1.0e-6, &t).map_err(|e| e.to_string())?;
+        assert_eq!(off, None, "a point off the box is on no face");
+        Ok(())
+    }
+
+    #[test]
+    fn points_name_the_faces_of_a_body_moved_off_the_axes() -> Result<(), String> {
+        // A point on a face of a body away from the axes sits off its
+        // carrier by rounding alone, a residual pointing anywhere: the foot
+        // search must still take it as the foot.
+        let rotation = nalgebra::Rotation3::from_axis_angle(
+            &nalgebra::Unit::new_normalize(Vector3::new(0.87, 0.03, 0.49)),
+            1.1,
+        )
+        .into_inner();
+        let motion = ocad_math::Rigid3::new(rotation, Vector3::new(-9.45, 17.84, 19.70));
+        let body =
+            ocad_build::transformed_body(&sample_box_sized([0.0; 3], [4.0, 3.0, 2.0])?, &motion);
+        let t = Tolerances::spike();
+        let middles = [
+            [2.0, 1.5, 0.0],
+            [2.0, 1.5, 2.0],
+            [2.0, 0.0, 1.0],
+            [2.0, 3.0, 1.0],
+            [0.0, 1.5, 1.0],
+            [4.0, 1.5, 1.0],
+        ];
+        let mut named = Vec::new();
+        for local in middles {
+            let p = motion.apply_point(Point3::from(local));
+            let face = face_at(&body, p, 1.0e-6, &t)
+                .map_err(|e| e.to_string())?
+                .ok_or(format!("the middle {local:?} of a face names it"))?;
+            named.push(face);
+        }
+        named.sort();
+        named.dedup();
+        assert_eq!(named.len(), 6, "each middle names its own face");
         Ok(())
     }
 

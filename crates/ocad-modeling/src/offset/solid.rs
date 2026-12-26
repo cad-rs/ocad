@@ -6546,6 +6546,14 @@ fn finish_open_shell_cut(
     if !volume.is_finite() || volume <= tolerances.linear {
         return Err(OffsetError::NoCavity { thickness });
     }
+    // A cut that takes nothing away hollows nothing: the walls are too
+    // thick for the part, and the inner tool turned inside out has missed
+    // it.
+    let outer_volume = solid_volume(outer, SolidId(0), tolerances)
+        .map_err(|_| OffsetError::NoCavity { thickness })?;
+    if volume >= outer_volume - 1.0e-9 * outer_volume.abs().max(1.0) {
+        return Err(OffsetError::NoCavity { thickness });
+    }
     super::validate_closed_result(&result, tolerances)?;
     Ok(result)
 }

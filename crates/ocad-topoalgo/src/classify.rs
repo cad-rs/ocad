@@ -476,9 +476,9 @@ fn ray_face_crossings(
     origin: Point3<f64>,
     direction: Vector3<f64>,
     t: &Tolerances,
-    swept: Option<&SweptFaceDomain>,
+    (swept, spline_grid): (Option<&SweptFaceDomain>, Option<&SplineRayGrid>),
 ) -> Result<Result<usize, ()>, ClassifyError> {
-    let result = ray_face_hits_with_swept(body, face, origin, direction, t, swept, None)?;
+    let result = ray_face_hits_with_swept(body, face, origin, direction, t, swept, spline_grid)?;
     if result.grazing {
         return Ok(Err(()));
     }
@@ -856,6 +856,46 @@ fn domain_map(e: DomainError) -> ClassifyError {
 #[derive(Default)]
 pub struct ClassifyCache {
     swept: BTreeMap<FaceId, Option<SweptFaceDomain>>,
+    /// Each spline face's ray-seeding grid (`None` where the patch cannot
+    /// be sampled) and the box of its control net, built once: every ray of
+    /// every query reuses them instead of sampling the patch again.
+    splines: BTreeMap<FaceId, SplineFaceTables>,
+}
+
+/// The tables a spline face's queries reuse.
+struct SplineFaceTables {
+    grid: Option<SplineRayGrid>,
+    /// The box of the control points: positive weights keep the patch in
+    /// their convex hull, so a point farther than the tolerance from this
+    /// box is farther than that from the face.
+    hull: (Point3<f64>, Point3<f64>),
+}
+
+impl SplineFaceTables {
+    fn new(spline: &ocad_geom::BSplineSurface) -> Self {
+        let mut lo = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+        let mut hi = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for c in spline.controls() {
+            lo = Point3::new(lo.x.min(c.x), lo.y.min(c.y), lo.z.min(c.z));
+            hi = Point3::new(hi.x.max(c.x), hi.y.max(c.y), hi.z.max(c.z));
+        }
+        Self {
+            grid: SplineRayGrid::new(spline),
+            hull: (lo, hi),
+        }
+    }
+
+    /// Whether `p` lies farther than `reach` from the control-net box (a
+    /// box that is not finite rules nothing out).
+    fn beyond(&self, p: Point3<f64>, reach: f64) -> bool {
+        let (lo, hi) = self.hull;
+        let mut gap_squared = 0.0;
+        for axis in 0..3 {
+            let gap = (lo[axis] - p[axis]).max(p[axis] - hi[axis]).max(0.0);
+            gap_squared += gap * gap;
+        }
+        gap_squared.is_finite() && gap_squared > reach * reach
+    }
 }
 
 impl ClassifyCache {
@@ -959,12 +999,30 @@ pub fn classify_point_cached(
     let faces = body
         .solid_all_faces(solid)
         .map_err(|_| ClassifyError::Missing)?;
+    for use_ in &faces {
+        if cache.splines.contains_key(&use_.face) {
+            continue;
+        }
+        let geometry = body.face(use_.face).map_err(|_| ClassifyError::Missing)?;
+        if let ocad_brep::Surface::Spline(spline) = &geometry.surface {
+            cache
+                .splines
+                .insert(use_.face, SplineFaceTables::new(spline));
+        }
+    }
     // Boundary proximity: on a face surface and inside its domain, or on
     // an edge (domain boundary detection covers edges through their uv
     // images; an explicit edge-distance pass catches edge neighborhoods
     // outside any face's uv reach, which cannot happen for closed shells
     // but stays honest for open inputs).
     for use_ in &faces {
+        if cache
+            .splines
+            .get(&use_.face)
+            .is_some_and(|tables| tables.beyond(p, t.linear))
+        {
+            continue;
+        }
         let geometry = body.face(use_.face).map_err(|_| ClassifyError::Missing)?;
         let dist = surface_distance(&geometry.surface, p)?;
         if dist.abs() <= t.linear {
@@ -1009,6 +1067,15 @@ pub fn classify_point_cached(
         .iter()
         .map(|use_| cache.swept.get(&use_.face).and_then(|entry| entry.as_ref()))
         .collect();
+    let spline_grids: Vec<Option<&SplineRayGrid>> = faces
+        .iter()
+        .map(|use_| {
+            cache
+                .splines
+                .get(&use_.face)
+                .and_then(|tables| tables.grid.as_ref())
+        })
+        .collect();
     let directions = [
         vector![1.0, 0.0, 0.0],
         vector![0.0, 1.0, 0.0],
@@ -1025,7 +1092,8 @@ pub fn classify_point_cached(
         let mut parity = 0usize;
         let mut clean = true;
         for (index, use_) in faces.iter().enumerate() {
-            match ray_face_crossings(body, use_.face, p, dir, t, swept_domains[index]) {
+            let tables = (swept_domains[index], spline_grids[index]);
+            match ray_face_crossings(body, use_.face, p, dir, t, tables) {
                 Ok(Ok(count)) => {
                     parity += count;
                 }
@@ -1062,6 +1130,12 @@ mod tests {
 
     /// Builds the unit cube with a shared edge pool.
     fn unit_cube() -> (Body, SolidId) {
+        cube_with_top(None)
+    }
+
+    /// The unit cube, its top face carried by `top` when given (a surface
+    /// through the top's four edges, normal up) instead of the plane z = 1.
+    fn cube_with_top(top: Option<ocad_geom::BSplineSurface>) -> (Body, SolidId) {
         let corners = [
             [0.0, 0.0, 0.0],
             [1.0, 0.0, 0.0],
@@ -1151,13 +1225,12 @@ mod tests {
                 Point3::from_slice(&corners[order[3]]) - Point3::from_slice(&corners[order[0]]);
             let u3 = u3.normalize();
             let v3 = v3.normalize();
+            let surface = match &top {
+                Some(spline) if order == [4, 5, 6, 7] => Surface::Spline(spline.clone()),
+                _ => Surface::Plane(Plane::try_new(origin, u3, v3).unwrap()),
+            };
             let face = b
-                .add_face(
-                    Surface::Plane(Plane::try_new(origin, u3, v3).unwrap()),
-                    true,
-                    vec![Loop { uses }],
-                    &tols(),
-                )
+                .add_face(surface, true, vec![Loop { uses }], &tols())
                 .unwrap();
             face_ids.push(face);
         }
@@ -1175,6 +1248,54 @@ mod tests {
             .unwrap();
         let solid = b.add_solid(shell).unwrap();
         (b.build(), solid)
+    }
+
+    /// A cube whose top bulges as a biquadratic patch: one cache serves
+    /// every query, its rays meeting the patch through the grid built once,
+    /// and the control-net box ruling the patch out below the cube's middle;
+    /// each answer follows the bump's height.
+    #[test]
+    fn spline_topped_cube_classifies_by_the_bump_with_one_cache() {
+        use nalgebra::Vector4;
+        let heights = [[1.0, 1.0, 1.0], [1.0, 1.5, 1.0], [1.0, 1.0, 1.0]];
+        let mut controls = Vec::new();
+        for (j, row) in heights.iter().enumerate() {
+            for (i, &z) in row.iter().enumerate() {
+                controls.push(Vector4::new(0.5 * i as f64, 0.5 * j as f64, z, 1.0));
+            }
+        }
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let bump =
+            ocad_geom::BSplineSurface::try_new(2, 2, knots.clone(), knots, controls).unwrap();
+        let (body, solid) = cube_with_top(Some(bump));
+        let t = tols();
+        // z = 1 + 0.5 B(x) B(y), with B(s) = 2 s (1 - s) the middle quadratic basis.
+        let top = |x: f64, y: f64| 1.0 + 0.5 * (2.0 * x * (1.0 - x)) * (2.0 * y * (1.0 - y));
+        let mut cache = ClassifyCache::new();
+        for i in (1..10).step_by(2) {
+            for j in (1..10).step_by(2) {
+                let (x, y) = (0.1 * i as f64, 0.1 * j as f64);
+                for z in [0.2, 0.9, 1.02, 1.06, 1.1, 1.2] {
+                    if (z - top(x, y)).abs() < 1.0e-3 {
+                        continue;
+                    }
+                    let p = Point3::new(x, y, z);
+                    let expected = if z < top(x, y) {
+                        PointClass::Inside
+                    } else {
+                        PointClass::Outside
+                    };
+                    let cached = classify_point_cached(&body, solid, p, &t, &mut cache);
+                    assert_eq!(cached, Ok(expected), "{p:?}");
+                    assert_eq!(classify_point(&body, solid, p, &t), Ok(expected), "{p:?}");
+                }
+            }
+        }
+        let peak = Point3::new(0.5, 0.5, top(0.5, 0.5));
+        assert_eq!(
+            classify_point_cached(&body, solid, peak, &t, &mut cache),
+            Ok(PointClass::OnBoundary)
+        );
     }
 
     /// Builds a plate x in [0,10], y in [0,2], z in [0,10] with one

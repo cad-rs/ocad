@@ -19,6 +19,12 @@ use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, ShellId, SolidId, Vertex
 use ocad_topoalgo::{ClassifyCache, ClassifyError, PointClass};
 use serde_json::{Value, json};
 
+mod modeling;
+use modeling::{
+    cmd_chamfer, cmd_chamfer_distances, cmd_chamfer_two, cmd_extrude, cmd_fillet, cmd_offset,
+    cmd_shell,
+};
+
 /// The protocol version this adapter speaks: `hello` reports it.
 pub const PROTOCOL_VERSION: &str = "1.1.0";
 
@@ -104,11 +110,18 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "sphere",
     "torus",
     "cone",
+    "extrude",
     "union",
     "intersection",
     "difference",
     "union_all",
     "difference_all",
+    "fillet",
+    "chamfer",
+    "chamfer_two",
+    "chamfer_distances",
+    "offset",
+    "shell",
     "write_step",
     "sew",
     "read_step",
@@ -1533,8 +1546,8 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "extrude",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_extrude,
     },
     Command {
         name: "revolve",
@@ -1598,8 +1611,8 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "fillet",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_fillet,
     },
     Command {
         name: "fillet_radii",
@@ -1643,23 +1656,23 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "chamfer",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_chamfer,
     },
     Command {
         name: "chamfer_two",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_chamfer_two,
     },
     Command {
         name: "chamfer_distances",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_chamfer_distances,
     },
     Command {
         name: "offset",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_offset,
     },
     Command {
         name: "offset_faces",
@@ -1683,8 +1696,8 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "shell",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_shell,
     },
     Command {
         name: "draft",
@@ -1852,19 +1865,34 @@ pub fn handle_line(adapter: &mut Adapter, line: &str) -> String {
 
 /// Answers lines until the reader closes. A panic becomes a `crash` reply;
 /// the worker carries on. Blank lines are answered as malformed requests.
+/// With a `log`, also appends one line per request to it: the worker's
+/// process id, the milliseconds the request took, the request, and the head
+/// of the reply, a diagnostic for slow or puzzling cases of a suite run.
 pub fn serve<R: BufRead, W: Write>(
     adapter: &mut Adapter,
     input: R,
     output: &mut W,
+    mut log: Option<std::fs::File>,
 ) -> io::Result<()> {
     let quiet = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
     let result = (|| {
         for line in input.lines() {
             let line = line?;
+            let started = std::time::Instant::now();
             let reply = handle_line(adapter, &line);
             writeln!(output, "{reply}")?;
             output.flush()?;
+            if let Some(log) = log.as_mut() {
+                let head: String = reply.chars().take(LOGGED_REPLY_CHARS).collect();
+                // One write per entry: workers share the file, opened to append.
+                let entry = format!(
+                    "{}\t{:.1}\t{line}\t{head}\n",
+                    std::process::id(),
+                    started.elapsed().as_secs_f64() * 1e3
+                );
+                log.write_all(entry.as_bytes())?;
+            }
         }
         Ok(())
     })();
@@ -1872,26 +1900,38 @@ pub fn serve<R: BufRead, W: Write>(
     result
 }
 
-/// Serves the protocol on the process's stdin and stdout; stdin closing
-/// ends the worker with success.
-pub fn serve_stdio() -> io::Result<()> {
+/// How much of each reply the request log keeps.
+const LOGGED_REPLY_CHARS: usize = 400;
+
+/// Serves the protocol on the process's stdin and stdout, logging to `log`
+/// if given; stdin closing ends the worker with success.
+fn serve_stdio(log: Option<std::fs::File>) -> io::Result<()> {
     let mut adapter = Adapter::new();
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = stdout.lock();
-    serve(&mut adapter, stdin.lock(), &mut out)
+    serve(&mut adapter, stdin.lock(), &mut out, log)
 }
 
 /// The `conformance adapter` entry point: serves the protocol on stdin and
-/// stdout.
+/// stdout. `--log FILE` appends a line per request to `FILE` (see
+/// [`serve`]).
 pub fn run(args: &[String]) -> Result<(), String> {
-    if !args.is_empty() {
-        return Err(format!(
-            "usage: cargo xtask conformance adapter  (unknown argument {})",
-            args[0]
-        ));
-    }
-    serve_stdio().map_err(|error| format!("adapter io: {error}"))
+    let usage =
+        |what: &str| format!("usage: cargo xtask conformance adapter [--log FILE]  ({what})");
+    let log = match args {
+        [] => None,
+        [flag, path] if flag == "--log" => Some(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .map_err(|error| format!("cannot open the log {path}: {error}"))?,
+        ),
+        [flag] if flag == "--log" => return Err(usage("--log needs a file")),
+        _ => return Err(usage(&format!("unknown argument {}", args[0]))),
+    };
+    serve_stdio(log).map_err(|error| format!("adapter io: {error}"))
 }
 
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
@@ -2248,11 +2288,18 @@ mod tests {
                 "sphere",
                 "torus",
                 "cone",
+                "extrude",
                 "union",
                 "intersection",
                 "difference",
                 "union_all",
                 "difference_all",
+                "fillet",
+                "chamfer",
+                "chamfer_two",
+                "chamfer_distances",
+                "offset",
+                "shell",
                 "write_step",
                 "sew",
                 "read_step",
@@ -2322,7 +2369,7 @@ mod tests {
         for request in [
             json!({"cmd": "no_such_command"}),
             json!({}),
-            json!({"cmd": "fillet", "s": 1, "edges": [], "radius": 1.0}),
+            json!({"cmd": "fillet_radii", "s": 1, "edges": [], "radii": []}),
             json!({"cmd": "fillet_g2", "s": 1, "edges": [], "radius": 1.0}),
         ] {
             match call(&mut adapter, request) {
@@ -3385,7 +3432,7 @@ mod tests {
         );
         let mut output = Vec::new();
         let mut adapter = Adapter::new();
-        serve(&mut adapter, input, &mut output).expect("serve");
+        serve(&mut adapter, input, &mut output, None).expect("serve");
         let text = String::from_utf8(output).expect("utf8");
         let lines: Vec<Value> = text
             .lines()

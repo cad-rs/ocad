@@ -25,6 +25,10 @@ const SEEDS: usize = 7;
 /// Descent steps of one seed.
 const STEPS: usize = 60;
 
+/// The residual length, relative to the point's distance from the origin,
+/// that rounding alone leaves between a point on a carrier and its foot.
+const FOOT_ROUNDING: f64 = 1.0e-13;
+
 /// The point of one face nearest a query point.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct FaceFoot {
@@ -237,7 +241,11 @@ fn descend(
     }
     let (q, su, sv) = carrier.partials(u, v).ok()?;
     let r = p - q;
-    let square = |d: Vector3<f64>| r.dot(&d).abs() <= 1.0e-9 * (r.norm() * d.norm()).max(1.0e-12);
+    // A point on the carrier leaves a residual of rounding alone, a few ulps
+    // of its coordinates pointing anywhere: square only to within that noise,
+    // or a foot on a carrier away from the axes would never count.
+    let noise = FOOT_ROUNDING * (1.0 + p.coords.norm());
+    let square = |d: Vector3<f64>| r.dot(&d).abs() <= (1.0e-9 * r.norm() + noise) * d.norm();
     (square(su) && square(sv)).then_some((u, v))
 }
 

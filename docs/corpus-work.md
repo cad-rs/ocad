@@ -425,6 +425,10 @@ cargo xtask bool-corpus diff   --old DIR --new DIR [--out FILE]
 - 运行: `temp/bc-build/target/release/brep-conformance --adapter "<仓库>/target/release/xtask conformance adapter" --skip-nist [--family <测试路径或 family,...>] --threads 4 --out <结果.json>`. 选项: `--family` 只跑指定测试 (如 `constructions/`), `--timeout` 单次调用上限 (默认 120 s), `--seed` 抽样种子 (默认 1), `--html` 另出报告页. NIST 的 STEP 文件需另跑 `nist/fetch.py` 联网下载, 未做.
 - 教训: debug 构建的 adapter 跑 `constructions/` 超过 20 分钟仍未完, 官方成绩必须用 release 构建的 adapter.
 - 第一份成绩 (2026-12-26): 全套 5,136 例 (不含 NIST) 约 45 分钟, pass 1,165 (22.7%), fail 653, refused 179, unsupported 3,130, crash 0; 摘要与先修方向见 `docs/conformance-results/2026-12-26-linux-x86_64.md`.
+- 摘要: `cargo xtask conformance summary --results <json> [--previous <json>] --out <md>` 生成按组计数、首个失败条款、拒绝原因与逐测试的通过数变化; 结果页放 `docs/conformance-results/`.
+- 诊断: `--adapter "<仓库>/target/release/xtask conformance adapter --log <文件>"` 让每个 worker 把每个请求追加一行到同一文件 (进程号、耗时毫秒、请求、回复开头). runner 只在结束时写结果 JSON, 运行中看不到进度; 这个日志可以看进度, 也能把某个用例的请求序列截出来, 单独喂给 adapter 重现 (句柄按 worker 内的顺序编号, 截取时要保留同一进程号下产生句柄的请求).
+- 教训 (2026-12-26, run c 第一次尝试): 新接的命令可能让检查阶段的查询变慢, 全套跑了 2.5 小时仍未结束. 先对新接的组用 `--family <组>/ --timeout 10` 探测 (几分钟到二十几分钟), 结果里 `took longer than` 的检查数与各操作的 `ms` 能指出慢点, 修好再跑全套.
+- 第三次成绩 (2026-12-26, run c): 41/60 个协议函数, 全套 67.8 分钟, pass 2,033 (39.6%), fail 1,068, refused 300, unsupported 1,726, crash 0; 见 `docs/conformance-results/2026-12-26c-linux-x86_64.md`.
 
 ## 10. 开放问题
 

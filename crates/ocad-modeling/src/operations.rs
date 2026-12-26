@@ -3,9 +3,9 @@
 //!
 //! These signatures are the kernel-side API for the conformance adapter,
 //! the shared benchmark runner and the SolidCraft backend adapter. The
-//! geometry implementations land in later slices; every call currently
-//! returns [`OperationError::NotImplemented`] with the operation name, never
-//! a panic or a silently unchanged body.
+//! geometry implementations land in slices: [`extrude`] builds straight and
+//! arc profiles; every other call returns [`OperationError::NotImplemented`]
+//! with the operation name, never a panic or a silently unchanged body.
 
 use nalgebra::{Point3, Vector3};
 use ocad_brep::{Body, Curve3};
@@ -82,8 +82,13 @@ pub struct LoftOptions {
 
 /// Extrudes a planar profile along `direction` by `distance`.
 ///
-/// API placeholder: returns [`OperationError::NotImplemented`] until the
-/// extrusion implementation lands.
+/// First slice: loops of straight segments (trimmed lines) and circle arcs
+/// (trimmed circles, or whole circles), the first loop the outer boundary
+/// and the rest holes, in either turning sense. Straight walls become
+/// planes and arc walls right cylinders; an arc extruded off the profile
+/// normal and a drafted extrusion return
+/// [`OperationError::UnsupportedGeometry`], as does any other segment
+/// carrier.
 pub fn extrude(
     profile: &Profile,
     direction: Vector3<f64>,
@@ -91,10 +96,7 @@ pub fn extrude(
     options: &ExtrudeOptions,
     tolerances: &Tolerances,
 ) -> Result<Body, OperationError> {
-    let _ = (profile, direction, distance, options, tolerances);
-    Err(OperationError::NotImplemented {
-        operation: "extrude",
-    })
+    crate::extrude::extrude_profile(profile, direction, distance, options, tolerances)
 }
 
 /// Revolves a planar profile about an axis by `angle` radians.
@@ -240,11 +242,10 @@ mod tests {
         let profile = sample_profile()?;
         let tolerances = Tolerances::spike();
         let options = ExtrudeOptions::default();
+        // A loop of one untrimmed line encloses nothing.
         assert!(matches!(
             extrude(&profile, Vector3::z(), 5.0, &options, &tolerances),
-            Err(OperationError::NotImplemented {
-                operation: "extrude"
-            })
+            Err(OperationError::UnsupportedGeometry { .. })
         ));
         assert!(matches!(
             revolve(
