@@ -7355,6 +7355,9 @@ pub(super) fn offset_solid_round_with_records(
             kind: "round join on a voided solid",
         });
     }
+    if let Some(result) = super::drilled::grown_drilled(body, distance, options, tolerances) {
+        return Ok(result);
+    }
     if let Some(info) = detect_apex_cone(body, tolerances) {
         let result = build_rounded_apex_cone(&info, distance, tolerances)?;
         let mut records = Vec::new();

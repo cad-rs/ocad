@@ -2119,20 +2119,52 @@ fn torus_loop_integral(
     pot: &dyn Fn(f64) -> f64,
 ) -> Result<f64, MeasureError> {
     let tau = std::f64::consts::TAU;
+    // A point on the torus's own axis (the apex of a spindle or horn
+    // torus) has no `u` of its own: a step into or out of it runs along a
+    // meridian at constant `u`, so it keeps the `u` it came in with, and
+    // the turn about the apex is the pole edge's (the reading of `u` at
+    // the apex is rounding noise and may land half a turn either way).
+    let on_axis = |p: nalgebra::Point3<f64>| match surface {
+        Surface::Torus(s) => {
+            let rel = p - s.center();
+            let radial = rel - s.z_dir() * rel.dot(&s.z_dir());
+            radial.norm() <= 1.0e-12 * (s.major_radius() + s.minor_radius())
+        }
+        _ => false,
+    };
+    let pole_v = |edge: &ocad_brep::EdgeGeometry| -> Result<f64, MeasureError> {
+        let p = edge
+            .curve
+            .point(edge.range.0)
+            .map_err(|_| MeasureError::Missing)?;
+        Ok(surface_to_uv(surface, p).map_err(domain_map)?.1)
+    };
     let mut total = 0.0;
+    // The turn in u each loop makes, and the poles bounding the face alone
+    // (a file's vertex loops), which carry no direction of their own.
+    let mut turns = 0.0;
+    let mut lone_poles = Vec::new();
     for loop_ in loops {
+        let mut uses = Vec::with_capacity(loop_.uses.len());
+        for use_ in &loop_.uses {
+            uses.push((
+                use_,
+                body.edge(use_.edge).map_err(|_| MeasureError::Missing)?,
+            ));
+        }
+        if !uses.is_empty() && uses.iter().all(|(_, edge)| edge.degenerated) {
+            for (use_, edge) in &uses {
+                lone_poles.push((pole_v(edge)?, use_.sense.is_forward()));
+            }
+            continue;
+        }
         let mut prev: Option<(f64, f64)> = None;
         let mut start: Option<(f64, f64)> = None;
-        for use_ in &loop_.uses {
-            let edge_geometry = body.edge(use_.edge).map_err(|_| MeasureError::Missing)?;
+        for (use_, edge_geometry) in uses {
             if edge_geometry.degenerated {
                 // A collapsed pole edge on the torus still traverses one
                 // whole parameter period in u along its face loop.
-                let p = edge_geometry
-                    .curve
-                    .point(edge_geometry.range.0)
-                    .map_err(|_| MeasureError::Missing)?;
-                let (_, v) = surface_to_uv(surface, p).map_err(domain_map)?;
+                let v = pole_v(edge_geometry)?;
                 let delta = if use_.sense.is_forward() { tau } else { -tau };
                 let (pu, pv) = match prev {
                     Some(value) => value,
@@ -2163,13 +2195,21 @@ fn torus_loop_integral(
                     .point(param)
                     .map_err(|_| MeasureError::Missing)?;
                 let (raw_u, raw_v) = surface_to_uv(surface, p).map_err(domain_map)?;
+                let apex = on_axis(p);
                 match prev {
+                    // A loop starting at the apex starts at its first
+                    // point off it: the steps between run at constant u.
+                    None if apex => {}
                     None => {
                         prev = Some((raw_u, raw_v));
                         start = Some((raw_u, raw_v));
                     }
                     Some((pu, pv)) => {
-                        let u = raw_u + ((pu - raw_u) / tau).round() * tau;
+                        let u = if apex {
+                            pu
+                        } else {
+                            raw_u + ((pu - raw_u) / tau).round() * tau
+                        };
                         let v = raw_v + ((pv - raw_v) / tau).round() * tau;
                         total += 0.5 * (pot(pv) + pot(v)) * (u - pu);
                         prev = Some((u, v));
@@ -2181,7 +2221,22 @@ fn torus_loop_integral(
             let u = su + ((pu - su) / tau).round() * tau;
             let v = sv + ((pv - sv) / tau).round() * tau;
             total += 0.5 * (pot(pv) + pot(v)) * (u - pu);
+            turns += u - su;
         }
+    }
+    // A lone pole closes the turn the other loops leave: the boundary of a
+    // face on the torus turns no net amount in u. Where that leaves no
+    // single answer, the pole's own direction is taken.
+    let unturned = lone_poles.len() == 1 && (turns.abs() - tau).abs() <= 1.0e-6;
+    for (v, forward) in lone_poles {
+        let delta = if unturned {
+            -turns
+        } else if forward {
+            tau
+        } else {
+            -tau
+        };
+        total += pot(v) * delta;
     }
     Ok(total)
 }

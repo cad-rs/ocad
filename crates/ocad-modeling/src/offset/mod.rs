@@ -27,6 +27,7 @@ use ocad_math::deterministic::{atan2, cos, sin};
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, ShellId, SolidId, VertexId};
 use thiserror::Error;
 
+mod drilled;
 mod solid;
 pub use solid::{
     NothingHollowed, OffsetSpec, ShellOptions, ThickenSide, offset_by_spec, shell, thicken,
