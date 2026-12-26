@@ -291,7 +291,14 @@ pub struct Adapter {
     solids: BTreeMap<u64, Body>,
     next: u64,
     tolerances: Tolerances,
+    /// Each stored solid's centroid and inertia, integrated once: the suite
+    /// asks for both, one after the other, and a stored solid never changes.
+    moments: BTreeMap<u64, Moments>,
 }
+
+/// A solid's centroid and inertia about it, `None` with no solid, or the
+/// refusal of both.
+type Moments = Result<Option<(Point3<f64>, Matrix3<f64>)>, Refusal>;
 
 impl Default for Adapter {
     fn default() -> Self {
@@ -306,12 +313,31 @@ impl Adapter {
             solids: BTreeMap::new(),
             next: 1,
             tolerances: Tolerances::spike(),
+            moments: BTreeMap::new(),
         }
     }
 
     /// Releases every solid; handles stay monotonic across resets.
     pub fn reset(&mut self) {
         self.solids.clear();
+        self.moments.clear();
+    }
+
+    /// The moments of the solid that `request[key]` names, from the cache
+    /// or integrated now.
+    fn moments(&mut self, request: &Value, key: &str) -> Moments {
+        let value = request
+            .get(key)
+            .ok_or_else(|| Refusal::failed(format!("`{key}` is missing")))?;
+        let handle =
+            integer(value).ok_or_else(|| Refusal::failed(format!("{value} is not a handle")))?;
+        if let Some(known) = self.moments.get(&handle) {
+            return known.clone();
+        }
+        let body = self.solid_by_handle(handle)?;
+        let moments = ocad_topoalgo::mass_moments(&body, &self.tolerances).map_err(query_refusal);
+        self.moments.insert(handle, moments.clone());
+        moments
     }
 
     /// The `hello` payload.
@@ -955,30 +981,23 @@ fn cmd_curvature(adapter: &mut Adapter, request: &Value) -> Reply {
 }
 
 fn cmd_centroid(adapter: &mut Adapter, request: &Value) -> Reply {
-    let body = match adapter.solid(request, "s") {
-        Ok(body) => body,
-        Err(error) => return Reply::err(error),
-    };
-    match ocad_topoalgo::centroid(&body, &adapter.tolerances) {
-        Ok(Some(point)) => Reply::Ok(json!([point.x, point.y, point.z])),
+    match adapter.moments(request, "s") {
+        Ok(Some((point, _))) => Reply::Ok(json!([point.x, point.y, point.z])),
         Ok(None) => Reply::Ok(Value::Null),
-        Err(error) => Reply::err(query_refusal(error)),
+        Err(error) => Reply::err(error),
     }
 }
 
 fn cmd_inertia(adapter: &mut Adapter, request: &Value) -> Reply {
-    let body = match adapter.solid(request, "s") {
-        Ok(body) => body,
-        Err(error) => return Reply::err(error),
-    };
-    match ocad_topoalgo::inertia(&body, &adapter.tolerances) {
-        Ok(tensor) => {
+    match adapter.moments(request, "s") {
+        Ok(moments) => {
+            let tensor = moments.map_or_else(Matrix3::zeros, |(_, tensor)| tensor);
             let rows: Vec<[f64; 3]> = (0..3)
                 .map(|row| [tensor[(row, 0)], tensor[(row, 1)], tensor[(row, 2)]])
                 .collect();
             Reply::Ok(json!(rows))
         }
-        Err(error) => Reply::err(query_refusal(error)),
+        Err(error) => Reply::err(error),
     }
 }
 
@@ -2640,6 +2659,67 @@ mod tests {
         (volume, c * volume, spread + c * c.transpose() * volume)
     }
 
+    /// The suite's `booleans/tolerance/half-space-a-millionth-off-a-face`:
+    /// two boxes whose faces lie a millionth of a degree apart meet in a
+    /// sliver about a micron thick. Its section edges are as true as the
+    /// tolerance, which the moment integration's volume check must allow
+    /// wherever the sliver lies.
+    #[test]
+    fn a_sliver_a_micron_thick_has_a_centroid() {
+        let mut adapter = Adapter::new();
+        let a = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "box", "size": [10.0, 10.0, 10.0], "frame": {
+                "origin": [-12.925923339530463, 5.518512913744077, -1.9107016762589044],
+                "x": [0.391356534389671, 0.45123474897979776, -0.802014503798806],
+                "y": [0.7298003115704724, 0.3787043754805315, 0.5691875799976156],
+                "z": [0.5605636165700978, -0.8080657134819169, -0.18110282845061487]}}),
+        ));
+        let b = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "box", "size": [40.0, 40.0, 20.0], "frame": {
+                "origin": [-18.276740111472524, -4.978432673257791, -26.853571632236967],
+                "x": [0.8281118583721877, 0.5469935694758413, 0.12259194498595656],
+                "y": [0.0, -0.2186943657516241, 0.9757934076373415],
+                "z": [0.5605628867695059, -0.8080660921858883, -0.1811033976381043]}}),
+        ));
+        let sliver = ok_value(call(
+            &mut adapter,
+            json!({"cmd": "intersection", "a": a, "b": b}),
+        ));
+        let volume = number(&mut adapter, json!({"cmd": "volume", "s": sliver}));
+        assert!((volume - 1.25e-4).abs() < 1e-7, "{volume}");
+        let c = ok_value(call(&mut adapter, json!({"cmd": "centroid", "s": sliver})));
+        let want = [-4.147303480899321, 0.32501223468602947, -6.78303838959918];
+        for (got, want) in c.as_array().expect("point").iter().zip(want) {
+            assert!(
+                (got.as_f64().expect("coordinate") - want).abs() < 1e-6,
+                "{c}"
+            );
+        }
+        // Read from the text the suite sends, every number parses to the bit,
+        // and the sliver is the same: the replies agree to the last digit.
+        let mut reader = Adapter::new();
+        let mut last = String::new();
+        for request in [
+            json!({"cmd": "box", "size": [10.0, 10.0, 10.0], "frame": {
+                "origin": [-12.925923339530463, 5.518512913744077, -1.9107016762589044],
+                "x": [0.391356534389671, 0.45123474897979776, -0.802014503798806],
+                "y": [0.7298003115704724, 0.3787043754805315, 0.5691875799976156],
+                "z": [0.5605636165700978, -0.8080657134819169, -0.18110282845061487]}}),
+            json!({"cmd": "box", "size": [40.0, 40.0, 20.0], "frame": {
+                "origin": [-18.276740111472524, -4.978432673257791, -26.853571632236967],
+                "x": [0.8281118583721877, 0.5469935694758413, 0.12259194498595656],
+                "y": [0.0, -0.2186943657516241, 0.9757934076373415],
+                "z": [0.5605628867695059, -0.8080660921858883, -0.1811033976381043]}}),
+            json!({"cmd": "intersection", "a": 1, "b": 2}),
+            json!({"cmd": "centroid", "s": 3}),
+        ] {
+            last = handle_line(&mut reader, &request.to_string());
+        }
+        assert_eq!(last, json!({ "ok": c }).to_string());
+    }
+
     #[test]
     fn centroid_inertia_and_betti_meet_the_closed_forms() {
         let mut adapter = Adapter::new();
@@ -2658,6 +2738,10 @@ mod tests {
                 "{j}"
             );
         }
+        // One integration served both, and stays with the handle.
+        assert_eq!(adapter.moments.len(), 1);
+        let again = ok_value(call(&mut adapter, json!({"cmd": "inertia", "s": prism})));
+        assert_eq!(again, j);
         assert_eq!(
             ok_value(call(&mut adapter, json!({"cmd": "betti", "s": prism}))),
             json!([1, 0, 0])
@@ -2703,6 +2787,8 @@ mod tests {
             (centroid - Vector3::new(10.0 - 1.5, 5.0, 5.0)).norm() < 1e-9,
             "half ball centroid {centroid:?}"
         );
+        adapter.reset();
+        assert!(adapter.moments.is_empty(), "a reset forgets the moments");
     }
 
     #[test]

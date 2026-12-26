@@ -14,7 +14,10 @@ sha2 = "0.10"
 libc = "0.2"
 ocad-step = { path = "../crates/ocad-step" }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# Floats parse exactly (`float_roundtrip`): the suite sends the shortest
+# round-trip text of each number, and a best-effort parse a unit in the last
+# place off moves a sliver a millionth thick.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 toml = "0.8"
 cadperf-protocol = { path = "../perf/crates/cadperf-protocol" }
 ocad-draw = { path = "../crates/ocad-draw" }

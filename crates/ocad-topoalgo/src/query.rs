@@ -62,6 +62,12 @@ impl From<MomentError> for QueryError {
 /// The moments of `body` about the centre of its bounds, `None` for a body
 /// with no solid. Taking them about a nearby point keeps the second moments
 /// clear of the cancellation a far origin brings.
+///
+/// The body is first moved so that the centre lies at the origin. A carrier
+/// far from the origin evaluates with the rounding of its coordinates, noise
+/// that the adaptive panels chase until their budget runs out (a cone 6e4 mm
+/// out took 4 s against 14 ms at the origin); moved, the same moments come
+/// from evaluations near zero.
 fn moments_about_bounds(
     body: &Body,
     tolerances: &Tolerances,
@@ -74,7 +80,16 @@ fn moments_about_bounds(
         .map_or(Point3::origin(), |bounds| {
             nalgebra::center(&bounds.min, &bounds.max)
         });
-    let moments = body_moments(body, reference, tolerances)?;
+    let moved;
+    let (target, about) = if reference == Point3::origin() {
+        (body, reference)
+    } else {
+        let shift = ocad_math::Rigid3::new(Matrix3::identity(), -reference.coords);
+        moved = ocad_build::transformed_body(body, &shift);
+        (&moved, Point3::origin())
+    };
+    let mut moments = body_moments(target, about, tolerances)?;
+    moments.reference = reference;
     if !(moments.volume.is_finite() && moments.volume > 0.0) {
         return Err(QueryError::UnsupportedGeometry {
             reason: format!("the body encloses no positive volume ({})", moments.volume),
@@ -91,8 +106,28 @@ fn moments_about_bounds(
 /// whose integrated volume does not reproduce its exact volume is refused
 /// as [`QueryError::UnsupportedGeometry`].
 pub fn centroid(body: &Body, tolerances: &Tolerances) -> Result<Option<Point3<f64>>, QueryError> {
-    Ok(moments_about_bounds(body, tolerances)?
-        .map(|moments| moments.reference + moments.first / moments.volume))
+    Ok(mass_moments(body, tolerances)?.map(|(centroid, _)| centroid))
+}
+
+/// A body's centroid and its inertia tensor about the centroid.
+pub type MassMoments = (Point3<f64>, Matrix3<f64>);
+
+/// [`centroid`] and [`inertia`] from one moment integration, for a caller
+/// that wants both: `None` for a body with no solid (whose inertia is
+/// zero), and the two refused together.
+pub fn mass_moments(
+    body: &Body,
+    tolerances: &Tolerances,
+) -> Result<Option<MassMoments>, QueryError> {
+    Ok(moments_about_bounds(body, tolerances)?.map(|moments| {
+        let offset = moments.first / moments.volume;
+        let spread = moments.second - offset * offset.transpose() * moments.volume;
+        let tensor = Matrix3::identity() * spread.trace() - spread;
+        (
+            moments.reference + offset,
+            (tensor + tensor.transpose()) * 0.5,
+        )
+    }))
 }
 
 /// The inertia tensor of a body of uniform density 1 about its centroid,
@@ -101,13 +136,7 @@ pub fn centroid(body: &Body, tolerances: &Tolerances) -> Result<Option<Point3<f6
 ///
 /// Shares the moment integration and its refusal rule with [`centroid`].
 pub fn inertia(body: &Body, tolerances: &Tolerances) -> Result<Matrix3<f64>, QueryError> {
-    let Some(moments) = moments_about_bounds(body, tolerances)? else {
-        return Ok(Matrix3::zeros());
-    };
-    let offset = moments.first / moments.volume;
-    let spread = moments.second - offset * offset.transpose() * moments.volume;
-    let tensor = Matrix3::identity() * spread.trace() - spread;
-    Ok((tensor + tensor.transpose()) * 0.5)
+    Ok(mass_moments(body, tolerances)?.map_or_else(Matrix3::zeros, |(_, tensor)| tensor))
 }
 
 /// Boundary samples per face side of the distance search.
@@ -709,6 +738,41 @@ mod tests {
         named.sort();
         named.dedup();
         assert_eq!(named.len(), 6, "each middle names its own face");
+        Ok(())
+    }
+
+    /// The suite's `booleans/scale/far-from-origin-cone-and-cylinder`
+    /// operand: a cone 6e4 mm out has the moments of the same cone at the
+    /// origin, moved (and is integrated as fast).
+    #[test]
+    fn a_far_cone_has_the_moments_of_the_cone_at_the_origin() -> Result<(), String> {
+        let t = Tolerances::spike();
+        let x = Vector3::new(0.16793767469963738, 0.9633642370150739, 0.20910830747926631);
+        let y = Vector3::new(
+            0.9545567266659245,
+            -0.21189328669061225,
+            0.20957740964208402,
+        );
+        let rotation = Matrix3::from_columns(&[x, y, x.cross(&y)]);
+        let far = Vector3::new(13246.55462927438, -3944.8600246909677, -55908.839291808545);
+        let cone = ocad_build::prim::cone_solid(6.0, 3.0, 9.0).map_err(|e| e.to_string())?;
+        let near = ocad_build::transformed_body(
+            &cone,
+            &ocad_math::Rigid3::new(rotation, Vector3::zeros()),
+        );
+        let away = ocad_build::transformed_body(&cone, &ocad_math::Rigid3::new(rotation, far));
+        let (c0, j0) = mass_moments(&near, &t)
+            .map_err(|e| e.to_string())?
+            .ok_or("the cone has moments")?;
+        let (c1, j1) = mass_moments(&away, &t)
+            .map_err(|e| e.to_string())?
+            .ok_or("the far cone has moments")?;
+        assert!(
+            (c1 - (c0 + far)).norm() < 1e-9,
+            "{c1:?} against {:?}",
+            c0 + far
+        );
+        assert!((j1 - j0).norm() < 1e-7 * j0.norm(), "{j1} against {j0}");
         Ok(())
     }
 

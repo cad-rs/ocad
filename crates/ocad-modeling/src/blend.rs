@@ -1222,6 +1222,8 @@ pub fn fillet(
             "the fillet radius must be finite and positive".to_string(),
         ));
     }
+    crate::blend_fit::check_self_touching(body, edges, tolerances)?;
+    crate::blend_fit::check_fillet_strips(body, edges, radius, tolerances)?;
     let normalized = normalized_trimmed_body(body);
     let base_target = normalized.as_ref().unwrap_or(body);
     let planar_tol = 1.0e-6 * scale_of(base_target).max(1.0);
@@ -1406,6 +1408,16 @@ pub fn chamfer(
             "chamfer distances must be finite and positive".to_string(),
         ));
     }
+    let requests: Vec<ChamferRequest> = edges
+        .iter()
+        .map(|&edge| ChamferRequest {
+            edge,
+            spec,
+            face: None,
+        })
+        .collect();
+    crate::blend_fit::check_self_touching(body, edges, tolerances)?;
+    crate::blend_fit::check_chamfer_contacts(body, &requests, tolerances)?;
     let normalized = normalized_trimmed_body(body);
     let base_target = normalized.as_ref().unwrap_or(body);
     let planar_tol = 1.0e-6 * scale_of(base_target).max(1.0);
@@ -1446,6 +1458,9 @@ pub fn chamfer_edges(
     for request in requests {
         validate_chamfer_spec(request.spec)?;
     }
+    let named: Vec<EdgeId> = requests.iter().map(|request| request.edge).collect();
+    crate::blend_fit::check_self_touching(body, &named, tolerances)?;
+    crate::blend_fit::check_chamfer_contacts(body, requests, tolerances)?;
     let normalized = normalized_trimmed_body(body);
     let base_target = normalized.as_ref().unwrap_or(body);
     let planar_tol = 1.0e-6 * scale_of(base_target).max(1.0);

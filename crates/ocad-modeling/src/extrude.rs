@@ -33,6 +33,8 @@ use ocad_topo::{EdgeId, EdgeUse, FaceUse, Loop, Sense, VertexId};
 
 use crate::operations::{ExtrudeOptions, OperationError, Profile};
 
+mod region;
+
 const TAU: f64 = std::f64::consts::TAU;
 
 /// One profile segment in the extrusion frame's `(x, y)` coordinates.
@@ -386,6 +388,7 @@ pub(crate) fn extrude_profile(
             }
         }
     }
+    region::check_region(&loops, close.max(tolerances.linear))?;
     let sweep = unit * distance * if options.symmetric { 2.0 } else { 1.0 };
     let base = if options.symmetric {
         -unit * distance
@@ -404,15 +407,26 @@ pub(crate) fn extrude_profile(
     let mut b = BodyBuilder::new();
     let mut walls = Vec::new();
     let mut swept_loops: Vec<Vec<Swept>> = Vec::new();
+    // Where loops touch at a point, or one loop passes a point twice, the
+    // solid touches itself along the lateral line there: one vertex at
+    // each end, shared by the passes, and one lateral edge per pass, so
+    // every edge keeps two faces.
+    let touch = close.max(tolerances.linear);
+    let mut corners: Vec<(Point2<f64>, VertexId, VertexId)> = Vec::new();
+    let mut corner = |b: &mut BodyBuilder, at: Point2<f64>| -> (VertexId, VertexId) {
+        if let Some(&(_, bottom, top)) = corners.iter().find(|(p, _, _)| (p - at).norm() <= touch) {
+            return (bottom, top);
+        }
+        let ends = (
+            b.add_vertex(frame.at(at, base)),
+            b.add_vertex(frame.at(at, top_lift)),
+        );
+        corners.push((at, ends.0, ends.1));
+        ends
+    };
     for pieces in &loops {
-        let bottoms: Vec<VertexId> = pieces
-            .iter()
-            .map(|p| b.add_vertex(frame.at(p.start(), base)))
-            .collect();
-        let tops: Vec<VertexId> = pieces
-            .iter()
-            .map(|p| b.add_vertex(frame.at(p.start(), top_lift)))
-            .collect();
+        let (bottoms, tops): (Vec<VertexId>, Vec<VertexId>) =
+            pieces.iter().map(|p| corner(&mut b, p.start())).unzip();
         let n = pieces.len();
         let mut laterals = Vec::with_capacity(n);
         for (i, p) in pieces.iter().enumerate() {
@@ -722,5 +736,95 @@ mod tests {
             extrude(&disk, Vector3::new(1.0, 0.0, 1.0), 1.0, &options, &t),
             Err(OperationError::UnsupportedGeometry { .. })
         ));
+    }
+
+    fn refused(profile: &Profile) -> bool {
+        let t = Tolerances::spike();
+        matches!(
+            extrude(profile, Vector3::z(), 1.0, &ExtrudeOptions::default(), &t),
+            Err(OperationError::InvalidInput { .. })
+        )
+    }
+
+    /// The protocol's profile rules: loops that cross or run along each
+    /// other or themselves, and a hole outside the outline, are refused.
+    #[test]
+    fn crossing_overlapping_and_stray_hole_profiles_are_refused() {
+        let s = 2.885955372278001;
+        let stray = Profile::new(
+            xy(),
+            vec![
+                polygon(&[[0.0, 0.0], [s, 0.0], [s, s], [0.0, s]]),
+                vec![arc([3.0 * s, 3.0 * s], 1.0, 0.0, -2.0 * PI)],
+            ],
+        );
+        assert!(refused(&stray), "a hole outside the outline");
+        // The suite's curved self-crossing: the arc over the triangle cuts
+        // both of its slanted sides.
+        let r = 0.747255092290559;
+        let curved = Profile::new(
+            xy(),
+            vec![vec![
+                line([0.0, 0.0], [1.1208826384358384, 1.494510184581118]),
+                line([1.1208826384358384, 1.494510184581118], [2.0 * r, 0.0]),
+                arc([r, 0.0], r, 0.0, PI),
+            ]],
+        );
+        assert!(refused(&curved), "an arc crossing its own loop");
+        let bow_tie = Profile::new(
+            xy(),
+            vec![polygon(&[[0.0, 0.0], [2.0, 2.0], [2.0, 0.0], [0.0, 2.0]])],
+        );
+        assert!(refused(&bow_tie), "a straight self-crossing");
+        let doubled = Profile::new(
+            xy(),
+            vec![polygon(&[[0.0, 0.0], [3.0, 0.0], [1.0, 0.0], [1.0, 2.0]])],
+        );
+        assert!(refused(&doubled), "a side running back along itself");
+        let crossing_hole = Profile::new(
+            xy(),
+            vec![
+                polygon(&[[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]]),
+                vec![arc([4.0, 2.0], 1.0, 0.0, -2.0 * PI)],
+            ],
+        );
+        assert!(refused(&crossing_hole), "a hole crossing the outline");
+    }
+
+    /// Loops that touch at isolated points without crossing are built: two
+    /// squares meeting at a corner, and a hole touching the outline.
+    #[test]
+    fn profiles_that_touch_without_crossing_are_built() {
+        let t = Tolerances::spike();
+        let options = ExtrudeOptions::default();
+        let s = 3.0;
+        let cubes = Profile::new(
+            xy(),
+            vec![polygon(&[
+                [0.0, 0.0],
+                [s, 0.0],
+                [s, s],
+                [2.0 * s, s],
+                [2.0 * s, 2.0 * s],
+                [s, 2.0 * s],
+                [s, s],
+                [0.0, s],
+            ])],
+        );
+        let body = extrude(&cubes, Vector3::z(), s, &options, &t).unwrap();
+        close(measures(&body).0, 2.0 * s * s * s);
+        // The corner both squares pass is one vertex at each end, with a
+        // lateral edge for each pass: 7 corners, 8 laterals.
+        assert_eq!(body.topo().len_vertices(), 14);
+        assert_eq!(body.topo().len_edges(), 8 * 3);
+        let touching_hole = Profile::new(
+            xy(),
+            vec![
+                polygon(&[[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]]),
+                vec![arc([2.0, 1.0], 1.0, 0.0, -2.0 * PI)],
+            ],
+        );
+        let body = extrude(&touching_hole, Vector3::z(), 2.0, &options, &t).unwrap();
+        close(measures(&body).0, (16.0 - PI) * 2.0);
     }
 }

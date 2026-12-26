@@ -1941,11 +1941,21 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
             let hi = range.0.max(range.1);
             let span = hi - lo;
             let tol = t.linear.max(1.0e-7);
+            // A box round the piece, where its curve type gives one that
+            // holds it, rules out the far points before any projection: one
+            // projection per piece and point was quadratic in the operands'
+            // size.
+            let reach = crate::boolean::curve_span_box(&curve, lo, hi);
             for &vid in &used_points {
                 if vid == p0 || vid == p1 {
                     continue;
                 }
                 let pt = split.point(vid);
+                if let Some((low, high)) = reach
+                    && (0..3).any(|axis| pt[axis] < low[axis] - tol || pt[axis] > high[axis] + tol)
+                {
+                    continue;
+                }
                 if let Ok((param, dist)) =
                     ocad_geom::project::curve_closest_point(&curve, (lo, hi), pt)
                     && dist <= tol

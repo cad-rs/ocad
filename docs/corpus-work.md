@@ -429,6 +429,8 @@ cargo xtask bool-corpus diff   --old DIR --new DIR [--out FILE]
 - 诊断: `--adapter "<仓库>/target/release/xtask conformance adapter --log <文件>"` 让每个 worker 把每个请求追加一行到同一文件 (进程号、耗时毫秒、请求、回复开头). runner 只在结束时写结果 JSON, 运行中看不到进度; 这个日志可以看进度, 也能把某个用例的请求序列截出来, 单独喂给 adapter 重现 (句柄按 worker 内的顺序编号, 截取时要保留同一进程号下产生句柄的请求).
 - 教训 (2026-12-26, run c 第一次尝试): 新接的命令可能让检查阶段的查询变慢, 全套跑了 2.5 小时仍未结束. 先对新接的组用 `--family <组>/ --timeout 10` 探测 (几分钟到二十几分钟), 结果里 `took longer than` 的检查数与各操作的 `ms` 能指出慢点, 修好再跑全套.
 - 第三次成绩 (2026-12-26, run c): 41/60 个协议函数, 全套 67.8 分钟, pass 2,033 (39.6%), fail 1,068, refused 300, unsupported 1,726, crash 0; 见 `docs/conformance-results/2026-12-26c-linux-x86_64.md`.
+- 找慢点 (2026-12-26): 结果 JSON 里每个用例有 `time_ms`, 每个操作有 `ms`, 按测试累计就能排出最慢的测试; 要看检查阶段的查询, 用上面的 `--log` 按命令累计. 一次调用超时后 runner 会杀掉 worker, 这个用例此后的操作全记为超时, 所以按用例数 (`result == "timeout"`) 数更准.
+- 第四次成绩 (2026-12-26, run d): pass 2,089 (40.7%), fail 1,007, refused 303, unsupported 1,732, crash 0; 全套 55 分钟, 超时 5 例; 见 `docs/conformance-results/2026-12-26d-linux-x86_64.md`.
 
 ## 10. 开放问题
 

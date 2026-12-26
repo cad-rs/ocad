@@ -55,6 +55,20 @@ const PANEL_SPAN: f64 = std::f64::consts::PI / 8.0;
 /// whole face volume; two sound quadratures differ far below this.
 const VOLUME_AGREEMENT: f64 = 1.0e-7;
 
+/// The volume a boundary known to within `linear` leaves uncertain: the
+/// body's bounding-box area times that tolerance. The sum of the faces'
+/// absolute volumes is taken about the reference point, so it no longer
+/// grows with the body's distance from the origin, and a sliver a millionth
+/// thick, its section edges as true as the tolerance, needs this slack.
+fn boundary_slack(body: &Body, tolerances: &Tolerances) -> f64 {
+    crate::bounds::body_bounds(body)
+        .filter(crate::bounds::BodyBounds::is_valid)
+        .map_or(0.0, |bounds| {
+            let d = bounds.max - bounds.min;
+            2.0 * (d.x * d.y + d.y * d.z + d.z * d.x) * tolerances.linear
+        })
+}
+
 /// Volume moments of a body about a reference point.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct VolumeMoments {
@@ -98,16 +112,17 @@ pub(crate) fn body_moments(
     tolerances: &Tolerances,
 ) -> Result<VolumeMoments, MomentError> {
     let rule = Rule::new();
+    let slack = boundary_slack(body, tolerances);
     let mut total = [0.0; COMPONENTS];
     for index in 0..body.topo().len_solids() {
         let solid = body
             .solid(SolidId(index as u32))
             .map_err(|_| MomentError::Missing)?;
-        let outer = shell_moments(body, solid.shell, reference, tolerances, &rule)?;
+        let outer = shell_moments(body, solid.shell, reference, tolerances, &rule, slack)?;
         let outer_sign = outer[0].signum();
         add_scaled(&mut total, &outer, outer_sign);
         for void in solid.voids {
-            let cavity = shell_moments(body, void, reference, tolerances, &rule)?;
+            let cavity = shell_moments(body, void, reference, tolerances, &rule, slack)?;
             add_scaled(&mut total, &cavity, -cavity[0].signum());
         }
     }
@@ -131,6 +146,7 @@ fn shell_moments(
     reference: Point3<f64>,
     tolerances: &Tolerances,
     rule: &Rule,
+    slack: f64,
 ) -> Result<Density, MomentError> {
     let faces = body.topo().shell_faces(shell).ok_or(MomentError::Missing)?;
     let mut raw = [0.0; COMPONENTS];
@@ -152,7 +168,7 @@ fn shell_moments(
     for value in &mut moments[4..] {
         *value /= 5.0;
     }
-    let bound = VOLUME_AGREEMENT * exact_scale.max(exact.abs()) + f64::MIN_POSITIVE;
+    let bound = VOLUME_AGREEMENT * exact_scale.max(exact.abs()) + slack + f64::MIN_POSITIVE;
     if !(moments[0] - exact).abs().le(&bound) {
         return Err(MomentError::Unsupported(format!(
             "the moment integration of shell {} gives volume {} against the exact {}",

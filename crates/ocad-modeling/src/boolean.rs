@@ -4891,7 +4891,37 @@ fn collect_regions(
                 })
                 .collect();
             let groups = group_cycles(&cycles, &pieces, &surface, t)?;
+            // A cell of one cycle walked along the face's own boundary
+            // pieces only, all one way, lies on the same side of the face as
+            // every other such cell walked that way: the face's boundary
+            // pieces share its traversal, and no piece runs inside the cell.
+            // The first such cell is sampled and judged in full; the rest
+            // follow its verdict when it lies off the face. A hole's disc is
+            // the common case, and judging each disc against every loop of
+            // the face made a cut through a plate of n holes cost n² domain
+            // tests.
+            let mut off_face_walk: Option<bool> = None;
+            let boundary_walk = |group: &[Cycle]| -> Option<bool> {
+                let [cycle] = group else {
+                    return None;
+                };
+                let first = cycle.uses.first()?.1;
+                cycle
+                    .uses
+                    .iter()
+                    .all(|&(index, forward)| {
+                        forward == first
+                            && pieces
+                                .get(index)
+                                .is_some_and(|p| p.piece >= split.sections.len())
+                    })
+                    .then_some(first)
+            };
             for group in groups {
+                let walk = boundary_walk(&group);
+                if walk.is_some() && walk == off_face_walk {
+                    continue;
+                }
                 let polygon_uv = region_interior_uv(&group, &pieces, &surface);
                 let mut sample_uv = polygon_uv;
                 let inside_own = |uv: Option<(f64, f64)>| -> bool {
@@ -4925,6 +4955,10 @@ fn collect_regions(
                     }
                 }
                 if !inside_own(sample_uv) {
+                    // Off the face after every way of sampling it.
+                    if walk.is_some() && off_face_walk.is_none() {
+                        off_face_walk = walk;
+                    }
                     continue;
                 }
                 let keep = match op {
@@ -7186,6 +7220,10 @@ fn sphere_loop_interior_uv(
 /// Picks a point strictly inside the uv region bounded by `group` (outer
 /// cycle first, holes after): scanline midpoints and the boundary centroid
 /// are candidates, and the one farthest from every boundary chord wins.
+/// The scanline gaps past which [`region_interior_uv`] samples only the
+/// widest.
+const INTERIOR_SCANLINES: usize = 64;
+
 fn region_interior_uv(
     group: &[Cycle],
     pieces: &[UvPiece],
@@ -7244,9 +7282,37 @@ fn region_interior_uv(
             })
             .fold(f64::INFINITY, f64::min)
     };
+    // One scanline between each two neighbouring heights, each crossing
+    // every segment, is quadratic in the region's size: a plate face with
+    // hundreds of holes spent most of a cut here. Past `INTERIOR_SCANLINES`
+    // gaps, only the midlines of the widest gaps are scanned (the widest gaps
+    // hold the roomiest cells), each offering its widest interval; below it
+    // every gap and every interval is a candidate, as always.
+    let capped = ys.len() > INTERIOR_SCANLINES + 1;
+    let lines: Vec<f64> = if capped {
+        let mut gaps: Vec<(f64, usize)> = ys
+            .windows(2)
+            .enumerate()
+            .map(|(index, pair)| (pair[1] - pair[0], index))
+            .collect();
+        gaps.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut chosen: Vec<usize> = gaps
+            .iter()
+            .take(INTERIOR_SCANLINES)
+            .map(|&(_, index)| index)
+            .collect();
+        chosen.sort_unstable();
+        chosen
+            .into_iter()
+            .map(|index| 0.5 * (ys[index] + ys[index + 1]))
+            .collect()
+    } else {
+        ys.windows(2)
+            .map(|pair| 0.5 * (pair[0] + pair[1]))
+            .collect()
+    };
     let mut candidates: Vec<(f64, f64)> = Vec::new();
-    for pair in ys.windows(2) {
-        let y = 0.5 * (pair[0] + pair[1]);
+    for y in lines {
         let mut xs: Vec<f64> = Vec::new();
         for poly in &polygons {
             for i in 0..poly.len() {
@@ -7260,10 +7326,22 @@ fn region_interior_uv(
             }
         }
         xs.sort_by(f64::total_cmp);
-        for pair in xs.chunks_exact(2) {
-            if pair[1] - pair[0] > 0.0 {
-                candidates.push((0.5 * (pair[0] + pair[1]), y));
+        let intervals = xs
+            .chunks_exact(2)
+            .filter(|pair| pair[1] - pair[0] > 0.0)
+            .map(|pair| (0.5 * (pair[0] + pair[1]), pair[1] - pair[0]));
+        if capped {
+            if let Some((x, _)) = intervals.fold(None, |best: Option<(f64, f64)>, (x, w)| {
+                if best.is_none_or(|(_, bw)| w > bw) {
+                    Some((x, w))
+                } else {
+                    best
+                }
+            }) {
+                candidates.push((x, y));
             }
+        } else {
+            candidates.extend(intervals.map(|(x, _)| (x, y)));
         }
     }
     if candidates.is_empty() {
@@ -10041,6 +10119,52 @@ mod same_domain_tests {
 }
 
 /// Builds the builder-stage piece table from a finished split engine.
+/// A box holding the curve over `[lo, hi]`: exact for a line segment, the
+/// whole conic for a circle or ellipse, the control net for a spline (its
+/// convex hull holds it, weights being positive); `None` for other curves.
+pub(crate) fn curve_span_box(
+    curve: &Curve3,
+    lo: f64,
+    hi: f64,
+) -> Option<(Point3<f64>, Point3<f64>)> {
+    let around =
+        |center: Point3<f64>, extent: Vector3<f64>| Some((center - extent, center + extent));
+    let conic = |x: Vector3<f64>, y: Vector3<f64>, a: f64, b: f64| {
+        Vector3::from_fn(|i, _| (a * x[i]).hypot(b * y[i]))
+    };
+    match curve {
+        Curve3::Line(line) => {
+            let (p, q) = (line.point(lo), line.point(hi));
+            Some((p.inf(&q), p.sup(&q)))
+        }
+        Curve3::Circle(circle) => around(
+            circle.center(),
+            conic(
+                circle.x_dir(),
+                circle.y_dir(),
+                circle.radius(),
+                circle.radius(),
+            ),
+        ),
+        Curve3::Ellipse(ellipse) => around(
+            ellipse.center(),
+            conic(
+                ellipse.x_dir(),
+                ellipse.y_dir(),
+                ellipse.major_radius(),
+                ellipse.minor_radius(),
+            ),
+        ),
+        Curve3::Spline(spline) => {
+            let mut points = spline.controls().iter().map(|c| Point3::new(c.x, c.y, c.z));
+            let first = points.next()?;
+            Some(points.fold((first, first), |(low, high), p| (low.inf(&p), high.sup(&p))))
+        }
+        Curve3::Trimmed(trimmed) => curve_span_box(&trimmed.basis, lo, hi),
+        _ => None,
+    }
+}
+
 pub(crate) fn split_table_to_split(
     engine: &ocad_topoalgo::SplitEngine,
     t: &Tolerances,
@@ -10330,8 +10454,18 @@ mod table_split {
                 let span = hi - lo;
                 let mut cuts: Vec<(f64, usize)> = Vec::new();
                 if span > 1.0e-12 {
+                    // As where the builder splits its used pieces: a box
+                    // round the piece rules out the far points first.
+                    let reach = super::curve_span_box(&piece.curve, lo, hi);
                     for (vid, &pt) in points.iter().enumerate() {
                         if vid == piece.ends.0 || vid == piece.ends.1 {
+                            continue;
+                        }
+                        if let Some((low, high)) = reach
+                            && (0..3).any(|axis| {
+                                pt[axis] < low[axis] - tol || pt[axis] > high[axis] + tol
+                            })
+                        {
                             continue;
                         }
                         if let Ok((param, dist)) =

@@ -56,6 +56,7 @@ pub use projection::{
     surface_periods,
 };
 pub use query::{
-    Interference, QueryError, betti, centroid, closest_point, curvature_at, distance, edge_at,
-    face_at, inertia, interference, normal_at, raycast, section, section_area,
+    Interference, MassMoments, QueryError, betti, centroid, closest_point, curvature_at, distance,
+    edge_at, face_at, inertia, interference, mass_moments, normal_at, raycast, section,
+    section_area,
 };

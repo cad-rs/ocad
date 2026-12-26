@@ -8,6 +8,9 @@ description = "Topology algorithms: validity checks, classification, sewing, mea
 
 [dependencies]
 ocad-brep = { path = "../ocad-brep" }
+# The rigid move that brings a far body to the origin before its moments
+# are integrated (`query::moments_about_bounds`); ocad-build sits below.
+ocad-build = { path = "../ocad-build" }
 ocad-topo = { path = "../ocad-topo" }
 ocad-geom = { path = "../ocad-geom" }
 ocad-geomalgo = { path = "../ocad-geomalgo" }
@@ -20,7 +23,6 @@ thiserror.workspace = true
 workspace = true
 
 [dev-dependencies]
-ocad-build = { path = "../ocad-build" }
 # The phase-summary smoke test parses the collected reference JSON
 # (tests/pavefiller_ref); dev-only, the runtime stays JSON-free.
 serde_json = "1"

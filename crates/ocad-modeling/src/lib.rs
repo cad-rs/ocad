@@ -14,6 +14,7 @@
 //! keeps analytic types analytic (G-01).
 
 pub mod blend;
+pub(crate) mod blend_fit;
 pub mod boolean;
 pub mod builder;
 pub(crate) mod chamfer_stripe;
