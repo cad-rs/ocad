@@ -11,7 +11,7 @@
 //! checkable to machine precision.
 
 use ocad_brep::{Body, Curve3, Surface};
-use ocad_kernel::fast_path::fast_path_enabled;
+use ocad_kernel::fast_path::{self, PathId};
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeUse, FaceUse, SolidId};
 
@@ -774,9 +774,18 @@ fn spline_face_covers_domain(
     face: ocad_topo::FaceId,
     spline: &ocad_geom::BSplineSurface,
 ) -> Result<bool, MeasureError> {
-    if !fast_path_enabled() {
-        return Ok(false);
-    }
+    let covers = fast_path::attempt_result(PathId::SplineFaceCoversDomain, || {
+        spline_face_covers_domain_rule(body, face, spline).map(|covers| covers.then_some(()))
+    })?;
+    Ok(covers.is_some())
+}
+
+/// [`spline_face_covers_domain`]'s rule.
+fn spline_face_covers_domain_rule(
+    body: &Body,
+    face: ocad_topo::FaceId,
+    spline: &ocad_geom::BSplineSurface,
+) -> Result<bool, MeasureError> {
     let ((u0, u1), (v0, v1)) = spline.domain();
     if !(u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite() && u1 > u0 && v1 > v0)
     {
@@ -1075,9 +1084,14 @@ fn spline_boundary_integral(
 /// both directions over four unit-weight poles, where the point and the
 /// first partials are polynomial in the parameters.
 fn is_bilinear_patch(spline: &ocad_geom::BSplineSurface) -> bool {
-    if !fast_path_enabled() {
-        return false;
-    }
+    fast_path::attempt(PathId::BilinearPatch, || {
+        is_bilinear_patch_rule(spline).then_some(())
+    })
+    .is_some()
+}
+
+/// [`is_bilinear_patch`]'s rule.
+fn is_bilinear_patch_rule(spline: &ocad_geom::BSplineSurface) -> bool {
     spline.degree_u() == 1
         && spline.degree_v() == 1
         && spline.n_u() == 2
@@ -1420,12 +1434,19 @@ pub fn face_area(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, Me
     if loops.is_empty() {
         return natural_area(surface);
     }
-    if fast_path_enabled() && crate::domain::plane_view(surface).is_some() {
-        let mut area = 0.0;
-        for loop_index in 0..loops.len() {
-            area += signed_uv_area(body, use_.face, loop_index)?;
-        }
-        return Ok(area.abs());
+    if let Some(area) =
+        fast_path::attempt_result(PathId::PlanarFaceArea, || -> Result<_, MeasureError> {
+            if crate::domain::plane_view(surface).is_none() {
+                return Ok(None);
+            }
+            let mut area = 0.0;
+            for loop_index in 0..loops.len() {
+                area += signed_uv_area(body, use_.face, loop_index)?;
+            }
+            Ok(Some(area.abs()))
+        })?
+    {
+        return Ok(area);
     }
     // A planar spline (or other geometric-plane carrier) whose
     // parameterization is not the plane's own: integrate the loop in space.

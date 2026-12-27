@@ -27,6 +27,7 @@ ocad-brep = { path = "../crates/ocad-brep" }
 ocad-geomalgo = { path = "../crates/ocad-geomalgo" }
 ocad-geom = { path = "../crates/ocad-geom" }
 ocad-math = { path = "../crates/ocad-math" }
+ocad-kernel = { path = "../crates/ocad-kernel" }
 nalgebra.workspace = true
 ocad-topo = { path = "../crates/ocad-topo" }
 ocad-topoalgo = { path = "../crates/ocad-topoalgo" }

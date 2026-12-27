@@ -9,6 +9,7 @@
 //! work. The result is deterministic: plain arithmetic only.
 
 use nalgebra::Point3;
+use ocad_kernel::fast_path::{self, PathId};
 
 use crate::{CurveKind, GeomError, ParamCurve3};
 
@@ -19,7 +20,10 @@ pub fn curve_closest_point(
     domain: (f64, f64),
     point: Point3<f64>,
 ) -> Result<(f64, f64), GeomError> {
-    if ocad_kernel::fast_path::fast_path_enabled() && curve.kind() == CurveKind::Line {
+    let line_foot = || -> Result<Option<(f64, f64)>, GeomError> {
+        if curve.kind() != CurveKind::Line {
+            return Ok(None);
+        }
         let p0 = curve.value(domain.0)?;
         let d = curve.d1(domain.0)?;
         let dd = d.dot(&d);
@@ -30,7 +34,10 @@ pub fn curve_closest_point(
         };
         let t = t.clamp(domain.0, domain.1);
         let dist = (curve.value(t)? - point).norm();
-        return Ok((t, dist));
+        Ok(Some((t, dist)))
+    };
+    if let Some(foot) = fast_path::attempt_result(PathId::LineClosestPoint, line_foot)? {
+        return Ok(foot);
     }
     let (lo, hi) = domain;
     // Sample initialization: the closest of a uniform sweep.

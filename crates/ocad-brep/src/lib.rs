@@ -15,6 +15,7 @@ use nalgebra::{Point2, Point3};
 use ocad_geom::{
     BSplineCurve, BSplineSurface, Circle3, Curve2, CurveKind, GeomError, Line3, ParamCurve3,
 };
+use ocad_kernel::fast_path::{self, PathId};
 use ocad_topo::{EdgeId, FaceId, Sense, ShellId, SolidId, Topology, VertexId};
 
 mod offset_support;
@@ -491,14 +492,13 @@ impl Surface {
     /// this closed form; the DRAW intersection probe keeps [`Self::analytic`]
     /// so an extrusion stays in its swept parameterization there.
     pub fn analytic_primitive(&self) -> Option<ocad_geom::AnalyticSurface> {
-        if ocad_kernel::fast_path::fast_path_enabled()
-            && let Surface::Extrusion(s) = self
-        {
-            return s
-                .as_plane()
-                .or_else(|| s.as_plane_geometric())
-                .map(ocad_geom::AnalyticSurface::Plane)
-                .or_else(|| s.as_cylinder().map(ocad_geom::AnalyticSurface::Cylinder));
+        if let Surface::Extrusion(s) = self {
+            return fast_path::attempt(PathId::ExtrusionAsPrimitive, || {
+                s.as_plane()
+                    .or_else(|| s.as_plane_geometric())
+                    .map(ocad_geom::AnalyticSurface::Plane)
+                    .or_else(|| s.as_cylinder().map(ocad_geom::AnalyticSurface::Cylinder))
+            });
         }
         self.analytic()
     }
@@ -1273,67 +1273,64 @@ impl ExtrusionSurface {
     /// directions are perpendicular). A degree-one two-pole spline basis
     /// is a straight line too.
     pub fn as_plane_geometric(&self) -> Option<ocad_geom::Plane> {
-        if !ocad_kernel::fast_path::fast_path_enabled() {
-            return None;
-        }
-        let line = straight_basis_line(&self.basis).or_else(|| match &self.basis {
-            Curve3::Spline(spline) => spline.straight().map(|(line, _)| line),
-            _ => None,
-        })?;
-        let direction = line.derivative();
-        let d = direction.norm();
-        if d <= 1.0e-12 {
-            return None;
-        }
-        let u_dir = direction / d;
-        let normal = u_dir.cross(&self.dir);
-        let nlen = normal.norm();
-        if nlen <= 1.0e-9 {
-            return None;
-        }
-        let normal = normal / nlen;
-        let v_dir = normal.cross(&u_dir);
-        ocad_geom::Plane::try_new(line.point(0.0), u_dir, v_dir).ok()
+        fast_path::attempt(PathId::ExtrusionAsObliquePlane, || {
+            let line = straight_basis_line(&self.basis).or_else(|| match &self.basis {
+                Curve3::Spline(spline) => spline.straight().map(|(line, _)| line),
+                _ => None,
+            })?;
+            let direction = line.derivative();
+            let d = direction.norm();
+            if d <= 1.0e-12 {
+                return None;
+            }
+            let u_dir = direction / d;
+            let normal = u_dir.cross(&self.dir);
+            let nlen = normal.norm();
+            if nlen <= 1.0e-9 {
+                return None;
+            }
+            let normal = normal / nlen;
+            let v_dir = normal.cross(&u_dir);
+            ocad_geom::Plane::try_new(line.point(0.0), u_dir, v_dir).ok()
+        })
     }
 
     /// The equivalent plane when the basis is a straight line and the
     /// extrusion direction is perpendicular to it (the parameterization
     /// matches exactly).
     pub fn as_plane(&self) -> Option<ocad_geom::Plane> {
-        if !ocad_kernel::fast_path::fast_path_enabled() {
-            return None;
-        }
-        let line = straight_basis_line(&self.basis)?;
-        let direction = line.derivative();
-        let len = direction.norm();
-        if len <= 1.0e-12 {
-            return None;
-        }
-        let u_dir = direction / len;
-        if u_dir.dot(&self.dir).abs() > 1.0e-9 {
-            return None;
-        }
-        ocad_geom::Plane::try_new(line.point(0.0), u_dir, self.dir).ok()
+        fast_path::attempt(PathId::ExtrusionAsPlane, || {
+            let line = straight_basis_line(&self.basis)?;
+            let direction = line.derivative();
+            let len = direction.norm();
+            if len <= 1.0e-12 {
+                return None;
+            }
+            let u_dir = direction / len;
+            if u_dir.dot(&self.dir).abs() > 1.0e-9 {
+                return None;
+            }
+            ocad_geom::Plane::try_new(line.point(0.0), u_dir, self.dir).ok()
+        })
     }
 
     /// The equivalent right circular cylinder when the basis is a circle
     /// and the extrusion direction is parallel to its plane normal.
     pub fn as_cylinder(&self) -> Option<ocad_geom::Cylinder> {
-        if !ocad_kernel::fast_path::fast_path_enabled() {
-            return None;
-        }
-        let circle = circle_basis(&self.basis)?;
-        if circle.normal().cross(&self.dir).norm() > 1.0e-9 {
-            return None;
-        }
-        ocad_geom::Cylinder::try_new(
-            circle.center(),
-            self.dir,
-            circle.x_dir(),
-            circle.y_dir(),
-            circle.radius(),
-        )
-        .ok()
+        fast_path::attempt(PathId::ExtrusionAsCylinder, || {
+            let circle = circle_basis(&self.basis)?;
+            if circle.normal().cross(&self.dir).norm() > 1.0e-9 {
+                return None;
+            }
+            ocad_geom::Cylinder::try_new(
+                circle.center(),
+                self.dir,
+                circle.x_dir(),
+                circle.y_dir(),
+                circle.radius(),
+            )
+            .ok()
+        })
     }
 
     /// The surface under a rigid transform: the basis curve moves as a

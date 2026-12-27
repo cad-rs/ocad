@@ -7,6 +7,7 @@
 //! a sheet through side walls, and shelling removes the cavity tool from
 //! the input solid.
 
+use ocad_kernel::fast_path::{self, PathId};
 use std::collections::{BTreeMap, BTreeSet};
 
 use nalgebra::{Point3, Vector3};
@@ -4359,9 +4360,9 @@ fn shell_operation(
         options.outward,
         options.per_face.is_empty(),
     ) {
-        if let Some(result) =
+        if let Some(result) = fast_path::attempt(PathId::OpenPrismShell, || {
             super::prism_shell::open_prism_shell(body, *open, thickness, tolerances)
-        {
+        }) {
             return Ok(result);
         }
     }
@@ -4396,7 +4397,9 @@ fn shell_operation(
             } else {
                 // A solid of revolution shrinks in closed form; any other
                 // by the general offset.
-                let revolved = super::revolved::grown_revolved(body, -thickness, tolerances);
+                let revolved = fast_path::attempt(PathId::RevolvedCavity, || {
+                    super::revolved::grown_revolved(body, -thickness, tolerances)
+                });
                 let inner = match revolved {
                     Some((inner, _)) => Ok(inner),
                     None => super::offset_solid(body, -thickness, &round_options, tolerances),
@@ -5194,552 +5197,569 @@ fn try_open_cone_shell(
     outward: bool,
     tolerances: &Tolerances,
 ) -> Result<Option<Body>, OffsetError> {
-    if open_faces.is_empty() || open_faces.len() > 2 || body.topo().len_faces() != 3 {
-        return Ok(None);
-    }
-    let mut cone_face = None;
-    let mut cone_surface = None;
-    let mut plane_faces = Vec::new();
-    for index in 0..body.topo().len_faces() as u32 {
-        let face = FaceId(index);
-        let geometry = body.face(face).map_err(|_| OffsetError::MissingGeometry {
-            entity: EntityRef::Face(face),
-        })?;
-        match &geometry.surface {
-            Surface::Cone(cone) => {
-                if cone_face.is_some() {
+    fast_path::attempt_result(
+        PathId::OpenConeShell,
+        || -> Result<Option<Body>, OffsetError> {
+            if open_faces.is_empty() || open_faces.len() > 2 || body.topo().len_faces() != 3 {
+                return Ok(None);
+            }
+            let mut cone_face = None;
+            let mut cone_surface = None;
+            let mut plane_faces = Vec::new();
+            for index in 0..body.topo().len_faces() as u32 {
+                let face = FaceId(index);
+                let geometry = body.face(face).map_err(|_| OffsetError::MissingGeometry {
+                    entity: EntityRef::Face(face),
+                })?;
+                match &geometry.surface {
+                    Surface::Cone(cone) => {
+                        if cone_face.is_some() {
+                            return Ok(None);
+                        }
+                        cone_face = Some(face);
+                        cone_surface = Some(cone.clone());
+                    }
+                    Surface::Plane(_) => plane_faces.push(face),
+                    _ => return Ok(None),
+                }
+            }
+            let (Some(side_face), Some(source_cone)) = (cone_face, cone_surface) else {
+                return Ok(None);
+            };
+            if plane_faces.len() != 2 || open_faces.iter().any(|face| !plane_faces.contains(face)) {
+                return Ok(None);
+            }
+            let source_side = Surface::Cone(source_cone.clone());
+            let physical_axis = source_cone.x_dir().cross(&source_cone.y_dir());
+            let physical_length = physical_axis.norm();
+            if !(physical_length.is_finite() && physical_length > tolerances.linear) {
+                return Ok(None);
+            }
+            let physical_axis = physical_axis / physical_length;
+            let single_open = open_faces.len() == 1;
+            let mut axis = physical_axis;
+            let mut open_plane = None;
+            let mut closed_face = None;
+            let mut bottom_face = None;
+            let mut top_face = None;
+            if single_open {
+                let open_face = *open_faces
+                    .iter()
+                    .next()
+                    .ok_or(OffsetError::MissingGeometry {
+                        entity: EntityRef::Face(FaceId(0)),
+                    })?;
+                let open_face_geometry =
+                    body.face(open_face)
+                        .map_err(|_| OffsetError::MissingGeometry {
+                            entity: EntityRef::Face(open_face),
+                        })?;
+                let Surface::Plane(open_face_plane) = &open_face_geometry.surface else {
+                    return Ok(None);
+                };
+                let open_outward = body.face_outward_normal(open_face, open_face_plane.normal());
+                let open_outward_length = open_outward.norm();
+                if !(open_outward_length.is_finite() && open_outward_length > tolerances.linear) {
                     return Ok(None);
                 }
-                cone_face = Some(face);
-                cone_surface = Some(cone.clone());
+                let open_outward = open_outward / open_outward_length;
+                if open_outward.dot(&physical_axis).abs() < 1.0 - 1.0e-9 {
+                    return Ok(None);
+                }
+                axis = open_outward;
+                open_plane = Some(open_face_plane.clone());
+                closed_face = plane_faces.iter().copied().find(|face| *face != open_face);
+                if closed_face.is_none() {
+                    return Ok(None);
+                }
+                let source_open =
+                    shell_wall_circle(&source_side, open_face_plane, thickness, tolerances)?;
+                let closed_plane = body
+                    .face(closed_face.unwrap_or(FaceId(0)))
+                    .map_err(|_| OffsetError::MissingGeometry {
+                        entity: EntityRef::Face(FaceId(0)),
+                    })?
+                    .surface
+                    .clone();
+                let Surface::Plane(closed_plane) = closed_plane else {
+                    return Ok(None);
+                };
+                let source_closed =
+                    shell_wall_circle(&source_side, &closed_plane, thickness, tolerances)?;
+                if (source_open.center() - source_closed.center()).dot(&axis) <= tolerances.linear {
+                    return Ok(None);
+                }
+            } else {
+                let plane_a = *plane_faces.first().ok_or(OffsetError::MissingGeometry {
+                    entity: EntityRef::Face(FaceId(0)),
+                })?;
+                let plane_b = *plane_faces.get(1).ok_or(OffsetError::MissingGeometry {
+                    entity: EntityRef::Face(FaceId(0)),
+                })?;
+                let geometry_a = body
+                    .face(plane_a)
+                    .map_err(|_| OffsetError::MissingGeometry {
+                        entity: EntityRef::Face(plane_a),
+                    })?;
+                let geometry_b = body
+                    .face(plane_b)
+                    .map_err(|_| OffsetError::MissingGeometry {
+                        entity: EntityRef::Face(plane_b),
+                    })?;
+                let (Surface::Plane(plane_a_surface), Surface::Plane(plane_b_surface)) =
+                    (&geometry_a.surface, &geometry_b.surface)
+                else {
+                    return Ok(None);
+                };
+                let circle_a =
+                    shell_wall_circle(&source_side, plane_a_surface, thickness, tolerances)?;
+                let circle_b =
+                    shell_wall_circle(&source_side, plane_b_surface, thickness, tolerances)?;
+                let level_a = circle_a.center().coords.dot(&axis);
+                let level_b = circle_b.center().coords.dot(&axis);
+                if (level_a - level_b).abs() <= tolerances.linear {
+                    return Ok(None);
+                }
+                if level_a < level_b {
+                    bottom_face = Some(plane_a);
+                    top_face = Some(plane_b);
+                } else {
+                    bottom_face = Some(plane_b);
+                    top_face = Some(plane_a);
+                }
             }
-            Surface::Plane(_) => plane_faces.push(face),
-            _ => return Ok(None),
-        }
-    }
-    let (Some(side_face), Some(source_cone)) = (cone_face, cone_surface) else {
-        return Ok(None);
-    };
-    if plane_faces.len() != 2 || open_faces.iter().any(|face| !plane_faces.contains(face)) {
-        return Ok(None);
-    }
-    let source_side = Surface::Cone(source_cone.clone());
-    let physical_axis = source_cone.x_dir().cross(&source_cone.y_dir());
-    let physical_length = physical_axis.norm();
-    if !(physical_length.is_finite() && physical_length > tolerances.linear) {
-        return Ok(None);
-    }
-    let physical_axis = physical_axis / physical_length;
-    let single_open = open_faces.len() == 1;
-    let mut axis = physical_axis;
-    let mut open_plane = None;
-    let mut closed_face = None;
-    let mut bottom_face = None;
-    let mut top_face = None;
-    if single_open {
-        let open_face = *open_faces
-            .iter()
-            .next()
-            .ok_or(OffsetError::MissingGeometry {
-                entity: EntityRef::Face(FaceId(0)),
-            })?;
-        let open_face_geometry =
-            body.face(open_face)
-                .map_err(|_| OffsetError::MissingGeometry {
+            let x_ref = source_cone.x_dir() - axis * source_cone.x_dir().dot(&axis);
+            let x_length = x_ref.norm();
+            if !(x_length.is_finite() && x_length > tolerances.linear) {
+                return Ok(None);
+            }
+            let x_ref = x_ref / x_length;
+            let y_ref = axis.cross(&x_ref);
+            let t_side = *face_thickness.get(&side_face).unwrap_or(&thickness);
+            let outer_side_surface = if outward {
+                shell_offset_surface(body, side_face, t_side, thickness, tolerances)?
+            } else {
+                source_side.clone()
+            };
+            let inner_side_surface = if outward {
+                source_side.clone()
+            } else {
+                shell_offset_surface(body, side_face, -t_side, thickness, tolerances)?
+            };
+            let (outer_bottom, outer_top, inner_bottom, inner_top, has_bottom_disk) = if single_open
+            {
+                let open_face = *open_faces
+                    .iter()
+                    .next()
+                    .ok_or(OffsetError::MissingGeometry {
+                        entity: EntityRef::Face(FaceId(0)),
+                    })?;
+                let closed_face = closed_face.ok_or(OffsetError::MissingGeometry {
+                    entity: EntityRef::Face(FaceId(0)),
+                })?;
+                let open_plane_value = open_plane.ok_or(OffsetError::MissingGeometry {
                     entity: EntityRef::Face(open_face),
                 })?;
-        let Surface::Plane(open_face_plane) = &open_face_geometry.surface else {
-            return Ok(None);
-        };
-        let open_outward = body.face_outward_normal(open_face, open_face_plane.normal());
-        let open_outward_length = open_outward.norm();
-        if !(open_outward_length.is_finite() && open_outward_length > tolerances.linear) {
-            return Ok(None);
-        }
-        let open_outward = open_outward / open_outward_length;
-        if open_outward.dot(&physical_axis).abs() < 1.0 - 1.0e-9 {
-            return Ok(None);
-        }
-        axis = open_outward;
-        open_plane = Some(open_face_plane.clone());
-        closed_face = plane_faces.iter().copied().find(|face| *face != open_face);
-        if closed_face.is_none() {
-            return Ok(None);
-        }
-        let source_open = shell_wall_circle(&source_side, open_face_plane, thickness, tolerances)?;
-        let closed_plane = body
-            .face(closed_face.unwrap_or(FaceId(0)))
-            .map_err(|_| OffsetError::MissingGeometry {
-                entity: EntityRef::Face(FaceId(0)),
-            })?
-            .surface
-            .clone();
-        let Surface::Plane(closed_plane) = closed_plane else {
-            return Ok(None);
-        };
-        let source_closed = shell_wall_circle(&source_side, &closed_plane, thickness, tolerances)?;
-        if (source_open.center() - source_closed.center()).dot(&axis) <= tolerances.linear {
-            return Ok(None);
-        }
-    } else {
-        let plane_a = *plane_faces.first().ok_or(OffsetError::MissingGeometry {
-            entity: EntityRef::Face(FaceId(0)),
-        })?;
-        let plane_b = *plane_faces.get(1).ok_or(OffsetError::MissingGeometry {
-            entity: EntityRef::Face(FaceId(0)),
-        })?;
-        let geometry_a = body
-            .face(plane_a)
-            .map_err(|_| OffsetError::MissingGeometry {
-                entity: EntityRef::Face(plane_a),
-            })?;
-        let geometry_b = body
-            .face(plane_b)
-            .map_err(|_| OffsetError::MissingGeometry {
-                entity: EntityRef::Face(plane_b),
-            })?;
-        let (Surface::Plane(plane_a_surface), Surface::Plane(plane_b_surface)) =
-            (&geometry_a.surface, &geometry_b.surface)
-        else {
-            return Ok(None);
-        };
-        let circle_a = shell_wall_circle(&source_side, plane_a_surface, thickness, tolerances)?;
-        let circle_b = shell_wall_circle(&source_side, plane_b_surface, thickness, tolerances)?;
-        let level_a = circle_a.center().coords.dot(&axis);
-        let level_b = circle_b.center().coords.dot(&axis);
-        if (level_a - level_b).abs() <= tolerances.linear {
-            return Ok(None);
-        }
-        if level_a < level_b {
-            bottom_face = Some(plane_a);
-            top_face = Some(plane_b);
-        } else {
-            bottom_face = Some(plane_b);
-            top_face = Some(plane_a);
-        }
-    }
-    let x_ref = source_cone.x_dir() - axis * source_cone.x_dir().dot(&axis);
-    let x_length = x_ref.norm();
-    if !(x_length.is_finite() && x_length > tolerances.linear) {
-        return Ok(None);
-    }
-    let x_ref = x_ref / x_length;
-    let y_ref = axis.cross(&x_ref);
-    let t_side = *face_thickness.get(&side_face).unwrap_or(&thickness);
-    let outer_side_surface = if outward {
-        shell_offset_surface(body, side_face, t_side, thickness, tolerances)?
-    } else {
-        source_side.clone()
-    };
-    let inner_side_surface = if outward {
-        source_side.clone()
-    } else {
-        shell_offset_surface(body, side_face, -t_side, thickness, tolerances)?
-    };
-    let (outer_bottom, outer_top, inner_bottom, inner_top, has_bottom_disk) = if single_open {
-        let open_face = *open_faces
-            .iter()
-            .next()
-            .ok_or(OffsetError::MissingGeometry {
-                entity: EntityRef::Face(FaceId(0)),
-            })?;
-        let closed_face = closed_face.ok_or(OffsetError::MissingGeometry {
-            entity: EntityRef::Face(FaceId(0)),
-        })?;
-        let open_plane_value = open_plane.ok_or(OffsetError::MissingGeometry {
-            entity: EntityRef::Face(open_face),
-        })?;
-        let t_closed = *face_thickness.get(&closed_face).unwrap_or(&thickness);
-        let (outer_closed_plane, inner_closed_plane) = if outward {
-            (
-                shell_offset_plane(body, closed_face, t_closed, thickness, tolerances)?,
-                shell_offset_plane(body, closed_face, 0.0, thickness, tolerances)?,
-            )
-        } else {
-            (
-                shell_offset_plane(body, closed_face, 0.0, thickness, tolerances)?,
-                shell_offset_plane(body, closed_face, -t_closed, thickness, tolerances)?,
-            )
-        };
-        let outer_top = shell_wall_circle(
-            &outer_side_surface,
-            &open_plane_value,
-            thickness,
-            tolerances,
-        )?;
-        let inner_top = shell_wall_circle(
-            &inner_side_surface,
-            &open_plane_value,
-            thickness,
-            tolerances,
-        )?;
-        let outer_bottom = shell_wall_circle(
-            &outer_side_surface,
-            &outer_closed_plane,
-            thickness,
-            tolerances,
-        )?;
-        let inner_bottom = shell_wall_circle(
-            &inner_side_surface,
-            &inner_closed_plane,
-            thickness,
-            tolerances,
-        )?;
-        (outer_bottom, outer_top, inner_bottom, inner_top, true)
-    } else {
-        let bottom_face = bottom_face.ok_or(OffsetError::MissingGeometry {
-            entity: EntityRef::Face(FaceId(0)),
-        })?;
-        let top_face = top_face.ok_or(OffsetError::MissingGeometry {
-            entity: EntityRef::Face(FaceId(0)),
-        })?;
-        let bottom_source = match body
-            .face(bottom_face)
-            .map_err(|_| OffsetError::MissingGeometry {
-                entity: EntityRef::Face(bottom_face),
-            })?
-            .surface
-            .clone()
-        {
-            Surface::Plane(plane) => plane,
-            _ => return Ok(None),
-        };
-        let top_source = match body
-            .face(top_face)
-            .map_err(|_| OffsetError::MissingGeometry {
-                entity: EntityRef::Face(top_face),
-            })?
-            .surface
-            .clone()
-        {
-            Surface::Plane(plane) => plane,
-            _ => return Ok(None),
-        };
-        let outer_bottom =
-            shell_wall_circle(&outer_side_surface, &bottom_source, thickness, tolerances)?;
-        let inner_bottom =
-            shell_wall_circle(&inner_side_surface, &bottom_source, thickness, tolerances)?;
-        let outer_top = shell_wall_circle(&outer_side_surface, &top_source, thickness, tolerances)?;
-        let inner_top = shell_wall_circle(&inner_side_surface, &top_source, thickness, tolerances)?;
-        (outer_bottom, outer_top, inner_bottom, inner_top, false)
-    };
-    if outer_top.radius() <= inner_top.radius() + tolerances.linear
-        || outer_bottom.radius() <= inner_bottom.radius() + tolerances.linear
-        || inner_top.radius() <= tolerances.linear
-        || inner_bottom.radius() <= tolerances.linear
-    {
-        return Err(OffsetError::NoCavity { thickness });
-    }
-    let outer_cone = cone_surface_from_circles(
-        &outer_bottom,
-        &outer_top,
-        axis,
-        x_ref,
-        y_ref,
-        thickness,
-        tolerances,
-    )?;
-    let inner_cone = cone_surface_from_circles(
-        &inner_bottom,
-        &inner_top,
-        axis,
-        x_ref,
-        y_ref,
-        thickness,
-        tolerances,
-    )?;
-    let face_tol = body
-        .face(side_face)
-        .map_err(|_| OffsetError::MissingGeometry {
-            entity: EntityRef::Face(side_face),
-        })?
-        .tolerance
-        .max(tolerances.linear);
-    let build_tol = Tolerances {
-        linear: face_tol,
-        angular: tolerances.angular,
-    };
-    let mut builder = BodyBuilder::new();
-    let add_circle =
-        |builder: &mut BodyBuilder, circle: &Circle3| -> Result<(VertexId, EdgeId), OffsetError> {
-            let new_circle = Circle3::try_new(circle.center(), x_ref, y_ref, circle.radius())
-                .map_err(|_| OffsetError::InvalidResult {
+                let t_closed = *face_thickness.get(&closed_face).unwrap_or(&thickness);
+                let (outer_closed_plane, inner_closed_plane) = if outward {
+                    (
+                        shell_offset_plane(body, closed_face, t_closed, thickness, tolerances)?,
+                        shell_offset_plane(body, closed_face, 0.0, thickness, tolerances)?,
+                    )
+                } else {
+                    (
+                        shell_offset_plane(body, closed_face, 0.0, thickness, tolerances)?,
+                        shell_offset_plane(body, closed_face, -t_closed, thickness, tolerances)?,
+                    )
+                };
+                let outer_top = shell_wall_circle(
+                    &outer_side_surface,
+                    &open_plane_value,
+                    thickness,
+                    tolerances,
+                )?;
+                let inner_top = shell_wall_circle(
+                    &inner_side_surface,
+                    &open_plane_value,
+                    thickness,
+                    tolerances,
+                )?;
+                let outer_bottom = shell_wall_circle(
+                    &outer_side_surface,
+                    &outer_closed_plane,
+                    thickness,
+                    tolerances,
+                )?;
+                let inner_bottom = shell_wall_circle(
+                    &inner_side_surface,
+                    &inner_closed_plane,
+                    thickness,
+                    tolerances,
+                )?;
+                (outer_bottom, outer_top, inner_bottom, inner_top, true)
+            } else {
+                let bottom_face = bottom_face.ok_or(OffsetError::MissingGeometry {
+                    entity: EntityRef::Face(FaceId(0)),
+                })?;
+                let top_face = top_face.ok_or(OffsetError::MissingGeometry {
+                    entity: EntityRef::Face(FaceId(0)),
+                })?;
+                let bottom_source = match body
+                    .face(bottom_face)
+                    .map_err(|_| OffsetError::MissingGeometry {
+                        entity: EntityRef::Face(bottom_face),
+                    })?
+                    .surface
+                    .clone()
+                {
+                    Surface::Plane(plane) => plane,
+                    _ => return Ok(None),
+                };
+                let top_source = match body
+                    .face(top_face)
+                    .map_err(|_| OffsetError::MissingGeometry {
+                        entity: EntityRef::Face(top_face),
+                    })?
+                    .surface
+                    .clone()
+                {
+                    Surface::Plane(plane) => plane,
+                    _ => return Ok(None),
+                };
+                let outer_bottom =
+                    shell_wall_circle(&outer_side_surface, &bottom_source, thickness, tolerances)?;
+                let inner_bottom =
+                    shell_wall_circle(&inner_side_surface, &bottom_source, thickness, tolerances)?;
+                let outer_top =
+                    shell_wall_circle(&outer_side_surface, &top_source, thickness, tolerances)?;
+                let inner_top =
+                    shell_wall_circle(&inner_side_surface, &top_source, thickness, tolerances)?;
+                (outer_bottom, outer_top, inner_bottom, inner_top, false)
+            };
+            if outer_top.radius() <= inner_top.radius() + tolerances.linear
+                || outer_bottom.radius() <= inner_bottom.radius() + tolerances.linear
+                || inner_top.radius() <= tolerances.linear
+                || inner_bottom.radius() <= tolerances.linear
+            {
+                return Err(OffsetError::NoCavity { thickness });
+            }
+            let outer_cone = cone_surface_from_circles(
+                &outer_bottom,
+                &outer_top,
+                axis,
+                x_ref,
+                y_ref,
+                thickness,
+                tolerances,
+            )?;
+            let inner_cone = cone_surface_from_circles(
+                &inner_bottom,
+                &inner_top,
+                axis,
+                x_ref,
+                y_ref,
+                thickness,
+                tolerances,
+            )?;
+            let face_tol = body
+                .face(side_face)
+                .map_err(|_| OffsetError::MissingGeometry {
+                    entity: EntityRef::Face(side_face),
+                })?
+                .tolerance
+                .max(tolerances.linear);
+            let build_tol = Tolerances {
+                linear: face_tol,
+                angular: tolerances.angular,
+            };
+            let mut builder = BodyBuilder::new();
+            let add_circle = |builder: &mut BodyBuilder,
+                              circle: &Circle3|
+             -> Result<(VertexId, EdgeId), OffsetError> {
+                let new_circle = Circle3::try_new(circle.center(), x_ref, y_ref, circle.radius())
+                    .map_err(|_| OffsetError::InvalidResult {
                     reason: "cone shell circle is invalid",
                 })?;
-            let vertex = builder
-                .add_vertex_with_tolerance(circle.center() + x_ref * circle.radius(), face_tol);
-            let edge = builder
-                .add_edge(
-                    Curve3::Circle(new_circle),
-                    (0.0, std::f64::consts::TAU),
-                    vertex,
-                    vertex,
+                let vertex = builder
+                    .add_vertex_with_tolerance(circle.center() + x_ref * circle.radius(), face_tol);
+                let edge = builder
+                    .add_edge(
+                        Curve3::Circle(new_circle),
+                        (0.0, std::f64::consts::TAU),
+                        vertex,
+                        vertex,
+                        &build_tol,
+                    )
+                    .map_err(|_| OffsetError::InvalidResult {
+                        reason: "cone shell circle construction failed",
+                    })?;
+                Ok((vertex, edge))
+            };
+            let (outer_bottom_v, outer_bottom_e) = add_circle(&mut builder, &outer_bottom)?;
+            let (outer_top_v, outer_top_e) = add_circle(&mut builder, &outer_top)?;
+            let (inner_bottom_v, inner_bottom_e) = add_circle(&mut builder, &inner_bottom)?;
+            let (inner_top_v, inner_top_e) = add_circle(&mut builder, &inner_top)?;
+            let make_seam = |builder: &mut BodyBuilder,
+                             start_v: VertexId,
+                             end_v: VertexId|
+             -> Result<EdgeId, OffsetError> {
+                let p_start =
+                    builder
+                        .peek()
+                        .point(start_v)
+                        .map_err(|_| OffsetError::InvalidResult {
+                            reason: "cone shell seam vertex missing",
+                        })?;
+                let p_end =
+                    builder
+                        .peek()
+                        .point(end_v)
+                        .map_err(|_| OffsetError::InvalidResult {
+                            reason: "cone shell seam vertex missing",
+                        })?;
+                let delta = p_end - p_start;
+                let length = delta.norm();
+                if !(length.is_finite() && length > tolerances.linear) {
+                    return Err(OffsetError::NoCavity { thickness });
+                }
+                let line = Line3::try_new(p_start, delta / length).map_err(|_| {
+                    OffsetError::InvalidResult {
+                        reason: "cone shell seam is invalid",
+                    }
+                })?;
+                builder
+                    .add_edge(
+                        Curve3::Line(line),
+                        (0.0, length),
+                        start_v,
+                        end_v,
+                        &build_tol,
+                    )
+                    .map_err(|_| OffsetError::InvalidResult {
+                        reason: "cone shell seam construction failed",
+                    })
+            };
+            let outer_seam = make_seam(&mut builder, outer_bottom_v, outer_top_v)?;
+            let inner_seam = make_seam(&mut builder, inner_bottom_v, inner_top_v)?;
+            let outer_face = builder
+                .add_face(
+                    outer_cone.clone(),
+                    true,
+                    vec![Loop {
+                        uses: vec![
+                            EdgeUse {
+                                edge: outer_top_e,
+                                sense: Sense::Reversed,
+                            },
+                            EdgeUse {
+                                edge: outer_seam,
+                                sense: Sense::Reversed,
+                            },
+                            EdgeUse {
+                                edge: outer_bottom_e,
+                                sense: Sense::Forward,
+                            },
+                            EdgeUse {
+                                edge: outer_seam,
+                                sense: Sense::Forward,
+                            },
+                        ],
+                    }],
                     &build_tol,
                 )
                 .map_err(|_| OffsetError::InvalidResult {
-                    reason: "cone shell circle construction failed",
+                    reason: "cone shell outer face construction failed",
                 })?;
-            Ok((vertex, edge))
-        };
-    let (outer_bottom_v, outer_bottom_e) = add_circle(&mut builder, &outer_bottom)?;
-    let (outer_top_v, outer_top_e) = add_circle(&mut builder, &outer_top)?;
-    let (inner_bottom_v, inner_bottom_e) = add_circle(&mut builder, &inner_bottom)?;
-    let (inner_top_v, inner_top_e) = add_circle(&mut builder, &inner_top)?;
-    let make_seam = |builder: &mut BodyBuilder,
-                     start_v: VertexId,
-                     end_v: VertexId|
-     -> Result<EdgeId, OffsetError> {
-        let p_start = builder
-            .peek()
-            .point(start_v)
-            .map_err(|_| OffsetError::InvalidResult {
-                reason: "cone shell seam vertex missing",
-            })?;
-        let p_end = builder
-            .peek()
-            .point(end_v)
-            .map_err(|_| OffsetError::InvalidResult {
-                reason: "cone shell seam vertex missing",
-            })?;
-        let delta = p_end - p_start;
-        let length = delta.norm();
-        if !(length.is_finite() && length > tolerances.linear) {
-            return Err(OffsetError::NoCavity { thickness });
-        }
-        let line =
-            Line3::try_new(p_start, delta / length).map_err(|_| OffsetError::InvalidResult {
-                reason: "cone shell seam is invalid",
-            })?;
-        builder
-            .add_edge(
-                Curve3::Line(line),
-                (0.0, length),
-                start_v,
-                end_v,
-                &build_tol,
-            )
-            .map_err(|_| OffsetError::InvalidResult {
-                reason: "cone shell seam construction failed",
-            })
-    };
-    let outer_seam = make_seam(&mut builder, outer_bottom_v, outer_top_v)?;
-    let inner_seam = make_seam(&mut builder, inner_bottom_v, inner_top_v)?;
-    let outer_face = builder
-        .add_face(
-            outer_cone.clone(),
-            true,
-            vec![Loop {
-                uses: vec![
-                    EdgeUse {
-                        edge: outer_top_e,
-                        sense: Sense::Reversed,
-                    },
-                    EdgeUse {
-                        edge: outer_seam,
-                        sense: Sense::Reversed,
-                    },
-                    EdgeUse {
-                        edge: outer_bottom_e,
-                        sense: Sense::Forward,
-                    },
-                    EdgeUse {
-                        edge: outer_seam,
-                        sense: Sense::Forward,
-                    },
-                ],
-            }],
-            &build_tol,
-        )
-        .map_err(|_| OffsetError::InvalidResult {
-            reason: "cone shell outer face construction failed",
-        })?;
-    let inner_face = builder
-        .add_face(
-            inner_cone.clone(),
-            false,
-            vec![Loop {
-                uses: vec![
-                    EdgeUse {
-                        edge: inner_seam,
-                        sense: Sense::Reversed,
-                    },
-                    EdgeUse {
-                        edge: inner_bottom_e,
-                        sense: Sense::Reversed,
-                    },
-                    EdgeUse {
-                        edge: inner_seam,
-                        sense: Sense::Forward,
-                    },
-                    EdgeUse {
-                        edge: inner_top_e,
-                        sense: Sense::Forward,
-                    },
-                ],
-            }],
-            &build_tol,
-        )
-        .map_err(|_| OffsetError::InvalidResult {
-            reason: "cone shell inner face construction failed",
-        })?;
-    let top_surface = Surface::Plane(plane_with_normal(outer_top.center(), axis, x_ref)?);
-    let top_face = builder
-        .add_face(
-            top_surface.clone(),
-            true,
-            vec![
-                Loop {
-                    uses: vec![EdgeUse {
-                        edge: outer_top_e,
-                        sense: Sense::Forward,
+            let inner_face = builder
+                .add_face(
+                    inner_cone.clone(),
+                    false,
+                    vec![Loop {
+                        uses: vec![
+                            EdgeUse {
+                                edge: inner_seam,
+                                sense: Sense::Reversed,
+                            },
+                            EdgeUse {
+                                edge: inner_bottom_e,
+                                sense: Sense::Reversed,
+                            },
+                            EdgeUse {
+                                edge: inner_seam,
+                                sense: Sense::Forward,
+                            },
+                            EdgeUse {
+                                edge: inner_top_e,
+                                sense: Sense::Forward,
+                            },
+                        ],
                     }],
-                },
-                Loop {
-                    uses: vec![EdgeUse {
-                        edge: inner_top_e,
-                        sense: Sense::Reversed,
-                    }],
-                },
-            ],
-            &build_tol,
-        )
-        .map_err(|_| OffsetError::InvalidResult {
-            reason: "cone shell rim construction failed",
-        })?;
-    let mut faces = vec![outer_face, inner_face, top_face];
-    let mut pcurve_requests = vec![
-        (
-            outer_face,
-            outer_cone.clone(),
-            vec![outer_bottom_e, outer_top_e, outer_seam],
-        ),
-        (
-            inner_face,
-            inner_cone.clone(),
-            vec![inner_bottom_e, inner_top_e, inner_seam],
-        ),
-        (
-            top_face,
-            top_surface.clone(),
-            vec![outer_top_e, inner_top_e],
-        ),
-    ];
-    if has_bottom_disk {
-        let bottom_surface =
-            Surface::Plane(plane_with_normal(outer_bottom.center(), -axis, x_ref)?);
-        let bottom_face = builder
-            .add_face(
-                bottom_surface.clone(),
-                true,
-                vec![Loop {
-                    uses: vec![EdgeUse {
-                        edge: outer_bottom_e,
-                        sense: Sense::Reversed,
-                    }],
-                }],
-                &build_tol,
-            )
-            .map_err(|_| OffsetError::InvalidResult {
-                reason: "cone shell bottom face construction failed",
-            })?;
-        let floor_surface = Surface::Plane(plane_with_normal(inner_bottom.center(), axis, x_ref)?);
-        let floor_face = builder
-            .add_face(
-                floor_surface.clone(),
-                true,
-                vec![Loop {
-                    uses: vec![EdgeUse {
-                        edge: inner_bottom_e,
-                        sense: Sense::Forward,
-                    }],
-                }],
-                &build_tol,
-            )
-            .map_err(|_| OffsetError::InvalidResult {
-                reason: "cone shell floor face construction failed",
-            })?;
-        faces.push(bottom_face);
-        faces.push(floor_face);
-        pcurve_requests.push((bottom_face, bottom_surface, vec![outer_bottom_e]));
-        pcurve_requests.push((floor_face, floor_surface, vec![inner_bottom_e]));
-    } else {
-        let bottom_surface =
-            Surface::Plane(plane_with_normal(outer_bottom.center(), -axis, x_ref)?);
-        let bottom_face = builder
-            .add_face(
-                bottom_surface.clone(),
-                true,
-                vec![
-                    Loop {
-                        uses: vec![EdgeUse {
-                            edge: outer_bottom_e,
-                            sense: Sense::Reversed,
+                    &build_tol,
+                )
+                .map_err(|_| OffsetError::InvalidResult {
+                    reason: "cone shell inner face construction failed",
+                })?;
+            let top_surface = Surface::Plane(plane_with_normal(outer_top.center(), axis, x_ref)?);
+            let top_face = builder
+                .add_face(
+                    top_surface.clone(),
+                    true,
+                    vec![
+                        Loop {
+                            uses: vec![EdgeUse {
+                                edge: outer_top_e,
+                                sense: Sense::Forward,
+                            }],
+                        },
+                        Loop {
+                            uses: vec![EdgeUse {
+                                edge: inner_top_e,
+                                sense: Sense::Reversed,
+                            }],
+                        },
+                    ],
+                    &build_tol,
+                )
+                .map_err(|_| OffsetError::InvalidResult {
+                    reason: "cone shell rim construction failed",
+                })?;
+            let mut faces = vec![outer_face, inner_face, top_face];
+            let mut pcurve_requests = vec![
+                (
+                    outer_face,
+                    outer_cone.clone(),
+                    vec![outer_bottom_e, outer_top_e, outer_seam],
+                ),
+                (
+                    inner_face,
+                    inner_cone.clone(),
+                    vec![inner_bottom_e, inner_top_e, inner_seam],
+                ),
+                (
+                    top_face,
+                    top_surface.clone(),
+                    vec![outer_top_e, inner_top_e],
+                ),
+            ];
+            if has_bottom_disk {
+                let bottom_surface =
+                    Surface::Plane(plane_with_normal(outer_bottom.center(), -axis, x_ref)?);
+                let bottom_face = builder
+                    .add_face(
+                        bottom_surface.clone(),
+                        true,
+                        vec![Loop {
+                            uses: vec![EdgeUse {
+                                edge: outer_bottom_e,
+                                sense: Sense::Reversed,
+                            }],
                         }],
-                    },
-                    Loop {
-                        uses: vec![EdgeUse {
-                            edge: inner_bottom_e,
-                            sense: Sense::Forward,
-                        }],
-                    },
-                ],
-                &build_tol,
-            )
-            .map_err(|_| OffsetError::InvalidResult {
-                reason: "cone shell bottom rim construction failed",
-            })?;
-        faces.push(bottom_face);
-        pcurve_requests.push((
-            bottom_face,
-            bottom_surface,
-            vec![outer_bottom_e, inner_bottom_e],
-        ));
-    }
-    for (face_id, surface, edges) in pcurve_requests {
-        for edge in edges {
-            let edge_geometry = builder
-                .peek()
-                .edge(edge)
-                .map_err(|_| OffsetError::MissingGeometry {
-                    entity: EntityRef::Edge(edge),
-                })?
-                .clone();
-            if let Some(image) = ocad_topoalgo::project_curve(
-                &surface,
-                &edge_geometry.curve,
-                edge_geometry.range,
-                face_tol,
-            ) {
-                builder
-                    .add_face_pcurve(face_id, edge, image.curve, edge_geometry.range)
+                        &build_tol,
+                    )
                     .map_err(|_| OffsetError::InvalidResult {
-                        reason: "cone shell pcurve attachment failed",
+                        reason: "cone shell bottom face construction failed",
                     })?;
+                let floor_surface =
+                    Surface::Plane(plane_with_normal(inner_bottom.center(), axis, x_ref)?);
+                let floor_face = builder
+                    .add_face(
+                        floor_surface.clone(),
+                        true,
+                        vec![Loop {
+                            uses: vec![EdgeUse {
+                                edge: inner_bottom_e,
+                                sense: Sense::Forward,
+                            }],
+                        }],
+                        &build_tol,
+                    )
+                    .map_err(|_| OffsetError::InvalidResult {
+                        reason: "cone shell floor face construction failed",
+                    })?;
+                faces.push(bottom_face);
+                faces.push(floor_face);
+                pcurve_requests.push((bottom_face, bottom_surface, vec![outer_bottom_e]));
+                pcurve_requests.push((floor_face, floor_surface, vec![inner_bottom_e]));
+            } else {
+                let bottom_surface =
+                    Surface::Plane(plane_with_normal(outer_bottom.center(), -axis, x_ref)?);
+                let bottom_face = builder
+                    .add_face(
+                        bottom_surface.clone(),
+                        true,
+                        vec![
+                            Loop {
+                                uses: vec![EdgeUse {
+                                    edge: outer_bottom_e,
+                                    sense: Sense::Reversed,
+                                }],
+                            },
+                            Loop {
+                                uses: vec![EdgeUse {
+                                    edge: inner_bottom_e,
+                                    sense: Sense::Forward,
+                                }],
+                            },
+                        ],
+                        &build_tol,
+                    )
+                    .map_err(|_| OffsetError::InvalidResult {
+                        reason: "cone shell bottom rim construction failed",
+                    })?;
+                faces.push(bottom_face);
+                pcurve_requests.push((
+                    bottom_face,
+                    bottom_surface,
+                    vec![outer_bottom_e, inner_bottom_e],
+                ));
             }
-        }
-    }
-    let shell = builder
-        .add_shell(
-            faces
-                .iter()
-                .map(|&face| FaceUse {
-                    face,
-                    sense: Sense::Forward,
-                })
-                .collect(),
-            &build_tol,
-        )
-        .map_err(|_| OffsetError::InvalidResult {
-            reason: "cone shell shell construction failed",
-        })?;
-    builder
-        .add_solid(shell)
-        .map_err(|_| OffsetError::InvalidResult {
-            reason: "cone shell solid construction failed",
-        })?;
-    let result = builder.build();
-    super::validate_closed_result(&result, tolerances)?;
-    Ok(Some(result))
+            for (face_id, surface, edges) in pcurve_requests {
+                for edge in edges {
+                    let edge_geometry = builder
+                        .peek()
+                        .edge(edge)
+                        .map_err(|_| OffsetError::MissingGeometry {
+                            entity: EntityRef::Edge(edge),
+                        })?
+                        .clone();
+                    if let Some(image) = ocad_topoalgo::project_curve(
+                        &surface,
+                        &edge_geometry.curve,
+                        edge_geometry.range,
+                        face_tol,
+                    ) {
+                        builder
+                            .add_face_pcurve(face_id, edge, image.curve, edge_geometry.range)
+                            .map_err(|_| OffsetError::InvalidResult {
+                                reason: "cone shell pcurve attachment failed",
+                            })?;
+                    }
+                }
+            }
+            let shell = builder
+                .add_shell(
+                    faces
+                        .iter()
+                        .map(|&face| FaceUse {
+                            face,
+                            sense: Sense::Forward,
+                        })
+                        .collect(),
+                    &build_tol,
+                )
+                .map_err(|_| OffsetError::InvalidResult {
+                    reason: "cone shell shell construction failed",
+                })?;
+            builder
+                .add_solid(shell)
+                .map_err(|_| OffsetError::InvalidResult {
+                    reason: "cone shell solid construction failed",
+                })?;
+            let result = builder.build();
+            super::validate_closed_result(&result, tolerances)?;
+            Ok(Some(result))
+        },
+    )
 }
 
 /// Direct single-open-cap shell for a coaxial cylinder: outer wall, inner
@@ -5753,426 +5773,436 @@ fn try_open_cylinder_shell(
     outward: bool,
     tolerances: &Tolerances,
 ) -> Result<Option<Body>, OffsetError> {
-    if open_faces.len() == 2 {
-        return try_open_cylinder_tube(
-            body,
-            face_thickness,
-            open_faces,
-            thickness,
-            outward,
-            tolerances,
-        );
-    }
-    if open_faces.len() != 1 {
-        return Ok(None);
-    }
-    let open_face = *open_faces
-        .iter()
-        .next()
-        .ok_or(OffsetError::MissingGeometry {
-            entity: EntityRef::Face(FaceId(0)),
-        })?;
-    let mut side_face = None;
-    let mut plane_faces = Vec::new();
-    for index in 0..body.topo().len_faces() as u32 {
-        let face = FaceId(index);
-        let geometry = body.face(face).map_err(|_| OffsetError::MissingGeometry {
-            entity: EntityRef::Face(face),
-        })?;
-        match &geometry.surface {
-            Surface::Cylinder(cylinder) => {
-                if side_face.is_some() {
-                    return Ok(None);
+    fast_path::attempt_result(
+        PathId::OpenCylinderShell,
+        || -> Result<Option<Body>, OffsetError> {
+            if open_faces.len() == 2 {
+                return try_open_cylinder_tube(
+                    body,
+                    face_thickness,
+                    open_faces,
+                    thickness,
+                    outward,
+                    tolerances,
+                );
+            }
+            if open_faces.len() != 1 {
+                return Ok(None);
+            }
+            let open_face = *open_faces
+                .iter()
+                .next()
+                .ok_or(OffsetError::MissingGeometry {
+                    entity: EntityRef::Face(FaceId(0)),
+                })?;
+            let mut side_face = None;
+            let mut plane_faces = Vec::new();
+            for index in 0..body.topo().len_faces() as u32 {
+                let face = FaceId(index);
+                let geometry = body.face(face).map_err(|_| OffsetError::MissingGeometry {
+                    entity: EntityRef::Face(face),
+                })?;
+                match &geometry.surface {
+                    Surface::Cylinder(cylinder) => {
+                        if side_face.is_some() {
+                            return Ok(None);
+                        }
+                        side_face = Some((face, cylinder.clone(), geometry.clone()));
+                    }
+                    Surface::Plane(_) => plane_faces.push(face),
+                    _ => return Ok(None),
                 }
-                side_face = Some((face, cylinder.clone(), geometry.clone()));
             }
-            Surface::Plane(_) => plane_faces.push(face),
-            _ => return Ok(None),
-        }
-    }
-    let Some((side_face, source_cylinder, _side_geometry)) = side_face else {
-        return Ok(None);
-    };
-    if plane_faces.len() != 2 || !plane_faces.contains(&open_face) {
-        return Ok(None);
-    }
-    let open_plane = match &body
-        .face(open_face)
-        .map_err(|_| OffsetError::MissingGeometry {
-            entity: EntityRef::Face(open_face),
-        })?
-        .surface
-    {
-        Surface::Plane(plane) => plane.clone(),
-        _ => return Ok(None),
-    };
-    let source_axis = source_cylinder.axis();
-    let open_outward = body.face_outward_normal(open_face, open_plane.normal());
-    let alignment = open_outward.dot(&source_axis);
-    if alignment.abs() <= 0.999 {
-        return Ok(None);
-    }
-    let axis = if alignment > 0.0 {
-        source_axis
-    } else {
-        -source_axis
-    };
-    let bottom_face = *plane_faces.iter().find(|&&face| face != open_face).ok_or(
-        OffsetError::MissingGeometry {
-            entity: EntityRef::Face(FaceId(0)),
-        },
-    )?;
-    // Axial bounds from the side face's boundary circles.
-    let loops = body
-        .topo()
-        .face_loops(side_face)
-        .ok_or(OffsetError::MissingGeometry {
-            entity: EntityRef::Face(side_face),
-        })?;
-    let mut circle_edges = BTreeSet::new();
-    for loop_ in loops {
-        for use_ in &loop_.uses {
-            let Ok(edge) = body.edge(use_.edge) else {
-                continue;
+            let Some((side_face, source_cylinder, _side_geometry)) = side_face else {
+                return Ok(None);
             };
-            if matches!(edge.curve, Curve3::Circle(_)) && !edge.degenerated {
-                circle_edges.insert(use_.edge);
+            if plane_faces.len() != 2 || !plane_faces.contains(&open_face) {
+                return Ok(None);
             }
-        }
-    }
-    if circle_edges.len() != 2 {
-        return Ok(None);
-    }
-    let mut levels = Vec::new();
-    for &edge in &circle_edges {
-        let edge_geometry = body.edge(edge).map_err(|_| OffsetError::MissingGeometry {
-            entity: EntityRef::Edge(edge),
-        })?;
-        let Curve3::Circle(circle) = &edge_geometry.curve else {
-            return Ok(None);
-        };
-        levels.push((circle.center() - source_cylinder.origin()).dot(&axis));
-    }
-    let v_bottom = levels.iter().copied().fold(f64::INFINITY, f64::min);
-    let v_top = levels.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    if !(v_bottom.is_finite() && v_top.is_finite() && v_top - v_bottom > tolerances.linear) {
-        return Ok(None);
-    }
-    let source_radius = source_cylinder.radius();
-    let t_side = *face_thickness.get(&side_face).unwrap_or(&thickness);
-    let t_bottom = *face_thickness.get(&bottom_face).unwrap_or(&thickness);
-    let (radius_outer, radius_inner, v_outer_bottom, v_inner_floor) = if outward {
-        (
-            source_radius + t_side,
-            source_radius,
-            v_bottom - t_bottom,
-            v_bottom,
-        )
-    } else {
-        (
-            source_radius,
-            source_radius - t_side,
-            v_bottom,
-            v_bottom + t_bottom,
-        )
-    };
-    if !(radius_inner.is_finite() && radius_inner > tolerances.linear) {
-        return Err(OffsetError::NoCavity { thickness });
-    }
-    if !(v_inner_floor.is_finite() && v_inner_floor < v_top - tolerances.linear) {
-        return Err(OffsetError::NoCavity { thickness });
-    }
-    let x_out = source_cylinder.x_dir();
-    let mut y_out = source_cylinder.y_dir();
-    if x_out.cross(&y_out).dot(&axis) < 0.0 {
-        y_out = -y_out;
-    }
-    let center_bottom = source_cylinder.origin() + axis * v_outer_bottom;
-    let center_top = source_cylinder.origin() + axis * v_top;
-    let center_floor = source_cylinder.origin() + axis * v_inner_floor;
-    let outer_surface =
-        ocad_geom::Cylinder::try_new(center_bottom, axis, x_out, y_out, radius_outer).map_err(
-            |_| OffsetError::InvalidResult {
-                reason: "open cylinder outer surface is invalid",
-            },
-        )?;
-    let x_in = x_out;
-    let y_in = -y_out;
-    let inner_surface = ocad_geom::Cylinder::try_new(center_top, -axis, x_in, y_in, radius_inner)
-        .map_err(|_| OffsetError::InvalidResult {
-        reason: "open cylinder inner surface is invalid",
-    })?;
-    let face_tol = body
-        .face(side_face)
-        .map_err(|_| OffsetError::MissingGeometry {
-            entity: EntityRef::Face(side_face),
-        })?
-        .tolerance
-        .max(tolerances.linear);
-    let build_tol = Tolerances {
-        linear: face_tol,
-        angular: tolerances.angular,
-    };
-    let mut builder = BodyBuilder::new();
-    let add_circle = |builder: &mut BodyBuilder,
-                      center: Point3<f64>,
-                      x_dir: Vector3<f64>,
-                      y_dir: Vector3<f64>,
-                      radius: f64|
-     -> Result<(ocad_topo::VertexId, EdgeId), OffsetError> {
-        let circle = Circle3::try_new(center, x_dir, y_dir, radius).map_err(|_| {
-            OffsetError::InvalidResult {
-                reason: "open cylinder circle is invalid",
-            }
-        })?;
-        let vertex = builder.add_vertex_with_tolerance(circle.point(0.0), face_tol);
-        let edge = builder
-            .add_edge(
-                Curve3::Circle(circle),
-                (0.0, std::f64::consts::TAU),
-                vertex,
-                vertex,
-                &build_tol,
-            )
-            .map_err(|_| OffsetError::InvalidResult {
-                reason: "open cylinder circle construction failed",
-            })?;
-        Ok((vertex, edge))
-    };
-    let (outer_bottom_v, outer_bottom_e) =
-        add_circle(&mut builder, center_bottom, x_out, y_out, radius_outer)?;
-    let (outer_top_v, outer_top_e) =
-        add_circle(&mut builder, center_top, x_out, y_out, radius_outer)?;
-    let (inner_bottom_v, inner_bottom_e) =
-        add_circle(&mut builder, center_floor, x_in, y_in, radius_inner)?;
-    let (inner_top_v, inner_top_e) =
-        add_circle(&mut builder, center_top, x_in, y_in, radius_inner)?;
-    let make_seam = |builder: &mut BodyBuilder,
-                     start_v: ocad_topo::VertexId,
-                     end_v: ocad_topo::VertexId|
-     -> Result<EdgeId, OffsetError> {
-        let p_start = builder
-            .peek()
-            .point(start_v)
-            .map_err(|_| OffsetError::InvalidResult {
-                reason: "open cylinder seam vertex missing",
-            })?;
-        let p_end = builder
-            .peek()
-            .point(end_v)
-            .map_err(|_| OffsetError::InvalidResult {
-                reason: "open cylinder seam vertex missing",
-            })?;
-        let delta = p_end - p_start;
-        let len = delta.norm();
-        if !(len.is_finite() && len > tolerances.linear) {
-            return Err(OffsetError::NoCavity { thickness });
-        }
-        let line =
-            Line3::try_new(p_start, delta / len).map_err(|_| OffsetError::InvalidResult {
-                reason: "open cylinder seam is invalid",
-            })?;
-        builder
-            .add_edge(Curve3::Line(line), (0.0, len), start_v, end_v, &build_tol)
-            .map_err(|_| OffsetError::InvalidResult {
-                reason: "open cylinder seam construction failed",
-            })
-    };
-    let outer_seam = make_seam(&mut builder, outer_bottom_v, outer_top_v)?;
-    let inner_seam = make_seam(&mut builder, inner_top_v, inner_bottom_v)?;
-    let outer_surface = Surface::Cylinder(outer_surface);
-    let outer_face = builder
-        .add_face(
-            outer_surface.clone(),
-            true,
-            vec![Loop {
-                uses: vec![
-                    EdgeUse {
-                        edge: outer_top_e,
-                        sense: Sense::Reversed,
-                    },
-                    EdgeUse {
-                        edge: outer_seam,
-                        sense: Sense::Reversed,
-                    },
-                    EdgeUse {
-                        edge: outer_bottom_e,
-                        sense: Sense::Forward,
-                    },
-                    EdgeUse {
-                        edge: outer_seam,
-                        sense: Sense::Forward,
-                    },
-                ],
-            }],
-            &build_tol,
-        )
-        .map_err(|_| OffsetError::InvalidResult {
-            reason: "open cylinder outer face construction failed",
-        })?;
-    // The inner wall faces the axis: its loop runs clockwise about the
-    // cylinder's own normal.
-    let inner_surface = Surface::Cylinder(inner_surface);
-    let inner_face = builder
-        .add_face(
-            inner_surface.clone(),
-            false,
-            vec![Loop {
-                uses: vec![
-                    EdgeUse {
-                        edge: inner_seam,
-                        sense: Sense::Reversed,
-                    },
-                    EdgeUse {
-                        edge: inner_top_e,
-                        sense: Sense::Reversed,
-                    },
-                    EdgeUse {
-                        edge: inner_seam,
-                        sense: Sense::Forward,
-                    },
-                    EdgeUse {
-                        edge: inner_bottom_e,
-                        sense: Sense::Forward,
-                    },
-                ],
-            }],
-            &build_tol,
-        )
-        .map_err(|_| OffsetError::InvalidResult {
-            reason: "open cylinder inner face construction failed",
-        })?;
-    let rim_surface = Surface::Plane(plane_with_normal(center_top, axis, x_out)?);
-    let rim_face = builder
-        .add_face(
-            rim_surface.clone(),
-            true,
-            vec![
-                Loop {
-                    uses: vec![EdgeUse {
-                        edge: outer_top_e,
-                        sense: Sense::Forward,
-                    }],
-                },
-                Loop {
-                    uses: vec![EdgeUse {
-                        edge: inner_top_e,
-                        sense: Sense::Forward,
-                    }],
-                },
-            ],
-            &build_tol,
-        )
-        .map_err(|_| OffsetError::InvalidResult {
-            reason: "open cylinder rim face construction failed",
-        })?;
-    let bottom_surface = Surface::Plane(plane_with_normal(center_bottom, -axis, x_out)?);
-    let bottom_face = builder
-        .add_face(
-            bottom_surface.clone(),
-            true,
-            vec![Loop {
-                uses: vec![EdgeUse {
-                    edge: outer_bottom_e,
-                    sense: Sense::Reversed,
-                }],
-            }],
-            &build_tol,
-        )
-        .map_err(|_| OffsetError::InvalidResult {
-            reason: "open cylinder bottom face construction failed",
-        })?;
-    let floor_surface = Surface::Plane(plane_with_normal(center_floor, axis, x_out)?);
-    let floor_face = builder
-        .add_face(
-            floor_surface.clone(),
-            true,
-            vec![Loop {
-                uses: vec![EdgeUse {
-                    edge: inner_bottom_e,
-                    sense: Sense::Reversed,
-                }],
-            }],
-            &build_tol,
-        )
-        .map_err(|_| OffsetError::InvalidResult {
-            reason: "open cylinder floor face construction failed",
-        })?;
-    let requests = [
-        (
-            outer_face,
-            outer_surface,
-            vec![outer_bottom_e, outer_top_e, outer_seam],
-        ),
-        (
-            inner_face,
-            inner_surface,
-            vec![inner_bottom_e, inner_top_e, inner_seam],
-        ),
-        (rim_face, rim_surface, vec![outer_top_e, inner_top_e]),
-        (bottom_face, bottom_surface, vec![outer_bottom_e]),
-        (floor_face, floor_surface, vec![inner_bottom_e]),
-    ];
-    for (face_id, surface, edges) in requests {
-        for edge in edges {
-            let edge_geometry = builder
-                .peek()
-                .edge(edge)
+            let open_plane = match &body
+                .face(open_face)
                 .map_err(|_| OffsetError::MissingGeometry {
-                    entity: EntityRef::Edge(edge),
+                    entity: EntityRef::Face(open_face),
                 })?
-                .clone();
-            if let Some(image) = ocad_topoalgo::project_curve(
-                &surface,
-                &edge_geometry.curve,
-                edge_geometry.range,
-                face_tol,
-            ) {
-                builder
-                    .add_face_pcurve(face_id, edge, image.curve, edge_geometry.range)
-                    .map_err(|_| OffsetError::InvalidResult {
-                        reason: "open cylinder pcurve attachment failed",
-                    })?;
+                .surface
+            {
+                Surface::Plane(plane) => plane.clone(),
+                _ => return Ok(None),
+            };
+            let source_axis = source_cylinder.axis();
+            let open_outward = body.face_outward_normal(open_face, open_plane.normal());
+            let alignment = open_outward.dot(&source_axis);
+            if alignment.abs() <= 0.999 {
+                return Ok(None);
             }
-        }
-    }
-    let shell = builder
-        .add_shell(
-            vec![
-                FaceUse {
-                    face: outer_face,
-                    sense: Sense::Forward,
+            let axis = if alignment > 0.0 {
+                source_axis
+            } else {
+                -source_axis
+            };
+            let bottom_face = *plane_faces.iter().find(|&&face| face != open_face).ok_or(
+                OffsetError::MissingGeometry {
+                    entity: EntityRef::Face(FaceId(0)),
                 },
-                FaceUse {
-                    face: inner_face,
-                    sense: Sense::Forward,
-                },
-                FaceUse {
-                    face: rim_face,
-                    sense: Sense::Forward,
-                },
-                FaceUse {
-                    face: bottom_face,
-                    sense: Sense::Forward,
-                },
-                FaceUse {
-                    face: floor_face,
-                    sense: Sense::Forward,
-                },
-            ],
-            &build_tol,
-        )
-        .map_err(|_| OffsetError::InvalidResult {
-            reason: "open cylinder shell construction failed",
-        })?;
-    builder
-        .add_solid(shell)
-        .map_err(|_| OffsetError::InvalidResult {
-            reason: "open cylinder solid construction failed",
-        })?;
-    let result = builder.build();
-    super::validate_closed_result(&result, tolerances)?;
-    Ok(Some(result))
+            )?;
+            // Axial bounds from the side face's boundary circles.
+            let loops = body
+                .topo()
+                .face_loops(side_face)
+                .ok_or(OffsetError::MissingGeometry {
+                    entity: EntityRef::Face(side_face),
+                })?;
+            let mut circle_edges = BTreeSet::new();
+            for loop_ in loops {
+                for use_ in &loop_.uses {
+                    let Ok(edge) = body.edge(use_.edge) else {
+                        continue;
+                    };
+                    if matches!(edge.curve, Curve3::Circle(_)) && !edge.degenerated {
+                        circle_edges.insert(use_.edge);
+                    }
+                }
+            }
+            if circle_edges.len() != 2 {
+                return Ok(None);
+            }
+            let mut levels = Vec::new();
+            for &edge in &circle_edges {
+                let edge_geometry = body.edge(edge).map_err(|_| OffsetError::MissingGeometry {
+                    entity: EntityRef::Edge(edge),
+                })?;
+                let Curve3::Circle(circle) = &edge_geometry.curve else {
+                    return Ok(None);
+                };
+                levels.push((circle.center() - source_cylinder.origin()).dot(&axis));
+            }
+            let v_bottom = levels.iter().copied().fold(f64::INFINITY, f64::min);
+            let v_top = levels.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            if !(v_bottom.is_finite() && v_top.is_finite() && v_top - v_bottom > tolerances.linear)
+            {
+                return Ok(None);
+            }
+            let source_radius = source_cylinder.radius();
+            let t_side = *face_thickness.get(&side_face).unwrap_or(&thickness);
+            let t_bottom = *face_thickness.get(&bottom_face).unwrap_or(&thickness);
+            let (radius_outer, radius_inner, v_outer_bottom, v_inner_floor) = if outward {
+                (
+                    source_radius + t_side,
+                    source_radius,
+                    v_bottom - t_bottom,
+                    v_bottom,
+                )
+            } else {
+                (
+                    source_radius,
+                    source_radius - t_side,
+                    v_bottom,
+                    v_bottom + t_bottom,
+                )
+            };
+            if !(radius_inner.is_finite() && radius_inner > tolerances.linear) {
+                return Err(OffsetError::NoCavity { thickness });
+            }
+            if !(v_inner_floor.is_finite() && v_inner_floor < v_top - tolerances.linear) {
+                return Err(OffsetError::NoCavity { thickness });
+            }
+            let x_out = source_cylinder.x_dir();
+            let mut y_out = source_cylinder.y_dir();
+            if x_out.cross(&y_out).dot(&axis) < 0.0 {
+                y_out = -y_out;
+            }
+            let center_bottom = source_cylinder.origin() + axis * v_outer_bottom;
+            let center_top = source_cylinder.origin() + axis * v_top;
+            let center_floor = source_cylinder.origin() + axis * v_inner_floor;
+            let outer_surface =
+                ocad_geom::Cylinder::try_new(center_bottom, axis, x_out, y_out, radius_outer)
+                    .map_err(|_| OffsetError::InvalidResult {
+                        reason: "open cylinder outer surface is invalid",
+                    })?;
+            let x_in = x_out;
+            let y_in = -y_out;
+            let inner_surface =
+                ocad_geom::Cylinder::try_new(center_top, -axis, x_in, y_in, radius_inner).map_err(
+                    |_| OffsetError::InvalidResult {
+                        reason: "open cylinder inner surface is invalid",
+                    },
+                )?;
+            let face_tol = body
+                .face(side_face)
+                .map_err(|_| OffsetError::MissingGeometry {
+                    entity: EntityRef::Face(side_face),
+                })?
+                .tolerance
+                .max(tolerances.linear);
+            let build_tol = Tolerances {
+                linear: face_tol,
+                angular: tolerances.angular,
+            };
+            let mut builder = BodyBuilder::new();
+            let add_circle = |builder: &mut BodyBuilder,
+                              center: Point3<f64>,
+                              x_dir: Vector3<f64>,
+                              y_dir: Vector3<f64>,
+                              radius: f64|
+             -> Result<(ocad_topo::VertexId, EdgeId), OffsetError> {
+                let circle = Circle3::try_new(center, x_dir, y_dir, radius).map_err(|_| {
+                    OffsetError::InvalidResult {
+                        reason: "open cylinder circle is invalid",
+                    }
+                })?;
+                let vertex = builder.add_vertex_with_tolerance(circle.point(0.0), face_tol);
+                let edge = builder
+                    .add_edge(
+                        Curve3::Circle(circle),
+                        (0.0, std::f64::consts::TAU),
+                        vertex,
+                        vertex,
+                        &build_tol,
+                    )
+                    .map_err(|_| OffsetError::InvalidResult {
+                        reason: "open cylinder circle construction failed",
+                    })?;
+                Ok((vertex, edge))
+            };
+            let (outer_bottom_v, outer_bottom_e) =
+                add_circle(&mut builder, center_bottom, x_out, y_out, radius_outer)?;
+            let (outer_top_v, outer_top_e) =
+                add_circle(&mut builder, center_top, x_out, y_out, radius_outer)?;
+            let (inner_bottom_v, inner_bottom_e) =
+                add_circle(&mut builder, center_floor, x_in, y_in, radius_inner)?;
+            let (inner_top_v, inner_top_e) =
+                add_circle(&mut builder, center_top, x_in, y_in, radius_inner)?;
+            let make_seam = |builder: &mut BodyBuilder,
+                             start_v: ocad_topo::VertexId,
+                             end_v: ocad_topo::VertexId|
+             -> Result<EdgeId, OffsetError> {
+                let p_start =
+                    builder
+                        .peek()
+                        .point(start_v)
+                        .map_err(|_| OffsetError::InvalidResult {
+                            reason: "open cylinder seam vertex missing",
+                        })?;
+                let p_end =
+                    builder
+                        .peek()
+                        .point(end_v)
+                        .map_err(|_| OffsetError::InvalidResult {
+                            reason: "open cylinder seam vertex missing",
+                        })?;
+                let delta = p_end - p_start;
+                let len = delta.norm();
+                if !(len.is_finite() && len > tolerances.linear) {
+                    return Err(OffsetError::NoCavity { thickness });
+                }
+                let line = Line3::try_new(p_start, delta / len).map_err(|_| {
+                    OffsetError::InvalidResult {
+                        reason: "open cylinder seam is invalid",
+                    }
+                })?;
+                builder
+                    .add_edge(Curve3::Line(line), (0.0, len), start_v, end_v, &build_tol)
+                    .map_err(|_| OffsetError::InvalidResult {
+                        reason: "open cylinder seam construction failed",
+                    })
+            };
+            let outer_seam = make_seam(&mut builder, outer_bottom_v, outer_top_v)?;
+            let inner_seam = make_seam(&mut builder, inner_top_v, inner_bottom_v)?;
+            let outer_surface = Surface::Cylinder(outer_surface);
+            let outer_face = builder
+                .add_face(
+                    outer_surface.clone(),
+                    true,
+                    vec![Loop {
+                        uses: vec![
+                            EdgeUse {
+                                edge: outer_top_e,
+                                sense: Sense::Reversed,
+                            },
+                            EdgeUse {
+                                edge: outer_seam,
+                                sense: Sense::Reversed,
+                            },
+                            EdgeUse {
+                                edge: outer_bottom_e,
+                                sense: Sense::Forward,
+                            },
+                            EdgeUse {
+                                edge: outer_seam,
+                                sense: Sense::Forward,
+                            },
+                        ],
+                    }],
+                    &build_tol,
+                )
+                .map_err(|_| OffsetError::InvalidResult {
+                    reason: "open cylinder outer face construction failed",
+                })?;
+            // The inner wall faces the axis: its loop runs clockwise about the
+            // cylinder's own normal.
+            let inner_surface = Surface::Cylinder(inner_surface);
+            let inner_face = builder
+                .add_face(
+                    inner_surface.clone(),
+                    false,
+                    vec![Loop {
+                        uses: vec![
+                            EdgeUse {
+                                edge: inner_seam,
+                                sense: Sense::Reversed,
+                            },
+                            EdgeUse {
+                                edge: inner_top_e,
+                                sense: Sense::Reversed,
+                            },
+                            EdgeUse {
+                                edge: inner_seam,
+                                sense: Sense::Forward,
+                            },
+                            EdgeUse {
+                                edge: inner_bottom_e,
+                                sense: Sense::Forward,
+                            },
+                        ],
+                    }],
+                    &build_tol,
+                )
+                .map_err(|_| OffsetError::InvalidResult {
+                    reason: "open cylinder inner face construction failed",
+                })?;
+            let rim_surface = Surface::Plane(plane_with_normal(center_top, axis, x_out)?);
+            let rim_face = builder
+                .add_face(
+                    rim_surface.clone(),
+                    true,
+                    vec![
+                        Loop {
+                            uses: vec![EdgeUse {
+                                edge: outer_top_e,
+                                sense: Sense::Forward,
+                            }],
+                        },
+                        Loop {
+                            uses: vec![EdgeUse {
+                                edge: inner_top_e,
+                                sense: Sense::Forward,
+                            }],
+                        },
+                    ],
+                    &build_tol,
+                )
+                .map_err(|_| OffsetError::InvalidResult {
+                    reason: "open cylinder rim face construction failed",
+                })?;
+            let bottom_surface = Surface::Plane(plane_with_normal(center_bottom, -axis, x_out)?);
+            let bottom_face = builder
+                .add_face(
+                    bottom_surface.clone(),
+                    true,
+                    vec![Loop {
+                        uses: vec![EdgeUse {
+                            edge: outer_bottom_e,
+                            sense: Sense::Reversed,
+                        }],
+                    }],
+                    &build_tol,
+                )
+                .map_err(|_| OffsetError::InvalidResult {
+                    reason: "open cylinder bottom face construction failed",
+                })?;
+            let floor_surface = Surface::Plane(plane_with_normal(center_floor, axis, x_out)?);
+            let floor_face = builder
+                .add_face(
+                    floor_surface.clone(),
+                    true,
+                    vec![Loop {
+                        uses: vec![EdgeUse {
+                            edge: inner_bottom_e,
+                            sense: Sense::Reversed,
+                        }],
+                    }],
+                    &build_tol,
+                )
+                .map_err(|_| OffsetError::InvalidResult {
+                    reason: "open cylinder floor face construction failed",
+                })?;
+            let requests = [
+                (
+                    outer_face,
+                    outer_surface,
+                    vec![outer_bottom_e, outer_top_e, outer_seam],
+                ),
+                (
+                    inner_face,
+                    inner_surface,
+                    vec![inner_bottom_e, inner_top_e, inner_seam],
+                ),
+                (rim_face, rim_surface, vec![outer_top_e, inner_top_e]),
+                (bottom_face, bottom_surface, vec![outer_bottom_e]),
+                (floor_face, floor_surface, vec![inner_bottom_e]),
+            ];
+            for (face_id, surface, edges) in requests {
+                for edge in edges {
+                    let edge_geometry = builder
+                        .peek()
+                        .edge(edge)
+                        .map_err(|_| OffsetError::MissingGeometry {
+                            entity: EntityRef::Edge(edge),
+                        })?
+                        .clone();
+                    if let Some(image) = ocad_topoalgo::project_curve(
+                        &surface,
+                        &edge_geometry.curve,
+                        edge_geometry.range,
+                        face_tol,
+                    ) {
+                        builder
+                            .add_face_pcurve(face_id, edge, image.curve, edge_geometry.range)
+                            .map_err(|_| OffsetError::InvalidResult {
+                                reason: "open cylinder pcurve attachment failed",
+                            })?;
+                    }
+                }
+            }
+            let shell = builder
+                .add_shell(
+                    vec![
+                        FaceUse {
+                            face: outer_face,
+                            sense: Sense::Forward,
+                        },
+                        FaceUse {
+                            face: inner_face,
+                            sense: Sense::Forward,
+                        },
+                        FaceUse {
+                            face: rim_face,
+                            sense: Sense::Forward,
+                        },
+                        FaceUse {
+                            face: bottom_face,
+                            sense: Sense::Forward,
+                        },
+                        FaceUse {
+                            face: floor_face,
+                            sense: Sense::Forward,
+                        },
+                    ],
+                    &build_tol,
+                )
+                .map_err(|_| OffsetError::InvalidResult {
+                    reason: "open cylinder shell construction failed",
+                })?;
+            builder
+                .add_solid(shell)
+                .map_err(|_| OffsetError::InvalidResult {
+                    reason: "open cylinder solid construction failed",
+                })?;
+            let result = builder.build();
+            super::validate_closed_result(&result, tolerances)?;
+            Ok(Some(result))
+        },
+    )
 }
 
 /// Inward solid offset of a convex planar-plus-fillet-network body whose
@@ -7347,7 +7377,10 @@ pub(super) fn offset_solid_round_with_records(
 ) -> Result<(Body, Vec<OffsetSheetRecord>), OffsetError> {
     match offset_solid_round_general(body, distance, options, tolerances) {
         Err(error) if distance > tolerances.linear => {
-            super::revolved::grown_revolved(body, distance, tolerances).ok_or(error)
+            fast_path::attempt(PathId::RevolvedOffset, || {
+                super::revolved::grown_revolved(body, distance, tolerances)
+            })
+            .ok_or(error)
         }
         other => other,
     }
@@ -7401,10 +7434,14 @@ fn offset_solid_round_general(
             kind: "round join on a voided solid",
         });
     }
-    if let Some(result) = super::drilled::grown_drilled(body, distance, options, tolerances) {
+    if let Some(result) = fast_path::attempt(PathId::DrilledBlockOffset, || {
+        super::drilled::grown_drilled(body, distance, options, tolerances)
+    }) {
         return Ok(result);
     }
-    if let Some(info) = detect_apex_cone(body, tolerances) {
+    if let Some(info) = fast_path::attempt(PathId::ApexConeOffset, || {
+        detect_apex_cone(body, tolerances)
+    }) {
         let result = build_rounded_apex_cone(&info, distance, tolerances)?;
         let mut records = Vec::new();
         for index in 0..result.topo().len_faces() as u32 {

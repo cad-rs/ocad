@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use nalgebra::{Point3, Vector3};
 use ocad_brep::{Body, Curve3, Surface};
 use ocad_geom::{Line3, Plane};
-use ocad_kernel::fast_path::fast_path_enabled;
+use ocad_kernel::fast_path::{self, PathId};
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeUse, FaceId};
 
@@ -68,62 +68,67 @@ fn offset_analytic(surface: &Surface, distance: f64) -> Option<Surface> {
 /// Reduces one `OFFSET_SURFACE` over analytic or reducible bases to the
 /// equivalent analytic carrier; the offset keeps the basis parameters.
 pub(crate) fn canonical_offset(surface: &Surface) -> Option<Surface> {
-    if !fast_path_enabled() {
-        return None;
-    }
     let Surface::Offset(offset) = surface else {
         return None;
     };
-    let base = match &offset.basis {
-        Surface::Offset(_) => canonical_offset(&offset.basis)?,
-        Surface::Plane(_)
-        | Surface::Cylinder(_)
-        | Surface::Sphere(_)
-        | Surface::Torus(_)
-        | Surface::Cone(_) => offset.basis.clone(),
-        Surface::Spline(_) | Surface::Extrusion(_) => canonical_surface(&offset.basis)?,
-        _ => return None,
-    };
-    offset_analytic(&base, offset.distance)
+    fast_path::attempt(PathId::OffsetAsAnalytic, || {
+        let base = match &offset.basis {
+            Surface::Offset(_) => canonical_offset(&offset.basis)?,
+            Surface::Plane(_)
+            | Surface::Cylinder(_)
+            | Surface::Sphere(_)
+            | Surface::Torus(_)
+            | Surface::Cone(_) => offset.basis.clone(),
+            Surface::Spline(_) | Surface::Extrusion(_) => canonical_surface(&offset.basis)?,
+            _ => return None,
+        };
+        offset_analytic(&base, offset.distance)
+    })
 }
 
 /// The plane of an analytic plane or affine planar spline patch.
 pub(crate) fn plane_view(surface: &Surface) -> Option<Plane> {
-    if !fast_path_enabled() {
-        return match surface {
-            Surface::Plane(plane) => Some(plane.clone()),
-            _ => None,
-        };
-    }
     match surface {
         Surface::Plane(plane) => Some(plane.clone()),
-        Surface::Spline(spline) => spline.planar_view().filter(|plane| {
-            let ((u0, u1), (v0, v1)) = spline.domain();
-            let scale = spline
-                .point(u0, v0)
-                .map(|p| p.coords.norm())
-                .unwrap_or(1.0)
-                .max(spline.point(u1, v1).map(|p| p.coords.norm()).unwrap_or(1.0))
-                .max(1.0);
-            let tol = 1.0e-9 * scale;
-            [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.5, 0.5)]
-                .into_iter()
-                .all(|(fu, fv)| {
-                    let u = u0 + (u1 - u0) * fu;
-                    let v = v0 + (v1 - v0) * fv;
-                    match spline.point(u, v) {
-                        Ok(a) => (a - plane.point(u, v)).norm() <= tol,
-                        Err(_) => false,
-                    }
-                })
-        }),
-        Surface::Extrusion(extrusion) => extrusion.as_plane(),
-        Surface::Offset(_) => canonical_offset(surface).and_then(|canonical| match canonical {
-            Surface::Plane(plane) => Some(plane),
-            _ => None,
+        Surface::Spline(spline) => {
+            fast_path::attempt(PathId::SplineAsPlane, || spline_plane_view(spline))
+        }
+        Surface::Extrusion(extrusion) => {
+            fast_path::attempt(PathId::SplineAsPlane, || extrusion.as_plane())
+        }
+        Surface::Offset(_) => fast_path::attempt(PathId::SplineAsPlane, || {
+            canonical_offset(surface).and_then(|canonical| match canonical {
+                Surface::Plane(plane) => Some(plane),
+                _ => None,
+            })
         }),
         _ => None,
     }
+}
+
+/// The plane of an affine planar spline patch, checked at its corners and
+/// middle.
+fn spline_plane_view(spline: &ocad_geom::BSplineSurface) -> Option<Plane> {
+    spline.planar_view().filter(|plane| {
+        let ((u0, u1), (v0, v1)) = spline.domain();
+        let scale = spline
+            .point(u0, v0)
+            .map(|p| p.coords.norm())
+            .unwrap_or(1.0)
+            .max(spline.point(u1, v1).map(|p| p.coords.norm()).unwrap_or(1.0))
+            .max(1.0);
+        let tol = 1.0e-9 * scale;
+        [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.5, 0.5)]
+            .into_iter()
+            .all(|(fu, fv)| {
+                let u = u0 + (u1 - u0) * fu;
+                let v = v0 + (v1 - v0) * fv;
+                match spline.point(u, v) {
+                    Ok(a) => (a - plane.point(u, v)).norm() <= tol,
+                    Err(_) => false,
+                }
+            })
+    })
 }
 
 /// The geometric plane of any planar carrier: the parameter-preserving
@@ -131,27 +136,22 @@ pub(crate) fn plane_view(surface: &Surface) -> Option<Plane> {
 /// of a straight-basis extrusion. The normal agrees with the carrier's
 /// own cross product of partials; the parameters are not preserved.
 pub fn geometric_plane(surface: &Surface) -> Option<Plane> {
-    if !fast_path_enabled() {
-        return plane_view(surface);
-    }
     plane_view(surface).or_else(|| match surface {
-        Surface::Spline(spline) => spline.plane_carrier(),
-        Surface::Extrusion(extrusion) => extrusion.as_plane_geometric(),
+        Surface::Spline(spline) => {
+            fast_path::attempt(PathId::ObliquePlane, || spline.plane_carrier())
+        }
+        Surface::Extrusion(extrusion) => {
+            fast_path::attempt(PathId::ObliquePlane, || extrusion.as_plane_geometric())
+        }
         _ => None,
     })
 }
 
 /// The line of a straight edge or degree-one spline edge.
 pub(crate) fn line_view(curve: &Curve3) -> Option<Line3> {
-    if !fast_path_enabled() {
-        return match curve {
-            Curve3::Line(line) => Some(line.clone()),
-            _ => None,
-        };
-    }
     match curve {
         Curve3::Line(line) => Some(line.clone()),
-        Curve3::Spline(spline) => spline.line_view(),
+        Curve3::Spline(spline) => fast_path::attempt(PathId::SplineAsLine, || spline.line_view()),
         _ => None,
     }
 }
@@ -180,26 +180,28 @@ fn spline_uv_closed_form(spline: &ocad_geom::BSplineSurface, p: Point3<f64>) -> 
 /// The planar surface reduced from a planar spline patch (analytic
 /// surfaces stay borrowed by the caller).
 pub(crate) fn canonical_surface(surface: &Surface) -> Option<Surface> {
-    if !fast_path_enabled() {
-        return None;
-    }
     match surface {
-        Surface::Spline(_) => plane_view(surface).map(Surface::Plane),
-        Surface::Extrusion(s) => plane_view(surface)
-            .map(Surface::Plane)
-            .or_else(|| s.as_cylinder().map(Surface::Cylinder)),
-        Surface::Offset(_) => canonical_offset(surface),
+        Surface::Spline(_) => fast_path::attempt(PathId::CanonicalSurface, || {
+            plane_view(surface).map(Surface::Plane)
+        }),
+        Surface::Extrusion(s) => fast_path::attempt(PathId::CanonicalSurface, || {
+            plane_view(surface)
+                .map(Surface::Plane)
+                .or_else(|| s.as_cylinder().map(Surface::Cylinder))
+        }),
+        Surface::Offset(_) => {
+            fast_path::attempt(PathId::CanonicalSurface, || canonical_offset(surface))
+        }
         _ => None,
     }
 }
 
 /// The straight curve reduced from a degree-one spline edge.
 pub(crate) fn canonical_curve(curve: &Curve3) -> Option<Curve3> {
-    if !fast_path_enabled() {
-        return None;
-    }
     match curve {
-        Curve3::Spline(_) => line_view(curve).map(Curve3::Line),
+        Curve3::Spline(_) => fast_path::attempt(PathId::CanonicalCurve, || {
+            line_view(curve).map(Curve3::Line)
+        }),
         _ => None,
     }
 }
@@ -434,9 +436,9 @@ pub fn surface_to_uv_seeded(
             if let Some(canonical) = canonical_offset(surface) {
                 return surface_to_uv_seeded(&canonical, p, seed);
             }
-            if fast_path_enabled()
-                && let Some(uv) = offset_extrusion_profile_uv(surface, p)?
-            {
+            if let Some(uv) = fast_path::attempt_result(PathId::OffsetExtrusionUv, || {
+                offset_extrusion_profile_uv(surface, p)
+            })? {
                 return Ok(uv);
             }
             // Any remaining offset carrier keeps its basis parameterization;
@@ -525,9 +527,7 @@ pub fn surface_to_uv_seeded(
         }
         Surface::Spline(s) => {
             let ((u0, u1), (v0, v1)) = s.domain();
-            if fast_path_enabled()
-                && let Some(uv) = spline_uv_closed_form(s, p)
-            {
+            if let Some(uv) = fast_path::attempt(PathId::SplineUv, || spline_uv_closed_form(s, p)) {
                 return Ok(uv);
             }
             if !(u0.is_finite()
@@ -1775,79 +1775,85 @@ fn wall_v_window(
     surface: &Surface,
     t: &Tolerances,
 ) -> Option<(f64, f64)> {
-    if !fast_path_enabled() {
-        return None;
-    }
-    let axis = match surface {
-        Surface::Cylinder(s) => s.axis(),
-        Surface::Cone(s) => s.axis(),
-        Surface::Sphere(s) => s.z_dir(),
-        _ => return None,
-    };
-    let loops = body.topo().face_loops(face)?;
-    if loops.len() != 1 {
-        return None;
-    }
-    let uses = &loops[0].uses;
-    let mut counts: std::collections::BTreeMap<ocad_topo::EdgeId, usize> =
-        std::collections::BTreeMap::new();
-    let mut spans: std::collections::BTreeMap<ocad_topo::EdgeId, (f64, f64)> =
-        std::collections::BTreeMap::new();
-    let mut v_lo = f64::INFINITY;
-    let mut v_hi = f64::NEG_INFINITY;
-    for use_ in uses {
-        *counts.entry(use_.edge).or_default() += 1;
-        let geo = body.edge(use_.edge).ok()?;
-        let mut e_lo = f64::INFINITY;
-        let mut e_hi = f64::NEG_INFINITY;
-        for t_end in [geo.range.0, geo.range.1] {
-            let p = geo.curve.point(t_end).ok()?;
-            let (_, v) = surface_to_uv(surface, p).ok()?;
-            e_lo = e_lo.min(v);
-            e_hi = e_hi.max(v);
+    fast_path::attempt(PathId::WallVWindow, || {
+        let axis = match surface {
+            Surface::Cylinder(s) => s.axis(),
+            Surface::Cone(s) => s.axis(),
+            Surface::Sphere(s) => s.z_dir(),
+            _ => return None,
+        };
+        let loops = body.topo().face_loops(face)?;
+        if loops.len() != 1 {
+            return None;
         }
-        spans.insert(use_.edge, (e_lo, e_hi));
-        v_lo = v_lo.min(e_lo);
-        v_hi = v_hi.max(e_hi);
-    }
-    let full = |v0: f64, v1: f64| (v0 - v_lo).abs() <= t.linear && (v1 - v_hi).abs() <= t.linear;
-    let at_extreme = |v0: f64, v1: f64| {
-        ((v0 - v_lo).abs() <= t.linear && (v1 - v_lo).abs() <= t.linear)
-            || ((v0 - v_hi).abs() <= t.linear && (v1 - v_hi).abs() <= t.linear)
-    };
-    let mut seam = false;
-    for use_ in uses {
-        let geo = body.edge(use_.edge).ok()?;
-        let (e_lo, e_hi) = *spans.get(&use_.edge)?;
-        let repeated = counts.get(&use_.edge).copied().unwrap_or(0) > 1;
-        if repeated {
-            if !full(e_lo, e_hi) {
-                return None;
+        let uses = &loops[0].uses;
+        let mut counts: std::collections::BTreeMap<ocad_topo::EdgeId, usize> =
+            std::collections::BTreeMap::new();
+        let mut spans: std::collections::BTreeMap<ocad_topo::EdgeId, (f64, f64)> =
+            std::collections::BTreeMap::new();
+        let mut v_lo = f64::INFINITY;
+        let mut v_hi = f64::NEG_INFINITY;
+        for use_ in uses {
+            *counts.entry(use_.edge).or_default() += 1;
+            let geo = body.edge(use_.edge).ok()?;
+            let mut e_lo = f64::INFINITY;
+            let mut e_hi = f64::NEG_INFINITY;
+            for t_end in [geo.range.0, geo.range.1] {
+                let p = geo.curve.point(t_end).ok()?;
+                let (_, v) = surface_to_uv(surface, p).ok()?;
+                e_lo = e_lo.min(v);
+                e_hi = e_hi.max(v);
             }
-            seam = true;
-            continue;
+            spans.insert(use_.edge, (e_lo, e_hi));
+            v_lo = v_lo.min(e_lo);
+            v_hi = v_hi.max(e_hi);
         }
-        if geo.degenerated && at_extreme(e_lo, e_hi) {
-            continue;
-        }
-        match &geo.curve {
-            Curve3::Circle(c)
-                if c.normal().dot(&axis).abs() >= 1.0 - t.angular && at_extreme(e_lo, e_hi) =>
-            {
+        let full =
+            |v0: f64, v1: f64| (v0 - v_lo).abs() <= t.linear && (v1 - v_hi).abs() <= t.linear;
+        let at_extreme = |v0: f64, v1: f64| {
+            ((v0 - v_lo).abs() <= t.linear && (v1 - v_lo).abs() <= t.linear)
+                || ((v0 - v_hi).abs() <= t.linear && (v1 - v_hi).abs() <= t.linear)
+        };
+        let mut seam = false;
+        for use_ in uses {
+            let geo = body.edge(use_.edge).ok()?;
+            let (e_lo, e_hi) = *spans.get(&use_.edge)?;
+            let repeated = counts.get(&use_.edge).copied().unwrap_or(0) > 1;
+            if repeated {
+                if !full(e_lo, e_hi) {
+                    return None;
+                }
+                seam = true;
                 continue;
             }
-            _ => return None,
+            if geo.degenerated && at_extreme(e_lo, e_hi) {
+                continue;
+            }
+            match &geo.curve {
+                Curve3::Circle(c)
+                    if c.normal().dot(&axis).abs() >= 1.0 - t.angular && at_extreme(e_lo, e_hi) =>
+                {
+                    continue;
+                }
+                _ => return None,
+            }
         }
-    }
-    seam.then_some((v_lo, v_hi))
+        seam.then_some((v_lo, v_hi))
+    })
 }
 
 /// Whether the face's single wire is the untrimmed torus seam wire (two
 /// closed seam circles traversed once each way).
 fn full_torus_wire(body: &Body, face: FaceId) -> bool {
-    if !fast_path_enabled() {
-        return false;
-    }
+    fast_path::attempt(PathId::FullTorusWire, || {
+        full_torus_wire_rule(body, face).then_some(())
+    })
+    .is_some()
+}
+
+/// [`full_torus_wire`]'s rule: one loop of four uses, two closed seam
+/// circles each traversed once each way.
+fn full_torus_wire_rule(body: &Body, face: FaceId) -> bool {
     let Some(loops) = body.topo().face_loops(face) else {
         return false;
     };
@@ -2187,9 +2193,15 @@ impl SweptFaceDomain {
     /// rings through sampled uv polylines too, while the analytic
     /// Line/Circle arms keep their exact paths).
     fn carries(surface: &Surface, body: &Body, face: FaceId) -> bool {
-        if !fast_path_enabled() {
-            return true;
-        }
+        fast_path::attempt(PathId::SweptRingCarriers, || {
+            Some(Self::carries_rule(surface, body, face))
+        })
+        .unwrap_or(true)
+    }
+
+    /// [`Self::carries`]'s rule by carrier kind; without it every face
+    /// runs on the chain tables.
+    fn carries_rule(surface: &Surface, body: &Body, face: FaceId) -> bool {
         match surface {
             Surface::Extrusion(_) if plane_view(surface).is_some() => false,
             Surface::Extrusion(_) | Surface::Revolution(_) => true,

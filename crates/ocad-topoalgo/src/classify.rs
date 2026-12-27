@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use nalgebra::{Point3, Vector3, vector};
 use ocad_brep::Body;
-use ocad_kernel::fast_path::fast_path_enabled;
+use ocad_kernel::fast_path::{self, PathId};
 use ocad_math::Tolerances;
 use ocad_topo::{FaceId, SolidId};
 
@@ -95,9 +95,9 @@ fn surface_distance_reduced(
 }
 
 fn surface_distance(surface: &ocad_brep::Surface, p: Point3<f64>) -> Result<f64, ClassifyError> {
-    if fast_path_enabled()
-        && let Some(distance) = surface_distance_reduced(surface, p)?
-    {
+    if let Some(distance) = fast_path::attempt_result(PathId::SurfaceDistance, || {
+        surface_distance_reduced(surface, p)
+    })? {
         return Ok(distance);
     }
     let (u, v) = surface_to_uv(surface, p).map_err(domain_map)?;
@@ -384,11 +384,9 @@ fn ray_face_hits_with_swept(
             }
         }
         ocad_brep::Surface::Spline(spline) => {
-            let bilinear = if fast_path_enabled() {
+            let bilinear = fast_path::attempt(PathId::BilinearRayHits, || {
                 bilinear_ray_hits(spline, origin, direction, t)
-            } else {
-                None
-            };
+            });
             let hits = match bilinear {
                 Some(Ok(hits)) => hits,
                 Some(Err(())) => {
@@ -2203,9 +2201,14 @@ mod tests {
     /// clamped such hits onto the rim and poisoned the classifier).
     #[test]
     fn planar_spline_patch_ray_hits_respect_the_patch_bounds() {
-        if !ocad_kernel::fast_path::skip_fast_path() {
-            return;
-        }
+        use ocad_kernel::fast_path::{Policy, with_policy};
+        with_policy(
+            Policy::GENERAL,
+            planar_spline_patch_ray_hits_respect_the_patch_bounds_generally,
+        );
+    }
+
+    fn planar_spline_patch_ray_hits_respect_the_patch_bounds_generally() {
         use nalgebra::Vector4;
         let t = tols();
         let spline = ocad_geom::BSplineSurface::try_new(

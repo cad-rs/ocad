@@ -8,6 +8,7 @@
 //! An adapter is a thin mapping from protocol calls to kernel calls, so a
 //! refusal kind reports what the kernel's own error says.
 
+use ocad_kernel::fast_path::{self, PathId};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -571,7 +572,11 @@ fn cmd_union_all(adapter: &mut Adapter, request: &Value) -> Reply {
         Err(error) => return Reply::err(error),
     };
     let refs: Vec<&Body> = solids.iter().collect();
-    if let Ok(Some(fused)) = ocad_modeling::fuse_disjoint(&refs, &adapter.tolerances) {
+    if let Some(fused) = fast_path::attempt(PathId::DisjointTools, || {
+        ocad_modeling::fuse_disjoint(&refs, &adapter.tolerances)
+            .ok()
+            .flatten()
+    }) {
         return Reply::ok(adapter.store(fused));
     }
     let mut result = match adapter.solid_by_handle(handles[0]) {
@@ -622,14 +627,16 @@ fn cmd_difference_all(adapter: &mut Adapter, request: &Value) -> Reply {
         Err(error) => return Reply::err(error),
     };
     let refs: Vec<&Body> = bodies.iter().collect();
-    if let Ok(Some(fused)) = ocad_modeling::fuse_disjoint(&refs, &adapter.tolerances)
-        && let Ok(body) = ocad_modeling::boolean_with_builder(
+    if let Some(body) = fast_path::attempt(PathId::DisjointTools, || {
+        let fused = ocad_modeling::fuse_disjoint(&refs, &adapter.tolerances).ok()??;
+        ocad_modeling::boolean_with_builder(
             ocad_modeling::BoolOp::Cut,
             &result,
             &fused,
             &adapter.tolerances,
         )
-    {
+        .ok()
+    }) {
         return Reply::ok(adapter.store(body));
     }
     for handle in tools {

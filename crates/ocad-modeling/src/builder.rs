@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use nalgebra::{Point3, Vector3};
 use ocad_brep::{Body, Curve3, Surface};
 use ocad_build::BodyBuilder;
-use ocad_kernel::fast_path::fast_path_enabled;
+use ocad_kernel::fast_path::{self, PathId};
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, SolidId, VertexId};
 use ocad_topoalgo::{
@@ -151,18 +151,7 @@ pub fn boolean_with_builder(
         }
         return Ok(body);
     }
-    if let Some((origin, normal)) = halfspace_plane(b) {
-        return clip_by_halfspace_plane(op, a, origin, normal, t, true);
-    }
-    if let Some((origin, normal)) = halfspace_plane(a) {
-        return clip_by_halfspace_plane(op, b, origin, normal, t, false);
-    }
-    if let Some(body) = crate::boolean::same_carrier_solid_containment(op, a, b, t) {
-        return Ok(body);
-    }
-    if crate::boolean::shares_sphere_carrier(a, b)
-        && let Ok(body) = crate::boolean::boolean(op, a, b, t)
-    {
+    if let Some(body) = fast_boolean(op, a, b, t)? {
         return Ok(body);
     }
     let mut engine = SplitEngine::load(
@@ -192,6 +181,45 @@ pub fn boolean_with_builder(
     ))
 }
 
+/// The fast paths of a boolean of two solids, in the order they are tried
+/// before the general fuse. Each declines with `None`, leaving the case to
+/// the next and at last to the general fuse; an error is a real failure.
+fn fast_boolean(op: BoolOp, a: &Body, b: &Body, t: &Tolerances) -> Result<Option<Body>, BoolError> {
+    if let Some(body) =
+        fast_path::attempt_result(PathId::HalfSpaceClip, || half_space_clip(op, a, b, t))?
+    {
+        return Ok(Some(body));
+    }
+    if let Some(body) = fast_path::attempt(PathId::SolidSameCarrier, || {
+        crate::boolean::same_carrier_solid_containment(op, a, b, t)
+    }) {
+        return Ok(Some(body));
+    }
+    Ok(fast_path::attempt(PathId::SharedSphereCarrier, || {
+        if !crate::boolean::shares_sphere_carrier(a, b) {
+            return None;
+        }
+        crate::boolean::boolean(op, a, b, t).ok()
+    }))
+}
+
+/// A solid clipped by a one-face half-space on a plane, either operand
+/// the half-space; `None` when neither is one.
+fn half_space_clip(
+    op: BoolOp,
+    a: &Body,
+    b: &Body,
+    t: &Tolerances,
+) -> Result<Option<Body>, BoolError> {
+    if let Some((origin, normal)) = halfspace_plane(b) {
+        return clip_by_halfspace_plane(op, a, origin, normal, t, true).map(Some);
+    }
+    if let Some((origin, normal)) = halfspace_plane(a) {
+        return clip_by_halfspace_plane(op, b, origin, normal, t, false).map(Some);
+    }
+    Ok(None)
+}
+
 /// The plane and outward normal of a one-face solid (the `halfspace`
 /// command's open solid), when its face is planar.
 fn halfspace_plane(body: &Body) -> Option<(Point3<f64>, Vector3<f64>)> {
@@ -211,10 +239,14 @@ fn halfspace_plane(body: &Body) -> Option<(Point3<f64>, Vector3<f64>)> {
     let geometry = body.face(use_.face).ok()?;
     let plane = match &geometry.surface {
         Surface::Plane(plane) => plane.clone(),
-        Surface::Spline(spline) if fast_path_enabled() => spline.plane_carrier()?,
-        Surface::Extrusion(extrusion) if fast_path_enabled() => extrusion
-            .as_plane()
-            .or_else(|| extrusion.as_plane_geometric())?,
+        Surface::Spline(spline) => {
+            fast_path::attempt(PathId::HalfSpaceCarrier, || spline.plane_carrier())?
+        }
+        Surface::Extrusion(extrusion) => fast_path::attempt(PathId::HalfSpaceCarrier, || {
+            extrusion
+                .as_plane()
+                .or_else(|| extrusion.as_plane_geometric())
+        })?,
         _ => return None,
     };
     let effective = geometry.sense ^ !use_.sense.is_forward();
@@ -3146,17 +3178,28 @@ fn same_domain_pair(a: &FaceImage, b: &FaceImage, t: &Tolerances) -> bool {
 }
 
 /// Whether two carriers define the same geometric surface for the
-/// purpose of same-domain face welding.
+/// purpose of same-domain face welding: by their parameters where both are
+/// of one analytic kind, else by projecting a sample point of one onto
+/// the other.
 fn same_domain_carrier(a: &Surface, b: &Surface, sample: Point3<f64>, tolerance: f64) -> bool {
-    if !fast_path_enabled() {
-        let Ok((u, v)) = surface_to_uv(b, sample) else {
-            return false;
-        };
-        let Ok(foot) = b.point(u, v) else {
-            return false;
-        };
-        return (foot - sample).norm() <= tolerance;
+    if let Some(same) = fast_path::attempt(PathId::SameDomainCarrier, || {
+        same_domain_by_parameters(a, b, tolerance)
+    }) {
+        return same;
     }
+    let Ok((u, v)) = surface_to_uv(b, sample) else {
+        return false;
+    };
+    let Ok(foot) = b.point(u, v) else {
+        return false;
+    };
+    (foot - sample).norm() <= tolerance
+}
+
+/// [`same_domain_carrier`] by the carriers' parameters, for two planes
+/// (planar splines and extrusions included), two cylinders, spheres,
+/// cones or tori; `None` for any other pair.
+fn same_domain_by_parameters(a: &Surface, b: &Surface, tolerance: f64) -> Option<bool> {
     let tol = tolerance.max(1.0e-7);
     let plane_of = |s: &Surface| -> Option<ocad_geom::Plane> {
         match s {
@@ -3169,9 +3212,9 @@ fn same_domain_carrier(a: &Surface, b: &Surface, sample: Point3<f64>, tolerance:
     if let (Some(pa), Some(pb)) = (plane_of(a), plane_of(b)) {
         let n = pa.normal();
         if n.cross(&pb.normal()).norm() > 1.0e-7 {
-            return false;
+            return Some(false);
         }
-        return (pb.origin() - pa.origin()).dot(&n).abs() <= tol;
+        return Some((pb.origin() - pa.origin()).dot(&n).abs() <= tol);
     }
     let cyl_of = |s: &Surface| -> Option<ocad_geom::Cylinder> {
         match s {
@@ -3182,12 +3225,12 @@ fn same_domain_carrier(a: &Surface, b: &Surface, sample: Point3<f64>, tolerance:
     };
     if let (Some(ca), Some(cb)) = (cyl_of(a), cyl_of(b)) {
         if (ca.radius() - cb.radius()).abs() > tol || ca.axis().cross(&cb.axis()).norm() > 1.0e-7 {
-            return false;
+            return Some(false);
         }
         let d = cb.origin() - ca.origin();
-        return (d - ca.axis() * d.dot(&ca.axis())).norm() <= tol;
+        return Some((d - ca.axis() * d.dot(&ca.axis())).norm() <= tol);
     }
-    match (a, b) {
+    let same = match (a, b) {
         (Surface::Sphere(sa), Surface::Sphere(sb)) => {
             (sa.center() - sb.center()).norm() <= tol && (sa.radius() - sb.radius()).abs() <= tol
         }
@@ -3203,8 +3246,10 @@ fn same_domain_carrier(a: &Surface, b: &Surface, sample: Point3<f64>, tolerance:
                 && (ta.major_radius() - tb.major_radius()).abs() <= tol
                 && (ta.minor_radius() - tb.minor_radius()).abs() <= tol
         }
-        _ => false,
-    }
+        // Carriers of other kinds, or of two kinds: the projection decides.
+        _ => return None,
+    };
+    Some(same)
 }
 
 /// Whether two same-domain face images traverse their shared edge in

@@ -97,8 +97,10 @@ pub fn point_to_uv_seeded(
     p: Point3<f64>,
     seed: Option<(f64, f64)>,
 ) -> Option<(f64, f64)> {
-    if ocad_kernel::fast_path::fast_path_enabled()
-        && let Some(uv) = torus_uv(surface, p)
+    if let Some(uv) =
+        ocad_kernel::fast_path::attempt(ocad_kernel::fast_path::PathId::TorusUv, || {
+            torus_uv(surface, p)
+        })
     {
         return Some(uv);
     }

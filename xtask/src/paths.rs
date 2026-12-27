@@ -1,0 +1,1010 @@
+//! The fast-path registry, and the general algorithm held against the fast
+//! paths on a corpus, for answers and for time (`docs/tech-selection.md`
+//! §193).
+//!
+//! Invocation:
+//!   cargo xtask paths list
+//!   cargo xtask paths compare [--policy SPEC] [--against SPEC] [--repeat N]
+//!                             [--quick] [--case TEXT]
+//!
+//! `compare` runs every case of the corpus under two policies (by default
+//! the registry's states against the general algorithm alone, see
+//! `ocad_kernel::fast_path::Policy::parse`), and reports for each case its
+//! median time under both, the fast paths that answered, and whether the
+//! answers agree. It fails when an answer differs (volume, area or
+//! validity, or a classification) or when the policy refuses a case the
+//! other answers. `--quick` keeps the cases fast enough for the CI gate.
+
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::time::Instant;
+
+use nalgebra::{Matrix3, Point2, Point3, Vector2, Vector3};
+use ocad_brep::{Body, Curve3, Surface};
+use ocad_geom::{Circle2, Curve2, Line2, Plane, TrimmedCurve2};
+use ocad_kernel::fast_path::{self, PathId, Policy};
+use ocad_math::{Rigid3, Tolerances};
+use ocad_modeling::{BoolOp, OffsetJoin, OffsetOptions, Profile, ShellOptions};
+use ocad_topo::{EdgeId, FaceId, SolidId};
+
+pub fn run(args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("list") => {
+            list();
+            Ok(())
+        }
+        Some("compare") => compare(&args[1..]),
+        _ => Err(usage()),
+    }
+}
+
+fn usage() -> String {
+    "usage: cargo xtask paths list\n       cargo xtask paths compare [--policy SPEC] [--against SPEC] [--repeat N] [--quick] [--case TEXT]".to_string()
+}
+
+fn list() {
+    let process = fast_path::process_policy();
+    println!(
+        "{} fast paths; the process policy is `{process}`",
+        PathId::ALL.len()
+    );
+    for &id in PathId::ALL {
+        println!(
+            "{:<28} {:<12} {:<3} {}",
+            id.name(),
+            id.tier().name(),
+            if process.allows(id) { "on" } else { "off" },
+            id.summary()
+        );
+    }
+}
+
+fn tols() -> Tolerances {
+    Tolerances {
+        linear: 1.0e-9,
+        angular: 1.0e-9,
+    }
+}
+
+/// What a case produced: a body, or classifications of points. Each is
+/// measured as soon as it is made, so the size of the body variant costs
+/// nothing.
+#[allow(clippy::large_enum_variant)]
+enum Answer {
+    Body(Body),
+    Classes(Vec<u8>),
+}
+
+/// A case's answer, measured for comparison.
+#[derive(Debug, Clone, PartialEq)]
+enum Measured {
+    Body {
+        volume: f64,
+        area: f64,
+        valid: bool,
+        counts: [usize; 3],
+    },
+    Classes(Vec<u8>),
+}
+
+struct Case {
+    name: &'static str,
+    quick: bool,
+    run: fn(&Tolerances) -> Result<Answer, String>,
+    /// The case's true answer in closed form, where there is one: it
+    /// decides between two runs that disagree.
+    truth: Option<fn() -> Truth>,
+}
+
+/// A true answer: a volume (and area, where known), or classifications.
+enum Truth {
+    Measures { volume: f64, area: Option<f64> },
+    Classes(Vec<u8>),
+}
+
+fn close(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1.0e-8 * a.abs().max(b.abs()).max(1.0)
+}
+
+/// Whether a measured answer is the true one.
+fn is_true(answer: &Measured, truth: &Truth) -> bool {
+    match (answer, truth) {
+        (Measured::Body { volume, area, .. }, Truth::Measures { volume: v, area: a }) => {
+            close(*volume, *v) && a.is_none_or(|a| close(*area, a))
+        }
+        (Measured::Classes(x), Truth::Classes(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// One case under one policy: the median time, the measured answer or the
+/// refusal, and the fast paths that answered on the first run.
+struct Run {
+    millis: f64,
+    answer: Result<Measured, String>,
+    taken: Vec<(PathId, u64)>,
+}
+
+fn measure(answer: Answer, t: &Tolerances) -> Result<Measured, String> {
+    match answer {
+        Answer::Classes(classes) => Ok(Measured::Classes(classes)),
+        Answer::Body(body) => {
+            if body.topo().len_solids() == 0 {
+                return Err("no solid".into());
+            }
+            let (mut volume, mut area) = (0.0, 0.0);
+            for index in 0..body.topo().len_solids() as u32 {
+                volume += ocad_topoalgo::solid_volume(&body, SolidId(index), t)
+                    .map_err(|e| format!("volume: {e:?}"))?;
+                area += ocad_topoalgo::solid_area(&body, SolidId(index), t)
+                    .map_err(|e| format!("area: {e:?}"))?;
+            }
+            let options = ocad_healing::HealingOptions::new(*t);
+            let valid = ocad_healing::analyze(&body, &options).is_valid();
+            let topo = body.topo();
+            Ok(Measured::Body {
+                volume,
+                area,
+                valid,
+                counts: [topo.len_faces(), topo.len_edges(), topo.len_vertices()],
+            })
+        }
+    }
+}
+
+fn run_case(case: &Case, policy: Policy, repeat: usize, t: &Tolerances) -> Run {
+    fast_path::with_policy(policy, || {
+        let mut times = Vec::with_capacity(repeat);
+        let mut first = None;
+        for _ in 0..repeat.max(1) {
+            let before = fast_path::record();
+            let start = Instant::now();
+            let answer = (case.run)(t);
+            times.push(start.elapsed().as_secs_f64() * 1.0e3);
+            if first.is_none() {
+                let taken = fast_path::record().since(&before).taken().collect();
+                first = Some((answer, taken));
+            }
+        }
+        times.sort_by(f64::total_cmp);
+        let (answer, taken) = first.unwrap_or_else(|| (Err("not run".into()), Vec::new()));
+        Run {
+            millis: times[times.len() / 2],
+            answer: answer.and_then(|a| measure(a, t)),
+            taken,
+        }
+    })
+}
+
+/// How two runs' answers relate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    /// The same answer (topology counts may differ).
+    Same,
+    /// The same answer, built from a different number of faces, edges or
+    /// vertices.
+    SameShape,
+    /// Different answers, and no true answer to decide: a defect.
+    Differs,
+    /// The policy's answer is not the true one: a defect.
+    PolicyWrong,
+    /// Different answers, the policy's the true one: the other is wrong.
+    AgainstWrong,
+    /// The policy answers where the other refuses.
+    Gains,
+    /// The policy refuses where the other answers: a defect.
+    Loses,
+    /// Both refuse.
+    BothRefuse,
+}
+
+impl Verdict {
+    fn failed(self) -> bool {
+        matches!(
+            self,
+            Verdict::Differs | Verdict::PolicyWrong | Verdict::Loses
+        )
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            Verdict::Same => "same",
+            Verdict::SameShape => "same shape",
+            Verdict::Differs => "DIFFERS",
+            Verdict::PolicyWrong => "WRONG",
+            Verdict::AgainstWrong => "other wrong",
+            Verdict::Gains => "gains",
+            Verdict::Loses => "LOSES",
+            Verdict::BothRefuse => "both refuse",
+        }
+    }
+}
+
+fn verdict(policy: &Run, against: &Run, truth: Option<&Truth>) -> Verdict {
+    if let (Ok(answer), Some(truth)) = (&policy.answer, truth) {
+        if !is_true(answer, truth) {
+            return Verdict::PolicyWrong;
+        }
+    }
+    match (agreement(policy, against), truth) {
+        (Verdict::Differs, Some(_)) => Verdict::AgainstWrong,
+        (agree, _) => agree,
+    }
+}
+
+fn agreement(policy: &Run, against: &Run) -> Verdict {
+    match (&policy.answer, &against.answer) {
+        (Ok(a), Ok(b)) => match (a, b) {
+            (
+                Measured::Body {
+                    volume: va,
+                    area: aa,
+                    valid: ka,
+                    counts: ca,
+                },
+                Measured::Body {
+                    volume: vb,
+                    area: ab,
+                    valid: kb,
+                    counts: cb,
+                },
+            ) => {
+                if !close(*va, *vb) || !close(*aa, *ab) || ka != kb {
+                    Verdict::Differs
+                } else if ca != cb {
+                    Verdict::SameShape
+                } else {
+                    Verdict::Same
+                }
+            }
+            (Measured::Classes(x), Measured::Classes(y)) if x == y => Verdict::Same,
+            _ => Verdict::Differs,
+        },
+        (Ok(_), Err(_)) => Verdict::Gains,
+        (Err(_), Ok(_)) => Verdict::Loses,
+        (Err(_), Err(_)) => Verdict::BothRefuse,
+    }
+}
+
+fn compare(args: &[String]) -> Result<(), String> {
+    let mut policy = Policy::REGISTRY;
+    let mut against = Policy::GENERAL;
+    let mut repeat = 3usize;
+    let mut quick = false;
+    let mut filter: Option<String> = None;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let mut value = |name: &str| it.next().cloned().ok_or(format!("{name} needs a value"));
+        match arg.as_str() {
+            "--policy" => policy = Policy::parse(&value("--policy")?)?,
+            "--against" => against = Policy::parse(&value("--against")?)?,
+            "--repeat" => {
+                repeat = value("--repeat")?
+                    .parse()
+                    .map_err(|_| "--repeat takes a count".to_string())?
+            }
+            "--quick" => quick = true,
+            "--case" => filter = Some(value("--case")?),
+            other => return Err(format!("unknown argument {other}\n{}", usage())),
+        }
+    }
+    let t = tols();
+    let cases: Vec<&Case> = CORPUS
+        .iter()
+        .filter(|case| !quick || case.quick)
+        .filter(|case| filter.as_deref().is_none_or(|f| case.name.contains(f)))
+        .collect();
+    println!("policy `{policy}` against `{against}`, median of {repeat}");
+    println!(
+        "{:<26} {:>11} {:>11} {:>8}  {:<12} fast paths that answered",
+        "case", "policy ms", "against ms", "speedup", "answers"
+    );
+    let mut failures = Vec::new();
+    let mut log_speedup = 0.0;
+    let mut timed = 0usize;
+    for case in cases {
+        let ours = run_case(case, policy, repeat, &t);
+        let theirs = run_case(case, against, repeat, &t);
+        let truth = case.truth.map(|truth| truth());
+        let v = verdict(&ours, &theirs, truth.as_ref());
+        let speedup = theirs.millis / ours.millis.max(1.0e-6);
+        if matches!(v, Verdict::Same | Verdict::SameShape) {
+            log_speedup += speedup.ln();
+            timed += 1;
+        }
+        let taken: Vec<String> = ours
+            .taken
+            .iter()
+            .map(|(id, n)| format!("{id}×{n}"))
+            .collect();
+        println!(
+            "{:<26} {:>11.2} {:>11.2} {:>7.2}×  {:<12} {}",
+            case.name,
+            ours.millis,
+            theirs.millis,
+            speedup,
+            v.word(),
+            taken.join(", ")
+        );
+        if v.failed() {
+            failures.push(format!(
+                "{}: {} (policy {:?}, against {:?})",
+                case.name,
+                v.word(),
+                ours.answer,
+                theirs.answer
+            ));
+        }
+    }
+    if timed > 0 {
+        println!(
+            "geometric mean speedup over {timed} agreeing cases: {:.2}×",
+            (log_speedup / timed as f64).exp()
+        );
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("fast paths disagree:\n  {}", failures.join("\n  ")))
+    }
+}
+
+// ---------------------------------------------------------------------
+// The corpus: small solids that reach the registered fast paths and the
+// general algorithm alike.
+// ---------------------------------------------------------------------
+
+const CORPUS: &[Case] = &[
+    Case {
+        name: "box-cut-cylinder",
+        quick: true,
+        run: box_cut_cylinder,
+        truth: Some(|| Truth::Measures {
+            volume: 32.0 - TAU,
+            area: Some(64.0 + TAU),
+        }),
+    },
+    Case {
+        name: "boxes-fuse",
+        quick: true,
+        run: boxes_fuse,
+        truth: Some(|| Truth::Measures {
+            volume: 21.75,
+            area: None,
+        }),
+    },
+    Case {
+        name: "cylinder-common-sphere",
+        quick: true,
+        run: cylinder_common_sphere,
+        truth: Some(|| Truth::Measures {
+            volume: 4.0 / 3.0 * PI * (1.6f64.powi(3) - (1.6f64 * 1.6 - 1.0).powf(1.5)),
+            area: None,
+        }),
+    },
+    Case {
+        name: "boxes-apart-fuse",
+        quick: true,
+        run: boxes_apart_fuse,
+        truth: Some(|| Truth::Measures {
+            volume: 2.0,
+            area: Some(12.0),
+        }),
+    },
+    Case {
+        name: "box-inside-box-cut",
+        quick: true,
+        run: box_inside_box_cut,
+        truth: Some(|| Truth::Measures {
+            volume: 56.0,
+            area: Some(96.0 + 24.0),
+        }),
+    },
+    Case {
+        name: "plate-9-holes",
+        quick: true,
+        run: plate_9_holes,
+        truth: Some(|| plate_truth(3)),
+    },
+    Case {
+        name: "plate-25-holes",
+        quick: false,
+        run: plate_25_holes,
+        truth: Some(|| plate_truth(5)),
+    },
+    Case {
+        name: "plate-100-holes",
+        quick: false,
+        run: plate_100_holes,
+        truth: Some(|| plate_truth(10)),
+    },
+    Case {
+        name: "spline-box-cut-cylinder",
+        quick: true,
+        run: spline_box_cut_cylinder,
+        truth: Some(|| Truth::Measures {
+            volume: 32.0 - TAU,
+            area: Some(64.0 + TAU),
+        }),
+    },
+    Case {
+        name: "spline-box-measure",
+        quick: true,
+        run: spline_box_measure,
+        truth: Some(|| Truth::Measures {
+            volume: 11.25,
+            area: Some(31.5),
+        }),
+    },
+    Case {
+        name: "torus-classify",
+        quick: true,
+        run: torus_classify,
+        truth: Some(torus_truth),
+    },
+    Case {
+        name: "box-fillet-edges",
+        quick: true,
+        run: box_fillet_edges,
+        truth: Some(|| Truth::Measures {
+            volume: 24.0 - 4.0 * (1.0 - PI / 4.0) * 0.25 * 2.0,
+            area: None,
+        }),
+    },
+    Case {
+        name: "rounded-box-shell",
+        quick: true,
+        run: rounded_box_shell,
+        truth: Some(|| shelled_round_truth(10.0, 8.0, 6.0, 1.2, 0.5)),
+    },
+    Case {
+        name: "cylinder-shell-open",
+        quick: true,
+        run: cylinder_shell_open,
+        truth: Some(|| Truth::Measures {
+            volume: PI * (9.0 * 5.0 - 2.4 * 2.4 * 4.4),
+            area: None,
+        }),
+    },
+    Case {
+        name: "frustum-shell-open",
+        quick: true,
+        run: frustum_shell_open,
+        truth: None,
+    },
+    Case {
+        name: "puck-shell-closed",
+        quick: true,
+        run: puck_shell_closed,
+        truth: Some(puck_truth),
+    },
+    Case {
+        name: "box-shell-closed",
+        quick: true,
+        run: box_shell_closed,
+        truth: Some(|| Truth::Measures {
+            volume: 7.5,
+            area: Some(2.0 * (6.0 + 5.0 + 7.5) + 2.0 * (3.75 + 3.0 + 5.0)),
+        }),
+    },
+    Case {
+        name: "drilled-plate-offset",
+        quick: true,
+        run: drilled_plate_offset,
+        truth: None,
+    },
+    Case {
+        name: "boss-offset",
+        quick: true,
+        run: boss_offset,
+        truth: None,
+    },
+    Case {
+        name: "cone-offset",
+        quick: true,
+        run: cone_offset,
+        truth: None,
+    },
+    Case {
+        name: "box-offset",
+        quick: true,
+        run: box_offset,
+        truth: Some(|| Truth::Measures {
+            volume: 24.0 + 52.0 * 0.5 + PI / 4.0 * 36.0 * 0.25 + 4.0 / 3.0 * PI * 0.125,
+            area: None,
+        }),
+    },
+    Case {
+        name: "shell-through-step",
+        quick: true,
+        run: shell_through_step,
+        truth: Some(|| shelled_round_truth(9.0, 7.0, 5.0, 1.0, 0.6)),
+    },
+];
+
+fn plate_truth(side: usize) -> Truth {
+    let (s, r, h) = (2.0, 0.6, 2.0);
+    let w = side as f64 * s;
+    let n = (side * side) as f64;
+    Truth::Measures {
+        volume: (w * w - n * PI * r * r) * h,
+        area: Some(2.0 * (w * w - n * PI * r * r) + 4.0 * w * h + n * TAU * r * h),
+    }
+}
+
+fn torus_truth() -> Truth {
+    let mut classes = Vec::new();
+    for i in 0..12 {
+        for j in 0..12 {
+            for k in 0..4 {
+                let (x, y, z) = (
+                    -4.3 + 0.71 * i as f64,
+                    -4.1 + 0.69 * j as f64,
+                    -1.3 + 0.83 * k as f64,
+                );
+                let ring = (x * x + y * y).sqrt() - 3.0;
+                let class = if ring * ring + z * z < 1.0 {
+                    ocad_topoalgo::PointClass::Inside
+                } else {
+                    ocad_topoalgo::PointClass::Outside
+                };
+                classes.push(class as u8);
+            }
+        }
+    }
+    Truth::Classes(classes)
+}
+
+/// The protocol's closed form for a `w × d × h` box with upright edges
+/// rounded by `rho`, shelled `t` thick open at its top.
+fn shelled_round_truth(w: f64, d: f64, h: f64, rho: f64, t: f64) -> Truth {
+    let measure = |w: f64, d: f64, c: f64| {
+        let c = c.max(0.0);
+        (w * d - (4.0 - PI) * c * c, 2.0 * (w + d) - (8.0 - TAU) * c)
+    };
+    let (ao, lo) = measure(w, d, rho);
+    let (ai, li) = measure(w - 2.0 * t, d - 2.0 * t, rho - t);
+    Truth::Measures {
+        volume: ao * h - ai * (h - t),
+        area: Some(ao + lo * h + (ao - ai) + li * (h - t) + ai),
+    }
+}
+
+/// The puck of `puck_shell_closed` less its cavity, the puck shrunk by the
+/// wall with its rims closed to sharp corners (Pappus on the section).
+fn puck_truth() -> Truth {
+    let (rad, h, round, t) = (5.0f64, 4.0f64, 0.9f64, 1.4f64);
+    let c = rad - round;
+    // Each rounded rim takes the square corner less the quarter disc kept.
+    let square = PI * round * (rad * rad - c * c);
+    let quarter = 2.0 * PI * (PI * round * round / 4.0) * (c + 4.0 * round / (3.0 * PI));
+    let base_volume = PI * rad * rad * h - 2.0 * (square - quarter);
+    let band = TAU * round * (c * FRAC_PI_2 + round);
+    let base_area = 2.0 * PI * c * c + TAU * rad * (h - 2.0 * round) + 2.0 * band;
+    let (vr, vh) = (rad - t, h - 2.0 * t);
+    Truth::Measures {
+        volume: base_volume - PI * vr * vr * vh,
+        area: Some(base_area + TAU * vr * vh + 2.0 * PI * vr * vr),
+    }
+}
+
+fn built<T, E: std::fmt::Debug>(r: Result<T, E>) -> Result<T, String> {
+    r.map_err(|e| format!("{e:?}"))
+}
+
+fn placed(body: &Body, at: [f64; 3]) -> Body {
+    ocad_build::transformed_body(
+        body,
+        &Rigid3::new(Matrix3::identity(), Vector3::new(at[0], at[1], at[2])),
+    )
+}
+
+fn block(at: [f64; 3], size: [f64; 3]) -> Result<Body, String> {
+    built(ocad_build::prim::box_solid(at, size[0], size[1], size[2]))
+}
+
+fn rod(at: [f64; 3], radius: f64, height: f64) -> Result<Body, String> {
+    Ok(placed(
+        &built(ocad_build::prim::cylinder_solid(radius, height))?,
+        at,
+    ))
+}
+
+fn boolean(op: BoolOp, a: &Body, b: &Body, t: &Tolerances) -> Result<Answer, String> {
+    built(ocad_modeling::boolean_with_builder(op, a, b, t)).map(Answer::Body)
+}
+
+fn box_cut_cylinder(t: &Tolerances) -> Result<Answer, String> {
+    let a = block([0.0; 3], [4.0, 4.0, 2.0])?;
+    boolean(BoolOp::Cut, &a, &rod([2.0, 2.0, -1.0], 1.0, 4.0)?, t)
+}
+
+fn boxes_fuse(t: &Tolerances) -> Result<Answer, String> {
+    let a = block([0.0; 3], [3.0, 2.0, 2.0])?;
+    let b = block([1.5, 1.0, 0.5], [3.0, 2.0, 2.0])?;
+    boolean(BoolOp::Fuse, &a, &b, t)
+}
+
+fn cylinder_common_sphere(t: &Tolerances) -> Result<Answer, String> {
+    let a = rod([0.0, 0.0, -2.0], 1.0, 4.0)?;
+    let b = built(ocad_build::prim::sphere_solid(1.6))?;
+    boolean(BoolOp::Common, &a, &b, t)
+}
+
+fn boxes_apart_fuse(t: &Tolerances) -> Result<Answer, String> {
+    let a = block([0.0; 3], [1.0, 1.0, 1.0])?;
+    let b = block([3.0, 0.0, 0.0], [1.0, 1.0, 1.0])?;
+    boolean(BoolOp::Fuse, &a, &b, t)
+}
+
+fn box_inside_box_cut(t: &Tolerances) -> Result<Answer, String> {
+    let a = block([0.0; 3], [4.0, 4.0, 4.0])?;
+    let b = block([1.0, 1.0, 1.0], [2.0, 2.0, 2.0])?;
+    boolean(BoolOp::Cut, &a, &b, t)
+}
+
+/// A plate drilled by a grid of holes, cut as the adapter's
+/// `difference_all` does: the tools proved apart cut as one, else one by
+/// one.
+fn plate_with_holes(side: usize, t: &Tolerances) -> Result<Answer, String> {
+    let (s, r, h) = (2.0, 0.6, 2.0);
+    let plate = block([0.0; 3], [side as f64 * s, side as f64 * s, h])?;
+    let mut tools = Vec::new();
+    for i in 0..side {
+        for j in 0..side {
+            tools.push(rod(
+                [(i as f64 + 0.5) * s, (j as f64 + 0.5) * s, -1.0],
+                r,
+                h + 2.0,
+            )?);
+        }
+    }
+    let refs: Vec<&Body> = tools.iter().collect();
+    if let Some(body) = fast_path::attempt(PathId::DisjointTools, || {
+        let fused = ocad_modeling::fuse_disjoint(&refs, t).ok()??;
+        ocad_modeling::boolean_with_builder(BoolOp::Cut, &plate, &fused, t).ok()
+    }) {
+        return Ok(Answer::Body(body));
+    }
+    let mut result = plate;
+    for tool in &tools {
+        result = built(ocad_modeling::boolean_with_builder(
+            BoolOp::Cut,
+            &result,
+            tool,
+            t,
+        ))?;
+    }
+    Ok(Answer::Body(result))
+}
+
+fn plate_9_holes(t: &Tolerances) -> Result<Answer, String> {
+    plate_with_holes(3, t)
+}
+
+fn plate_25_holes(t: &Tolerances) -> Result<Answer, String> {
+    plate_with_holes(5, t)
+}
+
+fn plate_100_holes(t: &Tolerances) -> Result<Answer, String> {
+    plate_with_holes(10, t)
+}
+
+/// A box whose plane faces are recast as the bilinear spline patches they
+/// span, parameters kept.
+fn spline_box(at: [f64; 3], size: [f64; 3]) -> Result<Body, String> {
+    let mut body = block(at, size)?;
+    for index in 0..body.topo().len_faces() as u32 {
+        let face = FaceId(index);
+        let geometry = built(body.face(face))?;
+        let Surface::Plane(plane) = &geometry.surface else {
+            continue;
+        };
+        let (mut lo, mut hi) = (
+            Point2::new(f64::INFINITY, f64::INFINITY),
+            Point2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+        );
+        for loop_ in body.topo().face_loops(face).unwrap_or_default() {
+            for use_ in &loop_.uses {
+                for vertex in [
+                    body.topo().edge_start(use_.edge),
+                    body.topo().edge_end(use_.edge),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    let d = built(body.point(vertex))? - plane.origin();
+                    let uv = Point2::new(d.dot(&plane.u_dir()), d.dot(&plane.v_dir()));
+                    lo = lo.inf(&uv);
+                    hi = hi.sup(&uv);
+                }
+            }
+        }
+        let pad = 0.25 * (hi - lo).norm().max(1.0);
+        let spline = built(ocad_geom::convert_surface::plane_to_bspline(
+            plane,
+            lo.x - pad,
+            hi.x + pad,
+            lo.y - pad,
+            hi.y + pad,
+        ))?;
+        built(body.set_face_surface(face, Surface::Spline(spline)))?;
+    }
+    Ok(body)
+}
+
+fn spline_box_cut_cylinder(t: &Tolerances) -> Result<Answer, String> {
+    let a = spline_box([0.0; 3], [4.0, 4.0, 2.0])?;
+    boolean(BoolOp::Cut, &a, &rod([2.0, 2.0, -1.0], 1.0, 4.0)?, t)
+}
+
+fn spline_box_measure(_: &Tolerances) -> Result<Answer, String> {
+    spline_box([0.5, -1.0, 2.0], [3.0, 2.5, 1.5]).map(Answer::Body)
+}
+
+fn torus_classify(t: &Tolerances) -> Result<Answer, String> {
+    let torus = built(ocad_build::prim::torus_solid(3.0, 1.0))?;
+    let mut classes = Vec::new();
+    for i in 0..12 {
+        for j in 0..12 {
+            for k in 0..4 {
+                let p = Point3::new(
+                    -4.3 + 0.71 * i as f64,
+                    -4.1 + 0.69 * j as f64,
+                    -1.3 + 0.83 * k as f64,
+                );
+                let class = built(ocad_topoalgo::classify_point(&torus, SolidId(0), p, t))?;
+                classes.push(class as u8);
+            }
+        }
+    }
+    Ok(Answer::Classes(classes))
+}
+
+fn box_fillet_edges(t: &Tolerances) -> Result<Answer, String> {
+    let b = block([0.0; 3], [4.0, 3.0, 2.0])?;
+    let upright: Vec<EdgeId> = (0..b.topo().len_edges() as u32)
+        .map(EdgeId)
+        .filter(|&e| {
+            matches!(&b.edge(e).map(|g| g.curve.clone()), Ok(Curve3::Line(l)) if l.derivative().cross(&Vector3::z()).norm() < 1.0e-9)
+        })
+        .collect();
+    built(ocad_modeling::fillet(&b, &upright, 0.5, t)).map(Answer::Body)
+}
+
+fn segment(a: [f64; 2], b: [f64; 2]) -> Result<Curve2, String> {
+    let (a, b) = (Point2::from(a), Point2::from(b));
+    Ok(Curve2::Trimmed(Box::new(TrimmedCurve2 {
+        basis: Curve2::Line(built(Line2::try_new(a, b - a))?),
+        u1: 0.0,
+        u2: (b - a).norm(),
+        sense: true,
+    })))
+}
+
+fn arc(centre: [f64; 2], radius: f64, start: f64, sweep: f64) -> Result<Curve2, String> {
+    let (u1, u2, sense) = if sweep > 0.0 {
+        (start, start + sweep, true)
+    } else {
+        (start + sweep, start, false)
+    };
+    Ok(Curve2::Trimmed(Box::new(TrimmedCurve2 {
+        basis: Curve2::Circle(built(Circle2::try_new(
+            Point2::from(centre),
+            Vector2::x(),
+            None,
+            radius,
+        ))?),
+        u1,
+        u2,
+        sense,
+    })))
+}
+
+fn extruded(curves: Vec<Vec<Curve2>>, height: f64, t: &Tolerances) -> Result<Body, String> {
+    let plane = built(Plane::try_new(Point3::origin(), Vector3::x(), Vector3::y()))?;
+    built(ocad_modeling::extrude(
+        &Profile::new(plane, curves),
+        Vector3::z(),
+        height,
+        &ocad_modeling::ExtrudeOptions::default(),
+        t,
+    ))
+}
+
+fn turned(curves: Vec<Curve2>, t: &Tolerances) -> Result<Body, String> {
+    let plane = built(Plane::try_new(Point3::origin(), Vector3::x(), Vector3::z()))?;
+    built(ocad_modeling::revolve(
+        &Profile::new(plane, vec![curves]),
+        Point3::origin(),
+        Vector3::z(),
+        TAU,
+        t,
+    ))
+}
+
+/// The plane face whose outward normal is `+z` or `-z`.
+fn cap(body: &Body, up: bool) -> Result<FaceId, String> {
+    (0..body.topo().len_faces() as u32)
+        .map(FaceId)
+        .find(|&face| {
+            body.face(face).is_ok_and(|g| match &g.surface {
+                Surface::Plane(p) => {
+                    let n = body.face_outward_normal(face, p.normal());
+                    (n.z - if up { 1.0 } else { -1.0 }).abs() < 1.0e-9
+                }
+                _ => false,
+            })
+        })
+        .ok_or_else(|| "no cap".to_string())
+}
+
+fn round_shell(
+    body: &Body,
+    open: &[FaceId],
+    thickness: f64,
+    t: &Tolerances,
+) -> Result<Answer, String> {
+    let options = ShellOptions {
+        join: OffsetJoin::Round,
+        ..ShellOptions::default()
+    };
+    built(ocad_modeling::shell(body, open, thickness, &options, t)).map(Answer::Body)
+}
+
+fn rounded_box(w: f64, d: f64, rho: f64, h: f64, t: &Tolerances) -> Result<Body, String> {
+    extruded(
+        vec![vec![
+            segment([rho, 0.0], [w - rho, 0.0])?,
+            arc([w - rho, rho], rho, -FRAC_PI_2, FRAC_PI_2)?,
+            segment([w, rho], [w, d - rho])?,
+            arc([w - rho, d - rho], rho, 0.0, FRAC_PI_2)?,
+            segment([w - rho, d], [rho, d])?,
+            arc([rho, d - rho], rho, FRAC_PI_2, FRAC_PI_2)?,
+            segment([0.0, d - rho], [0.0, rho])?,
+            arc([rho, rho], rho, PI, FRAC_PI_2)?,
+        ]],
+        h,
+        t,
+    )
+}
+
+fn rounded_box_shell(t: &Tolerances) -> Result<Answer, String> {
+    let body = rounded_box(10.0, 8.0, 1.2, 6.0, t)?;
+    round_shell(&body, &[cap(&body, true)?], 0.5, t)
+}
+
+fn cylinder_shell_open(t: &Tolerances) -> Result<Answer, String> {
+    let body = built(ocad_build::prim::cylinder_solid(3.0, 5.0))?;
+    round_shell(&body, &[cap(&body, true)?], 0.6, t)
+}
+
+fn frustum_shell_open(t: &Tolerances) -> Result<Answer, String> {
+    let body = built(ocad_build::prim::cone_solid(4.0, 2.5, 5.0))?;
+    round_shell(&body, &[cap(&body, true)?], 0.6, t)
+}
+
+fn puck_shell_closed(t: &Tolerances) -> Result<Answer, String> {
+    let (rad, h, round) = (5.0, 4.0, 0.9);
+    let body = turned(
+        vec![
+            segment([0.0, 0.0], [rad - round, 0.0])?,
+            arc([rad - round, round], round, -FRAC_PI_2, FRAC_PI_2)?,
+            segment([rad, round], [rad, h - round])?,
+            arc([rad - round, h - round], round, 0.0, FRAC_PI_2)?,
+            segment([rad - round, h], [0.0, h])?,
+            segment([0.0, h], [0.0, 0.0])?,
+        ],
+        t,
+    )?;
+    round_shell(&body, &[], 1.4, t)
+}
+
+fn box_shell_closed(t: &Tolerances) -> Result<Answer, String> {
+    let body = block([0.0; 3], [3.0, 2.0, 2.5])?;
+    round_shell(&body, &[], 0.25, t)
+}
+
+fn round_offset(body: &Body, distance: f64, t: &Tolerances) -> Result<Answer, String> {
+    let options = OffsetOptions {
+        join: OffsetJoin::Round,
+        certify: false,
+    };
+    built(ocad_modeling::offset_solid(body, distance, &options, t)).map(Answer::Body)
+}
+
+fn drilled_plate_offset(t: &Tolerances) -> Result<Answer, String> {
+    let outline = vec![
+        segment([0.0, 0.0], [6.0, 0.0])?,
+        segment([6.0, 0.0], [6.0, 5.0])?,
+        segment([6.0, 5.0], [0.0, 5.0])?,
+        segment([0.0, 5.0], [0.0, 0.0])?,
+    ];
+    let hole = vec![Curve2::Circle(built(Circle2::try_new(
+        Point2::new(3.0, 2.5),
+        Vector2::x(),
+        None,
+        1.2,
+    ))?)];
+    let body = extruded(vec![outline, hole], 4.0, t)?;
+    round_offset(&body, 0.5, t)
+}
+
+fn boss_offset(t: &Tolerances) -> Result<Answer, String> {
+    let (rad, h, foot, tall, round) = (6.0, 2.0, 2.5, 3.0, 0.8);
+    let body = turned(
+        vec![
+            segment([0.0, 0.0], [rad, 0.0])?,
+            segment([rad, 0.0], [rad, h])?,
+            segment([rad, h], [foot + round, h])?,
+            arc([foot + round, h + round], round, -FRAC_PI_2, -FRAC_PI_2)?,
+            segment([foot, h + round], [foot, h + tall])?,
+            segment([foot, h + tall], [0.0, h + tall])?,
+            segment([0.0, h + tall], [0.0, 0.0])?,
+        ],
+        t,
+    )?;
+    round_offset(&body, 0.5, t)
+}
+
+fn cone_offset(t: &Tolerances) -> Result<Answer, String> {
+    let body = built(ocad_build::prim::cone_solid(3.0, 0.0, 4.0))?;
+    round_offset(&body, 0.6, t)
+}
+
+fn box_offset(t: &Tolerances) -> Result<Answer, String> {
+    round_offset(&block([0.0; 3], [4.0, 3.0, 2.0])?, 0.5, t)
+}
+
+fn shell_through_step(t: &Tolerances) -> Result<Answer, String> {
+    let body = rounded_box(9.0, 7.0, 1.0, 5.0, t)?;
+    let Answer::Body(shelled) = round_shell(&body, &[cap(&body, true)?], 0.6, t)? else {
+        return Err("no body".into());
+    };
+    let text = built(ocad_step::write_step(
+        &[&shelled],
+        &ocad_step::StepWriteOptions::default(),
+    ))?;
+    let mut driver = ocad_step::Driver::new();
+    let mut mapper = ocad_step::GeometryMapper::new();
+    built(driver.feed(text.as_bytes(), &mut mapper))?;
+    built(driver.finish(&mut mapper))?;
+    let file = built(mapper.finalize())?;
+    let mut bodies = built(file.instantiated_bodies(t))?;
+    if bodies.is_empty() {
+        return Err("no body read back".into());
+    }
+    Ok(Answer::Body(bodies.remove(0)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_case_name_is_unique() {
+        for (i, a) in CORPUS.iter().enumerate() {
+            assert!(CORPUS[..i].iter().all(|b| b.name != a.name), "{}", a.name);
+        }
+    }
+
+    /// The quick corpus under the registry's states and under every fast
+    /// path agrees with the general algorithm (or with the closed form
+    /// where the general algorithm is wrong, or refuses).
+    #[test]
+    fn the_quick_corpus_holds_the_fast_paths_to_the_general_algorithm() {
+        let t = tols();
+        let mut failures = Vec::new();
+        for case in CORPUS.iter().filter(|case| case.quick) {
+            let general = run_case(case, Policy::GENERAL, 1, &t);
+            for policy in [Policy::REGISTRY, Policy::ALL] {
+                let ours = run_case(case, policy, 1, &t);
+                let truth = case.truth.map(|truth| truth());
+                let v = verdict(&ours, &general, truth.as_ref());
+                if v.failed() {
+                    failures.push(format!("{} under `{policy}`: {}", case.name, v.word()));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+}

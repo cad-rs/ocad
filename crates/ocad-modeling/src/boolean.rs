@@ -25,7 +25,7 @@ use ocad_brep::{Body, Curve3, EdgeGeometry, Surface};
 use ocad_build::BodyBuilder;
 use ocad_geom::{Curve2, ParamCurve2};
 use ocad_geomalgo::SectionCurve;
-use ocad_kernel::fast_path::fast_path_enabled;
+use ocad_kernel::fast_path::{self, PathId};
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeUse, FaceId, Loop, Sense, SolidId, VertexId};
 use ocad_topoalgo::{ClassifyCache, PointClass, classify_point_in_body};
@@ -1325,26 +1325,26 @@ pub fn boolean(op: BoolOp, a: &Body, b: &Body, t: &Tolerances) -> Result<Body, B
         Some((ra, rb)) => (ra, rb),
         None => (a, b),
     };
-    let canonical_a = if fast_path_enabled() {
+    let canonical_a = fast_path::attempt(PathId::PlanarSplinesInBoolean, || {
         canonicalize_planar_splines(a_ref)
-    } else {
-        None
-    };
-    let canonical_b = if fast_path_enabled() {
+    });
+    let canonical_b = fast_path::attempt(PathId::PlanarSplinesInBoolean, || {
         canonicalize_planar_splines(b_ref)
-    } else {
-        None
-    };
+    });
     let (a, b) = (
         canonical_a.as_ref().unwrap_or(a_ref),
         canonical_b.as_ref().unwrap_or(b_ref),
     );
-    if let Some(body) = sheet_same_carrier_containment(op, a, b, t) {
+    if let Some(body) = fast_path::attempt(PathId::SheetSameCarrier, || {
+        sheet_same_carrier_containment(op, a, b, t)
+    }) {
         return Ok(body);
     }
     // Stage 0 — the no-intersection dispatch: apart or contained operands
     // never reach the section work.
-    if let Some(body) = relation_dispatch(op, a, b, t)? {
+    if let Some(body) =
+        fast_path::attempt_result(PathId::BooleanRelation, || relation_dispatch(op, a, b, t))?
+    {
         return Ok(body);
     }
     // Stages 1+2 — intersect and split: exact section curves between the
