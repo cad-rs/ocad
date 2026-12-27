@@ -3604,7 +3604,7 @@ fn inside_face_with(
     }
     let t = Tolerances {
         linear: gate,
-        angular: 0.0,
+        angular: Tolerances::spike().angular,
     };
     let side = match domain {
         Some(domain) => domain.classify(u, v, &t),
@@ -4871,6 +4871,9 @@ fn collect_regions(
         }
         let own = side.body(a, b);
         let other = side.other().body(a, b);
+        // The faces' domain tables, built once for all the samples of a
+        // face's regions (a drilled plate's face holds one per hole).
+        let domains = std::cell::RefCell::new(ocad_topoalgo::FaceDomainCache::new());
         for face in faces_of(own) {
             let (pieces, raw_loop_sign) = face_uv_pieces(own, side, face, split, t)?;
             if pieces.is_empty() {
@@ -4982,7 +4985,7 @@ fn collect_regions(
                 let mut sample_uv = polygon_uv;
                 let inside_own = |uv: Option<(f64, f64)>| -> bool {
                     uv.is_some_and(|(u, v)| {
-                        ocad_topoalgo::point_in_domain(own, face, u, v, t)
+                        domains.borrow_mut().point_in_domain(own, face, u, v, t)
                             != Ok(ocad_topoalgo::DomainSide::Outside)
                     })
                 };
@@ -5362,18 +5365,36 @@ fn drop_redundant_sections(pieces: Vec<UvPiece>, split: &Split, t: &Tolerances) 
             })
             .collect()
     };
-    let covers = |candidate: &UvPiece, p: Point3<f64>| -> bool {
-        let (lo, hi) = if candidate.range.0 <= candidate.range.1 {
-            (candidate.range.0, candidate.range.1)
+    let ordered = |p: &UvPiece| {
+        if p.range.0 <= p.range.1 {
+            (p.range.0, p.range.1)
         } else {
-            (candidate.range.1, candidate.range.0)
-        };
-        ocad_geom::project::curve_closest_point(&candidate.curve, (lo, hi), p)
+            (p.range.1, p.range.0)
+        }
+    };
+    // A box that holds each piece's curve: a sample beyond it by more than
+    // the tolerance is not covered, and needs no projection. Each sample
+    // of each section was otherwise projected on every piece of the face,
+    // quadratic in the holes of a drilled plate.
+    let boxes: Vec<Option<(Point3<f64>, Point3<f64>)>> = pieces
+        .iter()
+        .map(|p| {
+            let (lo, hi) = ordered(p);
+            curve_span_box(&p.curve, lo, hi)
+        })
+        .collect();
+    let covers = |j: usize, p: Point3<f64>| -> bool {
+        if let Some((low, high)) = boxes[j]
+            && (0..3).any(|axis| p[axis] < low[axis] - tol || p[axis] > high[axis] + tol)
+        {
+            return false;
+        }
+        ocad_geom::project::curve_closest_point(&pieces[j].curve, ordered(&pieces[j]), p)
             .is_ok_and(|(_, dist)| dist <= tol)
     };
     let sample_sets: Vec<Vec<Point3<f64>>> = pieces.iter().map(samples).collect();
     let piece_covers = |i: usize, j: usize| -> bool {
-        !sample_sets[i].is_empty() && sample_sets[i].iter().all(|&p| covers(&pieces[j], p))
+        !sample_sets[i].is_empty() && sample_sets[i].iter().all(|&p| covers(j, p))
     };
     let mut drop = vec![false; pieces.len()];
     for ci in 0..pieces.len() {
@@ -5384,12 +5405,9 @@ fn drop_redundant_sections(pieces: Vec<UvPiece>, split: &Split, t: &Tolerances) 
         if samples_i.is_empty() {
             continue;
         }
-        let boundary_cover = samples_i.iter().all(|&p| {
-            pieces
-                .iter()
-                .enumerate()
-                .any(|(j, candidate)| pieces[j].piece >= ns && covers(candidate, p))
-        });
+        let boundary_cover = samples_i
+            .iter()
+            .all(|&p| (0..pieces.len()).any(|j| pieces[j].piece >= ns && covers(j, p)));
         if boundary_cover {
             drop[ci] = true;
             continue;
@@ -5398,11 +5416,11 @@ fn drop_redundant_sections(pieces: Vec<UvPiece>, split: &Split, t: &Tolerances) 
         let mut coverers: Vec<usize> = Vec::new();
         for &p in samples_i {
             let mut found = None;
-            for (j, candidate) in pieces.iter().enumerate() {
+            for j in 0..pieces.len() {
                 if j == ci || pieces[j].piece >= ns || drop[j] {
                     continue;
                 }
-                if covers(candidate, p) {
+                if covers(j, p) {
                     found = Some(j);
                     break;
                 }

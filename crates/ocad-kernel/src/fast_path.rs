@@ -166,66 +166,66 @@ registry! {
     // Recognitions.
     /// `ocad-brep` `Surface::analytic_primitive`: an extrusion recognised
     /// as the plane or cylinder it is, for the section and split paths.
-    ExtrusionAsPrimitive = "extrusion-as-primitive", Recognition, off;
+    ExtrusionAsPrimitive = "extrusion-as-primitive", Recognition, on;
     /// `ocad-brep` `ExtrusionSurface::as_plane`: a straight-basis extrusion
     /// square to its basis as a plane with the same parameters.
-    ExtrusionAsPlane = "extrusion-as-plane", Recognition, off;
+    ExtrusionAsPlane = "extrusion-as-plane", Recognition, on;
     /// `ocad-brep` `ExtrusionSurface::as_plane_geometric`: a straight-basis
     /// extrusion as the plane it lies in, its parameters not kept.
-    ExtrusionAsObliquePlane = "extrusion-as-oblique-plane", Recognition, off;
+    ExtrusionAsObliquePlane = "extrusion-as-oblique-plane", Recognition, on;
     /// `ocad-brep` `ExtrusionSurface::as_cylinder`: a circle extruded along
     /// its normal as a right circular cylinder.
-    ExtrusionAsCylinder = "extrusion-as-cylinder", Recognition, off;
+    ExtrusionAsCylinder = "extrusion-as-cylinder", Recognition, on;
     /// `ocad-topoalgo` `domain::canonical_offset`: an offset of an
     /// analytic or reducible carrier as the analytic carrier it is.
-    OffsetAsAnalytic = "offset-as-analytic", Recognition, off;
+    OffsetAsAnalytic = "offset-as-analytic", Recognition, on;
     /// `ocad-topoalgo` `domain::plane_view`: an affine planar spline patch
     /// or straight extrusion as a plane with the same parameters.
-    SplineAsPlane = "spline-as-plane", Recognition, off;
+    SplineAsPlane = "spline-as-plane", Recognition, on;
     /// `ocad-topoalgo` `domain::geometric_plane`: an oblique bilinear patch
     /// or straight extrusion as the plane it lies in.
-    ObliquePlane = "oblique-plane", Recognition, off;
+    ObliquePlane = "oblique-plane", Recognition, on;
     /// `ocad-topoalgo` `domain::line_view`: a degree-one spline edge as the
     /// line it is.
-    SplineAsLine = "spline-as-line", Recognition, off;
+    SplineAsLine = "spline-as-line", Recognition, on;
     /// `ocad-topoalgo` `domain::canonical_surface`: the plane or cylinder
     /// a planar spline or extrusion carrier reduces to.
-    CanonicalSurface = "canonical-surface", Recognition, off;
+    CanonicalSurface = "canonical-surface", Recognition, on;
     /// `ocad-topoalgo` `domain::canonical_curve`: the line a degree-one
     /// spline edge reduces to.
-    CanonicalCurve = "canonical-curve", Recognition, off;
+    CanonicalCurve = "canonical-curve", Recognition, on;
     /// `ocad-topoalgo` `measure::is_bilinear_patch`: a degree-one, two by
     /// two unit-weight patch, whose area and moments are polynomial.
-    BilinearPatch = "bilinear-patch", Recognition, off;
+    BilinearPatch = "bilinear-patch", Recognition, on;
     /// `ocad-modeling` `boolean::boolean`: an operand's planar spline
     /// faces recast as planes before the region pipeline.
-    PlanarSplinesInBoolean = "planar-splines-in-boolean", Recognition, off;
+    PlanarSplinesInBoolean = "planar-splines-in-boolean", Recognition, on;
     /// `ocad-modeling` `builder::halfspace_plane`: a one-face half-space on
     /// a planar spline or straight extrusion seen as a plane.
-    HalfSpaceCarrier = "half-space-carrier", Recognition, off;
+    HalfSpaceCarrier = "half-space-carrier", Recognition, on;
     /// `ocad-step` revolved profiles: a degree-one spline profile edge read
     /// as a line, so the revolution canonicalises to a quadric.
-    StraightRevolutionProfile = "straight-revolution-profile", Recognition, off;
+    StraightRevolutionProfile = "straight-revolution-profile", Recognition, on;
 
     // Shortcuts.
     /// `ocad-topoalgo` `measure::spline_face_covers_domain`: a spline face
     /// whose loops cover its whole domain integrates over the domain.
-    SplineFaceCoversDomain = "spline-face-covers-domain", Shortcut, off;
+    SplineFaceCoversDomain = "spline-face-covers-domain", Shortcut, on;
     /// `ocad-topoalgo` `domain` swept-face tables: a quadric wall bounded
     /// by two latitude rims classifies by its `v` window alone.
-    WallVWindow = "wall-v-window", Shortcut, off;
+    WallVWindow = "wall-v-window", Shortcut, on;
     /// `ocad-topoalgo` `domain` swept-face tables: an untrimmed torus seam
     /// wire covers the whole torus.
-    FullTorusWire = "full-torus-wire", Shortcut, off;
+    FullTorusWire = "full-torus-wire", Shortcut, on;
     /// `ocad-topoalgo` `domain` swept-face tables: which carriers need the
     /// sampled ring rather than their analytic uv arms.
-    SweptRingCarriers = "swept-ring-carriers", Shortcut, off;
+    SweptRingCarriers = "swept-ring-carriers", Shortcut, on;
     /// `ocad-modeling` `builder::same_domain_carrier`: two carriers of one
     /// kind compared by their parameters, instead of by projecting a
     /// sample point.
-    SameDomainCarrier = "same-domain-carrier", Shortcut, off;
+    SameDomainCarrier = "same-domain-carrier", Shortcut, on;
     /// `ocad-hlr` silhouettes: a planar face has none.
-    PlanarSilhouette = "planar-silhouette", Shortcut, off;
+    PlanarSilhouette = "planar-silhouette", Shortcut, on;
     /// `ocad-modeling` `boolean::boolean` stage 0: operands proved apart
     /// or one inside the other settle the operation without sections.
     BooleanRelation = "boolean-relation", Shortcut, on;
@@ -442,11 +442,23 @@ impl fmt::Display for Policy {
     }
 }
 
+/// The fast paths the older `SKIP_FAST_PATH` switched before the registry:
+/// the closed forms, the recognitions and these shortcuts.
+const SWITCHED_SHORTCUTS: [PathId; 6] = [
+    PathId::SplineFaceCoversDomain,
+    PathId::WallVWindow,
+    PathId::FullTorusWire,
+    PathId::SweptRingCarriers,
+    PathId::SameDomainCarrier,
+    PathId::PlanarSilhouette,
+];
+
 /// The process's policy: `OCAD_FAST_PATHS` when set (see
 /// [`Policy::parse`]), else the registry's states. The older
 /// `SKIP_FAST_PATH` still reads: `0`, `false`, `no`, `off` or `none`
 /// allows every fast path; any other value skips the geometric reductions
-/// it used to switch (the closed forms and recognitions).
+/// it used to switch (the closed forms, the recognitions and the shortcuts
+/// that answered from the carriers' shapes).
 pub fn process_policy() -> Policy {
     static POLICY: OnceLock<Policy> = OnceLock::new();
     *POLICY.get_or_init(|| {
@@ -467,9 +479,12 @@ fn policy_from_env(spec: Option<&str>, legacy_skip: Option<&str>) -> Policy {
     match legacy_skip.map(|raw| raw.trim().to_ascii_lowercase()) {
         None => Policy::REGISTRY,
         Some(raw) if matches!(raw.as_str(), "0" | "false" | "no" | "off" | "none") => Policy::ALL,
-        Some(_) => Policy::REGISTRY
-            .with_tier(Tier::ClosedForm, false)
-            .with_tier(Tier::Recognition, false),
+        Some(_) => SWITCHED_SHORTCUTS.iter().fold(
+            Policy::REGISTRY
+                .with_tier(Tier::ClosedForm, false)
+                .with_tier(Tier::Recognition, false),
+            |policy, &id| policy.without(id),
+        ),
     }
 }
 
@@ -740,7 +755,8 @@ mod tests {
         assert_eq!(policy_from_env(None, None), Policy::REGISTRY);
         let skip = policy_from_env(None, Some("1"));
         assert!(!skip.allows(PathId::SurfaceDistance) && !skip.allows(PathId::SplineAsPlane));
-        assert!(skip.allows(PathId::OpenPrismShell));
+        assert!(!skip.allows(PathId::WallVWindow) && !skip.allows(PathId::SweptRingCarriers));
+        assert!(skip.allows(PathId::OpenPrismShell) && skip.allows(PathId::DisjointTools));
         for off in ["0", "false", "OFF", "none"] {
             assert_eq!(policy_from_env(None, Some(off)), Policy::ALL);
         }

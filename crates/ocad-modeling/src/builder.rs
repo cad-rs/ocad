@@ -1124,13 +1124,23 @@ fn project_to_face(
     bounds: FaceBounds,
     p: Point3<f64>,
 ) -> Option<(Point3<f64>, (f64, f64), f64)> {
-    let (mut u, mut v) = surface_uv_near(def, p)?;
-    if bounds.u.0.is_finite() && bounds.u.1.is_finite() {
-        u = u.clamp(bounds.u.0, bounds.u.1);
-    }
-    if bounds.v.0.is_finite() && bounds.v.1.is_finite() {
-        v = v.clamp(bounds.v.0, bounds.v.1);
-    }
+    let (u, v) = surface_uv_near(def, p)?;
+    // A periodic parameter reads on the face's own window first (a sphere
+    // piece spanning u in [5.5, 12.6] holds u = 2.7 as 9.0): clamped raw,
+    // the foot jumped to the far side of the carrier.
+    let (period_u, period_v) = ocad_topoalgo::projection::surface_periods(&def.surface);
+    let onto = |x: f64, (lo, hi): (f64, f64), period: f64| -> f64 {
+        if !(lo.is_finite() && hi.is_finite()) {
+            return x;
+        }
+        let x = if period > 0.0 {
+            x + ((0.5 * (lo + hi) - x) / period).round() * period
+        } else {
+            x
+        };
+        x.clamp(lo, hi)
+    };
+    let (u, v) = (onto(u, bounds.u, period_u), onto(v, bounds.v, period_v));
     let foot = def.surface.point(u, v).ok()?;
     let dist = (foot - p).norm();
     Some((foot, (u, v), dist))
@@ -1149,7 +1159,7 @@ fn uv_in_on_face(
 ) -> bool {
     let t = Tolerances {
         linear: face_tol,
-        angular: 0.0,
+        angular: PRECISION_ANGULAR,
     };
     matches!(
         memo.domains.borrow_mut().point_in_domain(body, face, uv.0, uv.1, &t),
@@ -1500,23 +1510,26 @@ fn find_point_in_face(
     def: &FaceDef,
     bounds: FaceBounds,
     p: Point3<f64>,
+    tangent: Vector3<f64>,
     db: &mut Vector3<f64>,
     p_out: &mut Point3<f64>,
     dt: f64,
     tol_e: f64,
 ) -> bool {
+    // Every step stays in the plane through `p` across the edge (normal
+    // the edge tangent), where the face's interior direction is measured.
     let mut p_s = p;
     let Some((foot, _, _)) = project_to_face(def, bounds, p_s) else {
         return false;
     };
     p_s = foot;
-    p_s = project_to_plane(p_s, p, *db);
+    p_s = project_to_plane(p_s, p, tangent);
     p_s += 2.0 * tol_e * (*db);
     let Some((foot, _, _)) = project_to_face(def, bounds, p_s) else {
         return false;
     };
     p_s = foot;
-    p_s = project_to_plane(p_s, p, *db);
+    p_s = project_to_plane(p_s, p, tangent);
     let norm = p.coords.norm();
     let dtol = if norm > 1000.0 {
         5.0e-16 * norm
@@ -1531,7 +1544,7 @@ fn find_point_in_face(
         let Some((foot, _, d)) = project_to_face(def, bounds, p1) else {
             return false;
         };
-        *p_out = project_to_plane(foot, p, *db);
+        *p_out = project_to_plane(foot, p, tangent);
         dist = d;
         let v = *p_out - p_s;
         if v.norm_squared() < eps_sq {
@@ -1582,7 +1595,7 @@ fn get_face_dir(
     let mut px = p;
     let mut found = false;
     if !small_faces {
-        found = find_point_in_face(def, bounds, p, &mut db, &mut px, dt, edge_tol);
+        found = find_point_in_face(def, bounds, p, tangent, &mut db, &mut px, dt, edge_tol);
     }
     if !found {
         let (ok, px_approx, dn_approx) = get_approx_normal_to_face_on_edge(
@@ -1779,7 +1792,7 @@ fn point_in_face_center(
             }
             let t = Tolerances {
                 linear: def.tolerance,
-                angular: 0.0,
+                angular: PRECISION_ANGULAR,
             };
             let mid = 0.5 * (v1 + v2);
             if matches!(
@@ -1814,7 +1827,7 @@ fn compute_state_face(
         let draft = draft_body?;
         let tol = Tolerances {
             linear: PRECISION_CONFUSION,
-            angular: 0.0,
+            angular: PRECISION_ANGULAR,
         };
         classify_point_cached(draft, SolidId(0), p, &tol, draft_cache).ok()
     };
@@ -1949,7 +1962,7 @@ fn classify_point_in_shell(
     tmp.add_solid(shell)?;
     let t = Tolerances {
         linear: tol,
-        angular: 0.0,
+        angular: PRECISION_ANGULAR,
     };
     let mut cache = ClassifyCache::new();
     classify_point_cached(&tmp, SolidId(0), p, &t, &mut cache).ok()

@@ -44,6 +44,23 @@ pub enum ClassifyError {
     Undecidable,
 }
 
+/// Whether `q`, a point of the plane a carrier lies in, lies on the carrier
+/// itself: a spline patch or an extrusion recognised as a plane covers only
+/// part of that plane, and the inverse of a point beyond it clamps onto its
+/// rim, where the face's domain would then claim it.
+fn on_carrier(
+    surface: &ocad_brep::Surface,
+    q: Point3<f64>,
+    tol: f64,
+) -> Result<bool, ClassifyError> {
+    if matches!(surface, ocad_brep::Surface::Plane(_)) {
+        return Ok(true);
+    }
+    let (u, v) = surface_to_uv(surface, q).map_err(|_| ClassifyError::Unsupported)?;
+    let foot = crate::domain::uv_to_surface_point(surface, u, v).map_err(domain_map)?;
+    Ok((foot - q).norm() <= 4.0 * tol)
+}
+
 /// Distance from a point to a supported surface (plane: signed plane
 /// offset; cylinder: radial distance minus radius; swept carriers: the
 /// projection foot's distance — the carrier minimum, unsigned).
@@ -237,7 +254,9 @@ fn ray_face_hits_with_swept(
             let s_star = (s.origin() - origin).dot(&s.normal()) / denom;
             if s_star > t.linear {
                 let q = origin + s_star * direction;
-                push_domain_hit(&mut out, body, face, &geometry.surface, swept, q, s_star, t)?;
+                if on_carrier(&geometry.surface, q, geometry.tolerance.max(t.linear))? {
+                    push_domain_hit(&mut out, body, face, &geometry.surface, swept, q, s_star, t)?;
+                }
             }
         }
         out.hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));
@@ -858,6 +877,85 @@ pub struct ClassifyCache {
     /// be sampled) and the box of its control net, built once: every ray of
     /// every query reuses them instead of sampling the patch again.
     splines: BTreeMap<FaceId, SplineFaceTables>,
+    /// Each face's conservative box (`None` where no box is known).
+    reach: BTreeMap<FaceId, Option<FaceReach>>,
+}
+
+/// A face's conservative box ([`crate::bounds`]) and the largest tolerance
+/// its boundary carries. A point farther from the grown box than the
+/// query's tolerance is not on the face, and a ray that misses the grown
+/// box neither crosses nor grazes it: the face contributes nothing to the
+/// query, so the classifier skips it — the reference's face-box sorting
+/// ahead of its ray intersections, which a plate of hundreds of holes
+/// otherwise paid in full for every point.
+#[derive(Debug, Clone, Copy)]
+struct FaceReach {
+    lo: Point3<f64>,
+    hi: Point3<f64>,
+    tolerance: f64,
+}
+
+impl FaceReach {
+    fn of(body: &Body, face: FaceId) -> Option<Self> {
+        let bounds = crate::bounds::faces_bounds(body, &[face])?;
+        if !bounds.is_valid() {
+            return None;
+        }
+        let topo = body.topo();
+        let mut tolerance = body.face(face).ok()?.tolerance;
+        for loop_ in topo.face_loops(face)? {
+            for use_ in &loop_.uses {
+                tolerance = tolerance.max(body.edge(use_.edge).ok()?.tolerance);
+                for vertex in [topo.edge_start(use_.edge), topo.edge_end(use_.edge)]
+                    .into_iter()
+                    .flatten()
+                {
+                    tolerance = tolerance.max(body.vertex_tolerance(vertex).ok()?);
+                }
+            }
+        }
+        tolerance.is_finite().then_some(Self {
+            lo: bounds.min,
+            hi: bounds.max,
+            tolerance,
+        })
+    }
+
+    /// The growth for a query at tolerance `linear`: well beyond either
+    /// tolerance, plus the rounding of coordinates far from the origin.
+    fn margin(&self, linear: f64) -> f64 {
+        let scale = self.lo.coords.amax().max(self.hi.coords.amax());
+        10.0 * self.tolerance.max(linear) + 1.0e-9 * scale
+    }
+
+    /// Whether `p` lies in the grown box.
+    fn holds(&self, p: Point3<f64>, linear: f64) -> bool {
+        let m = self.margin(linear);
+        (0..3).all(|i| p[i] >= self.lo[i] - m && p[i] <= self.hi[i] + m)
+    }
+
+    /// Whether the ray from `origin` along `direction` meets the grown box.
+    fn meets(&self, origin: Point3<f64>, direction: Vector3<f64>, linear: f64) -> bool {
+        let m = self.margin(linear);
+        let (mut near, mut far) = (0.0_f64, f64::INFINITY);
+        for i in 0..3 {
+            let (lo, hi) = (self.lo[i] - m, self.hi[i] + m);
+            if direction[i] == 0.0 {
+                if origin[i] < lo || origin[i] > hi {
+                    return false;
+                }
+                continue;
+            }
+            let a = (lo - origin[i]) / direction[i];
+            let b = (hi - origin[i]) / direction[i];
+            near = near.max(a.min(b));
+            far = far.min(a.max(b));
+            if near > far {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 /// The tables a spline face's queries reuse.
@@ -1022,6 +1120,10 @@ pub fn classify_point_cached(
         .solid_all_faces(solid)
         .map_err(|_| ClassifyError::Missing)?;
     for use_ in &faces {
+        cache
+            .reach
+            .entry(use_.face)
+            .or_insert_with(|| FaceReach::of(body, use_.face));
         if cache.splines.contains_key(&use_.face) {
             continue;
         }
@@ -1037,7 +1139,14 @@ pub fn classify_point_cached(
     // images; an explicit edge-distance pass catches edge neighborhoods
     // outside any face's uv reach, which cannot happen for closed shells
     // but stays honest for open inputs).
-    for use_ in &faces {
+    let reach: Vec<Option<FaceReach>> = faces
+        .iter()
+        .map(|use_| cache.reach.get(&use_.face).copied().flatten())
+        .collect();
+    for (index, use_) in faces.iter().enumerate() {
+        if reach[index].is_some_and(|reach| !reach.holds(p, t.linear)) {
+            continue;
+        }
         if cache
             .splines
             .get(&use_.face)
@@ -1047,7 +1156,7 @@ pub fn classify_point_cached(
         }
         let geometry = body.face(use_.face).map_err(|_| ClassifyError::Missing)?;
         let dist = surface_distance(&geometry.surface, p)?;
-        if dist.abs() <= t.linear {
+        if dist.abs() <= t.linear && on_carrier(&geometry.surface, p, t.linear)? {
             let (u, v) =
                 surface_to_uv(&geometry.surface, p).map_err(|_| ClassifyError::Unsupported)?;
             // A domain graze (e.g. the query sitting on a ruling's
@@ -1075,29 +1184,10 @@ pub fn classify_point_cached(
     if single_open_face {
         return halfspace_side_class(body, faces[0], p, t);
     }
-    // Ray parity ladder: unit directions, deterministic order. The swept
-    // faces' member tables build once per query (every direction reuses
-    // them); the analytic arms don't carry one.
-    for use_ in &faces {
-        if cache.swept.contains_key(&use_.face) {
-            continue;
-        }
-        let swept = SweptFaceDomain::prepare_for_face(body, use_.face).map_err(domain_map)?;
-        cache.swept.insert(use_.face, swept);
-    }
-    let swept_domains: Vec<Option<&SweptFaceDomain>> = faces
-        .iter()
-        .map(|use_| cache.swept.get(&use_.face).and_then(|entry| entry.as_ref()))
-        .collect();
-    let spline_grids: Vec<Option<&SplineRayGrid>> = faces
-        .iter()
-        .map(|use_| {
-            cache
-                .splines
-                .get(&use_.face)
-                .and_then(|tables| tables.grid.as_ref())
-        })
-        .collect();
+    // Ray parity ladder: unit directions, deterministic order. A face the
+    // ray keeps clear of is skipped; the swept faces' member tables build
+    // the first time a ray reaches them and every later ray and query
+    // reuses them (the analytic arms don't carry one).
     let directions = [
         vector![1.0, 0.0, 0.0],
         vector![0.0, 1.0, 0.0],
@@ -1114,8 +1204,21 @@ pub fn classify_point_cached(
         let mut parity = 0usize;
         let mut clean = true;
         for (index, use_) in faces.iter().enumerate() {
-            let tables = (swept_domains[index], spline_grids[index]);
-            match ray_face_crossings(body, use_.face, p, dir, t, tables) {
+            if reach[index].is_some_and(|reach| !reach.meets(p, dir, t.linear)) {
+                continue;
+            }
+            if let std::collections::btree_map::Entry::Vacant(entry) = cache.swept.entry(use_.face)
+            {
+                entry.insert(
+                    SweptFaceDomain::prepare_for_face(body, use_.face).map_err(domain_map)?,
+                );
+            }
+            let swept = cache.swept.get(&use_.face).and_then(|entry| entry.as_ref());
+            let grid = cache
+                .splines
+                .get(&use_.face)
+                .and_then(|tables| tables.grid.as_ref());
+            match ray_face_crossings(body, use_.face, p, dir, t, (swept, grid)) {
                 Ok(Ok(count)) => {
                     parity += count;
                 }
@@ -2202,13 +2305,14 @@ mod tests {
     #[test]
     fn planar_spline_patch_ray_hits_respect_the_patch_bounds() {
         use ocad_kernel::fast_path::{Policy, with_policy};
-        with_policy(
-            Policy::GENERAL,
-            planar_spline_patch_ray_hits_respect_the_patch_bounds_generally,
-        );
+        // The general ray march, and the patch's plane (the oblique-plane
+        // recognition): a crossing of the plane beyond the patch is no hit.
+        for policy in [Policy::GENERAL, Policy::ALL] {
+            with_policy(policy, planar_spline_patch_ray_hits_under_the_policy);
+        }
     }
 
-    fn planar_spline_patch_ray_hits_respect_the_patch_bounds_generally() {
+    fn planar_spline_patch_ray_hits_under_the_policy() {
         use nalgebra::Vector4;
         let t = tols();
         let spline = ocad_geom::BSplineSurface::try_new(

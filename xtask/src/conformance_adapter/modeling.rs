@@ -578,6 +578,94 @@ mod tests {
     }
 
     #[test]
+    fn a_turned_coaxial_pair_intersects_alike_under_every_policy() {
+        // A turned frame leaves the rim circles' normals a rounding off the
+        // walls' axes: the analytic domain arms then took a zero angular
+        // tolerance as an exact test, read every ray as a graze, and the
+        // overlap of the two cylinders vanished.
+        use ocad_kernel::fast_path::{PathId, Policy, with_policy};
+        let axes = json!({
+            "x": [-0.952308443297804, 0.26077658158983785, 0.15844306017630422],
+            "y": [0.24379625567178176, 0.9625155034652996, -0.11885828246008026],
+            "z": [-0.18349935842975734, -0.07456192113444796, -0.9801879949135308],
+        });
+        let frame = |origin: [f64; 3]| {
+            let mut frame = axes.clone();
+            frame["origin"] = json!(origin);
+            frame
+        };
+        // The rim-circle walls reach the analytic arms when their rings
+        // skip the chain tables and no v-window answers first.
+        let analytic_walls = Policy::ALL.without(PathId::WallVWindow);
+        for policy in [Policy::GENERAL, analytic_walls, Policy::ALL] {
+            with_policy(policy, || {
+                let mut adapter = Adapter::new();
+                let a = ok(
+                    &mut adapter,
+                    json!({"cmd": "cylinder", "radius": 8.5, "height": 10.0,
+                           "frame": frame([28.285999352053988, 36.722790693352444, -13.890285145543217])}),
+                );
+                let b = ok(
+                    &mut adapter,
+                    json!({"cmd": "cylinder", "radius": 9.0, "height": 8.0,
+                           "frame": frame([28.83649742734326, 36.94647645675579, -10.949721160802625])}),
+                );
+                let common = ok(&mut adapter, json!({"cmd": "intersection", "a": a, "b": b}));
+                // B starts 3 below A along the shared axis: they overlap
+                // over A's first 5, at A's radius.
+                let got = volume(&mut adapter, &common);
+                assert!(
+                    (got - PI * 8.5 * 8.5 * 5.0).abs() < 1e-6,
+                    "{policy:?}: {got}"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn a_ball_a_hair_wider_than_its_bore_cuts_a_napkin_ring() {
+        // The ball pokes out of the wall in a thin band between two section
+        // circles that meet the wall at a few degrees. Its cap pieces span
+        // longitudes past a whole turn; a projection clamped to that window
+        // without unwrapping the period jumped to the far side of the ball
+        // and took a cap for the band, leaving an edge on three faces.
+        let mut adapter = Adapter::new();
+        let axes = json!({
+            "x": [-0.9342078557716986, -0.3147924060188019, -0.1678136565579194],
+            "y": [0.015584562457322204, -0.5059891857661745, 0.8623990174511438],
+            "z": [-0.35638855709388223, 0.803044634500834, 0.4776049741909758],
+        });
+        let frame = |origin: [f64; 3]| {
+            let mut frame = axes.clone();
+            frame["origin"] = json!(origin);
+            frame
+        };
+        let (r, big, h): (f64, f64, f64) =
+            (2.779896855911121, 2.7848557502002858, 7.886442538449717);
+        let bore = ok(
+            &mut adapter,
+            json!({"cmd": "cylinder", "radius": r, "height": h,
+                   "frame": frame([-3.095780021618527, -0.32613236006961177, 4.126949658266087])}),
+        );
+        let ball = ok(
+            &mut adapter,
+            json!({"cmd": "sphere", "radius": big,
+                   "frame": frame([-4.5010989600594815, 2.8404503228309794, 6.0102517507835325])}),
+        );
+        let cut = ok(
+            &mut adapter,
+            json!({"cmd": "difference", "a": bore, "b": ball}),
+        );
+        valid(&mut adapter, &cut);
+        // What the ball takes is itself less the ring outside the bore,
+        // (4/3) pi a^3 with a^2 = R^2 - r^2.
+        let a = (big * big - r * r).sqrt();
+        let want = PI * r * r * h - 4.0 / 3.0 * PI * (big.powi(3) - a.powi(3));
+        let got = volume(&mut adapter, &cut);
+        assert!((got - want).abs() < 1e-6 * want, "got {got}, want {want}");
+    }
+
+    #[test]
     fn a_closed_round_shell_checks_clean() {
         // A cylinder's vertices sit on its seam: its cavity lies inside it
         // though not inside the box its vertices span.

@@ -2060,6 +2060,9 @@ pub struct SweptFaceDomain {
     chain_tol: Vec<(f64, f64)>,
     chain_bounds: Vec<((f64, f64), (f64, f64))>,
     boundaries: Vec<Vec<Point3<f64>>>,
+    /// The box of each boundary polyline's samples: a query farther from
+    /// it than the boundary band is that far from the polyline.
+    boundary_boxes: Vec<(Point3<f64>, Point3<f64>)>,
     boundary_deflection: f64,
     edges: Vec<(Curve3, (f64, f64))>,
     u_bounds: (f64, f64),
@@ -2515,6 +2518,16 @@ impl SweptFaceDomain {
         } else {
             (f64::NEG_INFINITY, f64::INFINITY)
         };
+        let boundary_boxes = boundaries
+            .iter()
+            .map(|polyline| {
+                let lo = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+                let hi = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+                polyline
+                    .iter()
+                    .fold((lo, hi), |(lo, hi), p| (lo.inf(p), hi.sup(p)))
+            })
+            .collect();
         Ok(Self {
             surface,
             sense: geometry.sense,
@@ -2525,6 +2538,7 @@ impl SweptFaceDomain {
             chain_tol,
             chain_bounds,
             boundaries,
+            boundary_boxes,
             boundary_deflection,
             edges,
             u_bounds,
@@ -2841,8 +2855,16 @@ impl SweptFaceDomain {
             Err(DomainError::Missing) => return Ok(DomainSide::Outside),
             Err(e) => return Err(e),
         };
+        // A loop whose samples' box lies beyond the boundary band cannot
+        // bring the distance within it: of a plate's hundreds of holes,
+        // only those around the query are measured.
+        let band = t.linear + self.boundary_deflection;
         let mut poly_min = f64::INFINITY;
-        for polyline in &self.boundaries {
+        for (polyline, (lo, hi)) in self.boundaries.iter().zip(&self.boundary_boxes) {
+            let gap = (lo - world).sup(&(world - hi)).sup(&Vector3::zeros());
+            if gap.norm() > band {
+                continue;
+            }
             let mut best = f64::INFINITY;
             let mut prev: Option<Point3<f64>> = None;
             for p in polyline {
@@ -2883,6 +2905,12 @@ impl SweptFaceDomain {
             }
             let (qu, qv) = self.query_for_chain(chain_index, u, v);
             let (tol_u, tol_v) = self.chain_tol[chain_index];
+            // The polygon test's own box rejection, read from the stored
+            // bounds instead of a pass over the chain.
+            let ((umin, umax), (vmin, vmax)) = self.chain_bounds[chain_index];
+            if qu < umin - tol_u || qu > umax + tol_u || qv < vmin - tol_v || qv > vmax + tol_v {
+                continue;
+            }
             match polygon_relation(chain, qu, qv, tol_u, tol_v) {
                 PolygonSide::Inside => crossings += 1,
                 PolygonSide::Outside => {}
@@ -3093,7 +3121,13 @@ pub fn count_ray_crossing(
                 if span <= t.angular || (span - tau).abs() <= t.angular {
                     span = tau; // full circle (endpoints coincide within tolerance)
                 }
-                let dv = v - vc;
+                // The ray runs at the line pieces' level, a tolerance above
+                // the query: a vertex on the query's level then lies below
+                // the ray for every piece alike. An arc ending there tangent
+                // to the ray (a fillet's quarter meeting a straight side)
+                // crosses the raised ray once; at the query's own level its
+                // double root sat on the arc's end and was lost.
+                let dv = v + t.linear.max(1.0e-12) - vc;
                 if dv.abs() > r + t.linear {
                     return Ok(0);
                 }
@@ -4651,6 +4685,106 @@ mod tests {
             point_in_domain(&body, face, 3.0, 0.0, &t).unwrap(),
             DomainSide::Outside
         );
+    }
+
+    /// A plane face whose ring meets a concave quarter arc (a fillet's)
+    /// tangent to the u direction at the vertex (2, 0): the corner square
+    /// [-1, 2] x [-1, 2] less the disc of radius 2 about (2, 2).
+    fn quarter_fillet_face() -> (Body, FaceId) {
+        let mut b = BodyBuilder::new();
+        let corners = [
+            (2.0, -1.0),
+            (2.0, 0.0),
+            (0.0, 2.0),
+            (-1.0, 2.0),
+            (-1.0, -1.0),
+        ];
+        let v: Vec<_> = corners
+            .iter()
+            .map(|&(x, y)| b.add_vertex(Point3::new(x, y, 0.0)))
+            .collect();
+        let line = |b: &mut BodyBuilder, i: usize, j: usize| {
+            let (p, q) = (
+                Point3::new(corners[i].0, corners[i].1, 0.0),
+                Point3::new(corners[j].0, corners[j].1, 0.0),
+            );
+            let line = Line3::try_new(p, (q - p).normalize()).unwrap();
+            let edge = b
+                .add_edge(
+                    Curve3::Line(line),
+                    (0.0, (q - p).norm()),
+                    v[i],
+                    v[j],
+                    &tols(),
+                )
+                .unwrap();
+            EdgeUse {
+                edge,
+                sense: Sense::Forward,
+            }
+        };
+        let pi = std::f64::consts::PI;
+        let quarter = Circle3::try_new(
+            Point3::new(2.0, 2.0, 0.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            2.0,
+        )
+        .unwrap();
+        // The arc runs (0, 2) -> (2, 0) as its angle grows; the ring takes
+        // it the other way.
+        let arc = b
+            .add_edge(Curve3::Circle(quarter), (pi, 1.5 * pi), v[2], v[1], &tols())
+            .unwrap();
+        let mut uses = vec![line(&mut b, 0, 1)];
+        uses.push(EdgeUse {
+            edge: arc,
+            sense: Sense::Reversed,
+        });
+        uses.push(line(&mut b, 2, 3));
+        uses.push(line(&mut b, 3, 4));
+        uses.push(line(&mut b, 4, 0));
+        let plane = Plane::try_new(
+            Point3::origin(),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+        )
+        .unwrap();
+        let face = b
+            .add_face(Surface::Plane(plane), true, vec![Loop { uses }], &tols())
+            .unwrap();
+        (b.build(), face)
+    }
+
+    #[test]
+    fn ray_through_a_tangent_arc_end_counts_once() {
+        // From (0, 0) and (-0.5, 0) the +u ray leaves through the vertex
+        // (2, 0), where the quarter arc ends tangent to it and the straight
+        // side goes on down: one crossing. The arc's double root sat on its
+        // own end, which the half-open rule does not count, while the side
+        // straddled nothing at the query's level: the per-edge parity read
+        // the corner outside (and a fillet's cut tool lost its vertex).
+        use ocad_kernel::fast_path::{PathId, Policy, with_policy};
+        let (body, face) = quarter_fillet_face();
+        let t = tols();
+        let per_edge = Policy::GENERAL.with(PathId::SweptRingCarriers);
+        for policy in [Policy::GENERAL, per_edge, Policy::ALL] {
+            with_policy(policy, || {
+                for (u, v, want) in [
+                    (0.0, 0.0, DomainSide::Inside),
+                    (-0.5, 0.0, DomainSide::Inside),
+                    (1.5, -0.5, DomainSide::Inside),
+                    (1.0, 0.5, DomainSide::Outside),
+                    (3.0, 0.0, DomainSide::Outside),
+                ] {
+                    assert_eq!(
+                        point_in_domain(&body, face, u, v, &t).unwrap(),
+                        want,
+                        "{policy:?} at ({u}, {v})"
+                    );
+                }
+            });
+        }
     }
 
     #[test]
