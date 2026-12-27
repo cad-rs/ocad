@@ -51,16 +51,16 @@ fn room(t: &Tolerances) -> f64 {
     10.0 * t.linear
 }
 
-/// One piece of a profile, in the bottom cap's `(x, y)` frame, run
-/// counter-clockwise about the prism's axis.
+/// One piece of a planar profile: a straight segment or a circular arc.
 #[derive(Debug, Clone, Copy)]
-enum Piece {
+pub(super) enum Piece {
     Segment {
         from: Point2<f64>,
         to: Point2<f64>,
     },
-    /// An arc about `centre`, `span` radians counter-clockwise from
-    /// `from` to `to`.
+    /// An arc about `centre`, `span` radians from `from` to `to`:
+    /// counter-clockwise where `span` is positive, clockwise where it is
+    /// negative.
     Arc {
         centre: Point2<f64>,
         radius: f64,
@@ -71,32 +71,32 @@ enum Piece {
 }
 
 impl Piece {
-    fn start(&self) -> Point2<f64> {
+    pub(super) fn start(&self) -> Point2<f64> {
         match *self {
             Piece::Segment { from, .. } | Piece::Arc { from, .. } => from,
         }
     }
 
-    fn end(&self) -> Point2<f64> {
+    pub(super) fn end(&self) -> Point2<f64> {
         match *self {
             Piece::Segment { to, .. } | Piece::Arc { to, .. } => to,
         }
     }
 
     /// The unit direction of travel at `p`, a point of the piece.
-    fn tangent(&self, p: Point2<f64>) -> Vector2<f64> {
+    pub(super) fn tangent(&self, p: Point2<f64>) -> Vector2<f64> {
         match *self {
             Piece::Segment { from, to } => (to - from).normalize(),
-            Piece::Arc { centre, .. } => {
+            Piece::Arc { centre, span, .. } => {
                 let r = (p - centre).normalize();
-                Vector2::new(-r.y, r.x)
+                Vector2::new(-r.y, r.x) * span.signum()
             }
         }
     }
 
     /// Twice the area the piece sweeps about the origin, with the segment
     /// an arc cuts off.
-    fn twice_area(&self) -> f64 {
+    pub(super) fn twice_area(&self) -> f64 {
         let (a, b) = (self.start(), self.end());
         let chord = a.x * b.y - a.y * b.x;
         match *self {
@@ -107,7 +107,7 @@ impl Piece {
         }
     }
 
-    fn reversed(&self) -> Piece {
+    pub(super) fn reversed(&self) -> Piece {
         match *self {
             Piece::Segment { from, to } => Piece::Segment { from: to, to: from },
             Piece::Arc {

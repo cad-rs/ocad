@@ -576,4 +576,24 @@ mod tests {
         let off = json!({"cmd": "shell", "s": s, "open": [[-0.5, 4.0, 6.0]], "thickness": 0.25});
         assert_eq!(refused(&mut adapter, off), RefusalKind::Invalid);
     }
+
+    #[test]
+    fn a_closed_round_shell_checks_clean() {
+        // A cylinder's vertices sit on its seam: its cavity lies inside it
+        // though not inside the box its vertices span.
+        let mut adapter = Adapter::new();
+        let s = ok(
+            &mut adapter,
+            json!({"cmd": "cylinder", "frame": frame(), "radius": 5.4, "height": 4.8}),
+        );
+        let shelled = ok(
+            &mut adapter,
+            json!({"cmd": "shell", "s": s, "open": [], "thickness": 0.6}),
+        );
+        valid(&mut adapter, &shelled);
+        close(
+            volume(&mut adapter, &shelled),
+            PI * (5.4 * 5.4 * 4.8 - 4.8 * 4.8 * 3.6),
+        );
+    }
 }

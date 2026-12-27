@@ -921,37 +921,107 @@ pub fn analyze(body: &Body, options: &HealingOptions) -> HealingAnalysis {
     HealingAnalysis { defects }
 }
 
-/// Bounding box of all vertices reached by a shell's face loops.
+/// Bounding box of every edge a shell's face loops reach: lines by their
+/// ends, circle and ellipse arcs by their ends and the turning points they
+/// pass, other curves by samples along them. A curved shell's vertices
+/// alone (a cylinder's sit on its seam) bound only a sliver of it.
 fn shell_bounds(body: &Body, shell: ShellId) -> Option<([f64; 3], [f64; 3])> {
     let faces = body.topo().shell_faces(shell)?;
     let mut min = [f64::INFINITY; 3];
     let mut max = [f64::NEG_INFINITY; 3];
     let mut any = false;
+    let mut seen = BTreeSet::new();
+    let mut add = |point: Point3<f64>| {
+        any = true;
+        for k in 0..3 {
+            min[k] = min[k].min(point[k]);
+            max[k] = max[k].max(point[k]);
+        }
+    };
     for use_ in faces {
         let loops = body.topo().face_loops(use_.face)?;
         for loop_ in loops {
             for edge in &loop_.uses {
+                if !seen.insert(edge.edge) {
+                    continue;
+                }
                 for vertex in [
                     body.topo().edge_start(edge.edge),
                     body.topo().edge_end(edge.edge),
-                ] {
-                    let Some(vertex) = vertex else {
-                        continue;
-                    };
-                    let Ok(point) = body.point(vertex) else {
-                        continue;
-                    };
-                    any = true;
-                    for k in 0..3 {
-                        let value = point[k];
-                        min[k] = min[k].min(value);
-                        max[k] = max[k].max(value);
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if let Ok(point) = body.point(vertex) {
+                        add(point);
                     }
+                }
+                let Ok(geometry) = body.edge(edge.edge) else {
+                    continue;
+                };
+                if geometry.degenerated {
+                    continue;
+                }
+                for point in edge_extremes(&geometry.curve, geometry.range) {
+                    add(point);
                 }
             }
         }
     }
     any.then_some((min, max))
+}
+
+/// The points of a curve over `range` that reach its bounding box beyond
+/// its ends.
+fn edge_extremes(curve: &Curve3, range: (f64, f64)) -> Vec<Point3<f64>> {
+    let (lo, hi) = (range.0.min(range.1), range.0.max(range.1));
+    // `center + a cos t · x + b sin t · y` turns along each axis where
+    // `t` is the phase of `(a x_k, b y_k)`, or half a turn on.
+    let conic = |center: Point3<f64>,
+                 x: nalgebra::Vector3<f64>,
+                 y: nalgebra::Vector3<f64>,
+                 a: f64,
+                 b: f64| {
+        let mut points = Vec::new();
+        for k in 0..3 {
+            let phase = ocad_math::deterministic::atan2(b * y[k], a * x[k]);
+            for base in [phase, phase + std::f64::consts::PI] {
+                let turn = std::f64::consts::TAU;
+                let t = base + turn * ((lo - base) / turn).ceil();
+                if t <= hi {
+                    let (c, s) = (
+                        ocad_math::deterministic::cos(t),
+                        ocad_math::deterministic::sin(t),
+                    );
+                    points.push(center + x * (a * c) + y * (b * s));
+                }
+            }
+        }
+        points
+    };
+    match curve {
+        Curve3::Line(_) => Vec::new(),
+        Curve3::Circle(circle) => conic(
+            circle.center(),
+            circle.x_dir(),
+            circle.y_dir(),
+            circle.radius(),
+            circle.radius(),
+        ),
+        Curve3::Ellipse(ellipse) => conic(
+            ellipse.center(),
+            ellipse.x_dir(),
+            ellipse.y_dir(),
+            ellipse.major_radius(),
+            ellipse.minor_radius(),
+        ),
+        _ => {
+            const SAMPLES: usize = 16;
+            (1..SAMPLES)
+                .filter_map(|k| curve.point(lo + (hi - lo) * k as f64 / SAMPLES as f64).ok())
+                .collect()
+        }
+    }
 }
 
 /// Validates a body (H-10): returns `Ok` when no validity failure is found.
@@ -3764,6 +3834,51 @@ mod tests {
             // x = 2, outward +x
             [p(2., 0., 0.), p(2., 2., 0.), p(2., 2., 2.), p(2., 0., 2.)],
         ]
+    }
+
+    #[test]
+    fn curved_edges_bound_their_shell_by_their_turning_points() {
+        let circle =
+            Circle3::try_new(Point3::new(1.0, 2.0, 3.0), Vector3::x(), Vector3::y(), 2.0).unwrap();
+        let bounds = |range: (f64, f64)| {
+            let curve = Curve3::Circle(circle.clone());
+            let mut points = edge_extremes(&curve, range);
+            points.push(curve.point(range.0).unwrap());
+            points.push(curve.point(range.1).unwrap());
+            let mut min = [f64::INFINITY; 3];
+            let mut max = [f64::NEG_INFINITY; 3];
+            for p in points {
+                for k in 0..3 {
+                    min[k] = min[k].min(p[k]);
+                    max[k] = max[k].max(p[k]);
+                }
+            }
+            (min, max)
+        };
+        let near = |a: [f64; 3], b: [f64; 3]| (0..3).all(|k| (a[k] - b[k]).abs() < 1.0e-12);
+        // A whole turn spans the circle's box, whatever its start.
+        let (min, max) = bounds((0.0, std::f64::consts::TAU));
+        assert!(
+            near(min, [-1.0, 0.0, 3.0]) && near(max, [3.0, 4.0, 3.0]),
+            "{min:?} {max:?}"
+        );
+        let (min, max) = bounds((1.0, 1.0 + std::f64::consts::TAU));
+        assert!(
+            near(min, [-1.0, 0.0, 3.0]) && near(max, [3.0, 4.0, 3.0]),
+            "{min:?} {max:?}"
+        );
+        // A quarter turn from +x to +y passes no turning point inside.
+        let (min, max) = bounds((0.0, std::f64::consts::FRAC_PI_2));
+        assert!(
+            near(min, [1.0, 2.0, 3.0]) && near(max, [3.0, 4.0, 3.0]),
+            "{min:?} {max:?}"
+        );
+        // Half a turn from +y over -x passes the leftmost point.
+        let (min, max) = bounds((std::f64::consts::FRAC_PI_2, 1.5 * std::f64::consts::PI));
+        assert!(
+            near(min, [-1.0, 0.0, 3.0]) && near(max, [1.0, 4.0, 3.0]),
+            "{min:?} {max:?}"
+        );
     }
 
     #[test]

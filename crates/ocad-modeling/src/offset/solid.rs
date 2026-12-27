@@ -4394,13 +4394,19 @@ fn shell_operation(
                     .map_err(|_| OffsetError::NoCavity { thickness })?;
                 (outer, body.clone(), outer_volume - original_volume)
             } else {
-                let inner = super::offset_solid(body, -thickness, &round_options, tolerances)
-                    .map_err(|error| match error {
-                        OffsetError::NoMaterial { .. }
-                        | OffsetError::Collapsed { .. }
-                        | OffsetError::Folded { .. } => OffsetError::NoCavity { thickness },
-                        other => other,
-                    })?;
+                // A solid of revolution shrinks in closed form; any other
+                // by the general offset.
+                let revolved = super::revolved::grown_revolved(body, -thickness, tolerances);
+                let inner = match revolved {
+                    Some((inner, _)) => Ok(inner),
+                    None => super::offset_solid(body, -thickness, &round_options, tolerances),
+                }
+                .map_err(|error| match error {
+                    OffsetError::NoMaterial { .. }
+                    | OffsetError::Collapsed { .. }
+                    | OffsetError::Folded { .. } => OffsetError::NoCavity { thickness },
+                    other => other,
+                })?;
                 let inner_volume = ocad_topoalgo::solid_volume(&inner, SolidId(0), tolerances)
                     .map_err(|_| OffsetError::NoCavity { thickness })?;
                 (body.clone(), inner, original_volume - inner_volume)
@@ -4897,11 +4903,13 @@ fn try_open_cylinder_tube(
         .map_err(|_| OffsetError::InvalidResult {
             reason: "open tube outer face construction failed",
         })?;
+    // The inner wall faces the axis: its loop runs clockwise about the
+    // cylinder's own normal.
     let inner_surface = Surface::Cylinder(inner_surface);
     let inner_face = builder
         .add_face(
             inner_surface.clone(),
-            true,
+            false,
             vec![Loop {
                 uses: vec![
                     EdgeUse {
@@ -5112,6 +5120,7 @@ fn shell_wall_circle(
     })
 }
 
+/// The cone through two coaxial circles.
 fn cone_surface_from_circles(
     bottom: &Circle3,
     top: &Circle3,
@@ -5160,8 +5169,12 @@ fn cone_surface_from_circles(
             atan2(rate, 1.0),
         )
     };
+    // A right-handed frame about the cone's own axis, which runs against
+    // `axis` where the cone narrows along it: a file's placement carries no
+    // other, and a left-handed one reads back with `u` turning the other way.
+    let y_dir = if slope < 0.0 { -y_ref } else { y_ref };
     let cone =
-        ocad_geom::Cone::try_new(apex, cone_axis, x_ref, y_ref, semi_angle).map_err(|_| {
+        ocad_geom::Cone::try_new(apex, cone_axis, x_ref, y_dir, semi_angle).map_err(|_| {
             OffsetError::InvalidResult {
                 reason: "cone shell surface is invalid",
             }
@@ -5997,11 +6010,13 @@ fn try_open_cylinder_shell(
         .map_err(|_| OffsetError::InvalidResult {
             reason: "open cylinder outer face construction failed",
         })?;
+    // The inner wall faces the axis: its loop runs clockwise about the
+    // cylinder's own normal.
     let inner_surface = Surface::Cylinder(inner_surface);
     let inner_face = builder
         .add_face(
             inner_surface.clone(),
-            true,
+            false,
             vec![Loop {
                 uses: vec![
                     EdgeUse {
@@ -6603,6 +6618,26 @@ fn build_solid_with_displacements(
     super::offset_faces_impl(body, &entries, options, tolerances, true).map(|(body, _)| body)
 }
 
+/// A loop over copied `edges`, run backward where `reverse`.
+fn copied_loop(loop_: &Loop, edges: &[EdgeId], reverse: bool) -> Loop {
+    let mut uses: Vec<EdgeUse> = loop_
+        .uses
+        .iter()
+        .map(|use_| EdgeUse {
+            edge: edges[use_.edge.0 as usize],
+            sense: if reverse {
+                use_.sense.flipped()
+            } else {
+                use_.sense
+            },
+        })
+        .collect();
+    if reverse {
+        uses.reverse();
+    }
+    Loop { uses }
+}
+
 fn copy_body_faces(
     builder: &mut BodyBuilder,
     source: &Body,
@@ -6694,17 +6729,10 @@ fn copy_body_faces(
                 entity: EntityRef::Face(face),
             })?
             .iter()
-            .map(|loop_| Loop {
-                uses: loop_
-                    .uses
-                    .iter()
-                    .map(|use_| EdgeUse {
-                        edge: edges[use_.edge.0 as usize],
-                        sense: use_.sense,
-                    })
-                    .collect(),
-            })
+            .map(|loop_| copied_loop(loop_, &edges, reverse_sense))
             .collect();
+        // `sense` states which way the loops run about the surface normal:
+        // a face turned inside out turns its loops with it.
         let mapped = builder.add_face_unchecked(
             geometry.surface.clone(),
             geometry.sense ^ reverse_sense,
@@ -6723,16 +6751,7 @@ fn copy_body_faces(
             })?;
         if let Some(internal) = source.topo().face_internal_loops(face) {
             for loop_ in internal {
-                let mapped_loop = Loop {
-                    uses: loop_
-                        .uses
-                        .iter()
-                        .map(|use_| EdgeUse {
-                            edge: edges[use_.edge.0 as usize],
-                            sense: use_.sense,
-                        })
-                        .collect(),
-                };
+                let mapped_loop = copied_loop(loop_, &edges, reverse_sense);
                 builder
                     .add_internal_loop(mapped, mapped_loop)
                     .map_err(|_| OffsetError::InvalidResult {
@@ -7318,7 +7337,23 @@ fn build_rounded_apex_cone(
 
 /// Outward rounded solid offset: the sharp offset followed by a constant
 /// fillet of the same radius along every convex edge of that offset.
+/// The round offset; where the general construction fails on a solid of
+/// revolution, its meridian grown in closed form instead.
 pub(super) fn offset_solid_round_with_records(
+    body: &Body,
+    distance: f64,
+    options: &OffsetOptions,
+    tolerances: &Tolerances,
+) -> Result<(Body, Vec<OffsetSheetRecord>), OffsetError> {
+    match offset_solid_round_general(body, distance, options, tolerances) {
+        Err(error) if distance > tolerances.linear => {
+            super::revolved::grown_revolved(body, distance, tolerances).ok_or(error)
+        }
+        other => other,
+    }
+}
+
+fn offset_solid_round_general(
     body: &Body,
     distance: f64,
     options: &OffsetOptions,

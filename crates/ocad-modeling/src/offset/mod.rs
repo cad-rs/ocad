@@ -29,6 +29,7 @@ use thiserror::Error;
 
 mod drilled;
 mod prism_shell;
+mod revolved;
 mod solid;
 pub use solid::{
     NothingHollowed, OffsetSpec, ShellOptions, ThickenSide, offset_by_spec, shell, thicken,
@@ -8735,6 +8736,141 @@ mod solid_tests {
             (measured - expected).abs() < 1.0e-4,
             "outward open cylinder volume={measured} expected={expected}"
         );
+    }
+
+    /// `body` written to STEP and read back.
+    fn through_step(body: &Body) -> Body {
+        let text = ocad_step::write_step(&[body], &ocad_step::StepWriteOptions::default()).unwrap();
+        let mut driver = ocad_step::Driver::new();
+        let mut mapper = ocad_step::GeometryMapper::new();
+        driver.feed(text.as_bytes(), &mut mapper).unwrap();
+        driver.finish(&mut mapper).unwrap();
+        let file = mapper.finalize().unwrap();
+        file.instantiated_bodies(&tols()).unwrap().remove(0)
+    }
+
+    /// The largest gap between an edge and any pcurve of it.
+    fn worst_pcurve_gap(body: &Body) -> f64 {
+        let mut worst = 0.0f64;
+        for f in 0..body.topo().len_faces() as u32 {
+            let geometry = body.face(FaceId(f)).unwrap();
+            for pcurve in &geometry.pcurves {
+                let edge = body.edge(pcurve.edge).unwrap();
+                if edge.degenerated {
+                    continue;
+                }
+                let (lo, hi) = (
+                    pcurve.range.0.min(pcurve.range.1),
+                    pcurve.range.0.max(pcurve.range.1),
+                );
+                for k in 0..=8 {
+                    let at = edge.range.0 + (edge.range.1 - edge.range.0) * k as f64 / 8.0;
+                    let uv = pcurve.curve.point(at.clamp(lo, hi));
+                    let on = geometry.surface.point(uv.x, uv.y).unwrap();
+                    worst = worst.max((on - edge.curve.point(at).unwrap()).norm());
+                }
+            }
+        }
+        worst
+    }
+
+    /// Every plane, cylinder and cone face's loops run counter-clockwise
+    /// about its surface's normal where its sense says so: outer loops
+    /// positive and holes negative, read along the face's own normal.
+    fn loops_agree_with_senses(body: &Body) {
+        for index in 0..body.topo().len_faces() as u32 {
+            let face = FaceId(index);
+            let geometry = body.face(face).unwrap();
+            for (k, &outer) in geometry.outer.iter().enumerate() {
+                let area = match &geometry.surface {
+                    Surface::Plane(plane) => ocad_topoalgo::domain::planar_loop_area_along(
+                        body,
+                        face,
+                        k,
+                        body.face_outward_normal(face, plane.normal()),
+                    )
+                    .unwrap(),
+                    Surface::Cylinder(_) | Surface::Cone(_) => {
+                        let uv = ocad_topoalgo::domain::loop_uv_signed_area(body, face, k).unwrap();
+                        if geometry.sense { uv } else { -uv }
+                    }
+                    _ => continue,
+                };
+                assert_eq!(area > 0.0, outer, "face {index} loop {k}: area {area}");
+            }
+        }
+    }
+
+    #[test]
+    fn closed_round_shells_keep_the_cavity_their_inner_offset_leaves() {
+        let mut options = shell_options();
+        options.join = OffsetJoin::Round;
+        let sharp = OffsetOptions {
+            join: OffsetJoin::Sharp,
+            certify: false,
+        };
+        let t = 0.25;
+        for solid in [
+            ocad_build::prim::cone_solid(4.2, 2.3, 3.3).unwrap(),
+            ocad_build::prim::cone_solid(2.3, 4.2, 3.3).unwrap(),
+            cylinder_solid(3.0, 4.0).unwrap(),
+            box_solid([0.0, 0.0, 0.0], 3.0, 2.0, 2.5).unwrap(),
+        ] {
+            let inner = offset_solid(&solid, -t, &sharp, &tols()).unwrap();
+            let shelled = shell(&solid, &[], t, &options, &tols()).unwrap();
+            loops_agree_with_senses(&shelled);
+            let want = volume(&solid) - volume(&inner);
+            let got = volume(&shelled);
+            assert!(
+                (got - want).abs() <= 1.0e-8 * want,
+                "volume {got}, want {want}"
+            );
+            // Left-handed carriers (a narrowing cone's) read back alike.
+            for body in [&solid, &shelled] {
+                let back = through_step(body);
+                loops_agree_with_senses(&back);
+                let gap = worst_pcurve_gap(&back);
+                assert!(gap <= 1.0e-7, "pcurve gap {gap} after STEP");
+                let (before, after) = (volume(body), volume(&back));
+                assert!(
+                    (before - after).abs() <= 1.0e-8 * before,
+                    "volume {before} -> {after}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn open_round_shells_pass_through_step() {
+        let mut options = shell_options();
+        options.join = OffsetJoin::Round;
+        let cylinder = cylinder_solid(3.0, 5.0).unwrap();
+        let cone = ocad_build::prim::cone_solid(4.0, 2.5, 5.0).unwrap();
+        let widening = ocad_build::prim::cone_solid(2.5, 4.0, 5.0).unwrap();
+        let mut cases = Vec::new();
+        for solid in [&cylinder, &cone, &widening] {
+            cases.push((solid, vec![top_face(solid)]));
+        }
+        // Open at both ends: a tube.
+        let caps: Vec<FaceId> = (0..cylinder.topo().len_faces() as u32)
+            .map(FaceId)
+            .filter(|&f| matches!(cylinder.face(f).unwrap().surface, Surface::Plane(_)))
+            .collect();
+        cases.push((&cylinder, caps));
+        for (solid, open) in cases {
+            let shelled = shell(solid, &open, 0.6, &options, &tols()).unwrap();
+            loops_agree_with_senses(&shelled);
+            assert!(worst_pcurve_gap(&shelled) <= 1.0e-7);
+            let back = through_step(&shelled);
+            loops_agree_with_senses(&back);
+            let gap = worst_pcurve_gap(&back);
+            assert!(gap <= 1.0e-7, "pcurve gap {gap} after STEP");
+            let (before, after) = (volume(&shelled), volume(&back));
+            assert!(
+                (before - after).abs() <= 1.0e-8 * before,
+                "volume {before} -> {after}"
+            );
+        }
     }
 
     #[test]

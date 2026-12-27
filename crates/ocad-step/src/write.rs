@@ -2966,11 +2966,19 @@ impl<'a> BodyWriter<'a> {
         reverse_surface: bool,
     ) -> Result<(u64, bool, bool), WriteError> {
         let negative_cone = surface_is_negative_cone(&face.surface);
+        // The file's frame is right-handed: a left-handed carrier is written
+        // with its `u` turning the other way (its normal, which the face's
+        // sense refers to, points away from the axis either way), and a
+        // negative cone with its axis reversed, which reflects both
+        // parameters.
+        let reflect_u = negative_cone ^ surface_is_mirrored(&face.surface);
+        let reflect_v = negative_cone;
         match face.window {
             Some((mut u1, mut u2, mut v1, mut v2)) => {
                 let basis = self.write_surface(&face.surface)?;
-                if negative_cone {
-                    let (ruf, rus, rvf, rvs) = surface_reflection_affine(&face.surface, true, true);
+                if reflect_u || reflect_v {
+                    let (ruf, rus, rvf, rvs) =
+                        surface_reflection_affine(&face.surface, reflect_u, reflect_v);
                     (u1, u2, v1, v2) = (
                         rus + ruf * u1,
                         rus + ruf * u2,
@@ -2991,8 +2999,8 @@ impl<'a> BodyWriter<'a> {
                     let v_sense = if periodic_v { true } else { v2 > v1 };
                     (u_sense, v_sense)
                 };
-                let reverse_u = trimmed_axis_flip(periodic_u, u_sense, u1, u2) ^ negative_cone;
-                let reverse_v = trimmed_axis_flip(periodic_v, v_sense, v1, v2) ^ negative_cone;
+                let reverse_u = trimmed_axis_flip(periodic_u, u_sense, u1, u2) ^ reflect_u;
+                let reverse_v = trimmed_axis_flip(periodic_v, v_sense, v1, v2) ^ reflect_v;
                 Ok((
                     self.builder.add_dedup(format!(
                         "RECTANGULAR_TRIMMED_SURFACE('',#{basis},{bounds},{},{})",
@@ -3011,15 +3019,11 @@ impl<'a> BodyWriter<'a> {
                 }
                 Ok((
                     self.write_oriented_surface(&face.surface)?,
-                    negative_cone,
-                    negative_cone,
+                    reflect_u,
+                    reflect_v,
                 ))
             }
-            None => Ok((
-                self.write_surface(&face.surface)?,
-                negative_cone,
-                negative_cone,
-            )),
+            None => Ok((self.write_surface(&face.surface)?, reflect_u, reflect_v)),
         }
     }
 
@@ -3046,8 +3050,11 @@ impl<'a> BodyWriter<'a> {
                     else {
                         continue;
                     };
-                    let curve =
-                        self.write_pcurve_curve(pcurve, &face.surface, reverse_u, reverse_v)?;
+                    let Some(curve) =
+                        self.write_pcurve_curve(pcurve, &face.surface, reverse_u, reverse_v)?
+                    else {
+                        continue;
+                    };
                     let representation = self.builder.add_dedup(format!(
                         "DEFINITIONAL_REPRESENTATION('',(#{curve}),#{})",
                         self.context_2d
@@ -3074,25 +3081,35 @@ impl<'a> BodyWriter<'a> {
     }
 
     /// A pcurve's 2D carrier in file parameter units: the kernel parameter
-    /// values divided by the surface's parameter factors.
+    /// values divided by the surface's parameter factors. `None` for a
+    /// plane's circle or ellipse that turns clockwise in its own frame: a
+    /// file's two-dimensional placement is right-handed, so the curve would
+    /// read back turning the other way, and a plane's own parameters place
+    /// the edge without it.
     fn write_pcurve_curve(
         &mut self,
         pcurve: &ocad_brep::Pcurve,
         surface: &Surface,
         reverse_u: bool,
         reverse_v: bool,
-    ) -> Result<u64, WriteError> {
+    ) -> Result<Option<u64>, WriteError> {
         let (uf, vf) = pcurve_factors(surface, self.builder.unit_scale);
-        if reverse_u || reverse_v {
+        let reflected;
+        let curve = if reverse_u || reverse_v {
             let (ruf, rus, rvf, rvs) = surface_reflection_affine(surface, reverse_u, reverse_v);
-            let reflected =
+            reflected =
                 crate::brep::transform_pcurve(&pcurve.curve, ruf, rus, rvf, rvs, pcurve.range)
                     .ok_or(WriteError::UnsupportedGeometry(
                         "reversed pcurve reflection",
                     ))?;
-            return self.write_curve2(&reflected, (uf, vf), pcurve.range);
+            &reflected
+        } else {
+            &pcurve.curve
+        };
+        if matches!(surface, Surface::Plane(_)) && turns_clockwise(curve) {
+            return Ok(None);
         }
-        self.write_curve2(&pcurve.curve, (uf, vf), pcurve.range)
+        self.write_curve2(curve, (uf, vf), pcurve.range).map(Some)
     }
 
     /// A 2D carrier. Lines are written as degree-1 B-spline segments so the
@@ -3805,6 +3822,20 @@ fn surface_parameter_periodicity(surface: &Surface) -> (bool, bool) {
 /// Whether the kernel carrier is a cone opening against its axis, which
 /// cannot be written as a STEP semi-angle; its canonical form reverses the
 /// axis and reflects both surface parameters.
+/// Whether an elementary carrier's frame is left-handed (`x × y` against
+/// its axis): a file's placement can only be right-handed, so such a
+/// carrier is written with `u` turning the other way, and its pcurves
+/// with it. Offset carriers are left as they are.
+fn surface_is_mirrored(surface: &Surface) -> bool {
+    match surface {
+        Surface::Cylinder(c) => c.x_dir().cross(&c.y_dir()).dot(&c.axis()) < 0.0,
+        Surface::Cone(c) => c.x_dir().cross(&c.y_dir()).dot(&c.axis()) < 0.0,
+        Surface::Sphere(s) => s.x_dir().cross(&s.y_dir()).dot(&s.z_dir()) < 0.0,
+        Surface::Torus(s) => s.x_dir().cross(&s.y_dir()).dot(&s.z_dir()) < 0.0,
+        _ => false,
+    }
+}
+
 fn surface_is_negative_cone(surface: &Surface) -> bool {
     match surface {
         Surface::Cone(cone) => cone.semi_angle() < 0.0,
@@ -3866,6 +3897,18 @@ fn surface_v_reversal_center(surface: &Surface) -> f64 {
 
 /// The affine reflection of kernel surface parameters matching a reversed
 /// trimmed-surface axis, as `(uf, us, vf, vs)` with `q' = s + f*q`.
+/// Whether a 2D circle or ellipse, bare or trimmed, turns clockwise in its
+/// own frame (its `y` direction a quarter turn clockwise from its `x`).
+fn turns_clockwise(curve: &Curve2) -> bool {
+    let left = |x: Vector2<f64>, y: Vector2<f64>| x.x * y.y - x.y * y.x < 0.0;
+    match curve {
+        Curve2::Circle(circle) => left(circle.x_dir(), circle.y_dir()),
+        Curve2::Ellipse(ellipse) => left(ellipse.x_dir(), ellipse.y_dir()),
+        Curve2::Trimmed(trimmed) => turns_clockwise(&trimmed.basis),
+        _ => false,
+    }
+}
+
 fn surface_reflection_affine(
     surface: &Surface,
     reverse_u: bool,
