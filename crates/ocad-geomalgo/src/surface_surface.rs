@@ -2620,8 +2620,14 @@ impl CyCyEquation {
     }
 
     fn params(&self, u1: f64, sign: f64) -> (f64, f64, f64) {
+        self.params_with_g(u1, sign, self.g(u1))
+    }
+
+    /// [`Self::params`] with `g(u1)` given: at a joint of the two branches
+    /// (`g = ±1`) the caller passes the exact value.
+    fn params_with_g(&self, u1: f64, sign: f64, g: f64) -> (f64, f64, f64) {
         use ocad_math::deterministic::{acos, cos, sin};
-        let g = self.g(u1).clamp(-1.0, 1.0);
+        let g = g.clamp(-1.0, 1.0);
         let u2 = self.phi2 + sign * acos(g);
         let r =
             self.a1 * cos(u1) + self.b1 * sin(u1) + self.a2 * cos(u2) + self.b2 * sin(u2) + self.d;
@@ -2986,9 +2992,22 @@ fn cylinder_cylinder_general(
     let scale = a_cyl.radius().max(b_cyl.radius());
     let v_eps_a = 1.0e-9 * (1.0 + wa.v.0.abs().min(f64::MAX).max(wa.v.1.abs().min(f64::MAX)));
     let v_eps_b = 1.0e-9 * (1.0 + wb.v.0.abs().min(f64::MAX).max(wb.v.1.abs().min(f64::MAX)));
+    // Where `g = ±1` the two branches meet. There the rounding of `g` grows
+    // into the branch term as its square root (`acos(1 - e)` is about
+    // `sqrt(2e)`), so the two branches, each evaluated at the same joint,
+    // ended a few 1e-7 apart along the curve, beyond the vertex tolerance:
+    // the section loop stayed open and the solid between went missing.
+    // The joints read `g` exactly.
+    let joints: Vec<(f64, f64)> = [1.0f64, -1.0]
+        .into_iter()
+        .flat_map(|val| {
+            cycy_g_roots(eq, val, ulo, uhi)
+                .into_iter()
+                .map(move |u| (u, val))
+        })
+        .collect();
     let mut cuts = vec![ulo, uhi];
-    cuts.extend(cycy_g_roots(eq, 1.0, ulo, uhi));
-    cuts.extend(cycy_g_roots(eq, -1.0, ulo, uhi));
+    cuts.extend(joints.iter().map(|&(u, _)| u));
     cuts.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
     let mut uniq: Vec<f64> = Vec::new();
     for c in cuts {
@@ -3111,7 +3130,11 @@ fn cylinder_cylinder_general(
                     continue;
                 }
                 let point_eval = |u: f64| -> Option<Point3<f64>> {
-                    let (u2, v1, _) = eq.params(u, sign);
+                    let joint = joints.iter().find(|&&(at, _)| at.to_bits() == u.to_bits());
+                    let (u2, v1, _) = match joint {
+                        Some(&(_, g)) => eq.params_with_g(u, sign, g),
+                        None => eq.params(u, sign),
+                    };
                     if !(u2.is_finite() && v1.is_finite()) {
                         return None;
                     }
@@ -3529,6 +3552,59 @@ mod tests {
             ),
             Ok(SurfacePairResult::Same)
         ));
+    }
+
+    #[test]
+    fn crossing_cylinder_branches_meet_at_one_point() {
+        // Two cylinders whose axes pass 7.4 apart: the section runs on two
+        // branches over the first cylinder's angle, meeting where it turns
+        // along that cylinder's rulings. Each branch's end there was a few
+        // 1e-7 from the other's, the section loop stayed open, and the
+        // pair's intersection came out empty.
+        let c1 = Cylinder::try_new(point![0.0, 0.0, -15.0], Z, X, Y, 5.6605865794015955).unwrap();
+        let c2 = Cylinder::try_new(
+            point![-2.8381537957170657, 10.495971657141283, 11.906059768077657],
+            vector![0.5261751756221273, -0.3265352439396138, -0.7851843216877934],
+            vector![0.8503762017830836, 0.20204556402975107, 0.4858373241084678],
+            vector![
+                -2.7755575615628914e-17,
+                -0.9233376005130501,
+                0.3839891606267075
+            ],
+            5.949168582838241,
+        )
+        .unwrap();
+        let window = Some((0.0, std::f64::consts::TAU, 0.0, 30.0));
+        let r = intersect_analytic_in(
+            &AnalyticSurface::Cylinder(c1),
+            &AnalyticSurface::Cylinder(c2),
+            &tols(),
+            window,
+            window,
+        )
+        .unwrap();
+        let SurfacePairResult::Curves(curves) = r else {
+            panic!("expected curves, got {r:?}");
+        };
+        let mut ends = Vec::new();
+        for curve in &curves {
+            let SectionCurve::Spline(spline) = curve else {
+                continue;
+            };
+            let (t0, t1) = spline.domain();
+            ends.push(spline.point(t0).unwrap());
+            ends.push(spline.point(t1).unwrap());
+        }
+        assert!(ends.len() >= 4, "{} ends", ends.len());
+        let mut joints = 0;
+        for (i, p) in ends.iter().enumerate() {
+            for q in &ends[i + 1..] {
+                let gap = (p - q).norm();
+                assert!(gap < 1.0e-12 || gap > 1.0e-5, "ends {gap:e} apart");
+                joints += usize::from(gap < 1.0e-12);
+            }
+        }
+        assert!(joints >= 2, "{joints} joints");
     }
 
     #[test]
