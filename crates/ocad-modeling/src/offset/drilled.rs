@@ -135,10 +135,10 @@ pub(super) fn grown_drilled(
     }
 }
 
-type Read<T> = Result<T, &'static str>;
+pub(super) type Read<T> = Result<T, &'static str>;
 
 /// Points along an edge, evenly in its parameter.
-fn edge_points(body: &Body, edge: EdgeId) -> Read<Vec<Point3<f64>>> {
+pub(super) fn edge_points(body: &Body, edge: EdgeId) -> Read<Vec<Point3<f64>>> {
     let geometry = body.edge(edge).map_err(|_| "an edge has no geometry")?;
     if geometry.degenerated {
         return Err("a degenerate edge");
@@ -154,12 +154,12 @@ fn edge_points(body: &Body, edge: EdgeId) -> Read<Vec<Point3<f64>>> {
         .collect()
 }
 
-fn vertex_point(body: &Body, vertex: VertexId) -> Read<Point3<f64>> {
+pub(super) fn vertex_point(body: &Body, vertex: VertexId) -> Read<Point3<f64>> {
     body.point(vertex).map_err(|_| "a vertex has no point")
 }
 
 /// The faces using each edge, once per use.
-fn edge_faces(body: &Body) -> Read<BTreeMap<EdgeId, Vec<FaceId>>> {
+pub(super) fn edge_faces(body: &Body) -> Read<BTreeMap<EdgeId, Vec<FaceId>>> {
     let mut uses: BTreeMap<EdgeId, Vec<FaceId>> = BTreeMap::new();
     for index in 0..body.topo().len_faces() as u32 {
         let face = FaceId(index);
@@ -615,49 +615,7 @@ fn build(
         super::solid::offset_solid_round_with_records(&block, distance, options, t)
             .map_err(|_| "the block does not grow")?;
     let mut out = BodyBuilder::new();
-    let vertices: Vec<VertexId> = (0..grown.topo().len_vertices() as u32)
-        .map(|index| {
-            let vertex = VertexId(index);
-            let point = vertex_point(&grown, vertex)?;
-            let tol = grown.vertex_tolerance(vertex).unwrap_or(t.linear);
-            Ok(out.add_vertex_with_tolerance(point, tol))
-        })
-        .collect::<Read<_>>()?;
-    let mut edges = Vec::with_capacity(grown.topo().len_edges());
-    for index in 0..grown.topo().len_edges() as u32 {
-        let edge = EdgeId(index);
-        let geometry = grown
-            .edge(edge)
-            .map_err(|_| "a grown edge has no geometry")?;
-        let start = grown
-            .topo()
-            .edge_start(edge)
-            .ok_or("a grown edge has no start")?;
-        let end = grown
-            .topo()
-            .edge_end(edge)
-            .ok_or("a grown edge has no end")?;
-        let (start, end) = (vertices[start.0 as usize], vertices[end.0 as usize]);
-        let mapped = if geometry.degenerated {
-            out.add_degenerated_edge(
-                start,
-                &Tolerances {
-                    linear: geometry.tolerance,
-                    angular: t.angular,
-                },
-            )
-        } else {
-            out.add_edge_unchecked(
-                geometry.curve.clone(),
-                geometry.range,
-                start,
-                end,
-                geometry.tolerance,
-            )
-        }
-        .map_err(|_| "a grown edge cannot be copied")?;
-        edges.push(mapped);
-    }
+    let (_, edges) = copy_vertices_and_edges(&mut out, &grown, t)?;
     // Each moved cap of the grown block, and the loop opening it.
     let mut openings: BTreeMap<FaceId, Vec<Loop>> = BTreeMap::new();
     let mut new_faces: Vec<(FaceId, FaceId, SheetRole)> = Vec::new();
@@ -824,84 +782,7 @@ fn build(
         }
     }
     // The grown block's faces, the moved caps opened.
-    let mut faces = Vec::with_capacity(grown.topo().len_faces() + pending.len());
-    for index in 0..grown.topo().len_faces() as u32 {
-        let face = FaceId(index);
-        let geometry = grown
-            .face(face)
-            .map_err(|_| "a grown face has no geometry")?;
-        let mut loops: Vec<Loop> = grown
-            .topo()
-            .face_loops(face)
-            .ok_or("a grown face has no loops")?
-            .iter()
-            .map(|loop_| Loop {
-                uses: loop_
-                    .uses
-                    .iter()
-                    .map(|u| EdgeUse {
-                        edge: edges[u.edge.0 as usize],
-                        sense: u.sense,
-                    })
-                    .collect(),
-            })
-            .collect();
-        let mut outer = geometry.outer.clone();
-        outer.resize(loops.len(), false);
-        if let Some(extra) = openings.get(&face) {
-            outer.extend(std::iter::repeat_n(false, extra.len()));
-            loops.extend(extra.iter().cloned());
-        }
-        let mapped = out
-            .add_face(geometry.surface.clone(), geometry.sense, loops, t)
-            .map_err(|_| "a grown face cannot be copied")?;
-        if mapped != face {
-            return Err("the grown faces are not copied in order");
-        }
-        out.set_face_window(mapped, geometry.window)
-            .and_then(|()| out.set_face_outer(mapped, outer))
-            .map_err(|_| "a grown face's bounds cannot be copied")?;
-        if grown
-            .topo()
-            .face_internal_loops(face)
-            .is_some_and(|loops| !loops.is_empty())
-        {
-            return Err("a grown face with internal loops");
-        }
-        for pcurve in &geometry.pcurves {
-            out.add_face_pcurve_with_sense(
-                mapped,
-                edges[pcurve.edge.0 as usize],
-                pcurve.curve.clone(),
-                pcurve.range,
-                pcurve.sense,
-            )
-            .map_err(|_| "a grown face's pcurve cannot be copied")?;
-        }
-        // The opening's rim takes no pcurve: a plane's own parameters place
-        // it, and a clockwise circle in a plane's frame has no form in a
-        // two-dimensional placement a file can carry.
-        faces.push(FaceUse {
-            face: mapped,
-            sense: Sense::Forward,
-        });
-    }
-    let grown_shell = grown
-        .solid(SolidId(0))
-        .ok()
-        .and_then(|solid| {
-            grown
-                .topo()
-                .shell_faces(solid.shell)
-                .map(<[FaceUse]>::to_vec)
-        })
-        .ok_or("the grown block has no shell")?;
-    for use_ in &grown_shell {
-        faces[use_.face.0 as usize].sense = use_.sense;
-    }
-    if grown_shell.len() != faces.len() {
-        return Err("the grown block's shell does not hold its faces");
-    }
+    let mut faces = copy_faces(&mut out, &grown, &edges, &openings, t)?;
     for face in pending {
         let loop_ = Loop {
             uses: face
@@ -1060,7 +941,7 @@ fn grown_cap(grown: &Body, end: &End, d: f64, t: &Tolerances) -> Read<FaceId> {
 }
 
 /// The vector area of a face's first loop, sampled along its edges.
-fn loop_area(body: &Body, face: FaceId) -> Read<Vector3<f64>> {
+pub(super) fn loop_area(body: &Body, face: FaceId) -> Read<Vector3<f64>> {
     let loops = body.topo().face_loops(face).ok_or("a face has no loops")?;
     let first = loops.first().ok_or("a face has no loops")?;
     let mut points = Vec::new();
@@ -1078,6 +959,150 @@ fn loop_area(body: &Body, face: FaceId) -> Read<Vector3<f64>> {
         area += p.coords.cross(&q.coords);
     }
     Ok(area * 0.5)
+}
+
+/// Copies `source`'s vertices and edges into `out`, in order: the copies'
+/// ids, by the source's.
+pub(super) fn copy_vertices_and_edges(
+    out: &mut BodyBuilder,
+    source: &Body,
+    t: &Tolerances,
+) -> Read<(Vec<VertexId>, Vec<EdgeId>)> {
+    let vertices: Vec<VertexId> = (0..source.topo().len_vertices() as u32)
+        .map(|index| {
+            let vertex = VertexId(index);
+            let point = vertex_point(source, vertex)?;
+            let tol = source.vertex_tolerance(vertex).unwrap_or(t.linear);
+            Ok(out.add_vertex_with_tolerance(point, tol))
+        })
+        .collect::<Read<_>>()?;
+    let mut edges = Vec::with_capacity(source.topo().len_edges());
+    for index in 0..source.topo().len_edges() as u32 {
+        let edge = EdgeId(index);
+        let geometry = source
+            .edge(edge)
+            .map_err(|_| "a copied edge has no geometry")?;
+        let start = source
+            .topo()
+            .edge_start(edge)
+            .ok_or("a copied edge has no start")?;
+        let end = source
+            .topo()
+            .edge_end(edge)
+            .ok_or("a copied edge has no end")?;
+        let (start, end) = (vertices[start.0 as usize], vertices[end.0 as usize]);
+        let mapped = if geometry.degenerated {
+            out.add_degenerated_edge(
+                start,
+                &Tolerances {
+                    linear: geometry.tolerance,
+                    angular: t.angular,
+                },
+            )
+        } else {
+            out.add_edge_unchecked(
+                geometry.curve.clone(),
+                geometry.range,
+                start,
+                end,
+                geometry.tolerance,
+            )
+        }
+        .map_err(|_| "an edge cannot be copied")?;
+        edges.push(mapped);
+    }
+    Ok((vertices, edges))
+}
+
+/// Copies `source`'s faces into `out` in order over the copied `edges`,
+/// each face of `openings` given its extra loops as holes: the copies'
+/// uses, with the senses `source`'s shell uses them in.
+pub(super) fn copy_faces(
+    out: &mut BodyBuilder,
+    source: &Body,
+    edges: &[EdgeId],
+    openings: &BTreeMap<FaceId, Vec<Loop>>,
+    t: &Tolerances,
+) -> Read<Vec<FaceUse>> {
+    let mut faces = Vec::with_capacity(source.topo().len_faces());
+    for index in 0..source.topo().len_faces() as u32 {
+        let face = FaceId(index);
+        let geometry = source
+            .face(face)
+            .map_err(|_| "a copied face has no geometry")?;
+        let mut loops: Vec<Loop> = source
+            .topo()
+            .face_loops(face)
+            .ok_or("a copied face has no loops")?
+            .iter()
+            .map(|loop_| Loop {
+                uses: loop_
+                    .uses
+                    .iter()
+                    .map(|u| EdgeUse {
+                        edge: edges[u.edge.0 as usize],
+                        sense: u.sense,
+                    })
+                    .collect(),
+            })
+            .collect();
+        let mut outer = geometry.outer.clone();
+        outer.resize(loops.len(), false);
+        if let Some(extra) = openings.get(&face) {
+            outer.extend(std::iter::repeat_n(false, extra.len()));
+            loops.extend(extra.iter().cloned());
+        }
+        let mapped = out
+            .add_face(geometry.surface.clone(), geometry.sense, loops, t)
+            .map_err(|_| "a face cannot be copied")?;
+        if mapped != face {
+            return Err("the faces are not copied in order");
+        }
+        out.set_face_window(mapped, geometry.window)
+            .and_then(|()| out.set_face_outer(mapped, outer))
+            .map_err(|_| "a copied face's bounds cannot be set")?;
+        if source
+            .topo()
+            .face_internal_loops(face)
+            .is_some_and(|loops| !loops.is_empty())
+        {
+            return Err("a copied face with internal loops");
+        }
+        for pcurve in &geometry.pcurves {
+            out.add_face_pcurve_with_sense(
+                mapped,
+                edges[pcurve.edge.0 as usize],
+                pcurve.curve.clone(),
+                pcurve.range,
+                pcurve.sense,
+            )
+            .map_err(|_| "a copied face's pcurve cannot be set")?;
+        }
+        // An opening's edges take no pcurve: a plane's own parameters
+        // place them, and a clockwise circle in a plane's frame has no
+        // form in a two-dimensional placement a file can carry.
+        faces.push(FaceUse {
+            face: mapped,
+            sense: Sense::Forward,
+        });
+    }
+    let shell = source
+        .solid(SolidId(0))
+        .ok()
+        .and_then(|solid| {
+            source
+                .topo()
+                .shell_faces(solid.shell)
+                .map(<[FaceUse]>::to_vec)
+        })
+        .ok_or("the copied solid has no shell")?;
+    if shell.len() != faces.len() {
+        return Err("the copied solid's shell does not hold its faces");
+    }
+    for use_ in &shell {
+        faces[use_.face.0 as usize].sense = use_.sense;
+    }
+    Ok(faces)
 }
 
 /// `K`: the plane faces with their outlines only, as one solid; with each

@@ -560,7 +560,7 @@ fn append_operand(
         let face = dst.add_face(
             loops,
             geometry.surface.clone(),
-            geometry.sense,
+            geometry.sense != invert,
             geometry.tolerance,
         );
         for pcurve in &geometry.pcurves {
@@ -838,7 +838,7 @@ fn cut_contained_same_carrier(a: &Body, b: &Body, t: &Tolerances) -> Option<Body
             .iter()
             .map(|l| remap_loop(l, &b_edges, true))
             .collect::<Option<Vec<_>>>()?;
-        let face = builder.add_face_unchecked(gb.surface.clone(), gb.sense, loops, t);
+        let face = builder.add_face_unchecked(gb.surface.clone(), !gb.sense, loops, t);
         out_faces.push(ocad_topo::FaceUse {
             face,
             sense: b_use.sense,
@@ -8728,8 +8728,15 @@ fn rebuild(
             }
             loops.push(Loop { uses });
         }
+        // `sense` states which way the loops run about the surface normal:
+        // a face whose loops turn round turns with them.
         let face = builder
-            .add_face(geometry.surface.clone(), geometry.sense, loops.clone(), t)
+            .add_face(
+                geometry.surface.clone(),
+                geometry.sense != invert,
+                loops.clone(),
+                t,
+            )
             .map_err(|e| {
                 BoolError::InvalidResult(format!(
                     "face {:?} side {:?} rejected: {e}",
@@ -9377,6 +9384,44 @@ mod wire_walk_tests {
         let result = boolean(BoolOp::Cut, &plate, &tool, &t).expect("cut");
         let volume = ocad_topoalgo::solid_volume(&result, SolidId(0), &t).unwrap();
         assert!((volume - 13.0).abs() < 1e-9, "volume {volume}");
+    }
+
+    /// Every plane face's outline runs counter-clockwise about its outward
+    /// normal and every hole the other way.
+    fn loops_agree_with_senses(body: &Body) {
+        for index in 0..body.topo().len_faces() as u32 {
+            let face = FaceId(index);
+            let geometry = body.face(face).unwrap();
+            let Surface::Plane(plane) = &geometry.surface else {
+                continue;
+            };
+            let n = body.face_outward_normal(face, plane.normal());
+            for (k, &outer) in geometry.outer.iter().enumerate() {
+                let area = ocad_topoalgo::domain::planar_loop_area_along(body, face, k, n).unwrap();
+                assert_eq!(area > 0.0, outer, "face {index} loop {k}: area {area}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_cut_turns_the_tool_faces_it_keeps() {
+        // The tool's walls kept by a cut face the hole they leave: their
+        // loops turn round, and their sense with them.
+        let t = Tolerances::spike();
+        let block = |origin: [f64; 3], size: [f64; 3]| {
+            ocad_build::prim::box_solid(origin, size[0], size[1], size[2]).unwrap()
+        };
+        let plate = block([0.0, 0.0, 0.0], [4.0, 2.0, 2.0]);
+        loops_agree_with_senses(&plate);
+        let pocket = block([1.0, 0.5, 1.0], [2.0, 1.0, 2.0]);
+        let result = boolean(BoolOp::Cut, &plate, &pocket, &t).expect("cut");
+        loops_agree_with_senses(&result);
+        // A tool wholly inside leaves a closed cavity, faced alike.
+        let inner = block([1.0, 0.5, 0.5], [2.0, 1.0, 1.0]);
+        let hollow = boolean(BoolOp::Cut, &plate, &inner, &t).expect("cut");
+        loops_agree_with_senses(&hollow);
+        let volume = ocad_topoalgo::solid_volume(&hollow, SolidId(0), &t).unwrap();
+        assert!((volume - 14.0).abs() < 1e-9, "volume {volume}");
     }
 
     #[test]

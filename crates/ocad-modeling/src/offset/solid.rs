@@ -4354,6 +4354,17 @@ fn shell_operation(
         };
         face_thickness.insert(face, value);
     }
+    if let ([open], false, true) = (
+        &open_faces.iter().copied().collect::<Vec<_>>()[..],
+        options.outward,
+        options.per_face.is_empty(),
+    ) {
+        if let Some(result) =
+            super::prism_shell::open_prism_shell(body, *open, thickness, tolerances)
+        {
+            return Ok(result);
+        }
+    }
     let outward_sign = if options.outward { 1.0 } else { -1.0 };
     let offset_options = OffsetOptions {
         join: OffsetJoin::Sharp,

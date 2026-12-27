@@ -28,6 +28,7 @@ use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, ShellId, SolidId,
 use thiserror::Error;
 
 mod drilled;
+mod prism_shell;
 mod solid;
 pub use solid::{
     NothingHollowed, OffsetSpec, ShellOptions, ThickenSide, offset_by_spec, shell, thicken,

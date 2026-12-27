@@ -436,6 +436,7 @@ cargo xtask bool-corpus diff   --old DIR --new DIR [--out FILE]
 - 第七次成绩 (2026-12-26, run h; run g 为不含查询提速的中间运行): pass 2,247 (43.8%, 非 unsupported 的 62.0%), fail 1,037, refused 340, unsupported 1,512, crash 0, 对 run e +153 且无回退; 全套 50.2 分钟. 摘要与归因见 `docs/conformance-results/2026-12-26h-linux-x86_64.md`.
 - 第八次成绩 (2026-12-27, run i): pass 2,275 (44.3%, 非 unsupported 的 62.2%), fail 1,041, refused 341, unsupported 1,479, crash 0, 对 run h +28 且无回退; 全套 50.7 分钟. 见 `docs/conformance-results/2026-12-27i-linux-x86_64.md`.
 - 第九次成绩 (2026-12-27, run j): pass 2,315 (45.1%, 非 unsupported 的 63.3%), fail 1,041, refused 301, unsupported 1,479, crash 0, 对 run i +40 且只有这 40 例变动 (带直通圆孔的外凸块的圆角偏置, §190); 全套 49.8 分钟. 见 `docs/conformance-results/2026-12-27j-linux-x86_64.md`.
+- 第十次成绩 (2026-12-27, run k): pass 2,380 (46.3%, 非 unsupported 的 65.1%), fail 1,021, refused 256, unsupported 1,479, crash 0, 对 run j +65 且只有这 65 例变动 (带圆角棱柱的开口抽壳, 以及布尔差保留工具面时的面方向, §191); 全套 50.2 分钟. 见 `docs/conformance-results/2026-12-27k-linux-x86_64.md`.
 - 参考源码 (2026-12-27): geop `9009446` 浅克隆在 `temp/blend-ref/geop` (只读; MIT OR Apache-2.0), springrep `1ea9490` 在 `temp/ref-distance/springrep`; 圆角工具体与偏置的引用对照这两份.
 - 参考源码 (2026-12-26): OCCT `bac8398` 的布尔与分类相关包 (`TKBO/{BOPAlgo,BOPTools,BRepAlgoAPI,IntTools}`、`TKTopAlgo/{BRepCheck,BRepClass,BRepClass3d,IntCurvesFace}`、`TKPrim/BRepSweep`) 浅克隆在 `temp/occt-ref/occt`, 只读; 取法: `git clone --depth 1 --filter=blob:none --sparse https://github.com/Open-Cascade-SAS/OCCT.git` 后 `git sparse-checkout set <包路径...>`. 规则 6 的引用一律对照这份源码, 写明文件与函数.
 
