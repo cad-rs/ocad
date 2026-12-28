@@ -6446,6 +6446,9 @@ fn ring_uv_area(surface: &Surface, pieces: &[UvPiece]) -> f64 {
         }
         return uv_polyline_twice_area(&polyall, true) / 2.0;
     }
+    if let Some(area) = ring_line_integral(surface, pieces) {
+        return area;
+    }
     let mut twice = 0.0;
     for piece in pieces {
         let (a, b) = (piece.uv.0, piece.uv.1);
@@ -6462,6 +6465,43 @@ fn ring_uv_area(surface: &Surface, pieces: &[UvPiece]) -> f64 {
         }
     }
     twice / 2.0
+}
+
+/// A ring's signed uv area as `-∮ v du` along its curves. `None` leaves the
+/// ring to the chords between its vertices: a plane's circles are corrected
+/// exactly there, `v` has no branch-free value where it is periodic, and a
+/// ring open in `u` lacks the side that would close it.
+///
+/// `du` along a piece depends neither on its period copy nor on its place in
+/// the ring, which `seam_fix_pieces` reorders. A long section can bow past
+/// its chord far enough to turn the sign, so the samples are doubled until
+/// the area clears the change the last doubling made.
+fn ring_line_integral(surface: &Surface, pieces: &[UvPiece]) -> Option<f64> {
+    if matches!(surface, Surface::Plane(_))
+        || ocad_topoalgo::projection::surface_periods(surface).1 > 0.0
+    {
+        return None;
+    }
+    let v0 = pieces.first()?.uv.0.1;
+    let mut last: Option<f64> = None;
+    for refine in [1, 2, 4, 8, 16] {
+        let (mut area, mut turn) = (0.0, 0.0);
+        for piece in pieces {
+            for pair in piece_uv_samples(piece, surface, refine).windows(2) {
+                let du = pair[1].0 - pair[0].0;
+                area -= (0.5 * (pair[0].1 + pair[1].1) - v0) * du;
+                turn += du;
+            }
+        }
+        if turn.abs() > 1.0e-6 {
+            return None;
+        }
+        if last.is_some_and(|coarse: f64| area.abs() > 2.0 * (area - coarse).abs()) {
+            return Some(area);
+        }
+        last = Some(area);
+    }
+    None
 }
 
 /// Uv direction of a straight-in-uv piece (lines everywhere; cylinder-wall
@@ -7118,6 +7158,11 @@ fn on_sphere_pole(surface: &Surface, p: Point3<f64>) -> bool {
 
 /// Samples one uv piece as a polyline in the piece's stored uv orientation.
 fn piece_uv_polyline(uv_piece: &UvPiece, surface: &Surface) -> Vec<(f64, f64)> {
+    piece_uv_samples(uv_piece, surface, 1)
+}
+
+/// [`piece_uv_polyline`] with `refine` times its spans on curved pieces.
+fn piece_uv_samples(uv_piece: &UvPiece, surface: &Surface, refine: usize) -> Vec<(f64, f64)> {
     let (a, b) = (uv_piece.uv.0, uv_piece.uv.1);
     let (raw_a, raw_b) = if uv_piece.face_forward {
         (a, b)
@@ -7135,8 +7180,8 @@ fn piece_uv_polyline(uv_piece: &UvPiece, surface: &Surface) -> Vec<(f64, f64)> {
     }
     let samples = match &uv_piece.curve {
         Curve3::Line(_) => 1usize,
-        Curve3::Circle(_) => 32usize,
-        _ => 16usize,
+        Curve3::Circle(_) => 32usize * refine,
+        _ => 16usize * refine,
     };
     let mut points = Vec::with_capacity(samples + 1);
     let mut prev_u = raw_a.0;

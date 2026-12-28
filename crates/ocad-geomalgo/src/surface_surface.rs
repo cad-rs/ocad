@@ -2884,7 +2884,12 @@ fn cycy_branch_spline(
     s1: f64,
     scale: f64,
 ) -> Option<SectionCurve> {
-    let target = 1.0e-9 * (1.0 + scale);
+    // Trimmed edges end on the fit, so their gaps at a vertex are its error:
+    // a tenth of the nanometre the checker allows a unit-sized face.
+    // Far from the origin the points themselves are rounded more coarsely
+    // than that, and a finer fit would follow the rounding.
+    let far = eval(s0)?.coords.amax();
+    let target = (1.0e-10 * (1.0 + scale)).max(32.0 * f64::EPSILON * far);
     let (tau0, tau1) = (map.tau(s0), map.tau(s1));
     let at = |tau: f64| eval(map.angle(tau).clamp(s0, s1));
     let homogeneous =

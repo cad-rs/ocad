@@ -2035,8 +2035,9 @@ mod tests {
         // Solids walled by the spline sections of two cylinders. The first
         // had an edge loose enough (1.4e-3) to misjudge the cut; in the
         // second a face's sampled window fell short of its boundary, and the
-        // cut's section loop stayed open there; the third misjudged the
-        // section face by the same shortfall in the face's own bounds.
+        // cut's section loop stayed open there; in the
+        // third and fourth a wall's boundary crosses its seam, and its loops
+        // were turned the wrong way.
         let turned = |radius: f64, origin: [f64; 3], axes: [[f64; 3]; 3]| {
             let rotation = Matrix3::from_columns(&axes.map(Vector3::from));
             ocad_build::transformed_body(
@@ -2095,6 +2096,36 @@ mod tests {
                 ),
                 Point3::new(0.0, 0.0, 1.7480040334679936),
                 Vector3::new(0.8832472499046806, 0.2366433182859597, 0.40481382813143707),
+            ),
+            (
+                3.87342458604984,
+                turned(
+                    5.130826554264793,
+                    [-1.6980147210202488, 16.914278553551988, -5.831646427192121],
+                    [
+                        [
+                            0.9999167521986173,
+                            0.012068252561533281,
+                            -0.004565736816764478,
+                        ],
+                        [
+                            -8.673617379884035e-19,
+                            0.35384945290698777,
+                            0.9353023921050483,
+                        ],
+                        [
+                            0.012903048964059355,
+                            -0.9352245302372776,
+                            0.3538199957180128,
+                        ],
+                    ],
+                ),
+                Point3::new(-0.02697420695671693, 0.0, -0.5243464914219294),
+                Vector3::new(
+                    -0.022900504133033905,
+                    0.7764299704039652,
+                    -0.629787319631755,
+                ),
             ),
         ];
         for (radius, other, origin, normal) in cases {
