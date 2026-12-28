@@ -357,6 +357,12 @@ pub(crate) fn boundary_samples(
     Ok(samples)
 }
 
+/// The outward unit normal of `face` at its point `point`; `None` where the
+/// face has no tangent plane there.
+pub fn face_normal_at(body: &Body, face: FaceId, point: Point3<f64>) -> Option<Vector3<f64>> {
+    outward_normal(body, face, point, None).ok().flatten()
+}
+
 /// The outward unit normal of `face` at its point `point`, `None` where the
 /// face has no tangent plane there (a cone's apex).
 pub(crate) fn outward_normal(

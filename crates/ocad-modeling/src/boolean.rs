@@ -64,25 +64,26 @@ pub enum BoolError {
 
 /// Which operand an entity belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Side {
-    /// The first operand.
-    A,
-    /// The second operand.
-    B,
-}
+pub(crate) struct Side(pub(crate) u8);
 
 impl Side {
+    /// The first operand.
+    pub(crate) const A: Side = Side(0);
+    /// The second operand.
+    pub(crate) const B: Side = Side(1);
+
+    /// The other operand of a pair.
     fn other(self) -> Side {
         match self {
             Side::A => Side::B,
-            Side::B => Side::A,
+            _ => Side::A,
         }
     }
 
     fn body<'a>(self, a: &'a Body, b: &'a Body) -> &'a Body {
         match self {
             Side::A => a,
-            Side::B => b,
+            _ => b,
         }
     }
 }
@@ -2120,7 +2121,7 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                         let own = edge_side.body(a, b);
                         let host = match edge_side {
                             Side::A => (Side::B, face_b),
-                            Side::B => (Side::A, face_a),
+                            _ => (Side::A, face_a),
                         };
                         let Some(loops) = own.topo().face_loops(edge_face) else {
                             continue;
@@ -4777,7 +4778,7 @@ fn classify_regions(
     split: &Split,
     t: &Tolerances,
 ) -> Result<Vec<Region>, BoolError> {
-    collect_regions(Some(op), a, b, split, t)
+    collect_regions(Some(op), &[a, b], split, t)
 }
 
 /// Intrinsic geometric surface normal (pointing away from the solid's
@@ -4831,18 +4832,17 @@ pub(crate) fn geometric_surface_normal(
 }
 
 pub(crate) fn all_regions(
-    a: &Body,
-    b: &Body,
+    bodies: &[Body],
     split: &Split,
     t: &Tolerances,
 ) -> Result<Vec<Region>, BoolError> {
-    collect_regions(None, a, b, split, t)
+    let bodies: Vec<&Body> = bodies.iter().collect();
+    collect_regions(None, &bodies, split, t)
 }
 
 fn collect_regions(
     op: Option<BoolOp>,
-    a: &Body,
-    b: &Body,
+    bodies: &[&Body],
     split: &Split,
     t: &Tolerances,
 ) -> Result<Vec<Region>, BoolError> {
@@ -4852,8 +4852,8 @@ fn collect_regions(
     // never contribute regions, so its side is not walked at all.
     let mixed_sheet_side = match op {
         Some(BoolOp::Common | BoolOp::Cut) => {
-            let a_sheet = a.solid_faces(SolidId(0)).is_err();
-            let b_sheet = b.solid_faces(SolidId(0)).is_err();
+            let a_sheet = bodies[0].solid_faces(SolidId(0)).is_err();
+            let b_sheet = bodies[1].solid_faces(SolidId(0)).is_err();
             match (a_sheet, b_sheet) {
                 (true, false) => Some(Side::A),
                 (false, true) => Some(Side::B),
@@ -4865,12 +4865,10 @@ fn collect_regions(
     let mut regions = Vec::new();
     let mut caches: [ClassifyCache; 2] = [ClassifyCache::new(), ClassifyCache::new()];
     let solid_side_to_skip = mixed_sheet_side.map(Side::other);
-    for side in [Side::A, Side::B] {
+    for (side, &own) in (0u8..).map(Side).zip(bodies) {
         if solid_side_to_skip == Some(side) {
             continue;
         }
-        let own = side.body(a, b);
-        let other = side.other().body(a, b);
         // The faces' domain tables, built once for all the samples of a
         // face's regions (a drilled plate's face holds one per hole).
         let domains = std::cell::RefCell::new(ocad_topoalgo::FaceDomainCache::new());
@@ -5022,6 +5020,7 @@ fn collect_regions(
                 }
                 let keep = match op {
                     Some(op) => {
+                        let other = bodies[side.other().0 as usize];
                         region_kept(op, own, other, side, face, &group, &pieces, t, &mut caches)?
                     }
                     None => true,
@@ -5143,7 +5142,7 @@ fn collect_regions(
     // planes and spheres fall back to the outward frame sign. Rebuild then
     // composes the operation's material-side flip on this known sign.
     for region in regions.iter_mut() {
-        let own = region.side.body(a, b);
+        let own = bodies[region.side.0 as usize];
         let geometry = own.face(region.face).map_err(|_| BoolError::Missing)?;
         let mut found: Option<(Vector3<f64>, Vector3<f64>)> = None;
         'pieces: for cycle in &region.cycles {
@@ -5185,7 +5184,14 @@ fn collect_regions(
                 }
             }
         };
-        let outer_sign = region.cycles.first().map_or(0.0, |c| c.area.signum());
+        let outer_sign = region.cycles.first().map_or(0.0, |c| {
+            if c.area.abs() > FLAT_AREA {
+                c.area.signum()
+            } else {
+                // The sign of a flat band's area is rounding.
+                band_winding(split, &geometry.surface, c).unwrap_or(c.area.signum())
+            }
+        });
         if outer_sign != 0.0 && outer_sign != target {
             crate::trace!(
                 "regions",
@@ -5197,6 +5203,32 @@ fn collect_regions(
         }
     }
     Ok(regions)
+}
+
+/// The uv area below which a cycle reads as a band folded onto its seam.
+const FLAT_AREA: f64 = 1.0e-9;
+
+/// The way a cycle round a periodic carrier turns in its uv frame: the sign
+/// of `-∮ v du` along the pieces as they are walked. The seam adds nothing,
+/// so the turn counts whatever period each rim was placed in. `None` when
+/// the cycle does not turn round the carrier.
+fn band_winding(split: &Split, surface: &Surface, cycle: &Cycle) -> Option<f64> {
+    const STEPS: usize = 32;
+    let mut area = 0.0;
+    for &(piece, forward) in &cycle.uses {
+        let (curve, range) = (split.piece_curve(piece), split.piece_range(piece));
+        let mut last: Option<(f64, f64)> = None;
+        for k in 0..=STEPS {
+            let at = range.0 + (range.1 - range.0) * k as f64 / STEPS as f64;
+            let uv = ocad_topoalgo::surface_to_uv(surface, curve.point(at).ok()?).ok()?;
+            if let Some(from) = last {
+                let step = 0.5 * (uv.1 + from.1) * wrap_half_period(uv.0 - from.0);
+                area += if forward { -step } else { step };
+            }
+            last = Some(uv);
+        }
+    }
+    (area.abs() > FLAT_AREA).then(|| area.signum())
 }
 
 /// Normalizes a 2D vector to a unit direction, falling back to `fallback`
@@ -7545,13 +7577,23 @@ fn group_cycles(
                     && (uv.uv.1.0 - uv.uv.0.0).abs() >= std::f64::consts::PI
             })
     };
+    // A band round the carrier runs its seam out and back and reads zero
+    // area: the sign is rounding, and it bounds material either way.
+    let flat_band = |cycle: &Cycle| {
+        let mut walked = BTreeSet::new();
+        cycle.area.abs() <= FLAT_AREA
+            && !cycle
+                .uses
+                .iter()
+                .all(|&(piece, _)| walked.insert(pieces[piece].piece))
+    };
     let mut outers: Vec<usize> = Vec::new();
     let mut holes: Vec<usize> = Vec::new();
     for (index, cycle) in cycles.iter().enumerate() {
         if redundant(cycle) {
             continue;
         }
-        if cycle.area > 0.0 {
+        if cycle.area > 0.0 || flat_band(cycle) {
             outers.push(index);
         } else {
             holes.push(index);
@@ -7973,10 +8015,7 @@ fn region_kept(
     // enough to stay well inside the region.
     let eps = 1.0e-4;
     let hug = 1.0e-6;
-    let own_cache = match side {
-        Side::A => 0,
-        Side::B => 1,
-    };
+    let own_cache = side.0 as usize;
     let other_cache = 1 - own_cache;
     let mut state = |own_probe: bool,
                      body: &Body,
@@ -10446,13 +10485,7 @@ mod table_split {
             if sr.kind != RowKind::Edge {
                 continue;
             }
-            let Some(side) = (match sr.operand {
-                0 => Some(Side::A),
-                1 => Some(Side::B),
-                _ => None,
-            }) else {
-                continue;
-            };
+            let side = Side(sr.operand);
             let Some(curve) = sr.curve.clone() else {
                 continue;
             };
@@ -10520,13 +10553,7 @@ mod table_split {
             if fr.kind != RowKind::Face {
                 continue;
             }
-            let Some(side) = (match fr.operand {
-                0 => Some(Side::A),
-                1 => Some(Side::B),
-                _ => None,
-            }) else {
-                continue;
-            };
+            let side = Side(fr.operand);
             let Some(sides) = table.sides_of(frow) else {
                 continue;
             };
@@ -10721,11 +10748,7 @@ mod table_split {
                     continue;
                 };
                 let fr = table.row(face_row);
-                let side = match fr.operand {
-                    0 => Side::A,
-                    1 => Side::B,
-                    _ => continue,
-                };
+                let side = Side(fr.operand);
                 let face_id = ocad_topo::FaceId(fr.source);
                 let indices: Vec<usize> = row_to_pieces
                     .get(&entry.edge)
@@ -10799,8 +10822,8 @@ mod table_split {
             for i in 0..table.nb_source() {
                 let r = RowId(i as u32);
                 let rr = table.row(r);
-                if rr.kind == RowKind::Face && rr.operand < 2 {
-                    let side = if rr.operand == 0 { Side::A } else { Side::B };
+                if rr.kind == RowKind::Face {
+                    let side = Side(rr.operand);
                     faces.push((r, side, ocad_topo::FaceId(rr.source), rr.operand));
                 }
             }

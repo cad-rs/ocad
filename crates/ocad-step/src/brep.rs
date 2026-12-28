@@ -451,6 +451,72 @@ fn assemble_edge(
     })
 }
 
+/// Joins the two apices of a whole spindle-torus sheet, written as loops of
+/// one vertex each, into the seam loop that passes them. A lone apex loop does
+/// not say which way round its turn runs; beside the seam there is one way
+/// that keeps the face on the loop's side. Anything else is left as it is.
+fn join_spindle_poles(
+    body: &Body,
+    surface: &Surface,
+    sense: bool,
+    loops: &mut Vec<Loop>,
+    outer: &mut Vec<bool>,
+) {
+    let Surface::Torus(torus) = surface else {
+        return;
+    };
+    let apex_of = |loop_: &Loop| match loop_.uses[..] {
+        [use_] if body.edge(use_.edge).is_ok_and(|g| g.degenerated) => {
+            body.topo().edge_start(use_.edge).map(|v| (v, use_.edge))
+        }
+        _ => None,
+    };
+    let apices: Vec<_> = loops.iter().filter_map(apex_of).collect();
+    let mut rest = loops.iter().filter(|l| apex_of(l).is_none());
+    let (Some(seam), None) = (rest.next(), rest.next()) else {
+        return;
+    };
+    if torus.major_radius() >= torus.minor_radius() || apices.len() != 2 || seam.uses.len() != 2 {
+        return;
+    }
+    let mut uses = Vec::with_capacity(4);
+    for use_ in &seam.uses {
+        uses.push(*use_);
+        let forward = use_.sense.is_forward();
+        let end = if forward {
+            body.topo().edge_end(use_.edge)
+        } else {
+            body.topo().edge_start(use_.edge)
+        };
+        let Some(&(_, pole)) = apices.iter().find(|(v, _)| Some(*v) == end) else {
+            return;
+        };
+        let Ok(geometry) = body.edge(use_.edge) else {
+            return;
+        };
+        let (from, to) = if forward {
+            geometry.range
+        } else {
+            (geometry.range.1, geometry.range.0)
+        };
+        let v = |t: f64| {
+            let point = geometry.curve.point(t).ok()?;
+            Some(ocad_topoalgo::surface_to_uv(surface, point).ok()?.1)
+        };
+        let (Some(a), Some(b)) = (v(to - 0.02 * (to - from)), v(to - 0.01 * (to - from))) else {
+            return;
+        };
+        let turn = std::f64::consts::TAU;
+        let rising = (b - a) - ((b - a) / turn).round() * turn > 0.0;
+        uses.push(EdgeUse {
+            edge: pole,
+            sense: Sense::from_bool(rising != sense),
+        });
+    }
+    *loops = vec![Loop { uses }];
+    *outer = vec![true];
+}
+
 /// Adds a non-degenerate edge, using strict validation for exact endpoints
 /// and the unchecked append (with the measured tolerance) for an endpoint
 /// gap: the tolerance carries the gap. `precision` is the tolerance floor
@@ -2148,14 +2214,19 @@ fn build_face_groups_body_with_source(
                 outer_flags.push(bound.outer);
             }
         }
-        let outer_flags = infer_outer_flags(&built, built_face, outer_flags);
-        let loops =
-            ocad_topoalgo::orient_face_loops(&built, built_face, &outer_flags).map_err(|e| {
-                BrepError::Rejected {
-                    entity: "face orientation",
-                    reason: format!("face {}: {e}", face.id),
-                }
+        let mut outer_flags = infer_outer_flags(&built, built_face, outer_flags);
+        let mut loops = ocad_topoalgo::orient_face_loops(&built, built_face, &outer_flags)
+            .map_err(|e| BrepError::Rejected {
+                entity: "face orientation",
+                reason: format!("face {}: {e}", face.id),
             })?;
+        join_spindle_poles(
+            &built,
+            &built_geometry.surface,
+            built_geometry.sense,
+            &mut loops,
+            &mut outer_flags,
+        );
         let final_loops = loops.clone();
         let final_face = add_face_best_effort(
             &mut oriented,

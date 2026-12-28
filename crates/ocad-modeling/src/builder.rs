@@ -1289,9 +1289,16 @@ fn edge_uv_polyline(
     if eg.degenerated {
         return None;
     }
+    // The longitude at a cone's apex is rounding: an end there takes its
+    // neighbour's.
+    let at_apex = |p: Point3<f64>| match surface {
+        Surface::Cone(cone) => (p - cone.apex()).norm() <= PRECISION_CONFUSION,
+        _ => false,
+    };
     let samples = 64usize;
     let mut out = Vec::with_capacity(samples + 1);
     let mut prev = near;
+    let mut leaves_apex = false;
     for k in 0..=samples {
         let mut f = k as f64 / samples as f64;
         if !dir {
@@ -1299,10 +1306,17 @@ fn edge_uv_polyline(
         }
         let param = eg.range.0 + (eg.range.1 - eg.range.0) * f;
         let p = eg.curve.point(param).ok()?;
-        let uv = surface_to_uv(surface, p).ok()?;
+        let mut uv = surface_to_uv(surface, p).ok()?;
+        if at_apex(p) {
+            uv.0 = prev.0;
+            leaves_apex |= k == 0;
+        }
         let next = nearest_uv_to(surface, uv, prev);
         out.push(next);
         prev = next;
+    }
+    if leaves_apex {
+        out[0].0 = out[1].0;
     }
     Some(out)
 }
@@ -1340,12 +1354,25 @@ fn face_loop_forward(body: &Body, def: &FaceDef) -> bool {
     if matches!(def.surface, Surface::Sphere(_)) {
         return def.sense;
     }
+    let period = match def.surface {
+        Surface::Cone(_) => std::f64::consts::TAU,
+        _ => 0.0,
+    };
     let mut best_area = 0.0f64;
     let mut best_forward = def.sense;
     for lp in &def.loops {
         let mut chain: Vec<(f64, f64)> = Vec::new();
         for &(edge, dir) in lp {
-            let anchor = chain.last().copied().unwrap_or((0.0, 0.0));
+            let mut anchor = chain.last().copied().unwrap_or((0.0, 0.0));
+            // An edge collapsed at an apex runs back over the turns made
+            // since the loop's start.
+            if period > 0.0
+                && let (Some(first), true) =
+                    (chain.first(), body.edge(edge).is_ok_and(|e| e.degenerated))
+            {
+                anchor.0 -= ((anchor.0 - first.0) / period).round() * period;
+                chain.push(anchor);
+            }
             if let Some(mut pts) = edge_uv_polyline(body, &def.surface, edge, dir, anchor) {
                 if !chain.is_empty() {
                     pts.remove(0);
@@ -2034,7 +2061,7 @@ fn is_inside_hole_shell(
 /// unique closed shell image of the source solids.
 fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild, BoolError> {
     let split = split_table_to_split(engine, t)?;
-    let regions = all_regions(&engine.bodies[0], &engine.bodies[1], &split, t)?;
+    let regions = all_regions(&engine.bodies, &split, t)?;
 
     let mut builder = BodyBuilder::new();
     let vertex_ids: Vec<ocad_topo::VertexId> = split
@@ -2267,7 +2294,7 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
     // Build raw face image descriptors.
     let mut images = Vec::new();
     for region in &regions {
-        let body = &engine.bodies[region.side as usize];
+        let body = &engine.bodies[region.side.0 as usize];
         let geometry = body.face(region.face).map_err(|_| BoolError::Missing)?;
         let mut loops = Vec::new();
         let mut edges_used = BTreeSet::new();
@@ -2539,11 +2566,7 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
         .map(|(&edge, _)| edge)
         .collect();
     let mut cells_map: BTreeMap<Vec<u32>, CellData> = BTreeMap::new();
-    for side in [Side::A, Side::B] {
-        let other_side = match side {
-            Side::A => Side::B,
-            Side::B => Side::A,
-        };
+    for side in (0..engine.bodies.len() as u8).map(Side) {
         let mut occurrence_set: BTreeSet<(FaceId, bool)> = BTreeSet::new();
         let mut occurrences: Vec<(FaceId, bool)> = Vec::new();
         let mut self_occurrences: Vec<FaceOcc> = Vec::new();
@@ -2566,16 +2589,16 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
                 .or_default()
                 .insert(side);
             // A face image may be mapped to a welded representative shared
-            // with the other side; record both sides for that occurrence.
-            if mapped
-                .iter()
-                .any(|m| m.side == other_side && m.face == img.face && m.flip == img.flip)
-            {
-                occurrence_sides
-                    .entry((img.face, img.flip))
-                    .or_default()
-                    .insert(other_side);
-            }
+            // with other sides; record every side of that occurrence.
+            occurrence_sides
+                .entry((img.face, img.flip))
+                .or_default()
+                .extend(
+                    mapped
+                        .iter()
+                        .filter(|m| m.face == img.face && m.flip == img.flip)
+                        .map(|m| m.side),
+                );
         }
         let draft_body = {
             let mut tmp = face_geometry.clone();
@@ -2593,15 +2616,16 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
                 None
             }
         };
-        // Internal faces: images of the other operand inside this draft solid
+        // Internal faces: images of the other operands inside this draft solid
         // (the reference ClassifyFaces / IsInternalFace test). Faces already
         // present in the draft solid (same-domain welds) are skipped by the
         // face-set filter of the reference.
         let self_edges = occurrence_edges(&rep_faces, &self_occurrences);
         let mut draft_cache = ClassifyCache::new();
         let bounds_memo = FaceMemo::default();
-        for img in mapped.iter().filter(|img| img.side == other_side) {
-            if self_faces.contains(&img.face) {
+        let mut judged: BTreeSet<FaceId> = BTreeSet::new();
+        for img in mapped.iter().filter(|img| img.side != side) {
+            if self_faces.contains(&img.face) || !judged.insert(img.face) {
                 continue;
             }
             let candidate = FaceOcc {
@@ -2622,11 +2646,11 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
                 occurrence_sides
                     .entry((img.face, false))
                     .or_default()
-                    .insert(other_side);
+                    .insert(img.side);
                 occurrence_sides
                     .entry((img.face, true))
                     .or_default()
-                    .insert(other_side);
+                    .insert(img.side);
             }
         }
         let shells = assemble_shells(
@@ -2808,22 +2832,70 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
     })
 }
 
+/// Which cells of a general fuse make the result, told by the operands
+/// that hold each cell.
+enum Selection<'a> {
+    /// The kept cells joined: a face between two of them disappears.
+    Merged(&'a dyn Fn(&BTreeSet<Side>) -> bool),
+    /// Each kept cell a solid of its own.
+    Cells(&'a dyn Fn(&BTreeSet<Side>) -> bool),
+}
+
+/// Splits any number of solids by one another and joins the cells `keep`
+/// accepts, told by the ordinals of the solids that hold each cell.
+pub(crate) fn merge_cells(
+    operands: &[&Body],
+    keep: &dyn Fn(&BTreeSet<Side>) -> bool,
+    t: &Tolerances,
+) -> Result<Body, BoolError> {
+    let mut engine = SplitEngine::load_many(
+        operands,
+        SplitTolerance {
+            vertex: 1.0e-7,
+            fuzzy: 0.0,
+        },
+    )
+    .map_err(|e| BoolError::InvalidResult(format!("split table rejected: {e}")))?;
+    engine
+        .run()
+        .map_err(|e| BoolError::InvalidResult(format!("split engine rejected: {e}")))?;
+    let fuse = build_general_fuse(&engine, t)?;
+    build_selection(&fuse, &Selection::Merged(keep), t)
+}
+
 /// Builds the final boolean result body from the general-fuse cells: FUSE
 /// keeps the exterior faces of the union, CUT and COMMON keep selected cells.
 fn build_boolean_result(fuse: &FuseBuild, op: BoolOp, t: &Tolerances) -> Result<Body, BoolError> {
+    let (a, b) = (Side::A, Side::B);
+    let selection = match op {
+        BoolOp::Fuse => Selection::Merged(&|_| true),
+        BoolOp::Cut => Selection::Cells(&|sides| sides.contains(&a) && !sides.contains(&b)),
+        BoolOp::Common => Selection::Cells(&|sides| sides.contains(&a) && sides.contains(&b)),
+    };
+    build_selection(fuse, &selection, t)
+}
+
+/// Builds the body bounded by the selected cells.
+fn build_selection(
+    fuse: &FuseBuild,
+    selection: &Selection,
+    t: &Tolerances,
+) -> Result<Body, BoolError> {
     type FaceList = Vec<(FaceId, bool)>;
     let mut shell_groups: Vec<(FaceList, Vec<FaceList>)> = Vec::new();
     let mut selected_faces: BTreeMap<FaceId, bool> = BTreeMap::new();
-    match op {
-        BoolOp::Fuse => {
+    match *selection {
+        Selection::Merged(keep) => {
+            let cells: Vec<&CellData> =
+                fuse.cells.iter().filter(|cell| keep(&cell.sides)).collect();
             let mut cell_counts: BTreeMap<FaceId, usize> = BTreeMap::new();
-            for cell in &fuse.cells {
+            for &cell in &cells {
                 for face in &cell.key {
                     *cell_counts.entry(*face).or_insert(0) += 1;
                 }
             }
             let mut cell_faces: Vec<Vec<(FaceId, bool)>> = Vec::new();
-            for cell in &fuse.cells {
+            for &cell in &cells {
                 let mut seen = BTreeSet::new();
                 let faces: Vec<(FaceId, bool)> = cell
                     .faces
@@ -2837,14 +2909,11 @@ fn build_boolean_result(fuse: &FuseBuild, op: BoolOp, t: &Tolerances) -> Result<
             // Two operand-only cells (touching along a lower-dimensional
             // edge, or disjoint) stay separate shells when each closes on
             // its own and no face belongs to both.
-            let mut separate_cells = fuse.cells.len() == 2
-                && fuse.cells[0].sides.len() == 1
-                && fuse.cells[1].sides.len() == 1
-                && fuse.cells[0].sides != fuse.cells[1].sides
-                && fuse.cells[0]
-                    .key
-                    .iter()
-                    .all(|face| !fuse.cells[1].key.contains(face))
+            let mut separate_cells = cells.len() == 2
+                && cells[0].sides.len() == 1
+                && cells[1].sides.len() == 1
+                && cells[0].sides != cells[1].sides
+                && cells[0].key.iter().all(|face| !cells[1].key.contains(face))
                 && cell_faces.iter().all(|faces| !faces.is_empty());
             if separate_cells {
                 let mut used = BTreeSet::new();
@@ -2880,7 +2949,7 @@ fn build_boolean_result(fuse: &FuseBuild, op: BoolOp, t: &Tolerances) -> Result<
                 }
             } else {
                 let mut occurrences: BTreeSet<(FaceId, bool)> = BTreeSet::new();
-                for cell in &fuse.cells {
+                for &cell in &cells {
                     for &(face, flip) in cell.faces.iter().chain(cell.voids.iter().flatten()) {
                         if cell_counts.get(&face) == Some(&1) {
                             occurrences.insert((face, flip));
@@ -2913,16 +2982,9 @@ fn build_boolean_result(fuse: &FuseBuild, op: BoolOp, t: &Tolerances) -> Result<
                 shell_groups.extend(attach_voids(fuse, shells, t));
             }
         }
-        BoolOp::Cut | BoolOp::Common => {
+        Selection::Cells(keep) => {
             for cell in &fuse.cells {
-                let keep = match op {
-                    BoolOp::Cut => cell.sides.contains(&Side::A) && !cell.sides.contains(&Side::B),
-                    BoolOp::Common => {
-                        cell.sides.contains(&Side::A) && cell.sides.contains(&Side::B)
-                    }
-                    _ => false,
-                };
-                if !keep {
+                if !keep(&cell.sides) {
                     continue;
                 }
                 let outer = cell.faces.clone();

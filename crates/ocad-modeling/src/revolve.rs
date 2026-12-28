@@ -90,10 +90,10 @@ pub(crate) fn revolve_profile(
 }
 
 /// [`revolve_profile`], and where `spindle_bands` is set, an arc whose
-/// circle crosses the axis while the arc keeps clear of it turns into a
-/// band on the spindle torus's outer sheet, away from its apices: the
-/// grown section of a solid of revolution has these where a corner near
-/// the axis is rounded by more than its distance from it.
+/// circle crosses the axis while the arc keeps to one side turns into a
+/// band on the spindle torus's outer sheet, up to its apices: the grown
+/// section of a solid of revolution has these where a corner near the axis
+/// is rounded by more than its distance from it, or a torus fills its hole.
 pub(crate) fn revolve_profile_with(
     profile: &Profile,
     axis_origin: Point3<f64>,
@@ -331,9 +331,7 @@ pub(crate) fn revolve_profile_with(
                         Sphere::try_new(hub, e, side, a, radius)
                             .map_err(|_| invalid("a profile arc makes no sphere"))?,
                     )
-                } else if center.x < radius * (1.0 - 1.0e-9)
-                    && !(spindle_bands && least_radius(piece) > 1.0e3 * tol)
-                {
+                } else if center.x < radius * (1.0 - 1.0e-9) && !spindle_bands {
                     // The arc's circle crosses the axis: its turn is a
                     // spindle torus, which the kernel's measures and
                     // booleans do not take yet.

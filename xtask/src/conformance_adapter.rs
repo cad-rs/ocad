@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 mod modeling;
 use modeling::{
     cmd_chamfer, cmd_chamfer_distances, cmd_chamfer_two, cmd_extrude, cmd_fillet, cmd_offset,
-    cmd_revolve, cmd_shell,
+    cmd_offset_faces, cmd_revolve, cmd_shell, cmd_thicken,
 };
 
 /// The protocol version this adapter speaks: `hello` reports it.
@@ -123,6 +123,8 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "chamfer_two",
     "chamfer_distances",
     "offset",
+    "offset_faces",
+    "thicken",
     "shell",
     "write_step",
     "sew",
@@ -1752,8 +1754,8 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "offset_faces",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_offset_faces,
     },
     Command {
         name: "delete_faces",
@@ -1767,8 +1769,8 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "thicken",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_thicken,
     },
     Command {
         name: "shell",
@@ -2409,6 +2411,8 @@ mod tests {
                 "chamfer_two",
                 "chamfer_distances",
                 "offset",
+                "offset_faces",
+                "thicken",
                 "shell",
                 "write_step",
                 "sew",

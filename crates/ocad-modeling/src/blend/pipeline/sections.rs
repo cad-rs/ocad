@@ -59,8 +59,8 @@ pub(super) struct Station {
     center: Point3<f64>,
 }
 
-/// A closed rim's strip: `u` runs once round the rim, `v` from the first
-/// side's rail to the second's.
+/// A rim's strip: `u` runs once round the rim, or over an open one's reach,
+/// and `v` from the first side's rail to the second's.
 pub(super) struct Strip {
     pub stations: Vec<Station>,
     pub surface: Surface,
@@ -71,9 +71,40 @@ pub(super) struct Strip {
     pub crossings: Vec<f64>,
     /// How far the strip strays from the exact sections.
     pub error: f64,
+    /// Whether its sections are chords, not arcs.
+    pub flat: bool,
+    /// The arcs each section is made of.
+    pub arcs: usize,
 }
 
 impl Strip {
+    /// Whether `q` lies between the edge and the strip.
+    pub fn swallows(&self, q: Point3<f64>) -> bool {
+        // `p` along `a` and `b`, by least squares in their plane.
+        let parts = |p: Vector3<f64>, a: Vector3<f64>, b: Vector3<f64>| {
+            let (aa, ab, bb) = (a.dot(&a), a.dot(&b), b.dot(&b));
+            let det = aa * bb - ab * ab;
+            let (pa, pb) = (p.dot(&a), p.dot(&b));
+            ((pa * bb - pb * ab) / det, (pb * aa - pa * ab) / det)
+        };
+        let nearest = self.stations.iter().min_by(|a, b| {
+            let far = |s: &Station| (q - s.edge_point).norm_squared();
+            far(a).total_cmp(&far(b))
+        });
+        nearest.is_some_and(|station| {
+            let (edge, hub, [a, b]) = (station.edge_point, station.center, station.contacts);
+            let (s, t) = parts(q - edge, a - edge, b - edge);
+            if s <= 0.0 || t <= 0.0 {
+                return false;
+            }
+            if self.flat {
+                return s + t < 1.0;
+            }
+            let (s, t) = parts(q - hub, a - hub, b - hub);
+            s > 0.0 && t > 0.0 && (q - hub).norm() > (a - hub).norm()
+        })
+    }
+
     /// Whether `q`, a point of the side's face, lies between edge and rail.
     pub fn covers(&self, side: usize, q: Point3<f64>) -> bool {
         self.stations
@@ -162,6 +193,9 @@ fn march(rim: &Rim, size: Size, start: f64) -> Result<Option<Vec<Station>>, Blen
         };
         stations.push(station);
     }
+    if rim.ends.is_some() {
+        return Ok(Some(stations));
+    }
     let (first, last) = (stations[0].clone(), stations.len() - 1);
     for side in 0..2 {
         // Round once, the section is the first again or the march changed root.
@@ -176,6 +210,44 @@ fn march(rim: &Rim, size: Size, start: f64) -> Result<Option<Vec<Station>>, Blen
     closing.center = first.center;
     closing.edge_point = first.edge_point;
     Ok(Some(stations))
+}
+
+/// Sets an open rim's reach so that its first and last sections stand wholly
+/// outside its end faces. `None` where the sections do not get there.
+pub(super) fn run_past_ends(rim: &mut Rim, size: Size) -> Option<()> {
+    let Some(ends) = rim.ends.clone() else {
+        return Some(());
+    };
+    rim.reach = (0.0, 1.0);
+    let reach = match size {
+        Size::Ball(r) => r,
+        Size::Setbacks(d) => d[0].max(d[1]),
+    };
+    let stride = (0.25 * reach / rim.length()).min(0.05);
+    let mut span = [0.0, 1.0];
+    for (k, end) in ends.iter().enumerate() {
+        let out = if k == 0 { -stride } else { stride };
+        let mut seed = opening(rim, size, span[k])?;
+        let mut clear = false;
+        for _ in 0..64 {
+            let station = solve(rim, size, 0.0, span[k], seed)?;
+            seed = station.uv;
+            let rows = across(&station, size, 2)?;
+            clear = [0.0, 0.25, 0.5, 0.75, 1.0].iter().all(|&v| {
+                end.beyond(section_point(&rows, v))
+                    .is_some_and(|d| d > 0.01 * reach)
+            });
+            if clear {
+                break;
+            }
+            span[k] += out;
+        }
+        if !clear {
+            return None;
+        }
+    }
+    rim.reach = (span[0], span[1]);
+    Some(())
 }
 
 /// Seed parameters at a place: each contact of the wedge the two tangent
@@ -502,7 +574,7 @@ fn fit(
     let target = 1.0e-10 * (1.0 + reach);
     let mut middles: BTreeMap<u64, Station> = BTreeMap::new();
     loop {
-        let (surface, rails, seam) = interpolate(&stations, size, arcs)?;
+        let (surface, rails, seam) = interpolate(&stations, size, arcs, rim.ends.is_none())?;
         let mut error = 0.0_f64;
         let mut added = Vec::new();
         for pair in stations.windows(2) {
@@ -549,6 +621,8 @@ fn fit(
                 seam,
                 crossings,
                 error,
+                flat: matches!(size, Size::Setbacks(_)),
+                arcs,
             });
         }
         stations.extend(added);
@@ -561,18 +635,26 @@ fn interpolate(
     stations: &[Station],
     size: Size,
     arcs: usize,
+    closed: bool,
 ) -> Result<(Surface, [Curve3; 2], Curve3), BlendError> {
     let failed = || BlendError::Degenerate("the blend strip cannot be interpolated".to_string());
     // The strip closes on itself, so its stations go on past both ends: a
     // curve through one turn alone would be free there, and stray.
     let n = stations.len() - 1;
     let wrap = WRAP.min(n);
-    let turns = (n - wrap..n)
-        .map(|k| (k, -1.0))
-        .chain((0..n).map(|k| (k, 0.0)))
-        .chain((0..=wrap).map(|k| (k, 1.0)));
-    let (places, params): (Vec<usize>, Vec<f64>) =
-        turns.map(|(k, turn)| (k, stations[k].x + turn)).unzip();
+    let turns: Vec<(usize, f64)> = if closed {
+        (n - wrap..n)
+            .map(|k| (k, -1.0))
+            .chain((0..n).map(|k| (k, 0.0)))
+            .chain((0..=wrap).map(|k| (k, 1.0)))
+            .collect()
+    } else {
+        (0..=n).map(|k| (k, 0.0)).collect()
+    };
+    let (places, params): (Vec<usize>, Vec<f64>) = turns
+        .into_iter()
+        .map(|(k, turn)| (k, stations[k].x + turn))
+        .unzip();
     let sections: Vec<Vec<Vector4<f64>>> = stations
         .iter()
         .map(|station| across(station, size, arcs))
@@ -600,7 +682,7 @@ fn interpolate(
         // Cutting the turn out rounds its ends; they are the first section.
         let last = row.len() - 1;
         row[0] = plain(&sections[0][k]);
-        row[last] = row[0];
+        row[last] = plain(&sections[if closed { 0 } else { n }][k]);
         rows.push(row);
     }
     let last = knots.len() - 1;

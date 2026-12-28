@@ -177,7 +177,7 @@ fn is_spline_curve(curve: &Curve3) -> bool {
 /// domain, boundary included).
 fn point_on_face(
     engine: &SplitEngine,
-    domains: &mut [FaceDomainCache; 2],
+    domains: &mut [FaceDomainCache],
     face: RowId,
     p: Point3<f64>,
     tol: f64,
@@ -202,10 +202,9 @@ fn point_on_face(
         linear: tol,
         angular: 1.0e-12,
     };
-    let side = match row.operand {
-        0 => domains[0].point_in_domain(body, ocad_topo::FaceId(row.source), u, v, &t),
-        1 => domains[1].point_in_domain(body, ocad_topo::FaceId(row.source), u, v, &t),
-        _ => crate::domain::point_in_domain(body, ocad_topo::FaceId(row.source), u, v, &t),
+    let side = match domains.get_mut(row.operand as usize) {
+        Some(cache) => cache.point_in_domain(body, ocad_topo::FaceId(row.source), u, v, &t),
+        None => crate::domain::point_in_domain(body, ocad_topo::FaceId(row.source), u, v, &t),
     };
     matches!(side, Ok(side) if side != DomainSide::Outside)
 }
@@ -505,7 +504,7 @@ fn put_ef_paves_on_curve(
 #[allow(clippy::too_many_arguments)]
 fn put_bound_pave_on_curve(
     engine: &mut SplitEngine,
-    domains: &mut [FaceDomainCache; 2],
+    domains: &mut [FaceDomainCache],
     state: &mut CurvePaves,
     f1: RowId,
     f2: RowId,
@@ -923,7 +922,7 @@ fn is_existing_pave_block(
 /// both trimmed domains within `tol`.
 fn block_valid(
     engine: &SplitEngine,
-    domains: &mut [FaceDomainCache; 2],
+    domains: &mut [FaceDomainCache],
     faces: (RowId, RowId),
     curve: &Curve3,
     t1: f64,
@@ -1074,7 +1073,7 @@ fn process_contact(
     engine: &mut SplitEngine,
     ci: usize,
     state: &mut BuildState,
-    domains: &mut [FaceDomainCache; 2],
+    domains: &mut [FaceDomainCache],
 ) {
     let contact = engine.table.contacts_ff()[ci].clone();
     if contact.points.is_empty() && contact.curves.is_empty() {
@@ -1495,6 +1494,84 @@ fn make_sd_vertices_ff(engine: &mut SplitEngine, state: &mut BuildState) {
     }
 }
 
+/// Cuts the pending section edges where those of different face pairs meet.
+/// The sections of two solids meet only on their edges, where the edge/face
+/// phase has put a vertex already; three faces of three operands meet at a
+/// point no edge passes.
+fn cut_crossing_sections(engine: &mut SplitEngine, state: &mut BuildState) {
+    let sections = std::mem::take(&mut state.sections);
+    let boxes: Vec<Option<Bounds>> = sections
+        .iter()
+        .map(|sec| {
+            let mut bounds = crate::ledger::curve_extent_box(&sec.curve, sec.range).ok()?;
+            bounds.gap = sec.tol_r3d + CONFUSION;
+            Some(bounds)
+        })
+        .collect();
+    let mut cuts: Vec<Vec<(f64, RowId)>> = vec![Vec::new(); sections.len()];
+    let reach = |engine: &SplitEngine, sec: &PendingSection, v: RowId| {
+        engine.table.tolerance_of(v) + sec.tol_r3d + CONFUSION
+    };
+    for (i, a) in sections.iter().enumerate() {
+        for (j, b) in sections.iter().enumerate().skip(i + 1) {
+            let (Some(box_a), Some(box_b)) = (&boxes[i], &boxes[j]) else {
+                continue;
+            };
+            if (a.contact, a.cid) == (b.contact, b.cid) || !boxes_overlap(box_a, box_b) {
+                continue;
+            }
+            // An end of one on the other covers both a branch and a shared
+            // stretch.
+            for (k, sec, other) in [(i, a, b), (j, b, a)] {
+                for v in [other.v1, other.v2] {
+                    let p = engine.table.vertex_point(v);
+                    if let Some((t, distance)) = project_on_curve(&sec.curve, sec.range, p)
+                        && distance <= reach(engine, sec, v)
+                    {
+                        cuts[k].push((t, v));
+                    }
+                }
+            }
+            for (ta, tb) in crate::phases::curve_crossings(
+                &a.curve, a.range, a.tol_r3d, &b.curve, b.range, b.tol_r3d,
+            ) {
+                let Ok(p) = a.curve.point(ta) else { continue };
+                let at_end = [a.v1, a.v2, b.v1, b.v2].into_iter().any(|v| {
+                    let near = reach(engine, a, v).max(reach(engine, b, v));
+                    (engine.table.vertex_point(v) - p).norm() <= near
+                });
+                if at_end {
+                    continue;
+                }
+                let v = engine.table.push_vertex(p, a.tol_r3d.max(b.tol_r3d));
+                cuts[i].push((ta, v));
+                cuts[j].push((tb, v));
+            }
+        }
+    }
+    for (sec, mut cuts) in sections.into_iter().zip(cuts) {
+        cuts.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let mut rest = sec;
+        for (t, v) in cuts {
+            let p = engine.table.vertex_point(v);
+            // Cuts closer than their tolerances are one point, fused later.
+            let at_end = [rest.v1, rest.v2].into_iter().any(|end| {
+                let near = reach(engine, &rest, v) + engine.table.tolerance_of(end);
+                end == v || (engine.table.vertex_point(end) - p).norm() <= near
+            });
+            if at_end || t <= rest.range.0 || t >= rest.range.1 {
+                continue;
+            }
+            let mut done = rest.clone();
+            (done.range.1, done.v2) = (t, v);
+            (rest.range.0, rest.v1) = (t, v);
+            make_edge_tolerances(engine, done.v1, done.v2, done.tol_r3d);
+            state.sections.push(done);
+        }
+        state.sections.push(rest);
+    }
+}
+
 /// Appends the section edge rows and segments, fusing the coincident
 /// endpoint vertices of the pending section edges first.
 fn post_treat_ff(engine: &mut SplitEngine, state: &mut BuildState) {
@@ -1705,11 +1782,7 @@ fn correct_tolerance_of_se(engine: &mut SplitEngine) {
 
 /// Updates the face books with the section segments and touch-point
 /// vertices, and applies the post-treatment vertex merges.
-fn update_face_info(
-    engine: &mut SplitEngine,
-    state: &BuildState,
-    domains: &mut [FaceDomainCache; 2],
-) {
+fn update_face_info(engine: &mut SplitEngine, state: &BuildState, domains: &mut [FaceDomainCache]) {
     let contacts = engine.table.contacts_ff().to_vec();
     let mut touched: BTreeSet<RowId> = BTreeSet::new();
     for contact in &contacts {
@@ -2010,7 +2083,7 @@ fn update_pave_blocks(engine: &mut SplitEngine, state: &BuildState) {
 }
 
 /// Distributes the section segments to the other faces they ride on.
-fn put_se_in_other_faces(engine: &mut SplitEngine, domains: &mut [FaceDomainCache; 2]) {
+fn put_se_in_other_faces(engine: &mut SplitEngine, domains: &mut [FaceDomainCache]) {
     let contacts = engine.table.contacts_ff().to_vec();
     let mut section_sids: Vec<SegmentId> = Vec::new();
     for contact in &contacts {
@@ -2075,7 +2148,11 @@ pub(crate) fn run_make_blocks(engine: &mut SplitEngine) {
         return;
     }
     let mut state = BuildState::default();
-    let mut domains = [FaceDomainCache::new(), FaceDomainCache::new()];
+    let mut domains: Vec<FaceDomainCache> = engine
+        .bodies
+        .iter()
+        .map(|_| FaceDomainCache::new())
+        .collect();
     let nb_ff_prev = engine.table.contacts_ff().len();
     let mut nb_ff = nb_ff_prev;
     let mut recheck: VecDeque<usize> = VecDeque::new();
@@ -2109,6 +2186,9 @@ pub(crate) fn run_make_blocks(engine: &mut SplitEngine) {
     }
     remove_micro_section_edges(engine, &mut state);
     make_sd_vertices_ff(engine, &mut state);
+    if engine.bodies.len() > 2 {
+        cut_crossing_sections(engine, &mut state);
+    }
     post_treat_ff(engine, &mut state);
     collect_section_endpoint_splits(engine, &mut state);
     split_existing_bound_blocks(engine, &mut state);

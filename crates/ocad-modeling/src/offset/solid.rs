@@ -10,10 +10,10 @@
 use ocad_kernel::fast_path::{self, PathId};
 use std::collections::{BTreeMap, BTreeSet};
 
-use nalgebra::{Point3, Vector3};
+use nalgebra::{Point2, Point3, Vector2, Vector3};
 use ocad_brep::{Body, Curve3, FaceGeometry, Surface};
 use ocad_build::BodyBuilder;
-use ocad_geom::{Circle3, Line3, Plane};
+use ocad_geom::{Circle2, Circle3, Curve2, Line3, Plane, TrimmedCurve2};
 use ocad_math::Tolerances;
 use ocad_math::deterministic::{atan2, cos, log, sin, tan};
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, SolidId, VertexId};
@@ -21,6 +21,8 @@ use ocad_topoalgo::solid_volume;
 
 use crate::boolean::{BoolOp, boolean as boolean_op};
 use crate::builder::boolean_with_builder;
+use crate::extrude::extrude_profile;
+use crate::operations::{ExtrudeOptions, Profile};
 
 use super::{
     EntityRef, FacePlan, OffsetError, OffsetJoin, OffsetOptions, OffsetSheetRecord, SheetClass,
@@ -1761,7 +1763,7 @@ pub fn thicken(
     }
 }
 
-fn thicken_single_face(
+pub(super) fn thicken_single_face(
     body: &Body,
     face: FaceId,
     d1: f64,
@@ -1781,6 +1783,12 @@ fn thicken_single_face(
             entity: EntityRef::Face(face),
         })?
         .clone();
+    if d1 == 0.0 || d2 == 0.0 {
+        let moved = if d1 == 0.0 { d2 } else { d1 };
+        if let Some(prism) = super::pipeline::upright_slab(body, face, moved, tolerances) {
+            return Ok(prism);
+        }
+    }
     let source_surface = geometry.surface.clone();
     let plan_at = |distance: f64| -> Result<FacePlan, OffsetError> {
         let plan =
@@ -1846,7 +1854,7 @@ fn prism_line_edge(
         })
 }
 
-fn polygon_prism(
+pub(super) fn polygon_prism(
     profile: &[Point3<f64>],
     direction: Vector3<f64>,
     length: f64,
@@ -2039,7 +2047,7 @@ fn polygon_prism(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn sector_prism(
+pub(super) fn sector_prism(
     center: Point3<f64>,
     direction: Vector3<f64>,
     first_normal: Vector3<f64>,
@@ -2466,6 +2474,19 @@ fn thicken_multiple_faces(
     tolerances: &Tolerances,
 ) -> Result<Body, OffsetError> {
     if body.topo().len_solids() != 0 {
+        let one_way = if d1 == 0.0 {
+            Some(d2)
+        } else if d2 == 0.0 {
+            Some(d1)
+        } else {
+            None
+        };
+        if let Some(distance) = one_way {
+            let faces = targets.iter().copied().collect();
+            if let Some(result) = super::pipeline::thickened(body, &faces, distance, tolerances)? {
+                return Ok(result);
+            }
+        }
         return Err(OffsetError::UnsupportedGeometry {
             entity: EntityRef::Face(*targets.first().unwrap_or(&FaceId(0))),
             kind: "multi-face thickening of a solid",
@@ -2707,7 +2728,7 @@ fn thicken_multiple_faces(
     Ok(result)
 }
 
-fn plane_with_normal(
+pub(super) fn plane_with_normal(
     origin: Point3<f64>,
     normal: Vector3<f64>,
     x_hint: Vector3<f64>,
@@ -3602,319 +3623,41 @@ fn thicken_cylinder_face(
         return Err(OffsetError::NoCavity { thickness });
     }
     let center_lo = origin + axis * v_lo;
-    let center_hi = origin + axis * v_hi;
-    // Canonical radial directions for the outer and inner cylinders.
+    // Canonical radial directions.
     let x_out = outer_cyl.x_dir();
     let mut y_out = outer_cyl.y_dir();
     if x_out.cross(&y_out).dot(&axis) < 0.0 {
         y_out = -y_out;
     }
-    let outer_surface =
-        ocad_geom::Cylinder::try_new(center_lo, axis, x_out, y_out, outer_cyl.radius()).map_err(
-            |_| OffsetError::InvalidResult {
-                reason: "thicken outer cylinder is invalid",
-            },
-        )?;
-    // The inner wall points outward from the material into the bore.
-    let x_in = x_out;
-    let y_in = -y_out;
-    let inner_surface =
-        ocad_geom::Cylinder::try_new(center_hi, -axis, x_in, y_in, inner_cyl.radius()).map_err(
-            |_| OffsetError::InvalidResult {
-                reason: "thicken inner cylinder is invalid",
-            },
-        )?;
-    let mut builder = BodyBuilder::new();
-    let face_tol = geometry
-        .tolerance
-        .max(plan_lo.tolerance)
-        .max(plan_hi.tolerance)
-        .max(tolerances.linear);
-    let tols = Tolerances {
-        linear: face_tol,
-        angular: tolerances.angular,
-    };
-    let add_circle = |builder: &mut BodyBuilder,
-                      center: Point3<f64>,
-                      x_dir: Vector3<f64>,
-                      y_dir: Vector3<f64>,
-                      radius: f64|
-     -> Result<(ocad_topo::VertexId, EdgeId), OffsetError> {
-        let circle = Circle3::try_new(center, x_dir, y_dir, radius).map_err(|_| {
-            OffsetError::InvalidResult {
-                reason: "thicken cylinder circle is invalid",
-            }
-        })?;
-        let point = circle.point(0.0);
-        let vertex = builder.add_vertex_with_tolerance(point, face_tol);
-        let edge = builder
-            .add_edge(
-                Curve3::Circle(circle),
-                (0.0, std::f64::consts::TAU),
-                vertex,
-                vertex,
-                &tols,
-            )
-            .map_err(|_| OffsetError::InvalidResult {
-                reason: "thicken cylinder circle construction failed",
-            })?;
-        Ok((vertex, edge))
-    };
-    let (outer_lo_v, outer_lo_e) =
-        add_circle(&mut builder, center_lo, x_out, y_out, outer_cyl.radius())?;
-    let (outer_hi_v, outer_hi_e) =
-        add_circle(&mut builder, center_hi, x_out, y_out, outer_cyl.radius())?;
-    let (inner_lo_v, inner_lo_e) =
-        add_circle(&mut builder, center_lo, x_in, y_in, inner_cyl.radius())?;
-    let (inner_hi_v, inner_hi_e) =
-        add_circle(&mut builder, center_hi, x_in, y_in, inner_cyl.radius())?;
-    let make_seam = |builder: &mut BodyBuilder,
-                     start: ocad_topo::VertexId,
-                     end: ocad_topo::VertexId,
-                     p_start: Point3<f64>,
-                     p_end: Point3<f64>|
-     -> Result<EdgeId, OffsetError> {
-        let vector = p_end - p_start;
-        let len = vector.norm();
-        if !(len.is_finite() && len > tolerances.linear) {
-            return Err(OffsetError::NoCavity { thickness });
-        }
-        let line =
-            Line3::try_new(p_start, vector / len).map_err(|_| OffsetError::InvalidResult {
-                reason: "thicken cylinder seam is invalid",
-            })?;
-        builder
-            .add_edge(Curve3::Line(line), (0.0, len), start, end, &tols)
-            .map_err(|_| OffsetError::InvalidResult {
-                reason: "thicken cylinder seam construction failed",
-            })
-    };
-    let outer_low_p = builder
-        .peek()
-        .point(outer_lo_v)
-        .map_err(|_| OffsetError::InvalidResult {
-            reason: "thicken cylinder vertex missing",
-        })?;
-    let outer_high_p =
-        builder
-            .peek()
-            .point(outer_hi_v)
-            .map_err(|_| OffsetError::InvalidResult {
-                reason: "thicken cylinder vertex missing",
-            })?;
-    let inner_low_p = builder
-        .peek()
-        .point(inner_lo_v)
-        .map_err(|_| OffsetError::InvalidResult {
-            reason: "thicken cylinder vertex missing",
-        })?;
-    let inner_high_p =
-        builder
-            .peek()
-            .point(inner_hi_v)
-            .map_err(|_| OffsetError::InvalidResult {
-                reason: "thicken cylinder vertex missing",
-            })?;
-    let outer_seam = make_seam(
-        &mut builder,
-        outer_lo_v,
-        outer_hi_v,
-        outer_low_p,
-        outer_high_p,
-    )?;
-    let inner_seam = make_seam(
-        &mut builder,
-        inner_hi_v,
-        inner_lo_v,
-        inner_high_p,
-        inner_low_p,
-    )?;
-    let outer_cyl_surface = Surface::Cylinder(outer_surface);
-    let outer_face = builder
-        .add_face(
-            outer_cyl_surface.clone(),
-            true,
-            vec![Loop {
-                uses: vec![
-                    EdgeUse {
-                        edge: outer_hi_e,
-                        sense: Sense::Reversed,
-                    },
-                    EdgeUse {
-                        edge: outer_seam,
-                        sense: Sense::Reversed,
-                    },
-                    EdgeUse {
-                        edge: outer_lo_e,
-                        sense: Sense::Forward,
-                    },
-                    EdgeUse {
-                        edge: outer_seam,
-                        sense: Sense::Forward,
-                    },
-                ],
-            }],
-            &tols,
-        )
-        .map_err(|_| OffsetError::InvalidResult {
-            reason: "thicken outer cylinder face construction failed",
-        })?;
-    let inner_cyl_surface = Surface::Cylinder(inner_surface);
-    // inner origin is center_hi with axis -axis, so v=0 is the hi circle and
-    // v=height is the lo circle.
-    let inner_face = builder
-        .add_face(
-            inner_cyl_surface.clone(),
-            true,
-            vec![Loop {
-                uses: vec![
-                    EdgeUse {
-                        edge: inner_seam,
-                        sense: Sense::Reversed,
-                    },
-                    EdgeUse {
-                        edge: inner_hi_e,
-                        sense: Sense::Reversed,
-                    },
-                    EdgeUse {
-                        edge: inner_seam,
-                        sense: Sense::Forward,
-                    },
-                    EdgeUse {
-                        edge: inner_lo_e,
-                        sense: Sense::Forward,
-                    },
-                ],
-            }],
-            &tols,
-        )
-        .map_err(|_| OffsetError::InvalidResult {
-            reason: "thicken inner cylinder face construction failed",
-        })?;
-    let top_plane_surface = Surface::Plane(plane_with_normal(center_hi, axis, x_out)?);
-    let top_face = builder
-        .add_face(
-            top_plane_surface.clone(),
-            true,
+    let ring = || -> Result<Body, Box<dyn std::error::Error>> {
+        let whole = |radius: f64, sense: bool| -> Result<Curve2, Box<dyn std::error::Error>> {
+            let circle = Circle2::try_new(Point2::origin(), Vector2::x(), None, radius)?;
+            Ok(Curve2::Trimmed(Box::new(TrimmedCurve2 {
+                basis: Curve2::Circle(circle),
+                u1: 0.0,
+                u2: std::f64::consts::TAU,
+                sense,
+            })))
+        };
+        let profile = Profile::new(
+            Plane::try_new(center_lo, x_out, y_out)?,
             vec![
-                Loop {
-                    uses: vec![EdgeUse {
-                        edge: outer_hi_e,
-                        sense: Sense::Forward,
-                    }],
-                },
-                Loop {
-                    uses: vec![EdgeUse {
-                        edge: inner_hi_e,
-                        sense: Sense::Forward,
-                    }],
-                },
+                vec![whole(outer_cyl.radius(), true)?],
+                vec![whole(inner_cyl.radius(), false)?],
             ],
-            &tols,
-        )
-        .map_err(|_| OffsetError::InvalidResult {
-            reason: "thicken top annulus construction failed",
-        })?;
-    let bottom_plane_surface = Surface::Plane(plane_with_normal(center_lo, -axis, x_out)?);
-    let bottom_face = builder
-        .add_face(
-            bottom_plane_surface.clone(),
-            true,
-            vec![
-                Loop {
-                    uses: vec![EdgeUse {
-                        edge: outer_lo_e,
-                        sense: Sense::Reversed,
-                    }],
-                },
-                Loop {
-                    uses: vec![EdgeUse {
-                        edge: inner_lo_e,
-                        sense: Sense::Reversed,
-                    }],
-                },
-            ],
-            &tols,
-        )
-        .map_err(|_| OffsetError::InvalidResult {
-            reason: "thicken bottom annulus construction failed",
-        })?;
-    let requests = [
-        (
-            outer_face,
-            outer_cyl_surface.clone(),
-            vec![outer_lo_e, outer_hi_e, outer_seam],
-        ),
-        (
-            inner_face,
-            inner_cyl_surface.clone(),
-            vec![inner_lo_e, inner_hi_e, inner_seam],
-        ),
-        (
-            top_face,
-            top_plane_surface.clone(),
-            vec![outer_hi_e, inner_hi_e],
-        ),
-        (
-            bottom_face,
-            bottom_plane_surface.clone(),
-            vec![outer_lo_e, inner_lo_e],
-        ),
-    ];
-    for (face_id, surface, edges) in requests {
-        for edge in edges {
-            let edge_geometry = builder
-                .peek()
-                .edge(edge)
-                .map_err(|_| OffsetError::MissingGeometry {
-                    entity: EntityRef::Edge(edge),
-                })?
-                .clone();
-            if let Some(image) = ocad_topoalgo::project_curve(
-                &surface,
-                &edge_geometry.curve,
-                edge_geometry.range,
-                face_tol,
-            ) {
-                builder
-                    .add_face_pcurve(face_id, edge, image.curve, edge_geometry.range)
-                    .map_err(|_| OffsetError::InvalidResult {
-                        reason: "thicken cylinder pcurve attachment failed",
-                    })?;
-            }
-        }
-    }
-    let shell = builder
-        .add_shell(
-            vec![
-                FaceUse {
-                    face: outer_face,
-                    sense: Sense::Forward,
-                },
-                FaceUse {
-                    face: inner_face,
-                    sense: Sense::Forward,
-                },
-                FaceUse {
-                    face: top_face,
-                    sense: Sense::Forward,
-                },
-                FaceUse {
-                    face: bottom_face,
-                    sense: Sense::Forward,
-                },
-            ],
-            &tols,
-        )
-        .map_err(|_| OffsetError::InvalidResult {
-            reason: "thicken cylinder shell construction failed",
-        })?;
-    builder
-        .add_solid(shell)
-        .map_err(|_| OffsetError::InvalidResult {
-            reason: "thicken cylinder solid construction failed",
-        })?;
-    let result = builder.build();
+        );
+        let options = ExtrudeOptions::default();
+        Ok(extrude_profile(
+            &profile,
+            axis,
+            v_hi - v_lo,
+            &options,
+            tolerances,
+        )?)
+    };
+    let result = ring().map_err(|_| OffsetError::InvalidResult {
+        reason: "thicken cylinder ring construction failed",
+    })?;
     super::validate_closed_result(&result, tolerances)?;
     Ok(result)
 }
@@ -4217,8 +3960,15 @@ fn map_single_face_to_surface(
             })?;
             uses.push(EdgeUse {
                 edge,
-                sense: use_.sense,
+                sense: if reverse_sense {
+                    use_.sense.flipped()
+                } else {
+                    use_.sense
+                },
             });
+        }
+        if reverse_sense {
+            uses.reverse();
         }
         new_loops.push(Loop { uses });
     }
@@ -4371,6 +4121,21 @@ fn shell_operation(
         join: OffsetJoin::Sharp,
         certify: false,
     };
+    // Moving in without a concave edge, both joins are sharp.
+    if options.join == OffsetJoin::Sharp
+        && !options.outward
+        && options.per_face.is_empty()
+        && open_faces.is_empty()
+        && !has_concave_edge(body, tolerances)?
+    {
+        let round = ShellOptions {
+            join: OffsetJoin::Round,
+            ..options.clone()
+        };
+        if let Ok(result) = shell(body, &[], thickness, &round, tolerances) {
+            return Ok(result);
+        }
+    }
     if options.join == OffsetJoin::Round {
         if !options.per_face.is_empty() {
             return Err(OffsetError::UnsupportedGeometry {
@@ -4518,10 +4283,14 @@ fn shell_operation(
             return Ok(rounded);
         }
         if has_concave_edge(body, tolerances)? {
-            return Err(OffsetError::UnsupportedGeometry {
-                entity: EntityRef::Face(FaceId(0)),
-                kind: "round inward shell with concave edges",
-            });
+            let walls = face_set.difference(open_faces).copied().collect();
+            let Some(cavity) = super::pipeline::cavity(body, &walls, thickness, tolerances)? else {
+                return Err(OffsetError::UnsupportedGeometry {
+                    entity: EntityRef::Face(FaceId(0)),
+                    kind: "round inward shell with concave edges",
+                });
+            };
+            return finish_open_shell_cut(body, &cavity, thickness, tolerances);
         }
     }
     if open_faces.is_empty() {
@@ -4647,6 +4416,18 @@ fn shell_operation(
         )?) {
             return Ok(result);
         }
+        let staged = || {
+            if !options.per_face.is_empty() {
+                return Ok(None);
+            }
+            let walls = face_set.difference(open_faces).copied().collect();
+            super::pipeline::extended_cavity(body, &walls, thickness, tolerances)
+        };
+        if open_faces.len() > 1 || has_concave_edge(body, tolerances)? {
+            if let Some(cavity) = staged()? {
+                return finish_open_shell_cut(body, &cavity, thickness, tolerances);
+            }
+        }
         let mut tool_map = BTreeMap::new();
         for (&face, &value) in &face_thickness {
             if open_faces.contains(&face) {
@@ -4681,6 +4462,8 @@ fn shell_operation(
                         tolerances,
                     )? {
                         fallback
+                    } else if let Ok(Some(cavity)) = staged() {
+                        cavity
                     } else {
                         return Err(map_shell_tool_error(error, thickness));
                     }
@@ -6581,7 +6364,8 @@ fn finish_open_shell_cut(
     thickness: f64,
     tolerances: &Tolerances,
 ) -> Result<Body, OffsetError> {
-    let result = boolean_op(BoolOp::Cut, outer, tool, tolerances).map_err(|_| {
+    let result = boolean_with_builder(BoolOp::Cut, outer, tool, tolerances).map_err(|error| {
+        crate::trace!("offset", "open shell cut rejected: {error}");
         OffsetError::InvalidResult {
             reason: "open shell boolean cut failed",
         }
@@ -7408,6 +7192,9 @@ fn offset_solid_round_general(
             });
         }
         if has_concave_edge(body, tolerances)? {
+            if let Some(result) = super::pipeline::round_offset(body, distance, tolerances)? {
+                return Ok(result);
+            }
             return Err(OffsetError::UnsupportedGeometry {
                 entity: EntityRef::Solid(SolidId(0)),
                 kind: "round inward join with concave edges",
@@ -7437,6 +7224,11 @@ fn offset_solid_round_general(
     if let Some(result) = fast_path::attempt(PathId::DrilledBlockOffset, || {
         super::drilled::grown_drilled(body, distance, options, tolerances)
     }) {
+        return Ok(result);
+    }
+    if has_concave_edge(body, tolerances)?
+        && let Some(result) = super::pipeline::round_offset(body, distance, tolerances)?
+    {
         return Ok(result);
     }
     if let Some(info) = fast_path::attempt(PathId::ApexConeOffset, || {
@@ -7603,16 +7395,11 @@ fn has_concave_edge(body: &Body, tolerances: &Tolerances) -> Result<bool, Offset
         let tangent = tangent / tangent_len;
         let mut sides = Vec::new();
         for &(face, sense) in &entries {
-            let face_geometry = body.face(face).map_err(|_| OffsetError::MissingGeometry {
-                entity: EntityRef::Face(face),
-            })?;
-            let natural = super::base_surface_normal(&face_geometry.surface, point, tolerances)?;
-            let normal = match &face_geometry.surface {
-                Surface::Plane(_) | Surface::Cylinder(_) | Surface::Cone(_) => {
-                    natural * outward_natural_sign(body, face, face_geometry, tolerances)?
-                }
-                _ => body.face_outward_normal(face, natural),
-            };
+            let normal = ocad_topoalgo::face_normal_at(body, face, point).ok_or(
+                OffsetError::MissingGeometry {
+                    entity: EntityRef::Face(face),
+                },
+            )?;
             let direction = if sense.is_forward() {
                 tangent
             } else {
@@ -7725,7 +7512,7 @@ fn convex_edges(body: &Body, tolerances: &Tolerances) -> Result<Vec<EdgeId>, Off
     Ok(convex)
 }
 
-fn same_support_surface(a: &Surface, b: &Surface, tolerances: &Tolerances) -> bool {
+pub(super) fn same_support_surface(a: &Surface, b: &Surface, tolerances: &Tolerances) -> bool {
     let linear = tolerances.linear * 16.0;
     let angular = tolerances.angular.max(1.0e-12);
     match (a, b) {

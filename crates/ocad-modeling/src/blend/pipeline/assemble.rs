@@ -2,13 +2,22 @@
 
 use super::classify::Rim;
 use super::sections::Strip;
+use super::vertices::Cut;
 use super::*;
 use ocad_geom::{Curve2, Line2};
 
 /// What replaces a rim.
 struct Laid {
     rails: [Rail; 2],
-    seam: EdgeId,
+    across: Across,
+}
+
+/// The edges across a strip, each from the first rail to the second.
+enum Across {
+    /// A closed strip's seam.
+    Seam(EdgeId),
+    /// An open strip's start and end.
+    Ends([EdgeId; 2]),
 }
 
 /// One side's rail: its vertices in the rim's direction, the first at the
@@ -38,6 +47,7 @@ pub(super) fn assemble(
     body: &Body,
     rims: &[Rim],
     strips: &[Strip],
+    cuts: &[Vec<Cut>],
     t: &Tolerances,
 ) -> Result<Option<Body>, BlendError> {
     let mut builder = BodyBuilder::new();
@@ -63,8 +73,8 @@ pub(super) fn assemble(
         vertices.insert(vertex, builder.add_vertex_with_tolerance(point, tolerance));
     }
     let mut laid = Vec::with_capacity(rims.len());
-    for (rim, strip) in rims.iter().zip(strips) {
-        laid.push(lay(&mut builder, rim, strip, t)?);
+    for ((rim, strip), cuts) in rims.iter().zip(strips).zip(cuts) {
+        laid.push(lay(&mut builder, rim, strip, cuts, t)?);
     }
 
     let mut edges = BTreeMap::new();
@@ -150,9 +160,11 @@ pub(super) fn assemble(
                 .map_err(map_build_error)?;
         }
         for pcurve in &geometry.pcurves {
-            let trimmed = rims
-                .iter()
-                .any(|rim| rim.spokes.iter().any(|spoke| spoke.edge == pcurve.edge));
+            let trimmed = rims.iter().any(|rim| {
+                let ends = rim.ends.iter().flatten();
+                rim.spokes.iter().any(|spoke| spoke.edge == pcurve.edge)
+                    || ends.flat_map(|end| end.edges).any(|e| e == pcurve.edge)
+            });
             if let (false, Some(&edge)) = (trimmed, edges.get(&pcurve.edge)) {
                 builder
                     .add_face_pcurve_with_sense(
@@ -222,7 +234,7 @@ pub(super) fn assemble(
     Ok(Some(result))
 }
 
-/// Where a spoke of the rim ends now.
+/// Where a spoke of the rim, or an edge its end cuts short, ends now.
 fn spoke_end(
     rim: &Rim,
     strip: &Strip,
@@ -230,6 +242,14 @@ fn spoke_end(
     edge: EdgeId,
     vertex: VertexId,
 ) -> Option<(VertexId, Point3<f64>)> {
+    for (k, end) in rim.ends.iter().flatten().enumerate() {
+        if end.vertex == vertex
+            && let Some(side) = end.edges.iter().position(|&e| e == edge)
+        {
+            let stop = laid.rails[side].stops[k];
+            return Some((stop.1, stop.2));
+        }
+    }
     let k = rim
         .spokes
         .iter()
@@ -263,6 +283,24 @@ fn shrunk_loop(
                 edge: *edges.get(&turned[k].edge)?,
                 sense: turned[k].sense,
             });
+            // Round an end face, the strip's end comes between the two edges
+            // it cuts short.
+            let corner = head(body, &turned[k])?;
+            for (rim, laid) in rims.iter().zip(laid) {
+                let ends = rim.ends.iter().flatten().enumerate();
+                for (which, end) in ends {
+                    if end.face != face || end.vertex != corner {
+                        continue;
+                    }
+                    let Across::Ends(across) = &laid.across else {
+                        return None;
+                    };
+                    out.push(EdgeUse {
+                        edge: across[which],
+                        sense: Sense::from_bool(end.edges[0] == turned[k].edge),
+                    });
+                }
+            }
             k += 1;
             continue;
         };
@@ -278,6 +316,9 @@ fn shrunk_loop(
         } else {
             let (from, to) = (tail(body, &turned[k])?, head(body, &turned[end - 1])?);
             let stop = |vertex: VertexId| {
+                if let Some(ends) = &rims[r].ends {
+                    return ends.iter().position(|end| end.vertex == vertex);
+                }
                 let k = rims[r]
                     .spokes
                     .iter()
@@ -318,9 +359,13 @@ fn lay(
     builder: &mut BodyBuilder,
     rim: &Rim,
     strip: &Strip,
+    cuts: &[Cut],
     t: &Tolerances,
 ) -> Result<Laid, BlendError> {
     let tolerance = t.linear.max(strip.error);
+    if let [start, end] = cuts {
+        return lay_open(builder, strip, [start, end], tolerance);
+    }
     let mut rails = Vec::with_capacity(2);
     for side in 0..2 {
         let mut places: Vec<f64> = rim
@@ -370,7 +415,46 @@ fn lay(
             tolerance,
         )
         .map_err(map_build_error)?;
-    Ok(Laid { rails, seam })
+    Ok(Laid {
+        rails,
+        across: Across::Seam(seam),
+    })
+}
+
+/// Adds an open strip's four corners, its rails between them and its ends.
+fn lay_open(
+    builder: &mut BodyBuilder,
+    strip: &Strip,
+    cuts: [&Cut; 2],
+    tolerance: f64,
+) -> Result<Laid, BlendError> {
+    let mut rails = Vec::with_capacity(2);
+    for (side, curve) in strip.rails.iter().enumerate() {
+        let mut stops = Vec::with_capacity(2);
+        for cut in cuts {
+            let x = cut.rails[side];
+            let point = curve.point(x).map_err(|_| BlendError::Missing)?;
+            let vertex = builder.add_vertex_with_tolerance(point, tolerance);
+            stops.push((x, vertex, point));
+        }
+        let range = (stops[0].0, stops[1].0);
+        let edge = builder
+            .add_edge_unchecked(curve.clone(), range, stops[0].1, stops[1].1, tolerance)
+            .map_err(map_build_error)?;
+        rails.push(Rail {
+            stops,
+            edges: vec![(edge, range)],
+        });
+    }
+    let rails = <[Rail; 2]>::try_from(rails).map_err(|_| BlendError::Missing)?;
+    let mut end = |k: usize| {
+        let (from, to) = (rails[0].stops[k].1, rails[1].stops[k].1);
+        builder
+            .add_edge_unchecked(cuts[k].curve.clone(), (0.0, 1.0), from, to, tolerance)
+            .map_err(map_build_error)
+    };
+    let across = Across::Ends([end(0)?, end(1)?]);
+    Ok(Laid { rails, across })
 }
 
 fn rail_uses(rail: &[(EdgeId, (f64, f64))], sense: Sense) -> Vec<EdgeUse> {
@@ -392,9 +476,15 @@ fn band(
     laid: &Laid,
     t: &Tolerances,
 ) -> Result<FaceId, BlendError> {
+    // The edges across where the first rail's run comes to, and goes from.
+    let [to, from] = match laid.across {
+        Across::Seam(seam) => [seam, seam],
+        Across::Ends([start, end]) if rim.sides[0].sense.is_forward() => [start, end],
+        Across::Ends([start, end]) => [end, start],
+    };
     let mut uses = rail_uses(&laid.rails[0].edges, rim.sides[0].sense.flipped());
     uses.push(EdgeUse {
-        edge: laid.seam,
+        edge: to,
         sense: Sense::Forward,
     });
     uses.extend(rail_uses(
@@ -402,7 +492,7 @@ fn band(
         rim.sides[1].sense.flipped(),
     ));
     uses.push(EdgeUse {
-        edge: laid.seam,
+        edge: from,
         sense: Sense::Reversed,
     });
     let station = &strip.stations[strip.stations.len() / 2];
@@ -438,7 +528,9 @@ fn band(
     } else {
         1.0
     };
-    let seam = laid.seam;
+    let Across::Seam(seam) = laid.across else {
+        return Ok(face);
+    };
     line(
         seam,
         [far, 0.0],

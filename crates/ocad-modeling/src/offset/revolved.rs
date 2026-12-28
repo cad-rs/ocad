@@ -12,7 +12,8 @@
 //! one stays sharp where the moved pieces meet; and where the boundary
 //! meets the axis at a point, the moved piece either turns round that
 //! point by an arc of radius `d` up to the axis (the ball about a cone's
-//! apex) or, where it leans the other way, meets the axis itself.
+//! apex) or, where it leans the other way, meets the axis itself. A section
+//! clear of the axis that grows across it is cut off there: its hole fills.
 //!
 //! That is local. The construction is certified globally: points along
 //! every piece of the grown section are tested to lie `d` from `M` and no
@@ -144,8 +145,9 @@ fn find_axis(body: &Body) -> Read<(Point3<f64>, Vector3<f64>)> {
     }
 }
 
-/// The face's single seam: the edge its loops use twice.
-fn seam(body: &Body, face: FaceId) -> Read<EdgeId> {
+/// The face's seam along its meridian: the edge its loops use twice, on a
+/// whole torus the one of the two that is no circle about the axis.
+fn seam(body: &Body, face: FaceId, axis: Vector3<f64>) -> Read<EdgeId> {
     let loops = body.topo().face_loops(face).ok_or("a face has no loops")?;
     let mut counts: std::collections::BTreeMap<EdgeId, usize> = Default::default();
     for loop_ in loops {
@@ -153,7 +155,15 @@ fn seam(body: &Body, face: FaceId) -> Read<EdgeId> {
             *counts.entry(use_.edge).or_default() += 1;
         }
     }
-    let mut seams = counts.iter().filter(|&(_, &n)| n == 2).map(|(&e, _)| e);
+    let latitude = |edge: EdgeId| {
+        body.edge(edge).is_ok_and(
+            |g| matches!(&g.curve, Curve3::Circle(c) if c.normal().cross(&axis).norm() <= PARALLEL),
+        )
+    };
+    let mut seams = counts
+        .iter()
+        .filter(|&(&e, &n)| n == 2 && !latitude(e))
+        .map(|(&e, _)| e);
     let first = seams.next().ok_or("a turned face with no seam")?;
     if seams.next().is_some() {
         return Err("a turned face with two seams");
@@ -262,7 +272,7 @@ fn read_meridian(body: &Body, t: &Tolerances) -> Read<Meridian> {
             Surface::Sphere(s) if on_axis(origin, axis, s.center(), t) => {}
             _ => return Err("a face not turned about the axis"),
         }
-        let seam = seam(body, face)?;
+        let seam = seam(body, face, axis)?;
         latitudes_only(body, face, Some(seam), origin, axis, t)?;
         let edge = body.edge(seam).map_err(|_| "an edge has no geometry")?;
         let (start, end) = (
@@ -693,6 +703,9 @@ fn grow(meridian: &Meridian, d: f64, t: &Tolerances) -> Read<Vec<(Piece, Origin)
     if let Some(arc) = tail {
         grown.push((arc, Origin::End(1)));
     }
+    if closed {
+        grown = clip_to_axis(grown, t)?;
+    }
     // Certify: every grown piece lies `|d|` from the section's boundary,
     // no nearer, and off the far side of the axis. The run along the axis
     // bounds the section, not the solid: it counts only for growing.
@@ -729,8 +742,120 @@ fn grow(meridian: &Meridian, d: f64, t: &Tolerances) -> Read<Vec<(Piece, Origin)
     Ok(grown)
 }
 
+/// A closed section grown across the axis, cut open there: its hole is
+/// filled, and the run between the cuts down the axis bounds no solid.
+fn clip_to_axis(grown: Vec<(Piece, Origin)>, t: &Tolerances) -> Read<Vec<(Piece, Origin)>> {
+    let mut runs: Vec<Vec<(Piece, Origin)>> = vec![Vec::new()];
+    let mut clipped = false;
+    for (piece, origin) in grown {
+        // The parameters where the piece crosses the axis, in order.
+        let mut cuts = vec![0.0];
+        match piece {
+            Piece::Segment { from, to } => {
+                if (from.x < 0.0) != (to.x < 0.0) {
+                    cuts.push(from.x / (from.x - to.x));
+                }
+            }
+            Piece::Arc {
+                centre,
+                radius,
+                from,
+                span,
+                ..
+            } => {
+                if centre.x.abs() < radius {
+                    let rise = (radius * radius - centre.x * centre.x).sqrt();
+                    let start = atan2(from.y - centre.y, from.x - centre.x);
+                    for y in [-rise, rise] {
+                        let turn = (atan2(y, -centre.x) - start) * span.signum();
+                        cuts.push(turn.rem_euclid(TAU) / span.abs());
+                    }
+                }
+            }
+        }
+        cuts.retain(|&s| s < 1.0);
+        cuts.push(1.0);
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup_by(|a, b| *a - *b <= 1.0e-12);
+        for pair in cuts.windows(2) {
+            if along(&piece, 0.5 * (pair[0] + pair[1])).x < 0.0 {
+                clipped = true;
+                if runs.last().is_some_and(|run| !run.is_empty()) {
+                    runs.push(Vec::new());
+                }
+                continue;
+            }
+            let end = |s: f64, whole: Point2<f64>| {
+                if s == 0.0 || s == 1.0 {
+                    whole
+                } else {
+                    Point2::new(0.0, along(&piece, s).y)
+                }
+            };
+            let (from, to) = (end(pair[0], piece.start()), end(pair[1], piece.end()));
+            let part = match piece {
+                Piece::Segment { .. } => Piece::Segment { from, to },
+                Piece::Arc {
+                    centre,
+                    radius,
+                    span,
+                    ..
+                } => Piece::Arc {
+                    centre,
+                    radius,
+                    from,
+                    to,
+                    span: span * (pair[1] - pair[0]),
+                },
+            };
+            if let Some(run) = runs.last_mut() {
+                run.push((part, origin));
+            }
+        }
+    }
+    runs.retain(|run| !run.is_empty());
+    if !clipped {
+        return runs.pop().ok_or("a section with no pieces");
+    }
+    // The section starts anywhere: its first run may go on from its last.
+    let near = |a: Point2<f64>, b: Point2<f64>| (a - b).norm() <= room(t);
+    if let [first, .., last] = &mut runs[..]
+        && near(last[last.len() - 1].0.end(), first[0].0.start())
+    {
+        last.append(first);
+        runs.remove(0);
+    }
+    let [run] = &mut runs[..] else {
+        return Err("a section that crosses the axis more than twice");
+    };
+    // A whole circle cut at its start is one arc again.
+    let mut joined: Vec<(Piece, Origin)> = Vec::new();
+    for (piece, origin) in run.drain(..) {
+        if let (
+            Some((Piece::Arc { to, span, .. }, before)),
+            Piece::Arc {
+                to: next_to,
+                span: next_span,
+                ..
+            },
+        ) = (joined.last_mut(), piece)
+            && *before == origin
+        {
+            *to = next_to;
+            *span += next_span;
+            continue;
+        }
+        joined.push((piece, origin));
+    }
+    Ok(joined)
+}
+
 /// The grown section as a profile on the half-plane `(x, axis)`.
-fn profile(meridian: &Meridian, grown: &[(Piece, Origin)]) -> Read<crate::operations::Profile> {
+fn profile(
+    meridian: &Meridian,
+    grown: &[(Piece, Origin)],
+    t: &Tolerances,
+) -> Read<crate::operations::Profile> {
     let plane = Plane::try_new(meridian.origin, meridian.x, meridian.axis)
         .map_err(|_| "the section's plane cannot be built")?;
     let mut curves = Vec::with_capacity(grown.len() + 1);
@@ -771,8 +896,8 @@ fn profile(meridian: &Meridian, grown: &[(Piece, Origin)]) -> Read<crate::operat
             }
         });
     }
-    if !meridian.closed {
-        let (top, bottom) = (grown[grown.len() - 1].0.end(), grown[0].0.start());
+    let (top, bottom) = (grown[grown.len() - 1].0.end(), grown[0].0.start());
+    if (top - bottom).norm() > room(t) {
         curves.push(segment(
             Point2::new(0.0, top.y),
             Point2::new(0.0, bottom.y),
@@ -788,7 +913,7 @@ fn build(
     d: f64,
     t: &Tolerances,
 ) -> Read<(Body, Vec<OffsetSheetRecord>)> {
-    let profile = profile(meridian, grown)?;
+    let profile = profile(meridian, grown, t)?;
     let result = crate::revolve::revolve_profile_with(
         &profile,
         meridian.origin,
@@ -1235,18 +1360,44 @@ mod tests {
     }
 
     #[test]
+    fn a_torus_grown_past_its_hole_fills_it() {
+        let body = ocad_build::prim::torus_solid(3.0, 1.0).unwrap();
+        for d in [2.6f64, 4.0] {
+            let (result, _) = grown_revolved(&body, d, &tols()).expect("the closed form");
+            // The disc of radius r about (3, 0), cut at the axis, turned.
+            let r = 1.0 + d;
+            let reach = (r * r - 9.0).sqrt();
+            let half = atan2(reach, -3.0);
+            let want = TAU
+                * (0.5
+                    * r
+                    * (9.0 * 2.0 * half.sin()
+                        + 6.0 * r * (half + 0.5 * (2.0 * half).sin())
+                        + r * r * 2.0 * (half.sin() - half.sin().powi(3) / 3.0)));
+            close(measures(&result).0, want, "volume");
+        }
+    }
+
+    #[test]
     fn a_grown_boss_passes_through_step() {
         let (result, _) = grown_revolved(&POST.body(), 0.5, &tols()).unwrap();
+        passes_through_step(&result);
+        // Its hole filled, the torus is a spindle's outer sheet.
+        let torus = ocad_build::prim::torus_solid(3.0, 1.0).unwrap();
+        passes_through_step(&grown_revolved(&torus, 2.6, &tols()).unwrap().0);
+    }
+
+    fn passes_through_step(result: &Body) {
         let text =
-            ocad_step::write_step(&[&result], &ocad_step::StepWriteOptions::default()).unwrap();
+            ocad_step::write_step(&[result], &ocad_step::StepWriteOptions::default()).unwrap();
         let mut driver = ocad_step::Driver::new();
         let mut mapper = ocad_step::GeometryMapper::new();
         driver.feed(text.as_bytes(), &mut mapper).unwrap();
         driver.finish(&mut mapper).unwrap();
         let file = mapper.finalize().unwrap();
         let back = file.instantiated_bodies(&tols()).unwrap().remove(0);
-        close(measures(&back).0, measures(&result).0, "volume");
-        close(measures(&back).1, measures(&result).1, "area");
+        close(measures(&back).0, measures(result).0, "volume");
+        close(measures(&back).1, measures(result).1, "area");
     }
 
     #[test]

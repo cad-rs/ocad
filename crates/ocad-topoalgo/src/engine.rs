@@ -232,7 +232,7 @@ pub struct SplitEngine {
     /// The shared table.
     pub table: SplitTable,
     /// The operands (the phase bodies classify against their geometry).
-    pub bodies: [Body; 2],
+    pub bodies: Vec<Body>,
     /// Phases the run stops after (diagnostic hook).
     pub stop_after: Option<Phase>,
     /// The face/pave-block pairs submitted to the edge/face phase (the
@@ -241,18 +241,26 @@ pub struct SplitEngine {
     pub(crate) ef_done: BTreeSet<(RowId, SegmentId)>,
     /// The per-operand face-domain tables cached across the phases (the
     /// reference's per-face 2D classifiers held by its context).
-    face_domains: [DomainCacheSlot; 2],
+    face_domains: Vec<DomainCacheSlot>,
 }
 
 impl SplitEngine {
-    /// Loads the operands into the engine's table.
+    /// Loads two operands into the engine's table.
     pub fn load(a: &Body, b: &Body, tolerance: SplitTolerance) -> Result<SplitEngine, LedgerError> {
+        Self::load_many(&[a, b], tolerance)
+    }
+
+    /// Loads any number of operands; each is split against all the others.
+    pub fn load_many(
+        operands: &[&Body],
+        tolerance: SplitTolerance,
+    ) -> Result<SplitEngine, LedgerError> {
         Ok(SplitEngine {
-            table: SplitTable::load(a, b, tolerance)?,
-            bodies: [a.clone(), b.clone()],
+            table: SplitTable::load_many(operands, tolerance)?,
+            bodies: operands.iter().map(|&body| body.clone()).collect(),
             stop_after: None,
             ef_done: BTreeSet::new(),
-            face_domains: [DomainCacheSlot::new(), DomainCacheSlot::new()],
+            face_domains: operands.iter().map(|_| DomainCacheSlot::new()).collect(),
         })
     }
 

@@ -9,6 +9,7 @@
 //! from the offset carrier lines; tangent edges keep one shared edge image;
 //! free boundaries stay open. All errors are typed and inputs stay untouched.
 
+use ocad_kernel::fast_path::{self, PathId};
 use std::collections::{BTreeMap, BTreeSet};
 
 use nalgebra::{Matrix3, Point3, Vector3, Vector4};
@@ -28,6 +29,7 @@ use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, ShellId, SolidId,
 use thiserror::Error;
 
 mod drilled;
+mod pipeline;
 mod prism_shell;
 mod revolved;
 mod solid;
@@ -412,7 +414,56 @@ pub fn offset_per_face_with_records(
     {
         return Ok(result);
     }
-    offset_faces_impl(body, &entries, options, tolerances, make_solid)
+    let result = offset_faces_impl(body, &entries, options, tolerances, make_solid);
+    // Where a face closes up as all move alike, the faces round it meet.
+    let distance = entries.first().map_or(0.0, |&(_, d)| d);
+    if result.is_err()
+        && body.topo().len_solids() == 1
+        && options.join == OffsetJoin::Sharp
+        && entries.iter().all(|&(_, d)| d == distance)
+    {
+        if distance < 0.0
+            && let Ok(Some(shrunk)) = pipeline::sharp_shrink(body, -distance, tolerances)
+        {
+            return Ok(shrunk);
+        }
+        let turned = fast_path::attempt(PathId::RevolvedOffset, || {
+            revolved::grown_revolved(body, distance, tolerances)
+        });
+        if let Some((turned, records)) = turned
+            && records
+                .iter()
+                .all(|r| matches!(r.role, SheetRole::OffsetFace { .. }))
+        {
+            return Ok((turned, records));
+        }
+    }
+    result
+}
+
+/// Refuses an offset solid with a flat face turned over: its sides passed
+/// each other as they moved.
+fn check_flat_faces(solid: &Body) -> Result<(), OffsetError> {
+    for face in (0..solid.topo().len_faces() as u32).map(FaceId) {
+        let geometry = solid.face(face).map_err(|_| OffsetError::MissingGeometry {
+            entity: EntityRef::Face(face),
+        })?;
+        let Surface::Plane(plane) = &geometry.surface else {
+            continue;
+        };
+        let normal = solid.face_outward_normal(face, plane.normal());
+        let loops = solid.topo().face_loops(face).map_or(0, <[_]>::len);
+        let area: Option<f64> = (0..loops)
+            .map(|k| ocad_topoalgo::domain::planar_loop_area_along(solid, face, k, normal).ok())
+            .sum();
+        if area.is_some_and(|area| area <= 0.0) {
+            return Err(OffsetError::SelfIntersects {
+                faces: [Some(face), None],
+                max_safe: None,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Returns the largest safe offset distance magnitude over the body's faces.
@@ -525,6 +576,12 @@ pub(super) fn offset_faces_impl(
             plan_face(body, face, entry_distance, options, tolerances)
         })
         .collect::<Result<Vec<_>, _>>()?;
+    if make_solid && let Some(plan) = plans.iter().find(|p| p.class == SheetClass::Inverted) {
+        return Err(OffsetError::SelfIntersects {
+            faces: [Some(plan.source_face), None],
+            max_safe: None,
+        });
+    }
     let (sheet, records) = if plans
         .iter()
         .any(|plan| !matches!(plan.source_geometry.surface, Surface::Plane(_)))
@@ -552,6 +609,7 @@ pub(super) fn offset_faces_impl(
                     .map(|record| record.output_face)
             });
         let solid = wrap_sheet_as_solid(sheet, tolerances, outer_output)?;
+        check_flat_faces(&solid)?;
         Ok((solid, records))
     } else {
         Ok((sheet, records))

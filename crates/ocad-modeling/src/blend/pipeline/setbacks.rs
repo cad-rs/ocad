@@ -2,6 +2,7 @@
 
 use super::classify::Rim;
 use super::sections::Strip;
+use super::vertices::Cut;
 use super::*;
 
 /// Whether every rail lies on its face, with nothing else of the face
@@ -11,13 +12,33 @@ pub(super) fn clear(
     body: &Body,
     rims: &[Rim],
     strips: &[Strip],
+    cuts: &[Vec<Cut>],
     t: &Tolerances,
 ) -> Result<bool, BlendError> {
     for (index, (rim, strip)) in rims.iter().zip(strips).enumerate() {
+        // A hole through the end faces may lie in the wedge and touch neither
+        // of the rim's own faces.
+        if rim.ends.is_some() {
+            for edge in (0..body.topo().len_edges() as u32).map(EdgeId) {
+                if !rim.touches(edge) && edge_points(body, edge)?.iter().any(|&q| strip.swallows(q))
+                {
+                    return Ok(false);
+                }
+            }
+        }
         for side in 0..2 {
             let face = rim.sides[side].face;
             let mut off = 0usize;
-            for station in &strip.stations {
+            // Past an end the strip is cut away.
+            let kept: Vec<_> = strip
+                .stations
+                .iter()
+                .filter(|station| match &cuts[index][..] {
+                    [a, b] => station.x > a.rails[side] && station.x < b.rails[side],
+                    _ => true,
+                })
+                .collect();
+            for station in &kept {
                 let (u, v) = rim.sides[side].home(station.uv[side]);
                 if !matches!(
                     ocad_topoalgo::point_in_domain(body, face, u, v, t),
@@ -26,7 +47,7 @@ pub(super) fn clear(
                     off += 1;
                 }
             }
-            if off == strip.stations.len() {
+            if off == kept.len() {
                 return Err(BlendError::InvalidInput(
                     "the blend size does not fit the adjacent face".to_string(),
                 ));
@@ -48,29 +69,35 @@ pub(super) fn clear(
     Ok(true)
 }
 
-/// Points along the face's edges, but for the rim itself and its seams.
+/// Points along the face's edges, but for the rim itself, its seams and the
+/// edges its ends cut short.
 fn other_edge_points(body: &Body, face: FaceId, rim: &Rim) -> Result<Vec<Point3<f64>>, BlendError> {
-    const SAMPLES: usize = 24;
     let mut points = Vec::new();
     for loop_ in body.topo().face_loops(face).ok_or(BlendError::Missing)? {
         for use_ in &loop_.uses {
-            if rim.has(use_.edge) || rim.spokes.iter().any(|spoke| spoke.edge == use_.edge) {
-                continue;
-            }
-            let geometry = body.edge(use_.edge).map_err(|_| BlendError::Missing)?;
-            if geometry.degenerated {
-                continue;
-            }
-            for k in 0..=SAMPLES {
-                let (a, b) = geometry.range;
-                let s = if k == SAMPLES {
-                    b
-                } else {
-                    a + (b - a) * k as f64 / SAMPLES as f64
-                };
-                points.push(geometry.curve.point(s).map_err(|_| BlendError::Missing)?);
+            if !rim.touches(use_.edge) {
+                points.extend(edge_points(body, use_.edge)?);
             }
         }
     }
     Ok(points)
+}
+
+fn edge_points(body: &Body, edge: EdgeId) -> Result<Vec<Point3<f64>>, BlendError> {
+    const SAMPLES: usize = 24;
+    let geometry = body.edge(edge).map_err(|_| BlendError::Missing)?;
+    if geometry.degenerated {
+        return Ok(Vec::new());
+    }
+    let (a, b) = geometry.range;
+    (0..=SAMPLES)
+        .map(|k| {
+            let s = if k == SAMPLES {
+                b
+            } else {
+                a + (b - a) * k as f64 / SAMPLES as f64
+            };
+            geometry.curve.point(s).map_err(|_| BlendError::Missing)
+        })
+        .collect()
 }

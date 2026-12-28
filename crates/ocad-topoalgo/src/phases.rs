@@ -541,6 +541,35 @@ fn analyze_shrunk_data(table: &mut SplitTable, sid: SegmentId, sr: &ShrunkRange)
 // Segment split pass
 // ---------------------------------------------------------------------------
 
+/// Whether two pieces of one group cover the same stretch: the same ends,
+/// and not the two ways round a closed curve.
+fn pieces_coincide(table: &SplitTable, a: SegmentId, b: SegmentId) -> bool {
+    let (a, b) = (table.segment(a), table.segment(b));
+    let (a1, a2) = a.indices();
+    let (b1, b2) = b.indices();
+    if (a1, a2) != (b1, b2) && (a1, a2) != (b2, b1) {
+        return false;
+    }
+    let (Some(curve_a), Some(curve_b)) = (
+        table.edge_curve(a.original_edge),
+        table.edge_curve(b.original_edge),
+    ) else {
+        return false;
+    };
+    let ((start, end), (from, to)) = (a.range(), b.range());
+    let Ok(middle) = curve_a.point(0.5 * (start + end)) else {
+        return false;
+    };
+    let reach = [a1, a2]
+        .map(|v| table.tolerance_of(v))
+        .into_iter()
+        .fold(CONFUSION, f64::max)
+        + table.tolerance_of(a.original_edge)
+        + table.tolerance_of(b.original_edge);
+    project_on_curve(curve_b, (from.min(to), from.max(to)), middle)
+        .is_some_and(|(_, distance)| distance <= reach)
+}
+
 /// Splits the pending cuts of every modified edge's segments: each pending
 /// segment replaces itself with its full window's consecutive pieces, each
 /// piece gets its shrunk data, and pieces without a valid range fuse
@@ -553,7 +582,8 @@ pub(crate) fn split_pave_blocks(
 ) {
     let mut unify_fence: BTreeSet<(u32, u32)> = BTreeSet::new();
     let mut vertices_to_init: BTreeSet<RowId> = BTreeSet::new();
-    let mut regroup: Vec<(crate::ledger::GroupId, SegmentId)> = Vec::new();
+    let mut regroup: BTreeMap<crate::ledger::GroupId, (Vec<SegmentId>, Vec<SegmentId>)> =
+        BTreeMap::new();
     for &edge in edges {
         let segs = table.segments_of(edge).to_vec();
         // The survivors keep their places; each pending segment's valid
@@ -565,6 +595,9 @@ pub(crate) fn split_pave_blocks(
                 continue;
             }
             let group = table.group_of(sid);
+            if let Some(gid) = group {
+                regroup.entry(gid).or_default().0.push(sid);
+            }
             let mut scratch: Vec<crate::ledger::EdgeSegment> = Vec::new();
             let _ = table.segment_mut(sid).update(&mut scratch, true);
             let new_ids = table.extend_segments(scratch);
@@ -581,9 +614,6 @@ pub(crate) fn split_pave_blocks(
                 }
                 let sr = compute_shrunk_range(table, nid);
                 analyze_shrunk_data(table, nid, &sr);
-                if let Some(gid) = group {
-                    regroup.push((gid, nid));
-                }
                 // Valid-range arm: pieces that cannot split fuse their
                 // endpoint vertices and drop out of the pool.
                 let seg = table.segment(nid);
@@ -618,15 +648,40 @@ pub(crate) fn split_pave_blocks(
                     }
                     continue;
                 }
+                if let Some(gid) = group {
+                    regroup.entry(gid).or_default().1.push(nid);
+                }
                 new_pool.push(nid);
             }
         }
         table.pool_replace(edge, new_pool);
     }
-    // Regroup the pieces of grouped segments (the group's geometry
-    // carries over; the per-pair refinement lands with slice 3).
-    for (gid, nid) in regroup {
-        table.add_group_member(Some(gid), nid);
+    // The pieces along a group are not one another's match: each stretch gets
+    // a group of its own, on the same faces.
+    for (gid, (split, pieces)) in regroup {
+        let faces = table.group(gid).faces.clone();
+        let tolerance = table.group(gid).tolerance;
+        table.remove_group_members(gid, &split);
+        let mut stretches: Vec<Vec<SegmentId>> = Vec::new();
+        for piece in pieces {
+            match stretches
+                .iter_mut()
+                .find(|stretch| pieces_coincide(table, stretch[0], piece))
+            {
+                Some(stretch) => stretch.push(piece),
+                None => stretches.push(vec![piece]),
+            }
+        }
+        for stretch in stretches {
+            let mut group = None;
+            for piece in stretch {
+                group = Some(table.add_group_member(group, piece));
+            }
+            if let Some(group) = group {
+                table.group_append_faces(group, &faces);
+                table.set_group_tolerance(group, tolerance);
+            }
+        }
     }
     for v in vertices_to_init {
         for e in table.edges_of_vertex(v).to_vec() {
@@ -1380,6 +1435,37 @@ fn intersect_segments(
     let (Some(c1), Some(c2)) = (table.edge_curve(edge1), table.edge_curve(edge2)) else {
         return Vec::new();
     };
+    let tol1 = table.tolerance_of(edge1) + fuzzy * 0.5;
+    let tol2 = table.tolerance_of(edge2) + fuzzy * 0.5;
+    intersect_curves(c1, seg1.range(), tol1, c2, seg2.range(), tol2)
+}
+
+/// The parameters at which two bounded curves cross; a shared stretch has
+/// none.
+pub(crate) fn curve_crossings(
+    c1: &Curve3,
+    r1: (f64, f64),
+    tol1: f64,
+    c2: &Curve3,
+    r2: (f64, f64),
+    tol2: f64,
+) -> Vec<(f64, f64)> {
+    intersect_curves(c1, r1, tol1, c2, r2, tol2)
+        .into_iter()
+        .filter(|part| matches!(part.kind, PrtKind::Point))
+        .map(|part| (part.t1, part.t2))
+        .collect()
+}
+
+/// The common parts of two bounded curves.
+fn intersect_curves(
+    c1: &Curve3,
+    r1: (f64, f64),
+    tol1: f64,
+    c2: &Curve3,
+    r2: (f64, f64),
+    tol2: f64,
+) -> Vec<CommonPrt> {
     // A trimmed carrier keeps its basis parameterization: unwrap it so the
     // carrier-pair dispatch sees the analytic curve (the reference trims
     // the basis result, preserving the parameters).
@@ -1391,10 +1477,6 @@ fn intersect_segments(
     }
     let c1 = carrier(c1);
     let c2 = carrier(c2);
-    let tol1 = table.tolerance_of(edge1) + fuzzy * 0.5;
-    let tol2 = table.tolerance_of(edge2) + fuzzy * 0.5;
-    let r1 = seg1.range();
-    let r2 = seg2.range();
     // Two straight segments meet as lines whatever their carriers: a
     // degree-one two-pole spline is a line under an affine change of
     // parameter, so the range, the tolerance and the results map through
@@ -1898,13 +1980,14 @@ fn intersect_line_circle(
             continue;
         }
         let p = line.point(s);
-        let q = p - circle.center();
-        if (q.norm() - radius).abs() > tol {
-            continue;
-        }
         let Some(t) = circle_parameter(circle, r2, p) else {
             continue;
         };
+        // A line beside the circle's plane can keep the radius from the
+        // centre and still pass clear of the rim.
+        if pdist(p, circle.point(t)) > tol {
+            continue;
+        }
         let tangent = circle.derivative(t).normalize();
         let angle = d.angle(&tangent);
         let dt1 = capped_window(
@@ -3551,6 +3634,18 @@ fn grow_edge_tolerance_and_vertices(table: &mut SplitTable, edge: RowId, tol: f6
 mod tests {
     use super::*;
     use crate::engine::{Phase, SplitEngine};
+
+    #[test]
+    fn a_line_beside_the_circles_plane_misses_its_rim() {
+        let circle = Circle3::try_new(Point3::origin(), Vector3::x(), Vector3::y(), 1.0).unwrap();
+        // The unit sphere is met at (0, 0, 1), the circle nowhere.
+        let above = Line3::try_new(Point3::new(-2.0, 0.0, 1.0), Vector3::x()).unwrap();
+        let across = Line3::try_new(Point3::new(-2.0, 0.0, 0.0), Vector3::x()).unwrap();
+        let hits = |line: &Line3| {
+            intersect_line_circle(line, (0.0, 4.0), 1e-7, &circle, (0.0, 6.0), 1e-7).len()
+        };
+        assert_eq!((hits(&above), hits(&across)), (0, 2));
+    }
     use crate::ledger::SplitTolerance;
     use ocad_build::prim;
     use ocad_math::Rigid3;

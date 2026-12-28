@@ -2205,6 +2205,23 @@ fn blend_dispatch_with_plan(
     if let Some(result) = pipeline::try_blend(body, edges, spec, plan, t)? {
         return Ok(result);
     }
+    let result = blend_dispatch_by_shape(body, edges, spec, plan, t);
+    if matches!(result, Err(BlendError::Unsupported(_)))
+        && let Ok(Some(open)) = pipeline::try_open(body, edges, spec, plan, t)
+    {
+        return Ok(open);
+    }
+    result
+}
+
+/// The older constructions, each for one shape of edge and faces.
+fn blend_dispatch_by_shape(
+    body: &Body,
+    edges: &[EdgeId],
+    spec: BlendSpec,
+    plan: Option<&ChamferPlan>,
+    t: &Tolerances,
+) -> Result<Body, BlendError> {
     // A selected edge tangent to a longer chain belongs to the reference's
     // smooth-chain pass even when a single-rim handler could blend it alone;
     // the chain blend also rounds the tangent continuation edges.

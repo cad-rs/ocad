@@ -2210,6 +2210,9 @@ fn torus_loop_integral(
                         (0.0, v)
                     }
                 };
+                // The antiderivative grows by the turn: the pole is read on
+                // the branch the loop came in on.
+                let v = v + ((pv - v) / tau).round() * tau;
                 total += 0.5 * (pot(pv) + pot(v)) * delta;
                 prev = Some((pu + delta, v));
                 continue;

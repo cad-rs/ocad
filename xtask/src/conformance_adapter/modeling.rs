@@ -11,7 +11,7 @@ use super::*;
 use ocad_geom::{Circle2, Curve2, Line2, Plane, TrimmedCurve2};
 use ocad_modeling::{
     BlendError, ChamferRequest, ChamferSpec, ExtrudeOptions, OffsetError, OffsetJoin,
-    OffsetOptions, OperationError, Profile, ShellOptions,
+    OffsetOptions, OperationError, Profile, ShellOptions, ThickenSide,
 };
 
 /// How far a point may lie from the edge or face it names, mm. The suite
@@ -343,17 +343,70 @@ pub(super) fn cmd_offset(adapter: &mut Adapter, request: &Value) -> Reply {
     })
 }
 
+/// The moved faces run on, or stop short, to meet the faces round them.
+const EXTENDED: OffsetOptions = OffsetOptions {
+    join: OffsetJoin::Sharp,
+    certify: false,
+};
+
+/// The faces a request names, of which there must be one, and how far they
+/// move, which must not be zero.
+fn moved_faces(
+    adapter: &Adapter,
+    request: &Value,
+    body: &Body,
+    length: &str,
+) -> Result<(Vec<FaceId>, f64), Refusal> {
+    let distance = number_field(request, length)?;
+    let faces = named_faces(body, &vec3_list(request, "faces")?, &adapter.tolerances)?;
+    if distance == 0.0 {
+        return Err(Refusal::invalid(format!("{length} is zero")));
+    }
+    if faces.is_empty() {
+        return Err(Refusal::invalid("no face is named"));
+    }
+    Ok((faces, distance))
+}
+
+pub(super) fn cmd_offset_faces(adapter: &mut Adapter, request: &Value) -> Reply {
+    making(adapter, request, |adapter, request| {
+        let body = adapter.solid(request, "s")?;
+        let (faces, distance) = moved_faces(adapter, request, &body, "distance")?;
+        let moves = faces.into_iter().map(|face| (face, distance)).collect();
+        ocad_modeling::offset_per_face(&body, &moves, &EXTENDED, &adapter.tolerances)
+            .map_err(offset_refusal)
+    })
+}
+
+pub(super) fn cmd_thicken(adapter: &mut Adapter, request: &Value) -> Reply {
+    making(adapter, request, |adapter, request| {
+        let body = adapter.solid(request, "s")?;
+        let (faces, thickness) = moved_faces(adapter, request, &body, "thickness")?;
+        let side = if thickness > 0.0 {
+            ThickenSide::Along
+        } else {
+            ThickenSide::Against
+        };
+        ocad_modeling::thicken(
+            &body,
+            &faces,
+            thickness.abs(),
+            side,
+            &EXTENDED,
+            &adapter.tolerances,
+        )
+        .map_err(offset_refusal)
+    })
+}
+
 pub(super) fn cmd_shell(adapter: &mut Adapter, request: &Value) -> Reply {
     making(adapter, request, |adapter, request| {
         let body = adapter.solid(request, "s")?;
         let thickness = number_field(request, "thickness")?;
         let open = named_faces(&body, &vec3_list(request, "open")?, &adapter.tolerances)?;
-        // The wall is every point within the thickness of the boundary
-        // inside the solid, so its inner side rounds the concave edges.
-        let options = ShellOptions {
-            join: OffsetJoin::Round,
-            ..ShellOptions::default()
-        };
+        // The moved faces run on to meet each other, so the cavity keeps a
+        // sharp corner inside each concave edge.
+        let options = ShellOptions::default();
         ocad_modeling::shell(&body, &open, thickness, &options, &adapter.tolerances)
             .map_err(offset_refusal)
     })

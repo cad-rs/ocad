@@ -50,6 +50,7 @@ pub use measure::{
     MeasureError, face_area, face_volume, solid_area, solid_length, solid_length_shared,
     solid_volume,
 };
+pub use nearest::face_normal_at;
 pub use ocad_topo;
 pub use projection::{
     CurveImage, adjust_to_window, boundary_turns, fit_target, image_deviation, point_to_uv,

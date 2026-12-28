@@ -33,6 +33,9 @@ pub enum LedgerError {
     /// Bound geometry failed to evaluate.
     #[error("geometric evaluation failed")]
     Evaluation,
+    /// More operands than the table can number.
+    #[error("too many operands")]
+    TooManyOperands,
 }
 
 /// A typed index into the split table's row arena.
@@ -602,7 +605,7 @@ pub struct SplitTable {
     /// Per-argument row range, `(first, last)` inclusive.
     ranges: Vec<(usize, usize)>,
     rows: Vec<ShapeRow>,
-    lookup: [PerOperand; 2],
+    lookup: Vec<PerOperand>,
     /// The segment arena; identity is the arena index.
     segments: Vec<EdgeSegment>,
     /// Per-edge segment pool slots.
@@ -635,23 +638,36 @@ pub struct SplitTable {
 }
 
 impl SplitTable {
-    /// Loads the two operands into a fresh table: registration (row
-    /// arena, ranges, flattened sub-rows), bounds preparation, and the
-    /// vertex-to-edge map.
+    /// Loads two operands; see [`SplitTable::load_many`].
     pub fn load(a: &Body, b: &Body, tolerance: SplitTolerance) -> Result<SplitTable, LedgerError> {
+        Self::load_many(&[a, b], tolerance)
+    }
+
+    /// Loads the operands into a fresh table: registration (row arena,
+    /// ranges, flattened sub-rows), bounds preparation, and the
+    /// vertex-to-edge map.
+    pub fn load_many(
+        operands: &[&Body],
+        tolerance: SplitTolerance,
+    ) -> Result<SplitTable, LedgerError> {
+        // New rows carry the last operand number.
+        if operands.len() >= u8::MAX as usize {
+            return Err(LedgerError::TooManyOperands);
+        }
         let mut table = SplitTable {
             tolerance,
+            lookup: operands.iter().map(|_| PerOperand::default()).collect(),
             ..SplitTable::default()
         };
         let t = tolerance.vertex.max(1.0e-7) * 0.5;
-        for (operand, body) in [(0u8, a), (1u8, b)] {
+        for (operand, body) in (0u8..).zip(operands) {
             let first = table.rows.len();
             table.register_operand(operand, body, t)?;
             let last = table.rows.len() - 1;
             table.ranges.push((first, last));
         }
         table.nb_source = table.rows.len();
-        table.build_vertex_edge_map(a, b)?;
+        table.build_vertex_edge_map(operands)?;
         Ok(table)
     }
 
@@ -1012,12 +1028,12 @@ impl SplitTable {
         id
     }
 
-    fn build_vertex_edge_map(&mut self, a: &Body, b: &Body) -> Result<(), LedgerError> {
+    fn build_vertex_edge_map(&mut self, operands: &[&Body]) -> Result<(), LedgerError> {
         self.vertex_edges = vec![Vec::new(); self.nb_source];
-        for (operand, body) in [(0u8, a), (1u8, b)] {
+        for (operand, body) in operands.iter().enumerate() {
             let topo = body.topo();
             for vi in 0..topo.len_vertices() {
-                let vrow = self.lookup[operand as usize].vertex[vi];
+                let vrow = self.lookup[operand].vertex[vi];
                 if vrow.0 == u32::MAX {
                     continue;
                 }
@@ -1026,7 +1042,7 @@ impl SplitTable {
                     .ok_or(LedgerError::Missing)?
                     .to_vec();
                 for eid in incident {
-                    let erow = self.lookup[operand as usize].edge[eid.0 as usize];
+                    let erow = self.lookup[operand].edge[eid.0 as usize];
                     if erow.0 == u32::MAX {
                         continue;
                     }
@@ -1308,6 +1324,18 @@ impl SplitTable {
             }
         }
         gid
+    }
+
+    /// Takes members out of a group.
+    pub fn remove_group_members(&mut self, gid: GroupId, gone: &[SegmentId]) {
+        self.groups[gid.0 as usize]
+            .members
+            .retain(|member| !gone.contains(member));
+        for member in gone {
+            if self.group_of(*member) == Some(gid) {
+                self.segment_group[member.0 as usize] = None;
+            }
+        }
     }
 
     /// Appends face rows to a group's shared-face list (deduplicated).
@@ -1968,7 +1996,7 @@ impl SplitTable {
     /// source edge, the original edge recorded by the segment for a
     /// split edge row, and the row itself when no segment points at it.
     pub fn original_edge_of(&self, edge: RowId) -> RowId {
-        if self.rows[edge.0 as usize].operand < 2 {
+        if !self.is_new_row(edge) {
             return edge;
         }
         self.segments

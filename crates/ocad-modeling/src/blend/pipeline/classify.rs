@@ -2,15 +2,42 @@
 
 use super::*;
 
-/// A closed chain of edges between two faces, smooth all round: a strip
-/// along it has no ends.
+/// A chain of edges between two faces, smooth along its run: closed, so a
+/// strip along it has no ends, or run from one end face to another.
 pub(super) struct Rim {
     pub pieces: Vec<Piece>,
+    /// What stops it at its start and at its end; nothing where it closes.
+    pub ends: Option<[End; 2]>,
+    /// The stretch a strip is laid over, in lengths of the rim: past both
+    /// ends of an open one, for the end faces to cut it.
+    pub reach: (f64, f64),
     /// Its two faces, the lower id first.
     pub sides: [Side; 2],
     pub spokes: Vec<Spoke>,
     pub convex: bool,
     length: f64,
+}
+
+/// Where an open rim stops: one face across it, meeting each of its own two
+/// faces in one edge.
+#[derive(Clone)]
+pub(super) struct End {
+    pub vertex: VertexId,
+    pub face: FaceId,
+    surface: Surface,
+    outward: f64,
+    /// The end face's edges with the rim's faces, in the order of its sides.
+    pub edges: [EdgeId; 2],
+}
+
+impl End {
+    /// How far a point stands out from the end face.
+    pub fn beyond(&self, p: Point3<f64>) -> Option<f64> {
+        let (u, v) = ocad_topoalgo::surface_to_uv(&self.surface, p).ok()?;
+        let (foot, du, dv) = surface_partials_extended(&self.surface, u, v).ok()?;
+        let normal = du.cross(&dv).try_normalize(1.0e-12)? * self.outward;
+        Some((p - foot).dot(&normal))
+    }
 }
 
 /// One edge of a rim, its arc length measured panel by panel.
@@ -140,28 +167,84 @@ impl Piece {
                 break;
             }
         }
+        self.place(s)
+    }
+
+    fn place(&self, s: f64) -> Option<(Point3<f64>, Vector3<f64>)> {
         let tangent = self.curve.derivative(s).ok()?.try_normalize(1.0e-12)?;
         Some((
             self.curve.point(s).ok()?,
             if self.forward { tangent } else { -tangent },
         ))
     }
+
+    /// The same past the piece's own ends, on a curve that runs on there.
+    fn beyond(&self, at: f64) -> Option<(Point3<f64>, Vector3<f64>)> {
+        if !matches!(
+            self.curve,
+            Curve3::Line(_) | Curve3::Circle(_) | Curve3::Ellipse(_)
+        ) {
+            return None;
+        }
+        let (k, want) = if at < self.lengths[0] {
+            (0, self.lengths[0] - at)
+        } else {
+            (PANELS, at - self.end())
+        };
+        let from = self.panel(k);
+        let ahead = if self.forward == (k == PANELS) {
+            1.0
+        } else {
+            -1.0
+        };
+        let mut s = from;
+        for _ in 0..12 {
+            let step = (want - self.arc(from, s)?) / self.curve.derivative(s).ok()?.norm();
+            s += ahead * step;
+            if step.abs() <= 1.0e-15 * (1.0 + s.abs()) {
+                break;
+            }
+        }
+        self.place(s)
+    }
 }
 
 impl Rim {
+    pub fn length(&self) -> f64 {
+        self.length
+    }
+
     pub fn has(&self, edge: EdgeId) -> bool {
         self.pieces.iter().any(|piece| piece.edge == edge)
     }
 
-    /// The rim's point and unit tangent `x` turns from its start, by length.
+    /// Whether the edge is one of the rim's, or ends on it.
+    pub fn touches(&self, edge: EdgeId) -> bool {
+        let ends = self.ends.iter().flatten();
+        self.has(edge)
+            || self.spokes.iter().any(|spoke| spoke.edge == edge)
+            || ends.flat_map(|end| end.edges).any(|e| e == edge)
+    }
+
+    /// The rim's point and unit tangent at `x`, by length: in turns from its
+    /// start, or on an open rim in parts of its reach.
     pub fn at(&self, x: f64) -> Option<(Point3<f64>, Vector3<f64>)> {
-        let at = x.rem_euclid(1.0) * self.length;
+        let open = self.ends.is_some();
+        let at = if open {
+            (self.reach.0 + (self.reach.1 - self.reach.0) * x) * self.length
+        } else {
+            x.rem_euclid(1.0) * self.length
+        };
         let piece = self
             .pieces
             .iter()
             .find(|piece| at <= piece.end())
             .or(self.pieces.last())?;
-        let (point, tangent) = piece.at(at)?;
+        let (point, tangent) = if open && !(0.0..=self.length).contains(&at) {
+            piece.beyond(at)?
+        } else {
+            piece.at(at)?
+        };
         // An edge fitted through a section's points carries the fit's ripple
         // in its derivative, and a strip built square to that takes on the
         // ripple. The faces' normals tell the direction without it.
@@ -218,10 +301,11 @@ impl Rim {
 /// Where an edge is used: a face, a loop of it, a place in the loop.
 type Use = (FaceId, usize, usize);
 
-/// The named edges as closed rims, each named edge run on through the edges
-/// that carry it smoothly between the same two faces. `None` when a chain
-/// ends, or meets an edge that is not a seam of one of its faces.
-pub(super) fn closed_rims(
+/// The named edges as rims, each named edge run on through the edges that
+/// carry it smoothly between the same two faces. `None` when a chain ends
+/// other than on one face across it, or meets an edge on the way that is not
+/// a seam of one of its faces.
+pub(super) fn rims(
     body: &Body,
     edges: &[EdgeId],
     t: &Tolerances,
@@ -249,8 +333,16 @@ pub(super) fn closed_rims(
     let mut left: BTreeSet<EdgeId> = edges.iter().copied().collect();
     let mut rims = Vec::new();
     while let Some(edge) = left.first().copied() {
-        let Some(rim) = rim_from(body, edge, &uses, &around, t)? else {
-            return Ok(None);
+        let rim = match rim_from(body, edge, true, &uses, &around, t)? {
+            // A chain that stops is walked again, from there to its other end.
+            Walk::Stopped(last, forward) => {
+                match rim_from(body, last, !forward, &uses, &around, t)? {
+                    Walk::Whole(rim) => *rim,
+                    _ => return Ok(None),
+                }
+            }
+            Walk::Whole(rim) => *rim,
+            Walk::Unread => return Ok(None),
         };
         left.retain(|&named| !rim.has(named));
         rims.push(rim);
@@ -258,13 +350,74 @@ pub(super) fn closed_rims(
     Ok((!rims.is_empty()).then_some(rims))
 }
 
+/// What walking a chain from one edge on comes to.
+enum Walk {
+    Whole(Box<Rim>),
+    /// An end, on this edge run in this direction, with the chain's start
+    /// unknown.
+    Stopped(EdgeId, bool),
+    Unread,
+}
+
+/// What stops a chain that leaves `edge` at `vertex`.
+fn end_at(
+    body: &Body,
+    vertex: VertexId,
+    edge: EdgeId,
+    pair: [FaceId; 2],
+    uses: &BTreeMap<EdgeId, Vec<Use>>,
+    around: &BTreeMap<VertexId, BTreeSet<EdgeId>>,
+) -> Result<Option<End>, BlendError> {
+    let others: Vec<EdgeId> = around
+        .get(&vertex)
+        .ok_or(BlendError::Missing)?
+        .iter()
+        .copied()
+        .filter(|&other| other != edge)
+        .collect();
+    if others.len() != 2 {
+        return Ok(None);
+    }
+    // The edge each side has there, and the face on its far side.
+    let across = |side: usize| {
+        others.iter().find_map(|&other| {
+            let &[a, b] = uses.get(&other)?.as_slice() else {
+                return None;
+            };
+            if a.0 == pair[side] && !pair.contains(&b.0) {
+                Some((other, b.0))
+            } else if b.0 == pair[side] && !pair.contains(&a.0) {
+                Some((other, a.0))
+            } else {
+                None
+            }
+        })
+    };
+    let (Some((a, face)), Some((b, far))) = (across(0), across(1)) else {
+        return Ok(None);
+    };
+    if face != far {
+        return Ok(None);
+    }
+    let geometry = body.face(face).map_err(|_| BlendError::Missing)?;
+    let raw = Vector3::x();
+    Ok(Some(End {
+        vertex,
+        face,
+        surface: geometry.surface.clone(),
+        outward: body.face_outward_normal(face, raw).dot(&raw).signum(),
+        edges: [a, b],
+    }))
+}
+
 fn rim_from(
     body: &Body,
     first: EdgeId,
+    ahead: bool,
     uses: &BTreeMap<EdgeId, Vec<Use>>,
     around: &BTreeMap<VertexId, BTreeSet<EdgeId>>,
     t: &Tolerances,
-) -> Result<Option<Rim>, BlendError> {
+) -> Result<Walk, BlendError> {
     let faces_of = |edge: EdgeId| -> Option<[Use; 2]> {
         let &[a, b] = uses.get(&edge)?.as_slice() else {
             return None;
@@ -272,7 +425,7 @@ fn rim_from(
         Some(if a.0 <= b.0 { [a, b] } else { [b, a] })
     };
     let Some(home) = faces_of(first).filter(|[a, b]| a.0 != b.0) else {
-        return Ok(None);
+        return Ok(Walk::Unread);
     };
     let pair = home.map(|(face, ..)| face);
     let mut sides = Vec::with_capacity(2);
@@ -284,21 +437,32 @@ fn rim_from(
             face,
             surface: geometry.surface.clone(),
             outward: body.face_outward_normal(face, raw).dot(&raw).signum(),
-            sense: loops[l].uses[k].sense,
+            sense: if ahead {
+                loops[l].uses[k].sense
+            } else {
+                loops[l].uses[k].sense.flipped()
+            },
         });
     }
     let Ok(sides) = <[Side; 2]>::try_from(sides) else {
-        return Ok(None);
+        return Ok(Walk::Unread);
     };
 
-    let start = body.topo().edge_start(first).ok_or(BlendError::Missing)?;
+    let start = if ahead {
+        body.topo().edge_start(first)
+    } else {
+        body.topo().edge_end(first)
+    }
+    .ok_or(BlendError::Missing)?;
+    let head = end_at(body, start, first, pair, uses, around)?;
+    let mut tail;
     let mut pieces: Vec<Piece> = Vec::new();
     let mut spokes = Vec::new();
-    let (mut edge, mut forward, mut length) = (first, true, 0.0);
+    let (mut edge, mut forward, mut length) = (first, ahead, 0.0);
     loop {
         let geometry = body.edge(edge).map_err(|_| BlendError::Missing)?;
         if geometry.degenerated {
-            return Ok(None);
+            return Ok(Walk::Unread);
         }
         let piece = Piece::new(
             edge,
@@ -316,11 +480,18 @@ fn rim_from(
             body.topo().edge_start(edge)
         }
         .ok_or(BlendError::Missing)?;
+        tail = end_at(body, vertex, edge, pair, uses, around)?;
+        if tail.is_some() {
+            if head.is_none() {
+                return Ok(Walk::Stopped(edge, forward));
+            }
+            break;
+        }
         let mut next = None;
         for &other in around.get(&vertex).ok_or(BlendError::Missing)? {
             if other != edge && faces_of(other).is_some_and(|f| f.map(|(face, ..)| face) == pair) {
                 if next.replace(other).is_some() {
-                    return Ok(None);
+                    return Ok(Walk::Unread);
                 }
                 continue;
             }
@@ -328,16 +499,16 @@ fn rim_from(
                 continue;
             }
             let Some([a, b]) = faces_of(other) else {
-                return Ok(None);
+                return Ok(Walk::Unread);
             };
             let Some(side) = (0..2).find(|&side| a.0 == pair[side] && b.0 == pair[side]) else {
-                return Ok(None);
+                return Ok(Walk::Unread);
             };
             if spokes
                 .iter()
                 .any(|spoke: &Spoke| spoke.side == side && spoke.vertex == vertex)
             {
-                return Ok(None);
+                return Ok(Walk::Unread);
             }
             spokes.push(Spoke {
                 side,
@@ -350,7 +521,7 @@ fn rim_from(
             break;
         }
         let Some(other) = next else {
-            return Ok(None);
+            return Ok(Walk::Unread);
         };
         forward = body.topo().edge_start(other) == Some(vertex);
         edge = other;
@@ -359,27 +530,40 @@ fn rim_from(
         spoke.place = (spoke.place / length).rem_euclid(1.0);
     }
     for (k, piece) in pieces.iter().enumerate() {
+        if tail.is_some() && k + 1 == pieces.len() {
+            break;
+        }
         let next = &pieces[(k + 1) % pieces.len()];
         let turn = piece
             .at(piece.end())
             .zip(next.at(next.lengths[0]))
             .map(|(a, b)| a.1.angle(&b.1));
         if turn.is_none_or(|turn| turn > t.angular.max(1.0e-6)) {
-            return Ok(None);
+            return Ok(Walk::Unread);
         }
+    }
+    if head.is_some() != tail.is_some() {
+        return Ok(Walk::Unread);
+    }
+    let ends = head.zip(tail).map(|(head, tail)| [head, tail]);
+    // A seam crossed on the way is only read off a closed rim yet.
+    if ends.is_some() && !spokes.is_empty() {
+        return Ok(Walk::Unread);
     }
     let mut rim = Rim {
         pieces,
+        ends,
+        reach: (0.0, 1.0),
         sides,
         spokes,
         convex: true,
         length,
     };
     let Some(convex) = convexity(&rim, t) else {
-        return Ok(None);
+        return Ok(Walk::Unread);
     };
     rim.convex = convex;
-    Ok(Some(rim))
+    Ok(Walk::Whole(Box::new(rim)))
 }
 
 /// Whether the rim is convex, or `None` where its faces meet smoothly or it

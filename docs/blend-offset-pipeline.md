@@ -15,18 +15,18 @@
 
 | 阶段 | 做什么 | 文件 | 现状 |
 |---|---|---|---|
-| 1 分类 | 找出每条边的两个面、凸凹、端点, 把相切相连的边接成一条链 | `classify.rs` | 闭合的光滑链, 两侧任意曲面, 沿途允许有面自己的接缝 |
+| 1 分类 | 找出每条边的两个面、凸凹、端点, 把相切相连的边接成一条链 | `classify.rs` | 闭合的光滑链, 两侧任意曲面, 沿途允许有面自己的接缝; 开放的链, 每端落在一个端面上 |
 | 2 截面 | 沿边求滚动球 (或倒角两个截距) 的站点, 拟合条带面和两条轨线 | `sections.rs` | 圆角: 半径不变的真滚动球; 倒角: 等距、两个距离 |
-| 3 收缩 | 每个面收缩到轨线; 轨线必须在面内, 并避开其他边和其他条带 | `setbacks.rs` | 只检查, 不处理越界 |
-| 4 顶点 | 条带相遇处的端面、拼接和角部曲面 | 无 | 未建. 有端点的边在第 1 阶段就退出 |
-| 5 装配 | 用收缩后的面和条带一次建出结果 | `assemble.rs` | 多条闭合边一次装配, 支持多壳和空腔 |
+| 3 收缩 | 每个面收缩到轨线; 轨线必须在面内, 并避开其他边和其他条带 | `setbacks.rs` | 只检查, 不处理越界; 楔形里有其他边时退出 |
+| 4 顶点 | 条带的端面, 相遇处的拼接和角部曲面 | `vertices.rs` | 端面: 三条边的顶点. 角部未建 |
+| 5 装配 | 用收缩后的面和条带一次建出结果 | `assemble.rs` | 多条边一次装配, 支持多壳和空腔 |
 | 6 检查 | 与构造无关的结果检查 | `validate_result_like` | 沿用原有检查 |
 
 某个阶段还不支持的请求返回 `Ok(None)`, 交给 `blend.rs` 里原来那 20 多个按形状分的处理函数. 圆边配旋转面的情形也先交给它们, 因为第 2 阶段还不会识别精确的环面和圆锥.
 
 ### 2.1 接下来的顺序
 
-1. 第 4 阶段的端面: 有端点的单条边, 条带被端面截断.
+1. 第 4 阶段的端面: 端点落在多个面上, 或多于三条边. (三条边的已做, 见 `tech-selection.md` §200.)
 2. 第 4 阶段的角部: 三条及更多边在一个顶点相遇.
 3. 第 3 阶段的越界: 轨线走出面时改由相邻面支撑.
 4. 第 2 阶段的精确识别: 直边和圆边得到圆柱、环面、圆锥. 做完后, 被覆盖的旧处理函数逐个删除.
@@ -34,32 +34,24 @@
 
 ## 3. offset
 
-设计见 `offset-shell-design.md` 第 3 节的 S1–S5, 这里只核对代码与它的差距. offset 的代码这次没有改动.
+代码: `crates/ocad-modeling/src/offset/pipeline.rs`, 对应 `offset-shell-design.md` 第 3 节的 S1–S5. 出处和取舍见 `tech-selection.md` §199.
 
-| 阶段 | 做什么 | 现状 |
-|---|---|---|
-| S1 偏移片 | 每个面按各自的距离得到偏移面 | 有: `plan_face`、`plan_analytic`、`spline_face_plan` |
-| S2 闭合 | 在边和顶点处延长求交, 或补上圆管和球面 | 部分: 平面之间、拉伸面之间可延长求交; 圆角接法只有全凸的实体 |
-| S3 排列 | 偏移片之间、与原边界之间互相求交并切开 | 无. `SplitEngine` 只接受两个实体 |
-| S4 判定 | 按绕数区分壁、空腔和外部 | 无 |
-| S5 提取 | 取出边界, 建成实体 | 无, 由各个按形状分的函数自己建 |
+| 阶段 | 做什么 | 函数 | 现状 |
+|---|---|---|---|
+| S1 偏移片 | 每个面与它的偏移面之间的一块封闭实体 (板) | `slab`、`upright_slab`、`flared_slab` | 平面、圆柱面. 圆锥、球、环面和样条面未接入 |
+| S2 闭合 | 圆角接法: 边上的楔、顶点的球扇; 尖角接法: 板延长或缩短到相接 | `wedges`、`ball_sector`、`reach` | 楔只有直边; 延长只有直边围成的平面 |
+| S3 排列 | 原实体和所有片互相切开 | `arranged` | 有, 与布尔共用切分, 片数不限 |
+| S4 判定 | 按每个胞腔被哪些片包含来选取 | `arranged` 的 `keep` | 有 |
+| S5 提取 | 取留下与丢弃的胞腔之间的边界 | `merge_cells` | 有 |
 
-`offset/` 下现在按形状分流: `offset_solid_planar_envelope`、`offset_solid_direct`、`drilled.rs`、`prism_shell.rs`、`revolved.rs`、`try_open_cylinder_shell`、`try_open_cone_shell` 等.
+入口: `round_offset` (整体偏移)、`cavity` 与 `extended_cavity` (抽壳的空腔, 圆角与尖角接法)、`thickened` (多个面一起加厚).
 
-一致性用例里由此失败的 (run r):
-
-| 用例 | 数目 | 缺的阶段 |
-|---|---|---|
-| `shell-l-prism-open-at-its-step`、`shell-open-at-two-faces`、`offset-l-prism` 的圆角接法加凹边 | 28 不支持 | S2 与 S3 |
-| `offset-l-prism` | 4 fail | 未查明 |
-| `offset-torus` 报自交 | 6 拒绝 | 未查明 |
-| `shell-ball-or-cone` | 4 拒绝 | 未查明 |
-| `offset-faces-past-a-closing`、`thicken-faces`、`thicken-bores-and-faces-sharing-an-edge` | 56 不支持 | 请求没有到达内核, 要先看适配器 |
+阶段还不支持的请求返回 `Ok(None)`, 交给 `offset/` 下原来按形状分的函数: `offset_solid_planar_envelope`、`offset_solid_direct`、`drilled.rs`、`prism_shell.rs`、`revolved.rs`、`try_open_cylinder_shell`、`try_open_cone_shell` 等.
 
 ### 3.1 接下来的顺序
 
-1. 把 S1–S5 写成有名字的阶段, S1 沿用现有代码.
-2. S3: 让 `SplitEngine` 接受任意多个片, 而不只是两个实体. 布尔和 offset 共用这一步.
-3. S4 与 S5: 从无界区域开始传播绕数, 按 `offset-shell-design.md` 3.4 节的表取边界.
-4. S2 的圆角接法: 凸边补圆管, 顶点补球面; 凹边不补, 由 S3 和 S4 切掉多余部分.
+1. S2: 圆边上的楔 (环面的一段).
+2. S1: 圆锥、球、环面的板, 然后是样条面.
+3. 向外抽壳且有开口.
+4. 只移动部分面 (`offset_faces`): 移动后消失的面要去掉, 相邻的面重新相接.
 5. 旧的分流函数在阶段覆盖之后逐个删除.
