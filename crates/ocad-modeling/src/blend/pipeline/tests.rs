@@ -30,7 +30,10 @@ fn rims(body: &Body, on: impl Fn(Point3<f64>) -> bool) -> Vec<EdgeId> {
 
 fn run(body: &Body, edges: &[EdgeId], spec: BlendSpec) -> Body {
     let rims = classify::rims(body, edges, &t()).unwrap().unwrap();
-    let result = build(body, rims, spec, None, &t()).unwrap().unwrap();
+    let result = {
+        let sizes = asked(&rims, spec, None).unwrap();
+        build(body, rims, &sizes, &t()).unwrap().unwrap()
+    };
     for face in (0..result.topo().len_faces() as u32).map(FaceId) {
         let surface = &result.face(face).unwrap().surface;
         for use_ in result
@@ -133,7 +136,8 @@ fn a_hole_in_the_wedge_is_not_passed_over() {
     let edges = rims(&body, |p| p.x == 0.0 && p.y == 0.0);
     let rims = classify::rims(&body, &edges, &t()).unwrap().unwrap();
     let spec = BlendSpec::Fillet { radius: 2.0 };
-    assert!(build(&body, rims, spec, None, &t()).unwrap().is_none());
+    let sizes = asked(&rims, spec, None).unwrap();
+    assert!(build(&body, rims, &sizes, &t()).unwrap().is_none());
 }
 
 /// Half a cylinder's rim: an arc between the flat it was cut by and itself,
@@ -161,4 +165,102 @@ fn half_a_cylinders_rim_ends_on_the_flat() {
         "{} {expected}",
         volume(&round)
     );
+}
+
+/// One foot edge of a square post on a ball: the bevel stands beside the
+/// wall and ends on the planes of the walls round the corner, carried on past
+/// them.
+#[test]
+fn a_foot_bevel_ends_on_the_next_walls_run_on() {
+    let ball = ocad_build::transformed_body(
+        &ocad_build::prim::sphere_solid(9.0).unwrap(),
+        &ocad_math::Rigid3::identity(),
+    );
+    let post = ocad_build::transformed_body(
+        &ocad_build::prim::box_solid([0.0; 3], 3.2, 3.2, 9.0).unwrap(),
+        &ocad_math::Rigid3::new(Matrix3::identity(), Vector3::new(-1.6, -1.8, 2.7)),
+    );
+    let body = boolean_with_builder(BoolOp::Fuse, &ball, &post, &t()).unwrap();
+    let edges = rims(&body, |p| {
+        (p.x + 1.6).abs() < 1.0e-9 && (p.coords.norm() - 9.0).abs() < 1.0e-9
+    });
+    assert_eq!(edges.len(), 1);
+    let spec = BlendSpec::Chamfer(ChamferSpec::Symmetric(0.6));
+    let bevel = run(&body, &edges, spec);
+    let gained = volume(&bevel) - volume(&body);
+    assert!((gained - 0.5 * 0.36 * 3.2).abs() < 0.05, "{gained}");
+}
+
+/// A box's edge rounded by a ball that grows along it: `(1 - pi/4) r^2` off
+/// each unit of length, whichever end it is named from.
+#[test]
+fn a_growing_round_takes_its_own_square_at_each_place() {
+    let body = ocad_build::prim::box_solid([0.0; 3], 6.0, 5.0, 8.0).unwrap();
+    let edge = rims(&body, |p| p.x == 0.0 && p.y == 0.0)[0];
+    let (a, b) = (0.5, 1.5);
+    let taken = (1.0 - FRAC_PI_4) * 8.0 * (a * a + a * b + b * b) / 3.0;
+    for (from, radii) in [(0.0, [a, b]), (8.0, [b, a])] {
+        let from = Point3::new(0.0, 0.0, from);
+        let round = tapered(&body, edge, from, radii, &t()).unwrap().unwrap();
+        let off = volume(&round) - (240.0 - taken);
+        assert!(off.abs() < 1.0e-8, "{off}");
+    }
+    let middle = Point3::new(0.0, 0.0, 4.0);
+    assert!(tapered(&body, edge, middle, [a, b], &t()).is_err());
+}
+
+/// Two edges of a box, by parabolas: each cuts a third of its corner's
+/// triangle of legs `d`, `d^2 / 6`.
+#[test]
+fn parabolas_leave_a_third_of_the_corner() {
+    let body = ocad_build::prim::box_solid([0.0; 3], 6.0, 5.0, 8.0).unwrap();
+    let edges = rims(&body, |p| p.x == 0.0 && (p.y == 0.0 || p.y == 5.0));
+    let d = 1.2;
+    let upright: Vec<EdgeId> = edges
+        .into_iter()
+        .filter(|&edge| {
+            let end = |v: Option<VertexId>| body.point(v.unwrap()).unwrap();
+            let (a, b) = (body.topo().edge_start(edge), body.topo().edge_end(edge));
+            (end(a).z - end(b).z).abs() > 1.0
+        })
+        .collect();
+    assert_eq!(upright.len(), 2);
+    let round = conic(&body, &upright, d, 0.5, &t()).unwrap().unwrap();
+    let off = volume(&round) - (240.0 - 2.0 * 8.0 * d * d / 6.0);
+    assert!(off.abs() < 1.0e-8, "{off}");
+}
+
+/// A box's edge by a smooth section: the area it takes off, by quadrature of
+/// the section's own formula, at the weight its middle radius gives.
+#[test]
+fn a_smooth_round_follows_its_section() {
+    let body = ocad_build::prim::box_solid([0.0; 3], 6.0, 5.0, 8.0).unwrap();
+    let edge = rims(&body, |p| p.x == 0.0 && p.y == 0.0)[0];
+    let r = 1.3;
+    // At a square corner of legs `r` the weight one half gives this radius.
+    let (speed, turn) = (0.5 * (2.0 + 0.5 / 0.5625), 3.0 / 0.5625 + 0.25 / 0.421875);
+    let center = r * speed * speed * 2.0_f64.sqrt() / turn;
+    let round = smooth(&body, &[edge], r, center, &t()).unwrap().unwrap();
+    let w = 0.5;
+    let at = |s: f64| {
+        let (a, b) = ((1.0 - s).powi(3), s.powi(3));
+        let f = a / (a + b);
+        let (p, q) = (s / (1.0 - w + w * s), s * (1.0 - w) / (1.0 - w * s));
+        (r * f * (1.0 - p), r * (1.0 - f) * q)
+    };
+    const N: usize = 20_000;
+    let area: f64 = (0..N)
+        .map(|k| {
+            let (a, b) = (at(k as f64 / N as f64), at((k + 1) as f64 / N as f64));
+            0.5 * (a.0 * b.1 - a.1 * b.0)
+        })
+        .sum();
+    let off = volume(&round) - (240.0 - 8.0 * area);
+    assert!(off.abs() < 1.0e-6, "{off}");
+    // The section that takes off what the ball does, as wide at its middle as
+    // the contract tells.
+    let even = smooth(&body, &[edge], r, 1.389 * r, &t()).unwrap().unwrap();
+    let taken = 240.0 - volume(&even);
+    let ball = (1.0 - FRAC_PI_4) * r * r * 8.0;
+    assert!((taken / ball - 1.0).abs() < 1.0e-3, "{taken} {ball}");
 }

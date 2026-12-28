@@ -218,10 +218,7 @@ pub fn delete_faces(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blend::{
-        fillet_conic, fillet_faces, fillet_g2, fillet_radii, fillet_setback, fillet_setback_g2,
-        fillet_variable, full_round,
-    };
+    use crate::blend::{fillet_faces, fillet_radii, fillet_setback, fillet_setback_g2, full_round};
     use ocad_geom::Line2;
     use ocad_topo::EdgeId;
 
@@ -314,18 +311,6 @@ mod tests {
         let face = FaceId(0);
         assert!(matches!(
             fillet_radii(&body, &[edge], &[1.0], &tolerances),
-            Err(crate::blend::BlendError::Unsupported(_))
-        ));
-        assert!(matches!(
-            fillet_variable(&body, edge, Point3::origin(), 1.0, 2.0, &tolerances),
-            Err(crate::blend::BlendError::Unsupported(_))
-        ));
-        assert!(matches!(
-            fillet_conic(&body, &[edge], 1.0, 0.5, &tolerances),
-            Err(crate::blend::BlendError::Unsupported(_))
-        ));
-        assert!(matches!(
-            fillet_g2(&body, &[edge], 1.0, 1.5, &tolerances),
             Err(crate::blend::BlendError::Unsupported(_))
         ));
         assert!(matches!(

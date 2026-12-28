@@ -451,6 +451,71 @@ fn assemble_edge(
     })
 }
 
+/// Puts an apex of a torus, written as a loop of one vertex, into the loop
+/// that passes through the vertex already. The turn there is the short way
+/// from the meridian the loop comes in on to the one it leaves on.
+fn join_passed_apices(
+    body: &Body,
+    surface: &Surface,
+    loops: &mut Vec<Loop>,
+    outer: &mut Vec<bool>,
+) {
+    let Surface::Torus(torus) = surface else {
+        return;
+    };
+    let ends = |use_: &EdgeUse| {
+        let (a, b) = (
+            body.topo().edge_start(use_.edge)?,
+            body.topo().edge_end(use_.edge)?,
+        );
+        Some(if use_.sense.is_forward() {
+            (a, b)
+        } else {
+            (b, a)
+        })
+    };
+    // The angle about the axis at the middle of an edge.
+    let turn_of = |use_: &EdgeUse| {
+        let geometry = body.edge(use_.edge).ok()?;
+        let middle = 0.5 * (geometry.range.0 + geometry.range.1);
+        let rel = geometry.curve.point(middle).ok()? - torus.center();
+        let (x, y) = (rel.dot(&torus.x_dir()), rel.dot(&torus.y_dir()));
+        Some(ocad_math::deterministic::atan2(y, x))
+    };
+    let mut index = 0;
+    while index < loops.len() {
+        let apex = match loops[index].uses[..] {
+            [use_] if body.edge(use_.edge).is_ok_and(|g| g.degenerated) => {
+                body.topo().edge_start(use_.edge).map(|v| (v, use_.edge))
+            }
+            _ => None,
+        };
+        let place = apex.and_then(|(vertex, edge)| {
+            loops.iter().enumerate().find_map(|(l, loop_)| {
+                let n = loop_.uses.len();
+                let k = (0..n).find(|&k| {
+                    n > 2
+                        && ends(&loop_.uses[k]).is_some_and(|(_, end)| end == vertex)
+                        && ends(&loop_.uses[(k + 1) % n]).is_some_and(|(start, _)| start == vertex)
+                })?;
+                let turn = turn_of(&loop_.uses[(k + 1) % n])? - turn_of(&loop_.uses[k])?;
+                let short = turn - (turn / std::f64::consts::TAU).round() * std::f64::consts::TAU;
+                let sense = Sense::from_bool(short > 0.0);
+                (short.abs() > 1.0e-6).then_some((l, k, EdgeUse { edge, sense }))
+            })
+        });
+        let Some((l, k, use_)) = place else {
+            index += 1;
+            continue;
+        };
+        loops[l].uses.insert(k + 1, use_);
+        loops.remove(index);
+        if index < outer.len() {
+            outer.remove(index);
+        }
+    }
+}
+
 /// Joins the two apices of a whole spindle-torus sheet, written as loops of
 /// one vertex each, into the seam loop that passes them. A lone apex loop does
 /// not say which way round its turn runs; beside the seam there is one way
@@ -2224,6 +2289,12 @@ fn build_face_groups_body_with_source(
             &built,
             &built_geometry.surface,
             built_geometry.sense,
+            &mut loops,
+            &mut outer_flags,
+        );
+        join_passed_apices(
+            &built,
+            &built_geometry.surface,
             &mut loops,
             &mut outer_flags,
         );

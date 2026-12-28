@@ -18,13 +18,8 @@ pub(super) fn clear(
     for (index, (rim, strip)) in rims.iter().zip(strips).enumerate() {
         // A hole through the end faces may lie in the wedge and touch neither
         // of the rim's own faces.
-        if rim.ends.is_some() {
-            for edge in (0..body.topo().len_edges() as u32).map(EdgeId) {
-                if !rim.touches(edge) && edge_points(body, edge)?.iter().any(|&q| strip.swallows(q))
-                {
-                    return Ok(false);
-                }
-            }
+        if rim.ends.is_some() && crosses(body, rim, strip)? {
+            return Ok(false);
         }
         for side in 0..2 {
             let face = rim.sides[side].face;
@@ -67,6 +62,16 @@ pub(super) fn clear(
         }
     }
     Ok(true)
+}
+
+/// Whether an edge clear of the rim runs between it and its strip.
+pub(super) fn crosses(body: &Body, rim: &Rim, strip: &Strip) -> Result<bool, BlendError> {
+    for edge in (0..body.topo().len_edges() as u32).map(EdgeId) {
+        if !rim.touches(edge) && edge_points(body, edge)?.iter().any(|&q| strip.swallows(q)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Points along the face's edges, but for the rim itself, its seams and the

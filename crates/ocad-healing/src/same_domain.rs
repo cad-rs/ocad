@@ -176,14 +176,35 @@ pub fn unify_same_domain(
     body: &Body,
     options: &HealingOptions,
 ) -> Result<SameDomainRepair, HealError> {
+    unify(body, options, false)
+}
+
+/// [`unify_same_domain`] for planes and straight edges alone: nothing is
+/// recognized, and curved faces and edges stay as they are.
+pub fn unify_planar_faces(
+    body: &Body,
+    options: &HealingOptions,
+) -> Result<SameDomainRepair, HealError> {
+    unify(body, options, true)
+}
+
+fn unify(
+    body: &Body,
+    options: &HealingOptions,
+    planar: bool,
+) -> Result<SameDomainRepair, HealError> {
     validate_options(options)?;
     let t = options.tolerances;
     let defects = analyze(body, options).defects;
-    let recognized = crate::recognize::recognize_analytic(body, options)?;
-    let recognized_surfaces = recognized.surfaces;
-    let recognized_curves = recognized.curves;
-    let recognized_deviation = recognized.max_deviation;
-    let body = &recognized.body;
+    let recognized = if planar {
+        None
+    } else {
+        Some(crate::recognize::recognize_analytic(body, options)?)
+    };
+    let recognized_surfaces = recognized.as_ref().map_or(0, |r| r.surfaces);
+    let recognized_curves = recognized.as_ref().map_or(0, |r| r.curves);
+    let recognized_deviation = recognized.as_ref().map_or(0.0, |r| r.max_deviation);
+    let body = recognized.as_ref().map_or(body, |r| &r.body);
     let topo = body.topo();
     let face_count = topo.len_faces();
 
@@ -210,7 +231,9 @@ pub fn unify_same_domain(
         let loops = topo.face_loops(face);
         let mut eligible = geometry.is_ok() && loops.is_some_and(|lp| !lp.is_empty());
         if let (Ok(geometry), Some(loops)) = (geometry, loops) {
-            if geometry.window.is_some() {
+            if geometry.window.is_some()
+                || (planar && !matches!(geometry.surface, Surface::Plane(_)))
+            {
                 eligible = false;
             }
             let periodic = u_period(&geometry.surface) > 0.0;
@@ -438,7 +461,8 @@ pub fn unify_same_domain(
         let point = body
             .point(vertex)
             .map_err(|_| HealError::Missing("vertex point"))?;
-        vertex_map.insert(vertex, out.add_vertex(point));
+        let tolerance = body.vertex_tolerance(vertex).unwrap_or(0.0);
+        vertex_map.insert(vertex, out.add_vertex_with_tolerance(point, tolerance));
     }
     for merged in merged_at.values() {
         for &(vertex, point) in &merged.new_vertices {
@@ -613,7 +637,7 @@ pub fn unify_same_domain(
     }
     out.orientation = body.orientation;
 
-    let (out, edge_stats) = merge_redundant_edges(&out, options)?;
+    let (out, edge_stats) = merge_redundant_edges(&out, options, planar)?;
     max_deviation = max_deviation.max(edge_stats.max_deviation);
     let residual = analyze(&out, options).defects;
     let mut actions = Vec::new();
@@ -1090,6 +1114,7 @@ fn oriented_use_ends(
 fn merge_redundant_edges(
     body: &Body,
     options: &HealingOptions,
+    straight: bool,
 ) -> Result<(Body, EdgeMergeStats), HealError> {
     let mut current = body.clone();
     let mut stats = EdgeMergeStats {
@@ -1103,6 +1128,18 @@ fn merge_redundant_edges(
         let mut progressed = false;
         for index in 0..vertex_count {
             let vertex = VertexId(index as u32);
+            let bent = |&edge: &EdgeId| {
+                let geometry = current.edge(edge);
+                !geometry.is_ok_and(|g| matches!(g.curve, Curve3::Line(_)))
+            };
+            if straight
+                && current
+                    .topo()
+                    .vertex_edges(vertex)
+                    .is_none_or(|edges| edges.iter().any(bent))
+            {
+                continue;
+            }
             let Some(pair) = edge_pair_at(&current, vertex, &uses, options)? else {
                 continue;
             };
@@ -1817,7 +1854,8 @@ fn apply_edge_pair(
         let point = body
             .point(vertex)
             .map_err(|_| HealError::Missing("vertex point"))?;
-        *slot = Some(out.add_vertex(point));
+        let tolerance = body.vertex_tolerance(vertex).unwrap_or(0.0);
+        *slot = Some(out.add_vertex_with_tolerance(point, tolerance));
     }
     let mut edge_map: Vec<Option<EdgeId>> = vec![None; topo.len_edges()];
     for (index, slot) in edge_map.iter_mut().enumerate() {

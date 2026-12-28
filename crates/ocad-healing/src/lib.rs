@@ -33,7 +33,7 @@ use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, ShellId, SolidId,
 
 mod recognize;
 mod same_domain;
-pub use same_domain::{SameDomainRepair, unify_same_domain};
+pub use same_domain::{SameDomainRepair, unify_planar_faces, unify_same_domain};
 
 /// Thresholds and tolerances for healing passes.
 #[derive(Debug, Clone, Copy, PartialEq)]

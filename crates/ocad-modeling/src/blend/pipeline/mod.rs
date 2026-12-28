@@ -47,7 +47,96 @@ pub(super) fn try_blend(
     if rims.iter().all(|rim| rim.is_turned(match_tol(t, 1.0))) {
         return Ok(None);
     }
-    build(body, rims, spec, plan, t)
+    let Some(sizes) = asked(&rims, spec, plan) else {
+        return Ok(None);
+    };
+    build(body, rims, &sizes, t)
+}
+
+/// What is asked for along each rim.
+fn asked(
+    rims: &[classify::Rim],
+    spec: BlendSpec,
+    plan: Option<&ChamferPlan>,
+) -> Option<Vec<sections::Size>> {
+    rims.iter()
+        .map(|rim| sections::Size::of(rim, spec, plan))
+        .collect()
+}
+
+/// Rounds `edges` by conic arcs that leave both faces `setback` from the edge
+/// and stand `rho` of the way out to the corner of their tangents.
+pub(super) fn conic(
+    body: &Body,
+    edges: &[EdgeId],
+    setback: f64,
+    rho: f64,
+    t: &Tolerances,
+) -> Result<Option<Body>, BlendError> {
+    let Some(rims) = classify::rims(body, edges, t)?.filter(|rims| stand_apart(rims)) else {
+        return Ok(None);
+    };
+    let sizes = vec![sections::Size::Conic { setback, rho }; rims.len()];
+    build(body, rims, &sizes, t)
+}
+
+/// Rounds `edges` between planes by sections that start as straight as the
+/// planes where a ball of `offset` touches them, and curve by a radius of
+/// `center` at their middle.
+pub(super) fn smooth(
+    body: &Body,
+    edges: &[EdgeId],
+    offset: f64,
+    center: f64,
+    t: &Tolerances,
+) -> Result<Option<Body>, BlendError> {
+    let flat = |rims: &Vec<classify::Rim>| {
+        let mut sides = rims.iter().flat_map(|rim| &rim.sides);
+        stand_apart(rims) && sides.all(|side| matches!(side.surface, Surface::Plane(_)))
+    };
+    let Some(rims) = classify::rims(body, edges, t)?.filter(flat) else {
+        return Ok(None);
+    };
+    let sizes = vec![sections::Size::Smooth { offset, center }; rims.len()];
+    build(body, rims, &sizes, t)
+}
+
+/// Rounds the chain of `edge` by a ball that grows evenly along it, from
+/// `radii[0]` at the end nearest `from`.
+pub(super) fn tapered(
+    body: &Body,
+    edge: EdgeId,
+    from: Point3<f64>,
+    radii: [f64; 2],
+    t: &Tolerances,
+) -> Result<Option<Body>, BlendError> {
+    let Some(rims) = classify::rims(body, &[edge], t)?.filter(|rims| stand_apart(rims)) else {
+        return Ok(None);
+    };
+    let [rim] = &rims[..] else {
+        return Ok(None);
+    };
+    let size = if (radii[0] - radii[1]).abs() <= t.linear {
+        sections::Size::Ball(radii[0])
+    } else if let Some([head, tail]) = &rim.ends {
+        let far = |vertex: VertexId| {
+            let point = body.point(vertex).map_err(|_| BlendError::Missing)?;
+            Ok::<f64, BlendError>((point - from).norm())
+        };
+        let (head, tail) = (far(head.vertex)?, far(tail.vertex)?);
+        if (head - tail).abs() <= t.linear {
+            return Err(BlendError::InvalidInput(
+                "the starting point is as near one end of the edge as the other".to_string(),
+            ));
+        }
+        let [a, b] = radii;
+        sections::Size::Tapered(if head < tail { [a, b] } else { [b, a] })
+    } else {
+        return Err(BlendError::InvalidInput(
+            "a closed edge has no end for the radius to change from".to_string(),
+        ));
+    };
+    build(body, rims, &[size], t)
 }
 
 /// Blends `edges` where some of them end on a face, or `None` where a stage
@@ -62,32 +151,53 @@ pub(super) fn try_open(
     let Some(rims) = classify::rims(body, edges, t)? else {
         return Ok(None);
     };
-    let ends = || rims.iter().flat_map(|rim| rim.ends.iter().flatten());
-    let corners: BTreeSet<VertexId> = ends().map(|end| end.vertex).collect();
-    let meet = corners.len() != ends().count()
-        || ends()
-            .flat_map(|end| end.edges)
-            .any(|edge| rims.iter().any(|rim| rim.has(edge)));
-    if corners.is_empty() || meet {
+    if rims.iter().all(|rim| rim.ends.is_none()) || !stand_apart(&rims) {
         return Ok(None);
     }
-    build(body, rims, spec, plan, t)
+    let Some(sizes) = asked(&rims, spec, plan) else {
+        return Ok(None);
+    };
+    build(body, rims, &sizes, t)
+}
+
+/// Whether every rim that ends does so on a face across it, clear of the
+/// other rims.
+fn stand_apart(rims: &[classify::Rim]) -> bool {
+    let ends = || rims.iter().flat_map(|rim| rim.ends.iter().flatten());
+    let corners: BTreeSet<VertexId> = ends().map(|end| end.vertex).collect();
+    corners.len() == ends().count()
+        && !ends()
+            .flat_map(|end| end.edges)
+            .any(|edge| rims.iter().any(|rim| rim.has(edge)))
+        && !rims.iter().any(classify::Rim::runs_on)
+}
+
+/// Whether an edge that ends on none of the rims runs between one of them and
+/// its strip. Says no where the strips cannot be laid.
+pub(super) fn crossed(body: &Body, edges: &[EdgeId], spec: BlendSpec, t: &Tolerances) -> bool {
+    let Ok(Some(mut rims)) = classify::rims(body, edges, t) else {
+        return false;
+    };
+    let Some(sizes) = asked(&rims, spec, None) else {
+        return false;
+    };
+    rims.iter_mut().zip(sizes).any(|(rim, size)| {
+        sections::run_past_ends(rim, size).is_some()
+            && matches!(sections::strip(rim, size, t), Ok(Some(strip))
+                if setbacks::crosses(body, rim, &strip).unwrap_or(false))
+    })
 }
 
 /// Stages 2 to 6.
 fn build(
     body: &Body,
     mut rims: Vec<classify::Rim>,
-    spec: BlendSpec,
-    plan: Option<&ChamferPlan>,
+    sizes: &[sections::Size],
     t: &Tolerances,
 ) -> Result<Option<Body>, BlendError> {
     let mut strips = Vec::with_capacity(rims.len());
     let mut cuts = Vec::with_capacity(rims.len());
-    for rim in &mut rims {
-        let Some(size) = sections::Size::of(rim, spec, plan) else {
-            return Ok(None);
-        };
+    for (rim, &size) in rims.iter_mut().zip(sizes) {
         if sections::run_past_ends(rim, size).is_none() {
             return Ok(None);
         }

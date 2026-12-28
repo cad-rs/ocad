@@ -1266,9 +1266,6 @@ pub fn fillet_radii(
 
 /// A fillet along one edge whose radius varies linearly from `r_from` at
 /// the end nearest `from` to `r_to` at the other end.
-///
-/// API placeholder: returns [`BlendError::Unsupported`] until variable-radius
-/// blends are implemented.
 pub fn fillet_variable(
     body: &Body,
     edge: EdgeId,
@@ -1277,16 +1274,17 @@ pub fn fillet_variable(
     r_to: f64,
     tolerances: &Tolerances,
 ) -> Result<Body, BlendError> {
-    let _ = (body, edge, from, r_from, r_to, tolerances);
-    Err(BlendError::Unsupported(
-        "variable-radius fillets are not implemented".to_string(),
-    ))
+    if ![r_from, r_to].iter().all(|r| r.is_finite() && *r > 0.0) {
+        return Err(BlendError::InvalidInput(
+            "a fillet radius must be positive".to_string(),
+        ));
+    }
+    pipeline::tapered(body, edge, from, [r_from, r_to], tolerances)?.ok_or_else(|| {
+        BlendError::Unsupported("a growing round is not built on this edge yet".to_string())
+    })
 }
 
 /// A conic-section fillet sized by its setback and shoulder ratio `rho`.
-///
-/// API placeholder: returns [`BlendError::Unsupported`] until conic blends are
-/// implemented.
 pub fn fillet_conic(
     body: &Body,
     edges: &[EdgeId],
@@ -1294,16 +1292,19 @@ pub fn fillet_conic(
     rho: f64,
     tolerances: &Tolerances,
 ) -> Result<Body, BlendError> {
-    let _ = (body, edges, setback, rho, tolerances);
-    Err(BlendError::Unsupported(
-        "conic-section fillets are not implemented".to_string(),
-    ))
+    if !setback.is_finite() || setback <= 0.0 || !(rho > 0.0 && rho < 1.0) {
+        return Err(BlendError::InvalidInput(
+            "a conic needs a positive setback and a shoulder between 0 and 1".to_string(),
+        ));
+    }
+    pipeline::conic(body, edges, setback, rho, tolerances)?.ok_or_else(|| {
+        BlendError::Unsupported("a conic round is not built on these edges yet".to_string())
+    })
 }
 
 /// A curvature-continuous round sized by its tangent offset and center radius.
 ///
-/// API placeholder: returns [`BlendError::Unsupported`] until curvature-continuous
-/// blends are implemented.
+/// Built between planes only.
 pub fn fillet_g2(
     body: &Body,
     edges: &[EdgeId],
@@ -1311,10 +1312,14 @@ pub fn fillet_g2(
     center: f64,
     tolerances: &Tolerances,
 ) -> Result<Body, BlendError> {
-    let _ = (body, edges, offset, center, tolerances);
-    Err(BlendError::Unsupported(
-        "curvature-continuous fillets are not implemented".to_string(),
-    ))
+    if ![offset, center].iter().all(|r| r.is_finite() && *r > 0.0) {
+        return Err(BlendError::InvalidInput(
+            "a smooth round needs a positive offset and center radius".to_string(),
+        ));
+    }
+    pipeline::smooth(body, edges, offset, center, tolerances)?.ok_or_else(|| {
+        BlendError::Unsupported("a smooth round is not built on these edges yet".to_string())
+    })
 }
 
 /// A fillet that stops `setback` short of a three-edge corner and closes the
@@ -1938,6 +1943,8 @@ enum VertexKey {
     Trim(EdgeId, VertexId),
     FaceCorner(FaceId, VertexId),
     ChamferCorner(VertexId),
+    /// Where an edge's rail stops for the ball to swing round a sharp edge.
+    Swing(EdgeId, VertexId),
 }
 
 #[derive(Debug, Clone)]
@@ -2214,6 +2221,28 @@ fn blend_dispatch_with_plan(
     result
 }
 
+/// Whether the edge's two faces have one outward normal at an end of it, so
+/// that a ball rolling there has nothing left to round.
+fn faces_touch_at_an_end(
+    body: &Body,
+    edge_faces: &BTreeMap<EdgeId, Vec<FaceId>>,
+    edge: EdgeId,
+) -> bool {
+    let Some([a, b]) = edge_faces.get(&edge).map(Vec::as_slice) else {
+        return false;
+    };
+    let ends = [body.topo().edge_start(edge), body.topo().edge_end(edge)];
+    ends.into_iter().flatten().any(|vertex| {
+        let normal = |face| {
+            let point = body.point(vertex).ok()?;
+            ocad_topoalgo::face_normal_at(body, face, point)?.try_normalize(1.0e-12)
+        };
+        normal(*a)
+            .zip(normal(*b))
+            .is_some_and(|(a, b)| a.angle(&b) < 1.0e-6)
+    })
+}
+
 /// The older constructions, each for one shape of edge and faces.
 fn blend_dispatch_by_shape(
     body: &Body,
@@ -2229,6 +2258,15 @@ fn blend_dispatch_by_shape(
         let selected = edges[0];
         let edge_faces = blend_edge_face_map(body);
         let (chain, _) = blend_smooth_chain(body, &edge_faces, selected);
+        if matches!(spec, BlendSpec::Fillet { .. })
+            && chain
+                .iter()
+                .any(|part| faces_touch_at_an_end(body, &edge_faces, part.edge))
+        {
+            return Err(BlendError::Unsupported(
+                "a round that dies out where its faces touch".to_string(),
+            ));
+        }
         if chain.len() > 1
             && let Some(result) = try_blend_smooth_chain(body, edges, spec, t)?
         {
@@ -2248,6 +2286,12 @@ fn blend_dispatch_by_shape(
         return Ok(result);
     }
     if let Some(result) = try_blend_developable_line(body, edges, spec, t, false)? {
+        // It reads only the faces' surfaces, not what else lies on them.
+        if pipeline::crossed(body, edges, spec, t) {
+            return Err(BlendError::Unsupported(
+                "another edge of the solid runs through the round".to_string(),
+            ));
+        }
         return Ok(result);
     }
     if let Some(result) = try_blend_apex_cone_rim(body, edges, spec, t)? {
@@ -2284,6 +2328,9 @@ fn blend_dispatch_by_shape(
     }
     if let Some(result) = try_blend_trihedral_corner(body, edges, spec, t)? {
         return Ok(result);
+    }
+    if swings_over_an_upright(body, edges, spec) {
+        return blend_planar(body, edges, spec, plan, t);
     }
     if let Some(result) = try_blend_patch_corner(body, edges, spec, t)? {
         return Ok(result);
@@ -27053,6 +27100,18 @@ fn try_blend_smooth_chain(
         if single_closed_group {
             sections[0] = sections[0].clone();
         }
+        // A ball wider than a turn of the chain runs one rail back while the
+        // other goes on: the strip would fold over itself.
+        let folds = sections.windows(2).any(|pair| {
+            let step = |side: usize| pair[1].contacts[side] - pair[0].contacts[side];
+            let (a, b) = (step(0), step(1));
+            a.norm().min(b.norm()) > 10.0 * tol && a.dot(&b) < 0.0
+        });
+        if folds {
+            return Err(BlendError::InvalidInput(
+                "the ball is wider than a corner of the chain".to_string(),
+            ));
+        }
         let (surface, rails) = curved_strip_surface(&sections, &params, radius, tol)?;
         groups.push(SmoothChainGroup {
             a: ga,
@@ -34954,6 +35013,226 @@ pub(crate) fn chamfer_debug(message: impl FnOnce() -> String) {
     }
 }
 
+/// A corner of two rounds of one convexity over a sharp edge of the other,
+/// square to the plane the rounds share: the ball rolls round the sharp edge,
+/// touching it, and leaves part of a horn torus there.
+struct Swing {
+    /// The plane face both rounds lie on.
+    face: FaceId,
+    edges: [EdgeId; 2],
+    /// From the corner to each round's rail on the shared face.
+    spokes: [Vector3<f64>; 2],
+    /// The angle from the first spoke to the second.
+    turn: f64,
+    upright: EdgeId,
+    /// From the point the ball touches the upright in, to the corner.
+    rise: Vector3<f64>,
+    convex: bool,
+}
+
+/// Whether every face is a plane and two of the edges meet in a [`Swing`]:
+/// [`blend_planar`] builds that corner, where the patch corner is a mitre.
+fn swings_over_an_upright(body: &Body, edges: &[EdgeId], spec: BlendSpec) -> bool {
+    if !matches!(spec, BlendSpec::Fillet { .. }) {
+        return false;
+    }
+    let Some(faces) = (0..body.topo().len_faces() as u32)
+        .map(|index| {
+            let raw = Vector3::x();
+            let Surface::Plane(plane) = &body.face(FaceId(index)).ok()?.surface else {
+                return None;
+            };
+            let outward = body.face_outward_normal(FaceId(index), raw).dot(&raw);
+            Some(plane.normal() * outward.signum())
+        })
+        .collect::<Option<Vec<Vector3<f64>>>>()
+    else {
+        return false;
+    };
+    let ends = |edge: EdgeId| -> Option<[VertexId; 2]> {
+        Some([body.topo().edge_start(edge)?, body.topo().edge_end(edge)?])
+    };
+    let point = |vertex: VertexId| body.point(vertex).ok();
+    let used = |edge: EdgeId, face: usize| {
+        let loops = body.topo().face_loops(FaceId(face as u32))?;
+        let mut uses = loops.iter().flat_map(|loop_| &loop_.uses);
+        uses.find(|use_| use_.edge == edge).map(|use_| use_.sense)
+    };
+    let mut around: BTreeMap<VertexId, Vec<EdgeId>> = BTreeMap::new();
+    for edge in (0..body.topo().len_edges() as u32).map(EdgeId) {
+        for vertex in ends(edge).into_iter().flatten() {
+            around.entry(vertex).or_default().push(edge);
+        }
+    }
+    let swings = |vertex: VertexId, incident: &[EdgeId]| -> Option<bool> {
+        let (named, other): (Vec<EdgeId>, Vec<EdgeId>) =
+            incident.iter().partition(|edge| edges.contains(edge));
+        let (&[e0, e1], &[upright]) = (named.as_slice(), other.as_slice()) else {
+            return None;
+        };
+        let away = |edge: EdgeId| {
+            let [a, b] = ends(edge)?;
+            let far = if a == vertex { b } else { a };
+            (point(far)? - point(vertex)?).try_normalize(1.0e-12)
+        };
+        let face = (0..faces.len()).find(|&f| used(e0, f).is_some() && used(e1, f).is_some())?;
+        // Into the face from the first edge, which the second leaves on the
+        // far side of where the face turns back.
+        let runs_out = used(e0, face)?.is_forward() == (ends(e0)?[0] == vertex);
+        let into = faces[face].cross(&away(e0)?) * if runs_out { 1.0 } else { -1.0 };
+        let square = away(upright)?.cross(&faces[face]).norm() < 1.0e-9;
+        Some(square && into.dot(&away(e1)?) < -1.0e-9)
+    };
+    around
+        .iter()
+        .any(|(&vertex, incident)| swings(vertex, incident) == Some(true))
+}
+
+fn swing_at(
+    vertex: VertexId,
+    selected: &[EdgeId],
+    incident: &[EdgeId],
+    blends: &BTreeMap<EdgeId, EdgeBlend>,
+    edges: &BTreeMap<EdgeId, EdgeRec>,
+    faces: &BTreeMap<FaceId, FaceRec>,
+    t: &Tolerances,
+) -> Option<Swing> {
+    let (&[e0, e1], 3) = (selected, incident.len()) else {
+        return None;
+    };
+    let upright = *incident.iter().find(|&&e| e != e0 && e != e1)?;
+    let (b0, b1) = (blends.get(&e0)?, blends.get(&e1)?);
+    let (BlendGeom::Cylinder { radius: r0, .. }, BlendGeom::Cylinder { radius: r1, .. }) =
+        (&b0.geom, &b1.geom)
+    else {
+        return None;
+    };
+    if b0.convex != b1.convex || (r0 - r1).abs() > t.linear {
+        return None;
+    }
+    let face = *b0.faces.iter().find(|face| b1.faces.contains(face))?;
+    let normal = faces.get(&face)?.normal;
+    let along = |edge: EdgeId| {
+        let rec = edges.get(&edge)?;
+        Some(if rec.start == vertex {
+            rec.dir
+        } else {
+            -rec.dir
+        })
+    };
+    let up = along(upright)?;
+    if up.cross(&normal).norm() > t.angular.max(1.0e-9) {
+        return None;
+    }
+    // Ahead of the first rail the second edge would cross it; the ball swings
+    // only where the shared face turns back at the corner.
+    let spokes = [
+        b0.shifts[b0.face_index(face)?],
+        b1.shifts[b1.face_index(face)?],
+    ];
+    if spokes[0].dot(&along(e1)?) >= -t.angular.max(1.0e-9) * r0 {
+        return None;
+    }
+    Some(Swing {
+        face,
+        edges: [e0, e1],
+        spokes,
+        turn: spokes[0].angle(&spokes[1]),
+        upright,
+        rise: -up * *r0,
+        convex: b0.convex,
+    })
+}
+
+impl Swing {
+    fn radius(&self) -> f64 {
+        self.rise.norm()
+    }
+
+    /// The ball's section at one end of the swing, from the shared face to
+    /// the upright over a quarter turn.
+    fn section(&self, corner: Point3<f64>, which: usize) -> Result<Circle3, BlendError> {
+        let r = self.radius();
+        let center = corner - self.rise + self.spokes[which];
+        Circle3::try_new(center, self.rise / r, -self.spokes[which] / r, r)
+            .map_err(|_| BlendError::Degenerate("degenerate corner section".to_string()))
+    }
+
+    /// The swing's axes: the first spoke, the one a quarter turn on toward
+    /// the second, and the axis they turn about.
+    fn frame(&self) -> Result<[Vector3<f64>; 3], BlendError> {
+        let x = self.spokes[0] / self.radius();
+        let y = (self.spokes[1] - x * self.spokes[1].dot(&x))
+            .try_normalize(1.0e-12)
+            .ok_or_else(|| BlendError::Degenerate("degenerate corner swing".to_string()))?;
+        Ok([x, y, x.cross(&y)])
+    }
+
+    /// The swing's edge on the shared face, from the first rail to the second.
+    fn rim(&self, corner: Point3<f64>) -> Result<Circle3, BlendError> {
+        let [x, y, _] = self.frame()?;
+        Circle3::try_new(corner, x, y, self.radius())
+            .map_err(|_| BlendError::Degenerate("degenerate corner rim".to_string()))
+    }
+
+    fn face(
+        &self,
+        builder: &mut BodyBuilder,
+        corner: Point3<f64>,
+        rim: EdgeId,
+        sides: [EdgeId; 2],
+        apex: EdgeId,
+        t: &Tolerances,
+    ) -> Result<FaceId, BlendError> {
+        use nalgebra::{Point2, Vector2};
+        use ocad_geom::{Curve2, Line2};
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let r = self.radius();
+        let [x, y, z] = self.frame()?;
+        let torus = Torus::try_new(corner - self.rise, x, y, z, r, r)
+            .map_err(|_| BlendError::Degenerate("degenerate corner torus".to_string()))?;
+        // The tube's angle at the shared face and at the upright.
+        let up = z.dot(&self.rise).signum();
+        let (top, foot) = (up * FRAC_PI_2, up * PI);
+        // Counter-clockwise in the torus's own parameters where it rises
+        // along its axis, which is outward on a round that takes material off.
+        let forward = [
+            (rim, Sense::Forward),
+            (sides[1], Sense::Forward),
+            (apex, Sense::Reversed),
+            (sides[0], Sense::Reversed),
+        ];
+        let mut uses: Vec<EdgeUse> = forward
+            .iter()
+            .map(|&(edge, sense)| EdgeUse { edge, sense })
+            .collect();
+        if (up > 0.0) != self.convex {
+            uses.reverse();
+            for use_ in &mut uses {
+                use_.sense = use_.sense.flipped();
+            }
+        }
+        let face = builder
+            .add_face(Surface::Torus(torus), self.convex, vec![Loop { uses }], t)
+            .map_err(map_build_error)?;
+        let across = Vector2::new(1.0, 0.0);
+        let round = Vector2::new(0.0, up);
+        for (edge, from, along, end) in [
+            (rim, Point2::new(0.0, top), across, self.turn),
+            (apex, Point2::new(0.0, foot), across, self.turn),
+            (sides[0], Point2::new(0.0, top), round, FRAC_PI_2),
+            (sides[1], Point2::new(self.turn, top), round, FRAC_PI_2),
+        ] {
+            let line = Line2::try_new(from, along)
+                .map_err(|_| BlendError::Degenerate("degenerate corner pcurve".to_string()))?;
+            builder
+                .add_face_pcurve_with_sense(face, edge, Curve2::Line(line), (0.0, end), None)
+                .map_err(map_build_error)?;
+        }
+        Ok(face)
+    }
+}
+
 fn blend_planar(
     body: &Body,
     edges: &[EdgeId],
@@ -35452,6 +35731,17 @@ fn blend_planar(
         ))
     };
 
+    let swings: BTreeMap<VertexId, Swing> = touched_vertices
+        .iter()
+        .filter_map(|(&vertex, sel)| {
+            let incident = vertex_edges_all.get(&vertex)?;
+            Some((
+                vertex,
+                swing_at(vertex, sel, incident, &blends, &edge_recs, &faces, t)?,
+            ))
+        })
+        .collect();
+
     // Solve trim points on unselected edges and face corners from rail/edge
     // line intersections.
     let mut positions: BTreeMap<VertexKey, Point3<f64>> = BTreeMap::new();
@@ -35471,7 +35761,18 @@ fn blend_planar(
             };
             let sel_a = selected.contains(&ea);
             let sel_b = selected.contains(&eb);
-            if sel_a && sel_b {
+            if let Some(swing) = swings.get(&vertex).filter(|swing| swing.face == face) {
+                let frec = faces.get(&face).ok_or(BlendError::Missing)?;
+                for (edge, spoke) in swing.edges.into_iter().zip(swing.spokes) {
+                    let point = positions_here + spoke;
+                    if !point_in_face_2d(frec, point, tol) {
+                        return Err(BlendError::InvalidInput(
+                            "the blend size does not fit the adjacent face".to_string(),
+                        ));
+                    }
+                    positions.insert(VertexKey::Swing(edge, vertex), point);
+                }
+            } else if sel_a && sel_b {
                 let ba = blends.get(&ea).ok_or(BlendError::Missing)?;
                 let bb = blends.get(&eb).ok_or(BlendError::Missing)?;
                 let (pa, da) = ba.rail_line(face).ok_or(BlendError::Missing)?;
@@ -35818,6 +36119,9 @@ fn blend_planar(
                     selected: &BTreeSet<EdgeId>,
                     face_vertex_edges: &BTreeMap<(FaceId, VertexId), (EdgeId, EdgeId)>|
      -> Result<VertexKey, BlendError> {
+        if swings.get(&vertex).is_some_and(|swing| swing.face == face) {
+            return Ok(VertexKey::Swing(blend.edge, vertex));
+        }
         let &(ea, eb) = face_vertex_edges
             .get(&(face, vertex))
             .ok_or(BlendError::Missing)?;
@@ -35855,8 +36159,46 @@ fn blend_planar(
     // 3. End curves at every selected edge's two ends. Each entry is the
     // directed path from the first adjacent face's rail end to the second's.
     let mut end_paths: BTreeMap<(EdgeId, VertexId), Vec<DirectedSeg>> = BTreeMap::new();
+    let mut swing_rims: BTreeMap<VertexId, EdgeId> = BTreeMap::new();
     for (&vertex, sel) in &touched_vertices {
         let vertex_point = body.point(vertex).map_err(|_| BlendError::Missing)?;
+        if let Some(swing) = swings.get(&vertex) {
+            let foot = VertexKey::Trim(swing.upright, vertex);
+            for (which, edge) in swing.edges.into_iter().enumerate() {
+                let rim = VertexKey::Swing(edge, vertex);
+                let built = add_built_edge(
+                    &mut builder,
+                    &mut vertex_ids,
+                    rim,
+                    foot,
+                    Curve3::Circle(swing.section(vertex_point, which)?),
+                    (0.0, std::f64::consts::FRAC_PI_2),
+                    t,
+                )?;
+                let id = built.id;
+                built_edges.insert(id, built);
+                let blend = blends.get(&edge).ok_or(BlendError::Missing)?;
+                let (from, to) = if blend.faces[0] == swing.face {
+                    (rim, foot)
+                } else {
+                    (foot, rim)
+                };
+                end_paths.insert((edge, vertex), vec![DirectedSeg { edge: id, from, to }]);
+            }
+            let built = add_built_edge(
+                &mut builder,
+                &mut vertex_ids,
+                VertexKey::Swing(swing.edges[0], vertex),
+                VertexKey::Swing(swing.edges[1], vertex),
+                Curve3::Circle(swing.rim(vertex_point)?),
+                (0.0, swing.turn),
+                t,
+            )?;
+            let id = built.id;
+            built_edges.insert(id, built);
+            swing_rims.insert(vertex, id);
+            continue;
+        }
         match sel.len() {
             1 => {
                 let edge = sel[0];
@@ -36384,6 +36726,16 @@ fn blend_planar(
                 }
                 let next_use = &old_loop.uses[(index + 1) % n_uses];
                 let next_edge = next_use.edge;
+                if let Some(rim) = swing_rims
+                    .get(&ve)
+                    .filter(|_| swings.get(&ve).is_some_and(|swing| swing.face == fid))
+                {
+                    segs.push(DirectedSeg {
+                        edge: *rim,
+                        from: VertexKey::Swing(edge, ve),
+                        to: VertexKey::Swing(next_edge, ve),
+                    });
+                }
                 if !selected.contains(&edge) && !selected.contains(&next_edge) {
                     if let Some(sel) = touched_vertices.get(&ve) {
                         if sel.len() == 1 {
@@ -36488,6 +36840,28 @@ fn blend_planar(
             .map_err(|_| {
                 BlendError::InvalidResult("a blend face loop did not close".to_string())
             })?;
+        face_uses.push(FaceUse {
+            face,
+            sense: Sense::Forward,
+        });
+    }
+
+    for (&vertex, swing) in &swings {
+        let point = body.point(vertex).map_err(|_| BlendError::Missing)?;
+        let foot = VertexKey::Trim(swing.upright, vertex);
+        let apex = builder
+            .add_degenerated_edge(*vertex_ids.get(&foot).ok_or(BlendError::Missing)?, t)
+            .map_err(map_build_error)?;
+        let side = |edge: EdgeId| {
+            end_paths
+                .get(&(edge, vertex))
+                .and_then(|path| path.first())
+                .map(|seg| seg.edge)
+                .ok_or(BlendError::Missing)
+        };
+        let rim = *swing_rims.get(&vertex).ok_or(BlendError::Missing)?;
+        let sides = [side(swing.edges[0])?, side(swing.edges[1])?];
+        let face = swing.face(&mut builder, point, rim, sides, apex, t)?;
         face_uses.push(FaceUse {
             face,
             sense: Sense::Forward,
@@ -38170,6 +38544,47 @@ mod corner_tests {
         assert_eq!(out.topo().len_vertices(), 12);
         assert_eq!(out.topo().len_edges(), 20);
         assert_eq!(out.topo().len_faces(), 10);
+    }
+
+    /// Rounds over an L-prism's concave upright: the ball swings round the
+    /// upright, and gives back `(1 - pi/4) r^3 (5/3 - pi/2)` of the mitre at
+    /// each end.
+    #[test]
+    fn rounds_swing_over_a_concave_upright() {
+        let t = Tolerances::spike();
+        let notch = ocad_build::prim::box_solid([2.0, 2.0, -1.0], 9.0, 9.0, 9.0).unwrap();
+        let block = ocad_build::prim::box_solid([0.0; 3], 6.0, 5.0, 3.0).unwrap();
+        let body = crate::boolean_with_builder(crate::BoolOp::Cut, &block, &notch, &t).unwrap();
+        let tops: Vec<EdgeId> = (0..body.topo().len_edges() as u32)
+            .map(EdgeId)
+            .filter(|&edge| {
+                let ends = [body.topo().edge_start(edge), body.topo().edge_end(edge)];
+                let at = ends.map(|v| body.point(v.unwrap()).unwrap());
+                at.iter().all(|p| (p.z - 3.0).abs() < 1.0e-9)
+                    && (at.iter().all(|p| (p.x - 2.0).abs() < 1.0e-9 && p.y > 1.9)
+                        || at.iter().all(|p| (p.y - 2.0).abs() < 1.0e-9 && p.x > 1.9))
+            })
+            .collect();
+        assert_eq!(tops.len(), 2);
+        let r = 0.7;
+        let round = fillet(&body, &tops, r, &t).unwrap();
+        let volume = |body: &Body| ocad_topoalgo::solid_volume(body, SolidId(0), &t).unwrap();
+        let k = 1.0 - std::f64::consts::FRAC_PI_4;
+        // Each strip runs square to the upright; Pappus gives the swing.
+        let depth = r * (10.0 - 3.0 * std::f64::consts::PI) / (12.0 - 3.0 * std::f64::consts::PI);
+        let taken = k * r * r * (4.0 + 3.0 + std::f64::consts::FRAC_PI_2 * depth);
+        let off = volume(&body) - volume(&round) - taken;
+        assert!(off.abs() < 1.0e-9, "{off}");
+        // The apex has no edge in a STEP file; the corner closes there anyway.
+        let text =
+            ocad_step::write_step(&[&round], &ocad_step::StepWriteOptions::default()).unwrap();
+        let mut driver = ocad_step::Driver::new();
+        let mut mapper = ocad_step::GeometryMapper::new();
+        driver.feed(text.as_bytes(), &mut mapper).unwrap();
+        driver.finish(&mut mapper).unwrap();
+        let read = mapper.finalize().unwrap().instantiated_bodies(&t).unwrap();
+        let off = volume(&read[0]) - volume(&round);
+        assert!(off.abs() < 1.0e-9, "read back {off}");
     }
 
     #[test]
@@ -40025,7 +40440,9 @@ mod hole_rim_tests {
         let rounded = fillet(&body, &edges, r, &t).unwrap();
         let integral_w = r * r * (1.0 - std::f64::consts::PI / 4.0);
         let integral_w2 = r * r * r * (5.0 / 3.0 - std::f64::consts::PI / 2.0);
-        let removed_fillet = 2.0 * (width + height) * integral_w + 4.0 * integral_w2;
+        // The ball swings a quarter turn about each upright of the hole.
+        let swing = std::f64::consts::FRAC_PI_4 * integral_w2;
+        let removed_fillet = 2.0 * (width + height) * integral_w + 4.0 * swing;
         let got_fillet = volume(&rounded, &t);
         assert!(
             (got_fillet - (original - removed_fillet)).abs() < 1e-6,

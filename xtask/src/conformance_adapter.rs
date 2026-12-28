@@ -22,8 +22,9 @@ use serde_json::{Value, json};
 
 mod modeling;
 use modeling::{
-    cmd_chamfer, cmd_chamfer_distances, cmd_chamfer_two, cmd_extrude, cmd_fillet, cmd_offset,
-    cmd_offset_faces, cmd_revolve, cmd_shell, cmd_thicken,
+    cmd_chamfer, cmd_chamfer_distances, cmd_chamfer_two, cmd_extrude, cmd_fillet, cmd_fillet_conic,
+    cmd_fillet_g2, cmd_fillet_variable, cmd_offset, cmd_offset_faces, cmd_revolve, cmd_shell,
+    cmd_thicken,
 };
 
 /// The protocol version this adapter speaks: `hello` reports it.
@@ -119,6 +120,9 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "union_all",
     "difference_all",
     "fillet",
+    "fillet_variable",
+    "fillet_conic",
+    "fillet_g2",
     "chamfer",
     "chamfer_two",
     "chamfer_distances",
@@ -579,7 +583,7 @@ fn cmd_union_all(adapter: &mut Adapter, request: &Value) -> Reply {
             .ok()
             .flatten()
     }) {
-        return Reply::ok(adapter.store(fused));
+        return Reply::ok(adapter.store(without_seams(fused, &adapter.tolerances)));
     }
     let mut result = match adapter.solid_by_handle(handles[0]) {
         Ok(body) => body,
@@ -600,7 +604,7 @@ fn cmd_union_all(adapter: &mut Adapter, request: &Value) -> Reply {
             Err(error) => return Reply::err(boolean_refusal(error)),
         };
     }
-    Reply::ok(adapter.store(result))
+    Reply::ok(adapter.store(without_seams(result, &adapter.tolerances)))
 }
 
 fn cmd_difference_all(adapter: &mut Adapter, request: &Value) -> Reply {
@@ -639,7 +643,7 @@ fn cmd_difference_all(adapter: &mut Adapter, request: &Value) -> Reply {
         )
         .ok()
     }) {
-        return Reply::ok(adapter.store(body));
+        return Reply::ok(adapter.store(without_seams(body, &adapter.tolerances)));
     }
     for handle in tools {
         let tool = match adapter.solid_by_handle(handle) {
@@ -656,7 +660,7 @@ fn cmd_difference_all(adapter: &mut Adapter, request: &Value) -> Reply {
             Err(error) => return Reply::err(boolean_refusal(error)),
         };
     }
-    Reply::ok(adapter.store(result))
+    Reply::ok(adapter.store(without_seams(result, &adapter.tolerances)))
 }
 
 fn cmd_bounding_box(adapter: &mut Adapter, request: &Value) -> Reply {
@@ -858,6 +862,23 @@ fn cmd_display(adapter: &mut Adapter, request: &Value) -> Reply {
     }))
 }
 
+/// A boolean's result with the faces it left side by side in one plane made
+/// one, and so the straight edges they part. As it came where that cannot be done.
+fn without_seams(body: Body, t: &Tolerances) -> Body {
+    let options = ocad_healing::HealingOptions::new(*t);
+    let Ok(repair) = ocad_healing::unify_planar_faces(&body, &options) else {
+        return body;
+    };
+    let faces = |body: &Body| body.topo().len_faces();
+    let edges = |body: &Body| body.topo().len_edges();
+    let fewer = faces(&repair.body) < faces(&body) || edges(&repair.body) < edges(&body);
+    if fewer && ocad_healing::analyze(&repair.body, &options).is_valid() {
+        repair.body
+    } else {
+        body
+    }
+}
+
 fn boolean_command(adapter: &mut Adapter, request: &Value, op: ocad_modeling::BoolOp) -> Reply {
     let a = match adapter.solid(request, "a") {
         Ok(body) => body,
@@ -868,7 +889,7 @@ fn boolean_command(adapter: &mut Adapter, request: &Value, op: ocad_modeling::Bo
         Err(error) => return Reply::err(error),
     };
     match ocad_modeling::boolean_with_builder(op, &a, &b, &adapter.tolerances) {
-        Ok(body) => Reply::ok(adapter.store(body)),
+        Ok(body) => Reply::ok(adapter.store(without_seams(body, &adapter.tolerances))),
         Err(error) => Reply::err(boolean_refusal(error)),
     }
 }
@@ -1699,18 +1720,18 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "fillet_variable",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_fillet_variable,
     },
     Command {
         name: "fillet_conic",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_fillet_conic,
     },
     Command {
         name: "fillet_g2",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_fillet_g2,
     },
     Command {
         name: "fillet_setback",
@@ -2407,6 +2428,9 @@ mod tests {
                 "union_all",
                 "difference_all",
                 "fillet",
+                "fillet_variable",
+                "fillet_conic",
+                "fillet_g2",
                 "chamfer",
                 "chamfer_two",
                 "chamfer_distances",
@@ -2484,7 +2508,7 @@ mod tests {
             json!({"cmd": "no_such_command"}),
             json!({}),
             json!({"cmd": "fillet_radii", "s": 1, "edges": [], "radii": []}),
-            json!({"cmd": "fillet_g2", "s": 1, "edges": [], "radius": 1.0}),
+            json!({"cmd": "fillet_setback", "s": 1, "edges": [], "radius": 1.0}),
         ] {
             match call(&mut adapter, request) {
                 Reply::Err(refusal) => assert_eq!(refusal.kind, RefusalKind::Unsupported),

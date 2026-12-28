@@ -102,17 +102,28 @@ pub(super) fn assemble(
             else {
                 return Ok(None);
             };
-            let low = geometry.range.0.min(geometry.range.1);
-            let high = geometry.range.0.max(geometry.range.1);
-            let (at, off) =
-                ocad_geom::project::curve_closest_point(&geometry.curve, (low, high), target)
-                    .map_err(|_| BlendError::Missing)?;
+            let within = if rims.iter().any(|rim| rim.ends_on(edge)) {
+                run_on(&geometry.curve, geometry.range, which)
+            } else {
+                geometry.range
+            };
+            let (at, off) = ocad_geom::project::curve_closest_point(
+                &geometry.curve,
+                (within.0.min(within.1), within.0.max(within.1)),
+                target,
+            )
+            .map_err(|_| BlendError::Missing)?;
             let old = body.point(end).map_err(|_| BlendError::Missing)?;
             let reach = geometry
                 .curve
                 .point(range[which])
                 .map_err(|_| BlendError::Missing)?;
-            if off > 10.0 * t.linear || (reach - old).norm() > 10.0 * match_tol(t, 1.0) {
+            let astray = if rims.iter().any(|rim| rim.ends_on(edge)) {
+                t.linear
+            } else {
+                10.0 * t.linear
+            };
+            if off > astray || (reach - old).norm() > 10.0 * match_tol(t, 1.0) {
                 return Ok(None);
             }
             range[which] = at;
@@ -161,9 +172,7 @@ pub(super) fn assemble(
         }
         for pcurve in &geometry.pcurves {
             let trimmed = rims.iter().any(|rim| {
-                let ends = rim.ends.iter().flatten();
-                rim.spokes.iter().any(|spoke| spoke.edge == pcurve.edge)
-                    || ends.flat_map(|end| end.edges).any(|e| e == pcurve.edge)
+                rim.ends_on(pcurve.edge) || rim.spokes.iter().any(|spoke| spoke.edge == pcurve.edge)
             });
             if let (false, Some(&edge)) = (trimmed, edges.get(&pcurve.edge)) {
                 builder
@@ -232,6 +241,26 @@ pub(super) fn assemble(
         let _ = result.set_face_tolerance(face, tolerance);
     }
     Ok(Some(result))
+}
+
+/// An edge's range with its end `which` run on along the edge's own curve: a
+/// strip that fills a corner ends past the vertex, not before it.
+fn run_on(curve: &Curve3, range: (f64, f64), which: usize) -> (f64, f64) {
+    let span = range.1 - range.0;
+    let more = match curve {
+        Curve3::Line(_) => span,
+        // Short of coming round to the edge's other end.
+        Curve3::Circle(_) | Curve3::Ellipse(_) => {
+            let left = 0.5 * (std::f64::consts::TAU - span.abs()).max(0.0);
+            span.signum() * left.min(span.abs())
+        }
+        _ => 0.0,
+    };
+    if which == 0 {
+        (range.0 - more, range.1)
+    } else {
+        (range.0, range.1 + more)
+    }
 }
 
 /// Where a spoke of the rim, or an edge its end cuts short, ends now.

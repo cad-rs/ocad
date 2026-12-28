@@ -241,6 +241,47 @@ pub(super) fn cmd_fillet(adapter: &mut Adapter, request: &Value) -> Reply {
     })
 }
 
+pub(super) fn cmd_fillet_conic(adapter: &mut Adapter, request: &Value) -> Reply {
+    making(adapter, request, |adapter, request| {
+        let body = adapter.solid(request, "s")?;
+        let setback = number_field(request, "setback")?;
+        let rho = number_field(request, "rho")?;
+        let edges = named_edges(&body, &vec3_list(request, "edges")?)?;
+        ocad_modeling::fillet_conic(&body, &edges, setback, rho, &adapter.tolerances)
+            .map_err(blend_refusal)
+    })
+}
+
+pub(super) fn cmd_fillet_g2(adapter: &mut Adapter, request: &Value) -> Reply {
+    making(adapter, request, |adapter, request| {
+        let body = adapter.solid(request, "s")?;
+        let offset = number_field(request, "offset")?;
+        let center = number_field(request, "center")?;
+        let edges = named_edges(&body, &vec3_list(request, "edges")?)?;
+        ocad_modeling::fillet_g2(&body, &edges, offset, center, &adapter.tolerances)
+            .map_err(blend_refusal)
+    })
+}
+
+pub(super) fn cmd_fillet_variable(adapter: &mut Adapter, request: &Value) -> Reply {
+    making(adapter, request, |adapter, request| {
+        if let Some(law) = request.get("law").filter(|law| !law.is_null())
+            && law.as_str() != Some("linear")
+        {
+            return Err(Refusal::unsupported(format!("the radius law {law}")));
+        }
+        let body = adapter.solid(request, "s")?;
+        let edges = named_edges(&body, &[vec3_field(request, "edge")?])?;
+        let from = Point3::from(vec3_field(request, "from")?);
+        let radii = (
+            number_field(request, "r_from")?,
+            number_field(request, "r_to")?,
+        );
+        ocad_modeling::fillet_variable(&body, edges[0], from, radii.0, radii.1, &adapter.tolerances)
+            .map_err(blend_refusal)
+    })
+}
+
 pub(super) fn cmd_chamfer(adapter: &mut Adapter, request: &Value) -> Reply {
     making(adapter, request, |adapter, request| {
         let body = adapter.solid(request, "s")?;

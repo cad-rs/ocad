@@ -2176,6 +2176,28 @@ fn torus_loop_integral(
             .map_err(|_| MeasureError::Missing)?;
         Ok(surface_to_uv(surface, p).map_err(domain_map)?.1)
     };
+    // The `u` at which the edge after use `k` sets out from the pole.
+    let leaving_u = |uses: &[(&ocad_topo::EdgeUse, &ocad_brep::EdgeGeometry)],
+                     k: usize|
+     -> Result<Option<f64>, MeasureError> {
+        let next = (1..uses.len())
+            .map(|step| uses[(k + step) % uses.len()])
+            .find(|(_, edge)| !edge.degenerated);
+        let Some((use_, edge)) = next else {
+            return Ok(None);
+        };
+        let (t0, t1) = edge.range;
+        let part = if use_.sense.is_forward() {
+            1.0 / 64.0
+        } else {
+            63.0 / 64.0
+        };
+        let p = edge
+            .curve
+            .point(t0 + (t1 - t0) * part)
+            .map_err(|_| MeasureError::Missing)?;
+        Ok(Some(surface_to_uv(surface, p).map_err(domain_map)?.0))
+    };
     let mut total = 0.0;
     // The turn in u each loop makes, and the poles bounding the face alone
     // (a file's vertex loops), which carry no direction of their own.
@@ -2195,21 +2217,22 @@ fn torus_loop_integral(
             }
             continue;
         }
+        // Start off the poles, so each is come to with a known `u`.
+        let first = uses.iter().position(|(_, edge)| !edge.degenerated);
+        uses.rotate_left(first.unwrap_or(0));
         let mut prev: Option<(f64, f64)> = None;
         let mut start: Option<(f64, f64)> = None;
-        for (use_, edge_geometry) in uses {
+        for (k, &(use_, edge_geometry)) in uses.iter().enumerate() {
             if edge_geometry.degenerated {
-                // A collapsed pole edge on the torus still traverses one
-                // whole parameter period in u along its face loop.
                 let v = pole_v(edge_geometry)?;
-                let delta = if use_.sense.is_forward() { tau } else { -tau };
-                let (pu, pv) = match prev {
-                    Some(value) => value,
-                    None => {
-                        start = Some((0.0, v));
-                        (0.0, v)
-                    }
-                };
+                let (pu, pv) = prev.unwrap_or((0.0, v));
+                // A pole edge turns to where the loop leaves the pole, a whole
+                // turn where it leaves the way it came.
+                let direction = if use_.sense.is_forward() { 1.0 } else { -1.0 };
+                let turn =
+                    leaving_u(&uses, k)?.map_or(0.0, |u| (direction * (u - pu)).rem_euclid(tau));
+                let whole = !(1.0e-6..=tau - 1.0e-6).contains(&turn);
+                let delta = direction * if whole { tau } else { turn };
                 // The antiderivative grows by the turn: the pole is read on
                 // the branch the loop came in on.
                 let v = v + ((pv - v) / tau).round() * tau;

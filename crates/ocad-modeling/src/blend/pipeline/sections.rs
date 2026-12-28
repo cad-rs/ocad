@@ -4,7 +4,9 @@
 //! faces: its centre lies on both faces' offsets, and the arc about it
 //! through its feet lies on the surface the ball sweeps. A chamfer's is the
 //! chord between the points of the faces at its distances from the edge, in
-//! the plane square to it.
+//! the plane square to it. A conic's is the arc between two such points that
+//! is tangent to both faces there. A smooth section runs between a ball's
+//! feet and starts as straight as the faces, which are planes.
 
 use super::classify::{Rim, Spoke};
 use super::*;
@@ -15,11 +17,53 @@ use ocad_geom::{BSplineCurve, BSplineSurface};
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Size {
     Ball(f64),
+    /// A ball whose radius runs evenly from the rim's start to its end.
+    Tapered([f64; 2]),
     /// Straight distances from the edge, in the order of the rim's sides.
     Setbacks([f64; 2]),
+    /// The straight distance from the edge to both contacts, and how far out
+    /// from their chord to the corner of their tangents the arc stands.
+    Conic {
+        setback: f64,
+        rho: f64,
+    },
+    /// The radius of the ball that shares its contacts, and its own radius of
+    /// curvature at its middle.
+    Smooth {
+        offset: f64,
+        center: f64,
+    },
 }
 
 impl Size {
+    /// The size at a place along the rim.
+    fn here(self, rim: &Rim, x: f64) -> Option<Size> {
+        let Size::Tapered([from, to]) = self else {
+            return Some(self);
+        };
+        let radius = from + (to - from) * rim.along(x);
+        (radius > 0.0).then_some(Size::Ball(radius))
+    }
+
+    /// The farthest a contact can stand off, roughly.
+    fn reach(self) -> f64 {
+        match self {
+            Size::Ball(r) => r,
+            Size::Tapered(ends) | Size::Setbacks(ends) => ends[0].max(ends[1]),
+            Size::Conic { setback, .. } => setback,
+            Size::Smooth { offset, .. } => offset,
+        }
+    }
+
+    /// Degree of a section's arcs.
+    fn degree(self) -> usize {
+        match self {
+            Size::Ball(_) | Size::Tapered(_) | Size::Conic { .. } => 2,
+            Size::Setbacks(_) => 1,
+            Size::Smooth { .. } => 5,
+        }
+    }
+
     pub fn of(rim: &Rim, spec: BlendSpec, plan: Option<&ChamferPlan>) -> Option<Size> {
         let entry = plan.and_then(|plan| {
             plan.entries
@@ -55,7 +99,8 @@ pub(super) struct Station {
     /// Parameters of the contacts, unrolled along the strip.
     pub uv: [(f64, f64); 2],
     pub contacts: [Point3<f64>; 2],
-    /// The ball's centre; the chord's middle for a chamfer.
+    /// The ball's centre; the chord's middle for a chamfer; the corner of the
+    /// two contacts' tangents for a conic.
     center: Point3<f64>,
 }
 
@@ -71,7 +116,7 @@ pub(super) struct Strip {
     pub crossings: Vec<f64>,
     /// How far the strip strays from the exact sections.
     pub error: f64,
-    /// Whether its sections are chords, not arcs.
+    /// Whether what it takes off is told by its chords, not by arcs.
     pub flat: bool,
     /// The arcs each section is made of.
     pub arcs: usize,
@@ -219,10 +264,7 @@ pub(super) fn run_past_ends(rim: &mut Rim, size: Size) -> Option<()> {
         return Some(());
     };
     rim.reach = (0.0, 1.0);
-    let reach = match size {
-        Size::Ball(r) => r,
-        Size::Setbacks(d) => d[0].max(d[1]),
-    };
+    let reach = size.reach();
     let stride = (0.25 * reach / rim.length()).min(0.05);
     let mut span = [0.0, 1.0];
     for (k, end) in ends.iter().enumerate() {
@@ -258,9 +300,11 @@ fn opening(rim: &Rim, size: Size, start: f64) -> Option<[(f64, f64); 2]> {
         rim.toward_face(0, point, tangent)?,
         rim.toward_face(1, point, tangent)?,
     ];
-    let back = match size {
+    let back = match size.here(rim, start)? {
         Size::Setbacks(d) => d,
-        Size::Ball(radius) => {
+        Size::Conic { setback, .. } => [setback; 2],
+        Size::Tapered(_) => return None,
+        Size::Ball(radius) | Size::Smooth { offset: radius, .. } => {
             let half = 0.5 * into[0].dot(&into[1]).clamp(-1.0, 1.0).acos();
             [radius / half.tan().max(1.0e-3); 2]
         }
@@ -282,8 +326,10 @@ fn solve(rim: &Rim, size: Size, start: f64, x: f64, seed: [(f64, f64); 2]) -> Op
     let (point, tangent) = rim.at(start + x)?;
     let mut uv = seed;
     let sides = &rim.sides;
+    let size = size.here(rim, start + x)?;
     let (contacts, center) = match size {
-        Size::Ball(radius) => {
+        Size::Tapered(_) => return None,
+        Size::Ball(radius) | Size::Smooth { offset: radius, .. } => {
             let reach = if rim.convex { -radius } else { radius };
             let mut best = f64::INFINITY;
             let mut stalled = 0;
@@ -335,12 +381,19 @@ fn solve(rim: &Rim, size: Size, start: f64, x: f64, seed: [(f64, f64); 2]) -> Op
             if (a - b).norm() > slack || (a - point).dot(&tangent).abs() > slack {
                 return None;
             }
-            (
-                [sides[0].partials(uv[0])?.0, sides[1].partials(uv[1])?.0],
-                nalgebra::center(&a, &b),
-            )
+            let contacts = [sides[0].partials(uv[0])?.0, sides[1].partials(uv[1])?.0];
+            let hub = if matches!(size, Size::Smooth { .. }) {
+                tangents_corner(sides, uv, contacts, tangent)?
+            } else {
+                nalgebra::center(&a, &b)
+            };
+            (contacts, hub)
         }
-        Size::Setbacks(distances) => {
+        Size::Setbacks(_) | Size::Conic { .. } => {
+            let distances = match size {
+                Size::Setbacks(distances) => distances,
+                _ => [size.reach(); 2],
+            };
             let mut contacts = [point; 2];
             for side in 0..2 {
                 let d = distances[side];
@@ -371,7 +424,12 @@ fn solve(rim: &Rim, size: Size, start: f64, x: f64, seed: [(f64, f64); 2]) -> Op
                     return None;
                 }
             }
-            (contacts, nalgebra::center(&contacts[0], &contacts[1]))
+            let hub = if matches!(size, Size::Conic { .. }) {
+                tangents_corner(sides, uv, contacts, tangent)?
+            } else {
+                nalgebra::center(&contacts[0], &contacts[1])
+            };
+            (contacts, hub)
         }
     };
     Some(Station {
@@ -381,6 +439,79 @@ fn solve(rim: &Rim, size: Size, start: f64, x: f64, seed: [(f64, f64); 2]) -> Op
         contacts,
         center,
     })
+}
+
+/// The thumbweight at which the smooth section between `a` and `b`, with its
+/// corner at `apex`, has the radius of curvature `center` at its middle.
+fn thumbweight(apex: Point3<f64>, a: Point3<f64>, b: Point3<f64>, center: f64) -> Option<f64> {
+    let scale = (b - a).norm().powi(3) / (2.0 * (a - apex).cross(&(b - apex)).norm());
+    // Speed and acceleration of each leg's share at the middle.
+    let radius = |w: f64| {
+        let q = 1.0 - 0.5 * w;
+        let speed = (1.0 - w) * (1.5 / q + 0.5 / (q * q));
+        let turn = (1.0 - w) * (6.0 / (q * q) + w / (q * q * q));
+        scale * speed * speed / turn
+    };
+    // It falls all the way, without bound below and to nothing at one.
+    let (mut low, mut high) = (-1.0, 1.0);
+    while radius(low) < center {
+        high = low;
+        low = 2.0 * low - 1.0;
+        if low < -1.0e6 {
+            return None;
+        }
+    }
+    for _ in 0..60 {
+        let w = 0.5 * (low + high);
+        if radius(w) > center {
+            low = w;
+        } else {
+            high = w;
+        }
+    }
+    Some(0.5 * (low + high))
+}
+
+/// The smooth section `apex + f (1 - p)(a - apex) + (1 - f) q (b - apex)`
+/// with `f = (1-t)^3 / ((1-t)^3 + t^3)`, `p = t / (1 - w + w t)` and
+/// `q = t (1 - w) / (1 - w t)`, over its common denominator.
+fn smooth_section(apex: Point3<f64>, a: Point3<f64>, b: Point3<f64>, w: f64) -> Vec<Vector4<f64>> {
+    let rest = 1.0 - w;
+    let middle = 0.2 * (1.0 + rest * rest);
+    let weights = [rest, middle, 0.1 * rest, 0.1 * rest, middle, rest];
+    // Each leg's share: all of the first control, a fifth of a factor on.
+    let near = [rest, 0.2 * rest * rest];
+    let (toward_a, toward_b) = (a - apex, b - apex);
+    let mut rows: Vec<Vector4<f64>> = weights
+        .iter()
+        .map(|&w| Vector4::new(apex.x * w, apex.y * w, apex.z * w, w))
+        .collect();
+    for (k, share) in near.into_iter().enumerate() {
+        rows[k] += (toward_a * share).push(0.0);
+        rows[5 - k] += (toward_b * share).push(0.0);
+    }
+    rows
+}
+
+/// Where the faces' tangents at two contacts cross, in the plane square to
+/// the edge.
+fn tangents_corner(
+    sides: &[classify::Side; 2],
+    uv: [(f64, f64); 2],
+    contacts: [Point3<f64>; 2],
+    tangent: Vector3<f64>,
+) -> Option<Point3<f64>> {
+    let along = |side: usize| {
+        let normal = sides[side].normal(uv[side])?;
+        normal.cross(&tangent).try_normalize(1.0e-9)
+    };
+    let (a, b) = (along(0)?, along(1)?);
+    let turn = a.cross(&b).dot(&tangent);
+    if turn.abs() < 1.0e-6 {
+        return None;
+    }
+    let s = (contacts[1] - contacts[0]).cross(&b).dot(&tangent) / turn;
+    Some(contacts[0] + a * s)
 }
 
 /// Point and partials of a side's surface offset by `reach` along its
@@ -504,8 +635,18 @@ fn check_advance(rim: &Rim, start: f64, stations: &[Station]) -> Result<(), Blen
 fn across(station: &Station, size: Size, arcs: usize) -> Option<Vec<Vector4<f64>>> {
     let lift = |p: Point3<f64>, w: f64| Vector4::new(p.x * w, p.y * w, p.z * w, w);
     let [a, b] = station.contacts;
-    let Size::Ball(radius) = size else {
-        return Some(vec![lift(a, 1.0), lift(b, 1.0)]);
+    let radius = match size {
+        Size::Ball(radius) => radius,
+        Size::Tapered(_) => (a - station.center).norm(),
+        Size::Setbacks(_) => return Some(vec![lift(a, 1.0), lift(b, 1.0)]),
+        Size::Smooth { center, .. } => {
+            let w = thumbweight(station.center, a, b, center)?;
+            return Some(smooth_section(station.center, a, b, w));
+        }
+        Size::Conic { rho, .. } => {
+            let w = rho / (1.0 - rho);
+            return Some(vec![lift(a, 1.0), lift(station.center, w), lift(b, 1.0)]);
+        }
     };
     let (from, to) = (
         (a - station.center).try_normalize(1.0e-12)?,
@@ -533,8 +674,15 @@ fn across(station: &Station, size: Size, arcs: usize) -> Option<Vec<Vector4<f64>
 
 /// The point at `v` of a section given by [`across`].
 fn section_point(rows: &[Vector4<f64>], v: f64) -> Point3<f64> {
-    let mixed = if rows.len() == 2 {
-        rows[0] * (1.0 - v) + rows[1] * v
+    let mixed = if rows.len() != 3 && rows.len() != 5 {
+        let mut row = rows.to_vec();
+        while row.len() > 1 {
+            row = row
+                .windows(2)
+                .map(|p| p[0] * (1.0 - v) + p[1] * v)
+                .collect();
+        }
+        row[0]
     } else {
         let arcs = (rows.len() - 1) / 2;
         let k = ((v * arcs as f64) as usize).min(arcs - 1);
@@ -560,15 +708,13 @@ fn fit(
         .iter()
         .map(|s| (s.contacts[0] - s.center).angle(&(s.contacts[1] - s.center)))
         .fold(0.0, f64::max);
-    let arcs = if widest <= std::f64::consts::FRAC_PI_2 {
-        1
-    } else {
+    let round = matches!(size, Size::Ball(_) | Size::Tapered(_));
+    let arcs = if round && widest > std::f64::consts::FRAC_PI_2 {
         2
+    } else {
+        1
     };
-    let reach = match size {
-        Size::Ball(r) => r,
-        Size::Setbacks(d) => d[0].max(d[1]),
-    };
+    let reach = size.reach();
     // The rails bound the shrunk faces, so the checker holds their distance
     // from the faces to the tolerance of a point on a face.
     let target = 1.0e-10 * (1.0 + reach);
@@ -621,7 +767,7 @@ fn fit(
                 seam,
                 crossings,
                 error,
-                flat: matches!(size, Size::Setbacks(_)),
+                flat: !round,
                 arcs,
             });
         }
@@ -691,11 +837,12 @@ fn interpolate(
         knots[last - k] = 1.0;
     }
     let degree = DEGREE;
-    let (across_degree, across_knots) = match (size, arcs) {
-        (Size::Setbacks(_), _) => (1, vec![0.0, 0.0, 1.0, 1.0]),
-        (_, 1) => (2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
-        _ => (2, vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0]),
-    };
+    let across_degree = size.degree();
+    let mut across_knots = vec![0.0; across_degree + 1];
+    if arcs == 2 {
+        across_knots.extend([0.5; 2]);
+    }
+    across_knots.extend(vec![1.0; across_degree + 1]);
     let rail = |row: &Vec<Vector4<f64>>| {
         BSplineCurve::try_new(degree, knots.clone(), row.clone())
             .map(Curve3::Spline)

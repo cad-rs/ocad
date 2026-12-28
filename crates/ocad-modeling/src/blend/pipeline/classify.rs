@@ -214,16 +214,53 @@ impl Rim {
         self.length
     }
 
+    /// The share of the rim's length that lies before `x`: less than none or
+    /// more than all of it past an open rim's ends.
+    pub fn along(&self, x: f64) -> f64 {
+        if self.ends.is_some() {
+            self.reach.0 + (self.reach.1 - self.reach.0) * x
+        } else {
+            x.rem_euclid(1.0)
+        }
+    }
+
     pub fn has(&self, edge: EdgeId) -> bool {
         self.pieces.iter().any(|piece| piece.edge == edge)
     }
 
+    /// Whether an end face runs on along the rim instead of across it: the
+    /// rim goes on round it there, on another pair of faces.
+    pub fn runs_on(&self) -> bool {
+        // Sine of the least angle an end face is crossed at.
+        const ACROSS: f64 = 0.02;
+        let Some(ends) = &self.ends else {
+            return false;
+        };
+        let places = [(&ends[0], 0.0), (&ends[1], self.length)];
+        places.into_iter().any(|(end, at)| {
+            let piece = if at > 0.0 {
+                self.pieces.last()
+            } else {
+                self.pieces.first()
+            };
+            let across = piece.and_then(|piece| piece.at(at)).and_then(|(p, along)| {
+                let (u, v) = ocad_topoalgo::surface_to_uv(&end.surface, p).ok()?;
+                let (_, du, dv) = surface_partials_extended(&end.surface, u, v).ok()?;
+                Some(du.cross(&dv).try_normalize(1.0e-12)?.dot(&along).abs())
+            });
+            across.is_none_or(|across| across < ACROSS)
+        })
+    }
+
     /// Whether the edge is one of the rim's, or ends on it.
     pub fn touches(&self, edge: EdgeId) -> bool {
+        self.has(edge) || self.spokes.iter().any(|spoke| spoke.edge == edge) || self.ends_on(edge)
+    }
+
+    /// Whether the edge is one an end face meets the rim's faces in.
+    pub fn ends_on(&self, edge: EdgeId) -> bool {
         let ends = self.ends.iter().flatten();
-        self.has(edge)
-            || self.spokes.iter().any(|spoke| spoke.edge == edge)
-            || ends.flat_map(|end| end.edges).any(|e| e == edge)
+        ends.flat_map(|end| end.edges).any(|e| e == edge)
     }
 
     /// The rim's point and unit tangent at `x`, by length: in turns from its
