@@ -49,6 +49,7 @@ use ocad_geom::{Circle3, Cone, Cylinder, Ellipse3, Line3, Plane, Sphere, Torus};
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, ShellId, SolidId, VertexId};
 
+mod pipeline;
 mod tool;
 
 /// Blend operation failures.
@@ -2201,6 +2202,9 @@ fn blend_dispatch_with_plan(
     plan: Option<&ChamferPlan>,
     t: &Tolerances,
 ) -> Result<Body, BlendError> {
+    if let Some(result) = pipeline::try_blend(body, edges, spec, plan, t)? {
+        return Ok(result);
+    }
     // A selected edge tangent to a longer chain belongs to the reference's
     // smooth-chain pass even when a single-rim handler could blend it alone;
     // the chain blend also rounds the tangent continuation edges.

@@ -608,23 +608,39 @@ fn project_on_grid(
         let d = (q - point).norm_squared();
         d.is_finite().then_some(d)
     };
-    let mut best = (domain_u.0, domain_v.0, f64::INFINITY);
+    let mut nodes = Vec::with_capacity((GRID + 1) * (GRID + 1));
     for iu in 0..=GRID {
         let u = domain_u.0 + (domain_u.1 - domain_u.0) * iu as f64 / GRID as f64;
         for iv in 0..=GRID {
             let v = domain_v.0 + (domain_v.1 - domain_v.0) * iv as f64 / GRID as f64;
             if let Some(d) = sample(u, v) {
-                if d < best.2 {
-                    best = (u, v, d);
-                }
+                nodes.push((u, v, d));
             }
         }
     }
-    if !best.2.is_finite() {
-        return None;
-    }
-    let (mut u, mut v) = (best.0, best.1);
-    let mut current = best.2;
+    // A carrier closed on itself has the nearest node twice, on either side
+    // of its seam, and only one of them has the point's basin beside it.
+    let nearest = nodes
+        .iter()
+        .map(|node| node.2)
+        .fold(f64::INFINITY, f64::min);
+    nodes
+        .into_iter()
+        .filter(|node| node.2 <= nearest * (1.0 + 1.0e-9))
+        .filter_map(|node| descend(surface, point, domain_u, domain_v, node))
+        .min_by(|a, b| (a.1 - point).norm().total_cmp(&(b.1 - point).norm()))
+}
+
+/// Gauss-Newton with backtracking on the squared distance, from a parameter
+/// pair and its squared distance.
+fn descend(
+    surface: &Surface,
+    point: Point3<f64>,
+    domain_u: (f64, f64),
+    domain_v: (f64, f64),
+    from: (f64, f64, f64),
+) -> Option<((f64, f64), Point3<f64>)> {
+    let (mut u, mut v, mut current) = from;
     for _ in 0..64 {
         let q = surface.point(u, v).ok()?;
         let (du, dv) = surface.derivatives(u, v).ok()?;
@@ -647,7 +663,8 @@ fn project_on_grid(
         for _ in 0..12 {
             let next_u = (u + alpha * step_u).clamp(domain_u.0, domain_u.1);
             let next_v = (v + alpha * step_v).clamp(domain_v.0, domain_v.1);
-            if let Some(d) = sample(next_u, next_v) {
+            if let Ok(q) = surface.point(next_u, next_v) {
+                let d = (q - point).norm_squared();
                 if d < current {
                     accepted = Some((next_u, next_v, d));
                     break;

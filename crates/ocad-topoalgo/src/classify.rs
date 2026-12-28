@@ -568,6 +568,9 @@ impl SplineRayGrid {
     }
 }
 
+/// How often a cell the ray meets is quartered when its crossing is not found.
+const RAY_CELL_DEPTH: u32 = 4;
+
 fn line_meets_box(
     origin: Point3<f64>,
     direction: Vector3<f64>,
@@ -640,97 +643,117 @@ fn spline_ray_hits(
         }
         Some((p, su, sv))
     };
+    let newton = |from: (f64, f64)| -> Option<(f64, f64)> {
+        let mut uv = from;
+        let mut best: Option<((f64, f64), f64)> = None;
+        for _ in 0..24 {
+            let (p, su, sv) = eval(uv)?;
+            let f = q2(p);
+            let res = f[0].hypot(f[1]);
+            // On to rounding once it is close: which cell a crossing by a
+            // cell's edge belongs to is told by its last digits, and
+            // stopping short both cells can disown it.
+            if best.is_some_and(|(_, least)| res >= least) {
+                break;
+            }
+            best = Some((uv, res));
+            if res <= 1.0e-14 * size_hint {
+                break;
+            }
+            let (j11, j12) = (su.dot(&ep), sv.dot(&ep));
+            let (j21, j22) = (su.dot(&eq), sv.dot(&eq));
+            let det = j11 * j22 - j12 * j21;
+            if det.abs() <= 1.0e-300 {
+                break;
+            }
+            let du = (f[0] * j22 - f[1] * j12) / det;
+            let dv = (f[1] * j11 - f[0] * j21) / det;
+            uv = clamp((uv.0 - du, uv.1 - dv));
+        }
+        best.and_then(|(uv, res)| (res <= tol_res).then_some(uv))
+    };
+    // Cells to search: their corners' parameters and shadows, and how often
+    // they were quartered.
+    type Cell = ([(f64, f64); 2], [[f64; 2]; 4], u32);
+    let mut cells: Vec<Cell> = Vec::new();
+    let meets = |shadows: &[[f64; 2]; 4]| {
+        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        for shadow in shadows {
+            for a in 0..2 {
+                lo[a] = lo[a].min(shadow[a]);
+                hi[a] = hi[a].max(shadow[a]);
+            }
+        }
+        let cell = ((hi[0] - lo[0]).max(hi[1] - lo[1])).max(tol_res);
+        let pad = 0.25 * cell + tol_res;
+        lo[0] - pad <= 0.0 && hi[0] + pad >= 0.0 && lo[1] - pad <= 0.0 && hi[1] + pad >= 0.0
+    };
     for i in 0..g {
         for j in 0..g {
-            let corners = [
-                i * (g + 1) + j,
-                (i + 1) * (g + 1) + j,
-                (i + 1) * (g + 1) + j + 1,
-                i * (g + 1) + j + 1,
+            let shadows = [
+                shadow[i * (g + 1) + j],
+                shadow[(i + 1) * (g + 1) + j],
+                shadow[(i + 1) * (g + 1) + j + 1],
+                shadow[i * (g + 1) + j + 1],
             ];
-            let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
-            for &k in &corners {
-                for a in 0..2 {
-                    lo[a] = lo[a].min(shadow[k][a]);
-                    hi[a] = hi[a].max(shadow[k][a]);
-                }
+            if meets(&shadows) {
+                cells.push(([grid.uv(i, j), grid.uv(i + 1, j + 1)], shadows, 0));
             }
-            let cell = ((hi[0] - lo[0]).max(hi[1] - lo[1])).max(tol_res);
-            let pad = 0.25 * cell + tol_res;
-            if lo[0] - pad > 0.0 || hi[0] + pad < 0.0 || lo[1] - pad > 0.0 || hi[1] + pad < 0.0 {
-                continue;
-            }
-            let (a, b) = (grid.uv(i, j), grid.uv(i + 1, j + 1));
-            let mut uv = (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1));
-            let mut converged = false;
-            let mut last_res = f64::INFINITY;
-            for _ in 0..16 {
-                let Some((p, su, sv)) = eval(uv) else {
-                    break;
-                };
-                let f = q2(p);
-                let res = f[0].hypot(f[1]);
-                if res <= tol_res {
-                    converged = true;
-                    break;
-                }
-                if res >= last_res * (1.0 - 1.0e-12) && res > last_res {
-                    break;
-                }
-                last_res = res;
-                let j11 = su.dot(&ep);
-                let j12 = sv.dot(&ep);
-                let j21 = su.dot(&eq);
-                let j22 = sv.dot(&eq);
-                let det = j11 * j22 - j12 * j21;
-                if det.abs() <= 1.0e-300 {
-                    break;
-                }
-                let du = (f[0] * j22 - f[1] * j12) / det;
-                let dv = (f[1] * j11 - f[0] * j21) / det;
-                let next = clamp((uv.0 - du, uv.1 - dv));
-                if (next.0 - uv.0).abs() <= 1.0e-14 * (1.0 + uv.0.abs())
-                    && (next.1 - uv.1).abs() <= 1.0e-14 * (1.0 + uv.1.abs())
-                {
-                    uv = next;
-                    if let Some((p, _, _)) = eval(uv) {
-                        let r = q2(p);
-                        converged = r[0].hypot(r[1]) <= tol_res;
+        }
+    }
+    while let Some(([a, b], shadows, depth)) = cells.pop() {
+        let middle = (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1));
+        let slack_u = (b.0 - a.0) * 1.0e-6;
+        let slack_v = (b.1 - a.1) * 1.0e-6;
+        let own = newton(middle).filter(|uv| {
+            uv.0 >= a.0 - slack_u
+                && uv.0 <= b.0 + slack_u
+                && uv.1 >= a.1 - slack_v
+                && uv.1 <= b.1 + slack_v
+        });
+        let Some(uv) = own else {
+            // From the middle of a cell the ray all but skims, Newton can
+            // leave it with the crossing still inside: look closer.
+            if depth < RAY_CELL_DEPTH {
+                let at = |u: f64, v: f64| spline.point(u, v).ok().map(q2);
+                let (u, v) = middle;
+                let around = (at(u, a.1), at(b.0, v), at(u, b.1), at(a.0, v), at(u, v));
+                if let (Some(south), Some(east), Some(north), Some(west), Some(centre)) = around {
+                    let quarters = [
+                        ([a, middle], [shadows[0], south, centre, west]),
+                        ([(u, a.1), (b.0, v)], [south, shadows[1], east, centre]),
+                        ([middle, b], [centre, east, shadows[2], north]),
+                        ([(a.0, v), (u, b.1)], [west, centre, north, shadows[3]]),
+                    ];
+                    for (corners, shadows) in quarters {
+                        if meets(&shadows) {
+                            cells.push((corners, shadows, depth + 1));
+                        }
                     }
-                    break;
                 }
-                uv = next;
             }
-            if !converged {
-                continue;
-            }
-            let slack_u = (b.0 - a.0) * 1.0e-6;
-            let slack_v = (b.1 - a.1) * 1.0e-6;
-            if uv.0 < a.0 - slack_u
-                || uv.0 > b.0 + slack_u
-                || uv.1 < a.1 - slack_v
-                || uv.1 > b.1 + slack_v
-            {
-                continue;
-            }
-            let Some((_p, su, sv)) = eval(uv) else {
-                continue;
-            };
-            let normal = su.cross(&sv);
-            let nlen = normal.norm();
-            if nlen <= 1.0e-15 {
-                continue;
-            }
-            if (normal.dot(&direction).abs() / nlen) <= 1.0e-6 {
-                grazing = true;
-                continue;
-            }
-            if out
-                .iter()
-                .all(|q| (q.0 - uv.0).abs() + (q.1 - uv.1).abs() > 1.0e-6)
-            {
-                out.push(uv);
-            }
+            continue;
+        };
+        let Some((p, su, sv)) = eval(uv) else {
+            continue;
+        };
+        let normal = su.cross(&sv);
+        let nlen = normal.norm();
+        if nlen <= 1.0e-15 {
+            continue;
+        }
+        if (normal.dot(&direction).abs() / nlen) <= 1.0e-6 {
+            grazing = true;
+            continue;
+        }
+        // One crossing on the seam of a carrier closed on itself comes from
+        // both its sides.
+        let known = out.iter().any(|q| {
+            (q.0 - uv.0).abs() + (q.1 - uv.1).abs() <= 1.0e-6
+                || eval(*q).is_some_and(|(other, _, _)| (other - p).norm() <= 1.0e-9 * size_hint)
+        });
+        if !known {
+            out.push(uv);
         }
     }
     (out, grazing)

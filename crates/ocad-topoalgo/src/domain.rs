@@ -2065,8 +2065,21 @@ pub struct SweptFaceDomain {
     boundary_boxes: Vec<(Point3<f64>, Point3<f64>)>,
     boundary_deflection: f64,
     edges: Vec<(Curve3, (f64, f64))>,
+    /// Where each of `edges` lies in the chains; `None` for a seam, which
+    /// bounds nothing.
+    spans: Vec<Option<ChainSpan>>,
     u_bounds: (f64, f64),
     v_bounds: (f64, f64),
+}
+
+/// The samples of one edge use: `steps + 1` of them from `start` on, evenly
+/// spaced over the edge's range in the use's direction.
+#[derive(Clone, Copy)]
+struct ChainSpan {
+    chain: usize,
+    start: usize,
+    steps: usize,
+    forward: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2272,6 +2285,7 @@ impl SweptFaceDomain {
         let mut boundaries = Vec::with_capacity(loops.len());
         let mut boundary_deflection = 0.0f64;
         let mut edges: Vec<(Curve3, (f64, f64))> = Vec::new();
+        let mut spans: Vec<Option<ChainSpan>> = Vec::new();
         for uses in loops {
             // The loop-order uv chain, walked in each use's traversal
             // sense (a reversed use descends its edge's range) and
@@ -2288,6 +2302,16 @@ impl SweptFaceDomain {
             for use_ in &uses.uses {
                 *edge_counts.entry(use_.edge).or_default() += 1;
             }
+            // A spline closed on itself has no period to unwrap by, and both
+            // uses of its seam project onto the same side. The face's own
+            // parameter curves tell the two apart.
+            let closed_spline = matches!(surface, Surface::Spline(_))
+                && uses.uses.iter().any(|use_| {
+                    edge_counts.get(&use_.edge).copied().unwrap_or(0) > 1
+                        && body
+                            .face_pcurves(face, use_.edge)
+                            .any(|pcurve| pcurve.sense.is_some())
+                });
             for use_ in &uses.uses {
                 let is_seam_cut = edge_counts.get(&use_.edge).copied().unwrap_or(0) > 1;
                 let edge_geometry = body.edge(use_.edge).map_err(|_| DomainError::Missing)?;
@@ -2309,6 +2333,9 @@ impl SweptFaceDomain {
                 } else {
                     80usize
                 };
+                let own_curve = closed_spline
+                    .then(|| body.face_pcurve_for_use(face, use_.edge, use_.sense))
+                    .flatten();
                 let mut seed_uv: Option<(f64, f64)> = None;
                 let mut prev_sample: Option<(f64, Point3<f64>)> = None;
                 for k in 0..=samples {
@@ -2337,7 +2364,11 @@ impl SweptFaceDomain {
                         prev_sample = Some((tt, sp));
                         polyline.push(sp);
                     }
-                    let (pu, pv) = surface_to_uv_seeded(&surface, sp, seed_uv)?;
+                    let stored = own_curve.map(|pcurve| pcurve.curve.point(tt));
+                    let (pu, pv) = match stored {
+                        Some(uv) => (uv.x, uv.y),
+                        None => surface_to_uv_seeded(&surface, sp, seed_uv)?,
+                    };
                     seed_uv = Some((pu, pv));
                     let pole = match &surface {
                         Surface::Revolution(s) => {
@@ -2454,6 +2485,14 @@ impl SweptFaceDomain {
                 }
                 walked.push(use_.edge);
                 use_chain = branched;
+                spans.push(
+                    (!is_seam_cut && use_chain.len() == samples + 1).then_some(ChainSpan {
+                        chain: chains.len(),
+                        start: chain.len(),
+                        steps: samples,
+                        forward,
+                    }),
+                );
                 chain.extend(use_chain);
             }
             let mut deflection_u = 0.0f64;
@@ -2541,6 +2580,7 @@ impl SweptFaceDomain {
             boundary_boxes,
             boundary_deflection,
             edges,
+            spans,
             u_bounds,
             v_bounds,
         })
@@ -2843,6 +2883,46 @@ impl SweptFaceDomain {
         }
     }
 
+    /// The side of a point as near to an edge as the edge's chords are.
+    /// Moved by what separates chord from edge at its foot, the point lies
+    /// by the chord as it did by the edge, and the chain can tell its side.
+    fn side_by_edge(&self, index: usize, at: f64, uv: (f64, f64)) -> Option<bool> {
+        let span = self.spans[index]?;
+        let (curve, range) = &self.edges[index];
+        let along = (at - range.0) / (range.1 - range.0);
+        let along = if span.forward { along } else { 1.0 - along };
+        let place = (along * span.steps as f64).clamp(0.0, span.steps as f64);
+        let k = (place.floor() as usize).min(span.steps - 1);
+        let f = place - k as f64;
+        let chain = &self.chains[span.chain];
+        let (a, b) = (chain[span.start + k], chain[span.start + k + 1]);
+        if a.2 || b.2 {
+            return None;
+        }
+        let chord = (a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f);
+        let foot = surface_to_uv_seeded(&self.surface, curve.point(at).ok()?, Some(chord)).ok()?;
+        let apart = |x: f64, period: Option<f64>| match period {
+            Some(p) => x - (x / p).round() * p,
+            None => x,
+        };
+        let shift = (
+            apart(chord.0 - foot.0, self.period_u),
+            apart(chord.1 - foot.1, self.period_v),
+        );
+        let crossed = (0..self.chains.len())
+            .filter(|&index| {
+                let (u, v) = if index == span.chain {
+                    (uv.0 + shift.0, uv.1 + shift.1)
+                } else {
+                    uv
+                };
+                let (qu, qv) = self.query_for_chain(index, u, v);
+                polygon_ray_inside(&self.chains[index], qu, qv)
+            })
+            .count();
+        Some(crossed % 2 == 1)
+    }
+
     /// The face's domain side at the surface point `(u, v)`.
     pub fn classify(&self, u: f64, v: f64, t: &Tolerances) -> Result<DomainSide, DomainError> {
         // Boundary proximity first: both the metric 3D distance and the
@@ -2885,12 +2965,28 @@ impl SweptFaceDomain {
         // query lands within that coarse band, confirm the boundary
         // distance against the exact carrier curves.
         if poly_min <= t.linear + self.boundary_deflection {
-            for (curve, range) in &self.edges {
-                if let Ok((_, dist)) = ocad_geom::project::curve_closest_point(curve, *range, world)
-                    && dist <= t.linear
+            let mut nearest: Option<(f64, usize, f64)> = None;
+            for (index, (curve, range)) in self.edges.iter().enumerate() {
+                if let Ok((at, dist)) =
+                    ocad_geom::project::curve_closest_point(curve, *range, world)
                 {
-                    return Ok(DomainSide::OnBoundary);
+                    if dist <= t.linear {
+                        return Ok(DomainSide::OnBoundary);
+                    }
+                    if self.spans[index].is_some() && nearest.is_none_or(|(best, ..)| dist < best) {
+                        nearest = Some((dist, index, at));
+                    }
                 }
+            }
+            if !matches!(self.surface, Surface::Sphere(_))
+                && let Some((_, index, at)) = nearest
+                && let Some(inside) = self.side_by_edge(index, at, (u, v))
+            {
+                return Ok(if inside {
+                    DomainSide::Inside
+                } else {
+                    DomainSide::Outside
+                });
             }
         }
         if let Surface::Sphere(sphere) = &self.surface {

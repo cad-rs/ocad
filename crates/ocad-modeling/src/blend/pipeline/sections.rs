@@ -1,0 +1,632 @@
+//! Stage 2: the strip along each edge.
+//!
+//! A fillet's section is the arc between the feet of a ball touching both
+//! faces: its centre lies on both faces' offsets, and the arc about it
+//! through its feet lies on the surface the ball sweeps. A chamfer's is the
+//! chord between the points of the faces at its distances from the edge, in
+//! the plane square to it.
+
+use super::classify::{Rim, Spoke};
+use super::*;
+use nalgebra::{Matrix4, Vector4};
+use ocad_geom::{BSplineCurve, BSplineSurface};
+
+/// What is asked for along one edge.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Size {
+    Ball(f64),
+    /// Straight distances from the edge, in the order of the rim's sides.
+    Setbacks([f64; 2]),
+}
+
+impl Size {
+    pub fn of(rim: &Rim, spec: BlendSpec, plan: Option<&ChamferPlan>) -> Option<Size> {
+        let entry = plan.and_then(|plan| {
+            plan.entries
+                .values()
+                .zip(plan.entries.keys())
+                .find(|(_, edge)| rim.has(**edge))
+                .map(|(entry, _)| entry)
+        });
+        let spec = match (spec, entry) {
+            (BlendSpec::Fillet { radius }, _) => return Some(Size::Ball(radius)),
+            (BlendSpec::Chamfer(_), Some(entry)) => entry.spec,
+            (BlendSpec::Chamfer(spec), None) => spec,
+        };
+        match spec {
+            ChamferSpec::Symmetric(d) => Some(Size::Setbacks([d, d])),
+            ChamferSpec::TwoDistances(a, b) => {
+                let second = entry
+                    .and_then(|entry| entry.face)
+                    .is_some_and(|face| face == rim.sides[1].face);
+                Some(Size::Setbacks(if second { [b, a] } else { [a, b] }))
+            }
+            ChamferSpec::DistanceAngle { .. } => None,
+        }
+    }
+}
+
+/// The section at one place along the edge.
+#[derive(Debug, Clone)]
+pub(super) struct Station {
+    /// Its place, in turns from the strip's start.
+    pub x: f64,
+    pub edge_point: Point3<f64>,
+    /// Parameters of the contacts, unrolled along the strip.
+    pub uv: [(f64, f64); 2],
+    pub contacts: [Point3<f64>; 2],
+    /// The ball's centre; the chord's middle for a chamfer.
+    center: Point3<f64>,
+}
+
+/// A closed rim's strip: `u` runs once round the rim, `v` from the first
+/// side's rail to the second's.
+pub(super) struct Strip {
+    pub stations: Vec<Station>,
+    pub surface: Surface,
+    pub rails: [Curve3; 2],
+    /// The section at the strip's start, over `v`.
+    pub seam: Curve3,
+    /// Where along the strip the rail crosses each of the rim's spokes.
+    pub crossings: Vec<f64>,
+    /// How far the strip strays from the exact sections.
+    pub error: f64,
+}
+
+impl Strip {
+    /// Whether `q`, a point of the side's face, lies between edge and rail.
+    pub fn covers(&self, side: usize, q: Point3<f64>) -> bool {
+        self.stations
+            .iter()
+            .map(|station| ((q - station.edge_point).norm(), station))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .is_some_and(|(distance, station)| {
+                distance < (station.contacts[side] - station.edge_point).norm()
+            })
+    }
+}
+
+/// Turns apart at which two crossings are one vertex.
+const SAME_PLACE: f64 = 1.0e-9;
+/// Stations before any refinement.
+const COARSE: usize = 48;
+/// Degree of the strip along the edge.
+const DEGREE: usize = 5;
+/// Stations the interpolation runs on past each end of a closed strip.
+const WRAP: usize = 12;
+/// Stations a strip may take.
+const LIMIT: usize = 4097;
+
+/// The strip along `rim`, or `None` where a contact leaves the reach of its
+/// face's surface.
+pub(super) fn strip(rim: &Rim, size: Size, t: &Tolerances) -> Result<Option<Strip>, BlendError> {
+    let Some(coarse) = march(rim, size, 0.0)? else {
+        return Ok(None);
+    };
+    let mut places = Vec::with_capacity(rim.spokes.len());
+    for spoke in &rim.spokes {
+        let Some(place) = spoke_crossing(rim, size, spoke, &coarse) else {
+            return Ok(None);
+        };
+        places.push(place);
+    }
+    let start = places.first().copied().unwrap_or(0.0);
+    let Some(stations) = march(rim, size, start)? else {
+        return Ok(None);
+    };
+    let mut crossings = Vec::with_capacity(places.len());
+    for place in places {
+        let x = (place - start).rem_euclid(1.0);
+        if x.min(1.0 - x) <= SAME_PLACE {
+            crossings.push(0.0);
+            continue;
+        }
+        if let Some(&near) = crossings
+            .iter()
+            .find(|&&c: &&f64| (c - x).abs() <= SAME_PLACE)
+        {
+            crossings.push(near);
+            continue;
+        }
+        crossings.push(x);
+    }
+    check_advance(rim, start, &stations)?;
+    fit(rim, size, start, stations, crossings, t).map(Some)
+}
+
+/// Stations once round the rim from `start`, the last on the first.
+fn march(rim: &Rim, size: Size, start: f64) -> Result<Option<Vec<Station>>, BlendError> {
+    let Some(first) = opening(rim, size, start).and_then(|seed| solve(rim, size, start, 0.0, seed))
+    else {
+        return Err(BlendError::Degenerate(
+            "no blend section where the edge starts".to_string(),
+        ));
+    };
+    let mut stations = vec![first];
+    for k in 1..=COARSE {
+        let x = k as f64 / COARSE as f64;
+        let last = &stations[stations.len() - 1];
+        // The neighbours' parameters carry the unrolled period on.
+        let seed = match stations.len() {
+            1 => last.uv,
+            n => {
+                let before = &stations[n - 2];
+                let on = |a: (f64, f64), b: (f64, f64)| (2.0 * b.0 - a.0, 2.0 * b.1 - a.1);
+                [on(before.uv[0], last.uv[0]), on(before.uv[1], last.uv[1])]
+            }
+        };
+        let Some(station) =
+            solve(rim, size, start, x, seed).or_else(|| solve(rim, size, start, x, last.uv))
+        else {
+            return Ok(None);
+        };
+        stations.push(station);
+    }
+    let (first, last) = (stations[0].clone(), stations.len() - 1);
+    for side in 0..2 {
+        // Round once, the section is the first again or the march changed root.
+        if (stations[last].contacts[side] - first.contacts[side]).norm()
+            > 1.0e-6 * (1.0 + (first.contacts[side] - first.edge_point).norm())
+        {
+            return Ok(None);
+        }
+    }
+    let closing = &mut stations[last];
+    closing.contacts = first.contacts;
+    closing.center = first.center;
+    closing.edge_point = first.edge_point;
+    Ok(Some(stations))
+}
+
+/// Seed parameters at a place: each contact of the wedge the two tangent
+/// planes make there.
+fn opening(rim: &Rim, size: Size, start: f64) -> Option<[(f64, f64); 2]> {
+    let (point, tangent) = rim.at(start)?;
+    let into = [
+        rim.toward_face(0, point, tangent)?,
+        rim.toward_face(1, point, tangent)?,
+    ];
+    let back = match size {
+        Size::Setbacks(d) => d,
+        Size::Ball(radius) => {
+            let half = 0.5 * into[0].dot(&into[1]).clamp(-1.0, 1.0).acos();
+            [radius / half.tan().max(1.0e-3); 2]
+        }
+    };
+    let uv = |side: usize| {
+        ocad_topoalgo::surface_to_uv(&rim.sides[side].surface, point + into[side] * back[side]).ok()
+    };
+    Some([uv(0)?, uv(1)?])
+}
+
+fn between(a: &Station, b: &Station, x: f64) -> [(f64, f64); 2] {
+    let f = (x - a.x) / (b.x - a.x);
+    let mix = |p: (f64, f64), q: (f64, f64)| (p.0 + (q.0 - p.0) * f, p.1 + (q.1 - p.1) * f);
+    [mix(a.uv[0], b.uv[0]), mix(a.uv[1], b.uv[1])]
+}
+
+/// The section `x` turns past `start`, by Newton from `seed`.
+fn solve(rim: &Rim, size: Size, start: f64, x: f64, seed: [(f64, f64); 2]) -> Option<Station> {
+    let (point, tangent) = rim.at(start + x)?;
+    let mut uv = seed;
+    let sides = &rim.sides;
+    let (contacts, center) = match size {
+        Size::Ball(radius) => {
+            let reach = if rim.convex { -radius } else { radius };
+            let mut best = f64::INFINITY;
+            let mut stalled = 0;
+            for _ in 0..60 {
+                let [a, b] = [
+                    offset_partials(&sides[0], uv[0], reach)?,
+                    offset_partials(&sides[1], uv[1], reach)?,
+                ];
+                let gap = a.0 - b.0;
+                let residual = Vector4::new(gap.x, gap.y, gap.z, (a.0 - point).dot(&tangent));
+                let size = residual.norm();
+                if size <= 1.0e-15 * (1.0 + point.coords.norm()) {
+                    break;
+                }
+                stalled = if size < 0.5 * best { 0 } else { stalled + 1 };
+                best = best.min(size);
+                if stalled > 3 && best <= 1.0e-11 * (1.0 + point.coords.norm() + radius) {
+                    break;
+                }
+                let matrix = Matrix4::new(
+                    a.1.x,
+                    a.2.x,
+                    -b.1.x,
+                    -b.2.x, //
+                    a.1.y,
+                    a.2.y,
+                    -b.1.y,
+                    -b.2.y, //
+                    a.1.z,
+                    a.2.z,
+                    -b.1.z,
+                    -b.2.z, //
+                    tangent.dot(&a.1),
+                    tangent.dot(&a.2),
+                    0.0,
+                    0.0,
+                );
+                let step = matrix.lu().solve(&-residual)?;
+                let moved = (a.1 * step[0] + a.2 * step[1])
+                    .norm()
+                    .max((b.1 * step[2] + b.2 * step[3]).norm());
+                let f = (radius / moved).min(1.0);
+                uv[0] = (uv[0].0 + step[0] * f, uv[0].1 + step[1] * f);
+                uv[1] = (uv[1].0 + step[2] * f, uv[1].1 + step[3] * f);
+            }
+            let a = offset_partials(&sides[0], uv[0], reach)?.0;
+            let b = offset_partials(&sides[1], uv[1], reach)?.0;
+            let slack = 1.0e-10 * (1.0 + point.coords.norm() + radius);
+            if (a - b).norm() > slack || (a - point).dot(&tangent).abs() > slack {
+                return None;
+            }
+            (
+                [sides[0].partials(uv[0])?.0, sides[1].partials(uv[1])?.0],
+                nalgebra::center(&a, &b),
+            )
+        }
+        Size::Setbacks(distances) => {
+            let mut contacts = [point; 2];
+            for side in 0..2 {
+                let d = distances[side];
+                let slack = 1.0e-10 * (1.0 + point.coords.norm() + d);
+                let mut miss = f64::INFINITY;
+                for _ in 0..60 {
+                    let (p, du, dv) = sides[side].partials(uv[side])?;
+                    let arm = p - point;
+                    let (f, g) = (arm.dot(&tangent), 0.5 * (arm.norm_squared() / d - d));
+                    let now = f.hypot(g);
+                    if now >= miss && now <= slack {
+                        break;
+                    }
+                    miss = now;
+                    let (fu, fv) = (du.dot(&tangent), dv.dot(&tangent));
+                    let (gu, gv) = (arm.dot(&du) / d, arm.dot(&dv) / d);
+                    let det = fu * gv - fv * gu;
+                    if det.abs() <= 1.0e-14 * (du.norm() * dv.norm()) {
+                        return None;
+                    }
+                    let (su, sv) = ((fv * g - gv * f) / det, (gu * f - fu * g) / det);
+                    let limit = (d / (du * su + dv * sv).norm()).min(1.0);
+                    uv[side] = (uv[side].0 + su * limit, uv[side].1 + sv * limit);
+                }
+                contacts[side] = sides[side].partials(uv[side])?.0;
+                let arm = contacts[side] - point;
+                if arm.dot(&tangent).abs() > slack || (arm.norm() - d).abs() > slack {
+                    return None;
+                }
+            }
+            (contacts, nalgebra::center(&contacts[0], &contacts[1]))
+        }
+    };
+    Some(Station {
+        x,
+        edge_point: point,
+        uv,
+        contacts,
+        center,
+    })
+}
+
+/// Point and partials of a side's surface offset by `reach` along its
+/// outward normal.
+fn offset_partials(
+    side: &classify::Side,
+    uv: (f64, f64),
+    reach: f64,
+) -> Option<ocad_brep::SurfacePartials> {
+    let (point, du, dv) = side.partials(uv)?;
+    let normal = side.normal(uv)?;
+    let turn = |along_u: bool| -> Option<Vector3<f64>> {
+        let h = 1.0e-5 * (1.0 + if along_u { uv.0.abs() } else { uv.1.abs() });
+        let at = |s: f64| {
+            side.normal(if along_u {
+                (uv.0 + s, uv.1)
+            } else {
+                (uv.0, uv.1 + s)
+            })
+        };
+        Some((at(h)? - at(-h)?) / (2.0 * h))
+    };
+    Some((
+        point + normal * reach,
+        du + turn(true)? * reach,
+        dv + turn(false)? * reach,
+    ))
+}
+
+/// Where the rail crosses a spoke, nearest the rim's vertex it ends on, or
+/// `None` when the spoke is no line of constant parameter.
+fn spoke_crossing(rim: &Rim, size: Size, spoke: &Spoke, coarse: &[Station]) -> Option<f64> {
+    let side = &rim.sides[spoke.side];
+    let on_rim = ocad_topoalgo::surface_to_uv(&side.surface, rim.at(spoke.place)?.0).ok()?;
+    let periods = ocad_topoalgo::projection::surface_periods(&side.surface);
+    // A seam closes the parameter that runs round; the rim's own tangent
+    // tells the two of a torus apart.
+    let (_, du, dv) = side.partials(on_rim)?;
+    let tangent = rim.at(spoke.place)?.1;
+    let along = |d: Vector3<f64>| {
+        d.try_normalize(1.0e-12)
+            .map_or(0.0, |d| d.dot(&tangent).abs())
+    };
+    type Pick = fn((f64, f64)) -> f64;
+    let (pick, period): (Pick, f64) =
+        if periods.0 > 0.0 && (periods.1 == 0.0 || along(du) >= along(dv)) {
+            (|uv| uv.0, periods.0)
+        } else if periods.1 > 0.0 {
+            (|uv| uv.1, periods.1)
+        } else {
+            return None;
+        };
+    // How far past the spoke, on the branch nearest it.
+    let past = |station: &Station| {
+        let gap = pick(station.uv[spoke.side]) - pick(on_rim);
+        gap - (gap / period).round() * period
+    };
+    let apart = |x: f64| {
+        let d = (x - spoke.place).rem_euclid(1.0);
+        d.min(1.0 - d)
+    };
+    // A spoke that ends where the march starts crosses at a station itself,
+    // where the sign of a rounding error tells nothing.
+    if let Some(on) = coarse
+        .iter()
+        .filter(|station| past(station).abs() <= 1.0e-13 * period)
+        .min_by(|a, b| apart(a.x).total_cmp(&apart(b.x)))
+        && apart(on.x) <= 0.25
+    {
+        return Some(on.x.rem_euclid(1.0));
+    }
+    let k = (0..coarse.len() - 1)
+        .filter(|&k| {
+            let (a, b) = (past(&coarse[k]), past(&coarse[k + 1]));
+            (a <= 0.0) != (b <= 0.0) && (a - b).abs() < 0.5 * period
+        })
+        .min_by(|&a, &b| {
+            let middle = |k: usize| apart(0.5 * (coarse[k].x + coarse[k + 1].x));
+            middle(a).total_cmp(&middle(b))
+        })?;
+    let (mut low, mut high) = (coarse[k].clone(), coarse[k + 1].clone());
+    let below = past(&low) <= 0.0;
+    for _ in 0..60 {
+        let x = 0.5 * (low.x + high.x);
+        if x <= low.x || x >= high.x {
+            break;
+        }
+        let middle = solve(rim, size, 0.0, x, between(&low, &high, x))?;
+        if (past(&middle) <= 0.0) == below {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    Some(if past(&low).abs() < past(&high).abs() {
+        low.x
+    } else {
+        high.x
+    })
+}
+
+/// Refuses a strip that folds: a contact running back against the edge.
+fn check_advance(rim: &Rim, start: f64, stations: &[Station]) -> Result<(), BlendError> {
+    for pair in stations.windows(2) {
+        let (_, tangent) = rim
+            .at(start + 0.5 * (pair[0].x + pair[1].x))
+            .ok_or(BlendError::Missing)?;
+        for side in 0..2 {
+            if (pair[1].contacts[side] - pair[0].contacts[side]).dot(&tangent) <= 0.0 {
+                return Err(BlendError::Unsupported(
+                    "a blend whose edge turns more tightly than its section reaches".to_string(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The section's control points across the strip, as `(w·p, w)`: one
+/// rational arc, or two when the section turns far.
+fn across(station: &Station, size: Size, arcs: usize) -> Option<Vec<Vector4<f64>>> {
+    let lift = |p: Point3<f64>, w: f64| Vector4::new(p.x * w, p.y * w, p.z * w, w);
+    let [a, b] = station.contacts;
+    let Size::Ball(radius) = size else {
+        return Some(vec![lift(a, 1.0), lift(b, 1.0)]);
+    };
+    let (from, to) = (
+        (a - station.center).try_normalize(1.0e-12)?,
+        (b - station.center).try_normalize(1.0e-12)?,
+    );
+    let middle = (from + to).try_normalize(1.0e-9)?;
+    let stops: Vec<Vector3<f64>> = if arcs == 1 {
+        vec![from, to]
+    } else {
+        vec![from, middle, to]
+    };
+    let mut rows = vec![lift(a, 1.0)];
+    for (k, pair) in stops.windows(2).enumerate() {
+        let toward = (pair[0] + pair[1]).try_normalize(1.0e-9)?;
+        let w = toward.dot(&pair[0]);
+        rows.push(lift(station.center + toward * (radius / w), w));
+        rows.push(if k + 2 == stops.len() {
+            lift(b, 1.0)
+        } else {
+            lift(station.center + pair[1] * radius, 1.0)
+        });
+    }
+    Some(rows)
+}
+
+/// The point at `v` of a section given by [`across`].
+fn section_point(rows: &[Vector4<f64>], v: f64) -> Point3<f64> {
+    let mixed = if rows.len() == 2 {
+        rows[0] * (1.0 - v) + rows[1] * v
+    } else {
+        let arcs = (rows.len() - 1) / 2;
+        let k = ((v * arcs as f64) as usize).min(arcs - 1);
+        let s = v * arcs as f64 - k as f64;
+        rows[2 * k] * ((1.0 - s) * (1.0 - s))
+            + rows[2 * k + 1] * (2.0 * s * (1.0 - s))
+            + rows[2 * k + 2] * (s * s)
+    };
+    Point3::from(mixed.xyz() / mixed.w)
+}
+
+/// Interpolates the stations, adding more where the strip misses the exact
+/// section between two of them.
+fn fit(
+    rim: &Rim,
+    size: Size,
+    start: f64,
+    mut stations: Vec<Station>,
+    crossings: Vec<f64>,
+    t: &Tolerances,
+) -> Result<Strip, BlendError> {
+    let widest = stations
+        .iter()
+        .map(|s| (s.contacts[0] - s.center).angle(&(s.contacts[1] - s.center)))
+        .fold(0.0, f64::max);
+    let arcs = if widest <= std::f64::consts::FRAC_PI_2 {
+        1
+    } else {
+        2
+    };
+    let reach = match size {
+        Size::Ball(r) => r,
+        Size::Setbacks(d) => d[0].max(d[1]),
+    };
+    // The rails bound the shrunk faces, so the checker holds their distance
+    // from the faces to the tolerance of a point on a face.
+    let target = 1.0e-10 * (1.0 + reach);
+    let mut middles: BTreeMap<u64, Station> = BTreeMap::new();
+    loop {
+        let (surface, rails, seam) = interpolate(&stations, size, arcs)?;
+        let mut error = 0.0_f64;
+        let mut added = Vec::new();
+        for pair in stations.windows(2) {
+            let x = 0.5 * (pair[0].x + pair[1].x);
+            let middle = match middles.get(&x.to_bits()) {
+                Some(middle) => middle.clone(),
+                None => {
+                    let middle = solve(rim, size, start, x, between(&pair[0], &pair[1], x))
+                        .ok_or_else(|| {
+                            BlendError::Degenerate("the blend section was lost".to_string())
+                        })?;
+                    middles.insert(x.to_bits(), middle.clone());
+                    middle
+                }
+            };
+            let rows = across(&middle, size, arcs).ok_or(BlendError::Missing)?;
+            let mut miss = 0.0_f64;
+            for v in [0.0, 0.3, 0.7, 1.0] {
+                // The edge's tangent is less exact than its points, so a
+                // section can stand a little further along: that slides
+                // within the strip and is no error of it.
+                let (p, along, _) = surface
+                    .point_and_derivatives(x, v)
+                    .map_err(|_| BlendError::Missing)?;
+                let off = p - section_point(&rows, v);
+                let along = along.try_normalize(1.0e-12).ok_or(BlendError::Missing)?;
+                miss = miss.max((off - along * off.dot(&along)).norm());
+            }
+            error = error.max(miss);
+            if miss > target {
+                added.push(middle);
+            }
+        }
+        if added.is_empty() || stations.len() + added.len() > LIMIT {
+            if error > t.linear {
+                return Err(BlendError::Degenerate(
+                    "the blend strip does not settle on its sections".to_string(),
+                ));
+            }
+            return Ok(Strip {
+                stations,
+                surface,
+                rails,
+                seam,
+                crossings,
+                error,
+            });
+        }
+        stations.extend(added);
+        stations.sort_by(|a, b| a.x.total_cmp(&b.x));
+    }
+}
+
+/// The strip's surface, its rails and its first section, through `stations`.
+fn interpolate(
+    stations: &[Station],
+    size: Size,
+    arcs: usize,
+) -> Result<(Surface, [Curve3; 2], Curve3), BlendError> {
+    let failed = || BlendError::Degenerate("the blend strip cannot be interpolated".to_string());
+    // The strip closes on itself, so its stations go on past both ends: a
+    // curve through one turn alone would be free there, and stray.
+    let n = stations.len() - 1;
+    let wrap = WRAP.min(n);
+    let turns = (n - wrap..n)
+        .map(|k| (k, -1.0))
+        .chain((0..n).map(|k| (k, 0.0)))
+        .chain((0..=wrap).map(|k| (k, 1.0)));
+    let (places, params): (Vec<usize>, Vec<f64>) =
+        turns.map(|(k, turn)| (k, stations[k].x + turn)).unzip();
+    let sections: Vec<Vec<Vector4<f64>>> = stations
+        .iter()
+        .map(|station| across(station, size, arcs))
+        .collect::<Option<_>>()
+        .ok_or_else(failed)?;
+    let plain = |p: &Vector4<f64>| Vector4::new(p.x / p.w, p.y / p.w, p.z / p.w, p.w);
+    let mut knots = Vec::new();
+    let mut rows: Vec<Vec<Vector4<f64>>> = Vec::with_capacity(sections[0].len());
+    for k in 0..sections[0].len() {
+        let row: Vec<Vector4<f64>> = places.iter().map(|&at| sections[at][k]).collect();
+        let curve = ocad_geom::interpolate::interpolate_curve_of_degree(&row, &params, DEGREE)
+            .map_err(|_| failed())?;
+        if curve.controls().iter().any(|p| p.w <= 0.0) {
+            return Err(failed());
+        }
+        let turn = BSplineCurve::try_new(
+            curve.degree(),
+            curve.knots().to_vec(),
+            curve.controls().iter().map(plain).collect(),
+        )
+        .and_then(|curve| curve.segment(0.0, 1.0))
+        .map_err(|_| failed())?;
+        knots = turn.knots().to_vec();
+        let mut row = turn.controls().to_vec();
+        // Cutting the turn out rounds its ends; they are the first section.
+        let last = row.len() - 1;
+        row[0] = plain(&sections[0][k]);
+        row[last] = row[0];
+        rows.push(row);
+    }
+    let last = knots.len() - 1;
+    for k in 0..=DEGREE {
+        knots[k] = 0.0;
+        knots[last - k] = 1.0;
+    }
+    let degree = DEGREE;
+    let (across_degree, across_knots) = match (size, arcs) {
+        (Size::Setbacks(_), _) => (1, vec![0.0, 0.0, 1.0, 1.0]),
+        (_, 1) => (2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
+        _ => (2, vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0]),
+    };
+    let rail = |row: &Vec<Vector4<f64>>| {
+        BSplineCurve::try_new(degree, knots.clone(), row.clone())
+            .map(Curve3::Spline)
+            .map_err(|_| failed())
+    };
+    let rails = [rail(&rows[0])?, rail(&rows[rows.len() - 1])?];
+    let first = sections[0].iter().map(plain).collect();
+    let seam = BSplineCurve::try_new(across_degree, across_knots.clone(), first)
+        .map(Curve3::Spline)
+        .map_err(|_| failed())?;
+    let surface =
+        BSplineSurface::try_new(degree, across_degree, knots, across_knots, rows.concat())
+            .map(Surface::Spline)
+            .map_err(|_| failed())?;
+    Ok((surface, rails, seam))
+}

@@ -31,7 +31,7 @@ pub fn interpolate_curve(
             domain.0 + (domain.1 - domain.0) * t
         })
         .collect();
-    interpolate_with_params(points, &params)
+    interpolate_with_params(points, &params, 3)
 }
 
 /// The A9.1 chord-length parameterization mapped onto `domain`: dense
@@ -71,7 +71,7 @@ pub fn interpolate_curve_chord(
             return Ok(curve);
         }
     }
-    interpolate_with_params(points, &params)
+    interpolate_with_params(points, &params, 3)
 }
 
 /// Cubic B-spline through `points` at chord-length `params` with clamped
@@ -249,9 +249,10 @@ fn validate(points: &[Vector4<f64>], domain: (f64, f64)) -> Result<(), GeomError
 fn interpolate_with_params(
     points: &[Vector4<f64>],
     params: &[f64],
+    degree: usize,
 ) -> Result<BSplineCurve, GeomError> {
     let n = points.len();
-    let degree = 3.min(n - 1);
+    let degree = degree.min(n - 1);
     let m = n + degree + 1; // flat knot count
 
     // A9.2 averaged knots: clamped ends, each interior knot the average of
@@ -360,7 +361,19 @@ pub fn interpolate_curve_with_params(
     points: &[Vector4<f64>],
     params: &[f64],
 ) -> Result<BSplineCurve, GeomError> {
-    if points.len() < 2
+    interpolate_curve_of_degree(points, params, 3)
+}
+
+/// [`interpolate_curve_with_params`] of another degree, lowered when there
+/// are too few points for it. A smooth curve takes far fewer points at a
+/// higher one.
+pub fn interpolate_curve_of_degree(
+    points: &[Vector4<f64>],
+    params: &[f64],
+    degree: usize,
+) -> Result<BSplineCurve, GeomError> {
+    if degree == 0
+        || points.len() < 2
         || points.len() != params.len()
         || !points.iter().all(|p| p.iter().all(|v| v.is_finite()))
         || !params.iter().all(|v| v.is_finite())
@@ -368,7 +381,7 @@ pub fn interpolate_curve_with_params(
     {
         return Err(GeomError::CountsMismatch);
     }
-    interpolate_with_params(points, params)
+    interpolate_with_params(points, params, degree)
 }
 
 #[cfg(test)]

@@ -935,10 +935,29 @@ impl<'a> Carrier<'a> {
         // Along an edge through a pole `u` jumps, so `P = integral f du`
         // jumps with it; `Q = integral f dv` stays smooth there.
         let crosses_pole = walks.iter().any(|w| w.crosses_pole);
-        if closed_u && net_v == 0 && !(crosses_pole && closed_v) {
+        // A loop can jump where a side of the carrier shrinks to a point,
+        // along the parameter of that side. The jump adds nothing to the
+        // integral over the other parameter, and is missed by the one over
+        // its own. Where neither jumps, the inner integral crosses the
+        // fewer knots.
+        let jumps = |rate: fn(&Node) -> f64| {
+            walks.iter().any(|walk| {
+                let (sum, size) = walk.nodes.iter().fold((0.0, 0.0), |(sum, size), node| {
+                    (sum + rate(node), size + rate(node).abs())
+                });
+                f64::abs(sum) > 1.0e-4 * size
+            })
+        };
+        let across_v = closed_v
+            && net_u == 0
+            && self.periodic() == (false, false)
+            && walks.iter().all(|w| w.poles.is_empty())
+            && !jumps(|node| node.du)
+            && (self.knots_v.len() < self.knots_u.len() || jumps(|node| node.dv));
+        if closed_u && net_v == 0 && !(crosses_pole && closed_v) && !across_v {
             // `integral f du dv = loop integral of P dv`, `P = integral f du`.
             for walk in &walks {
-                for node in &walk.nodes {
+                for node in walk.nodes.iter().filter(|node| node.dv != 0.0) {
                     let potential = self.along_u(first.u, node.u, node.v, reference, rule)?;
                     add_scaled(&mut total, &potential, node.dv);
                 }
@@ -978,7 +997,7 @@ impl<'a> Carrier<'a> {
                 add_scaled(&mut total, &along, -1.0);
             }
             for walk in &walks {
-                for node in &walk.nodes {
+                for node in walk.nodes.iter().filter(|node| node.du != 0.0) {
                     let potential = self.along_v(first.v, node.v, node.u, reference, rule)?;
                     add_scaled(&mut total, &potential, -node.du);
                 }
