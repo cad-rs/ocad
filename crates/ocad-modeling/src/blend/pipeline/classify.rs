@@ -25,19 +25,27 @@ pub(super) struct End {
     pub vertex: VertexId,
     pub face: FaceId,
     surface: Surface,
-    outward: f64,
+    /// The sign of `du × dv` toward where the rim would run on: out of the
+    /// solid or, in a pocket's corner, into it.
+    past: f64,
     /// The end face's edges with the rim's faces, in the order of its sides.
     pub edges: [EdgeId; 2],
 }
 
 impl End {
-    /// How far a point stands out from the end face.
+    /// How far a point stands past the end face.
     pub fn beyond(&self, p: Point3<f64>) -> Option<f64> {
-        let (u, v) = ocad_topoalgo::surface_to_uv(&self.surface, p).ok()?;
-        let (foot, du, dv) = surface_partials_extended(&self.surface, u, v).ok()?;
-        let normal = du.cross(&dv).try_normalize(1.0e-12)? * self.outward;
-        Some((p - foot).dot(&normal))
+        beyond(&self.surface, self.past, p)
     }
+}
+
+/// How far a point stands out from a surface, on the side its normal times
+/// `outward` points to.
+pub(super) fn beyond(surface: &Surface, outward: f64, p: Point3<f64>) -> Option<f64> {
+    let (u, v) = ocad_topoalgo::surface_to_uv(surface, p).ok()?;
+    let (foot, du, dv) = surface_partials_extended(surface, u, v).ok()?;
+    let normal = du.cross(&dv).try_normalize(1.0e-12)? * outward;
+    Some((p - foot).dot(&normal))
 }
 
 /// One edge of a rim, its arc length measured panel by panel.
@@ -182,7 +190,7 @@ impl Piece {
     fn beyond(&self, at: f64) -> Option<(Point3<f64>, Vector3<f64>)> {
         if !matches!(
             self.curve,
-            Curve3::Line(_) | Curve3::Circle(_) | Curve3::Ellipse(_)
+            Curve3::Line(_) | Curve3::Circle(_) | Curve3::Ellipse(_) | Curve3::Spline(_)
         ) {
             return None;
         }
@@ -437,12 +445,11 @@ fn end_at(
         return Ok(None);
     }
     let geometry = body.face(face).map_err(|_| BlendError::Missing)?;
-    let raw = Vector3::x();
     Ok(Some(End {
         vertex,
         face,
         surface: geometry.surface.clone(),
-        outward: body.face_outward_normal(face, raw).dot(&raw).signum(),
+        past: 1.0,
         edges: [a, b],
     }))
 }
@@ -481,7 +488,7 @@ fn rim_from(
             },
         });
     }
-    let Ok(sides) = <[Side; 2]>::try_from(sides) else {
+    let Ok(mut sides) = <[Side; 2]>::try_from(sides) else {
         return Ok(Walk::Unread);
     };
 
@@ -587,6 +594,17 @@ fn rim_from(
     if ends.is_some() && !spokes.is_empty() {
         return Ok(Walk::Unread);
     }
+    if ends.is_some() {
+        let last = pieces.len() - 1;
+        for k in [0, last] {
+            pieces[k].curve = run_on(&pieces[k].curve);
+        }
+        for side in &mut sides {
+            if let Surface::Extrusion(wall) = &mut side.surface {
+                wall.basis = run_on(&wall.basis);
+            }
+        }
+    }
     let mut rim = Rim {
         pieces,
         ends,
@@ -600,7 +618,36 @@ fn rim_from(
         return Ok(Walk::Unread);
     };
     rim.convex = convex;
+    let ways = [(0.0, -1.0), (1.0, 1.0)].map(|(x, ahead)| {
+        rim.at(x)
+            .map(|(point, tangent)| (point, tangent * (ahead * 1.0e-4 * length)))
+    });
+    for (end, way) in rim.ends.iter_mut().flatten().zip(ways) {
+        let rise = way.and_then(|(point, step)| {
+            let rise = end.beyond(point + step)? - end.beyond(point)?;
+            Some(rise / step.norm()).filter(|rise| rise.abs() > 1.0e-3)
+        });
+        let Some(rise) = rise else {
+            return Ok(Walk::Unread);
+        };
+        end.past = rise.signum();
+    }
     Ok(Walk::Whole(Box::new(rim)))
+}
+
+/// A curve with room past its ends for a strip to run out there. Its
+/// parameters keep their places.
+fn run_on(curve: &Curve3) -> Curve3 {
+    match curve {
+        Curve3::Spline(spline) if curve.period().is_none() => {
+            let (lo, hi) = spline.domain();
+            [0.5, 0.25, 0.1]
+                .into_iter()
+                .find_map(|part| spline.run_on(lo - part * (hi - lo), hi + part * (hi - lo)))
+                .map_or_else(|| curve.clone(), Curve3::Spline)
+        }
+        _ => curve.clone(),
+    }
 }
 
 /// Whether the rim is convex, or `None` where its faces meet smoothly or it

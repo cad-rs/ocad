@@ -2213,7 +2213,9 @@ fn blend_dispatch_with_plan(
         return Ok(result);
     }
     let result = blend_dispatch_by_shape(body, edges, spec, plan, t);
-    if matches!(result, Err(BlendError::Unsupported(_)))
+    // They read only the faces' surfaces, not what else lies on them.
+    let overrun = result.is_ok() && pipeline::crossed(body, edges, spec, t);
+    if (overrun || matches!(result, Err(BlendError::Unsupported(_))))
         && let Ok(Some(open)) = pipeline::try_open(body, edges, spec, plan, t)
     {
         return Ok(open);

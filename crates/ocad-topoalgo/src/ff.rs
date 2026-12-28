@@ -1725,7 +1725,19 @@ fn spline_section_curves(
         }
         _ => None,
     };
+    let turned = match (surface1, surface2) {
+        (ocad_brep::Surface::Revolution(wall), _) if a1.is_none() => {
+            geometric_plane(surface2).map(|plane| (wall, (d1.v0, d1.v1), plane))
+        }
+        (_, ocad_brep::Surface::Revolution(wall)) if a2.is_none() => {
+            geometric_plane(surface1).map(|plane| (wall, (d2.v0, d2.v1), plane))
+        }
+        _ => None,
+    };
     let exact = match swept {
+        _ if turned.is_some() => turned.and_then(|(wall, window, plane)| {
+            crate::turned::revolution_plane_curves(wall, window, &plane, &tols)
+        }),
         Some((wall, plane)) => crate::ruled::extrusion_plane_curves(wall, &plane, &tols),
         None => crate::ruled::shared_rulings(
             (surface1, surface2),

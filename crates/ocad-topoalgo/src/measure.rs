@@ -564,34 +564,34 @@ fn revolution_face_volume(
     if !v_domain_lo.is_finite() {
         return Err(MeasureError::Unsupported);
     }
-    let order = 16usize;
-    let xs = ocad_math::gauss_points::gauss_points(order);
-    let ws = ocad_math::gauss_points::gauss_weights(order);
-    let antiderivative = |v: f64| -> Result<f64, MeasureError> {
-        if !v.is_finite() {
+    let xs = ocad_math::gauss_points::gauss_points(16);
+    let ws = ocad_math::gauss_points::gauss_weights(16);
+    // `g` over a stretch of the profile, no panel across a knot or longer
+    // than a quarter of the stretch from the domain's start.
+    let knots = extrusion_knot_breaks(&surface.basis);
+    let gathered = |from: f64, to: f64| -> Result<f64, MeasureError> {
+        if !(from.is_finite() && to.is_finite()) {
             return Err(MeasureError::Missing);
         }
-        if (v - v_domain_lo).abs() <= 1.0e-15 {
-            return Ok(0.0);
-        }
-        let (lo, hi, sign) = if v >= v_domain_lo {
-            (v_domain_lo, v, 1.0)
-        } else {
-            (v, v_domain_lo, -1.0)
-        };
-        const PANELS: usize = 4;
+        let (lo, hi) = (from.min(to), from.max(to));
+        let longest = 0.25 * (hi - v_domain_lo).abs().max((v_domain_lo - lo).abs());
+        let mut ends = vec![lo];
+        ends.extend(knots.iter().copied().filter(|&k| k > lo && k < hi));
+        ends.push(hi);
         let mut sum = 0.0;
-        for panel in 0..PANELS {
-            let a = lo + (hi - lo) * panel as f64 / PANELS as f64;
-            let b = lo + (hi - lo) * (panel + 1) as f64 / PANELS as f64;
-            let mid = 0.5 * (a + b);
-            let half = 0.5 * (b - a);
-            for (&x, &w) in xs.iter().zip(ws.iter()) {
-                sum += w * g(mid + half * x)? * half;
+        for pair in ends.windows(2).filter(|pair| pair[1] > pair[0]) {
+            let panels = ((pair[1] - pair[0]) / longest).ceil().clamp(1.0, 4.0) as usize;
+            let half = 0.5 * (pair[1] - pair[0]) / panels as f64;
+            for panel in 0..panels {
+                let mid = pair[0] + half * (2 * panel + 1) as f64;
+                for (&x, &w) in xs.iter().zip(&ws) {
+                    sum += w * g(mid + half * x)? * half;
+                }
             }
         }
-        Ok(sign * sum)
+        Ok(if to >= from { sum } else { -sum })
     };
+    let antiderivative = |v: f64| gathered(v_domain_lo, v);
     if cancelled_loops_ignoring_degenerate(body, loops)? {
         let geometry = body.face(face).map_err(|_| MeasureError::Missing)?;
         let sense = if geometry.sense { 1.0 } else { -1.0 };
@@ -640,31 +640,72 @@ fn revolution_face_volume(
             if loop_start.is_none() {
                 loop_start = Some(initial_u);
             }
-            const STEPS: usize = 64;
-            let mut prev: Option<(f64, f64, f64)> = None;
-            let mut previous_u = initial_u;
-            for step in 0..=STEPS {
-                let fraction = step as f64 / STEPS as f64;
-                let t = if forward {
-                    edge.range.0 + (edge.range.1 - edge.range.0) * fraction
-                } else {
-                    edge.range.1 - (edge.range.1 - edge.range.0) * fraction
-                };
-                let point = edge.curve.point(t).map_err(|_| MeasureError::Missing)?;
-                let (raw_u, v) = surface_to_uv(&parameterized, point).map_err(domain_map)?;
-                let near_axis = crate::domain::on_revolution_axis(&parameterized, point);
-                let u = match prev {
-                    Some((pu, _, _)) if near_axis => pu,
-                    Some((pu, _, _)) => nearest(raw_u, pu),
-                    None => initial_u,
-                };
-                let antiderivative_at_v = antiderivative(v)?;
-                if let Some((pu, _, previous_g)) = prev {
-                    integral += 0.5 * (previous_g + antiderivative_at_v) * (u - pu);
+            let (start, end) = if forward {
+                edge.range
+            } else {
+                (edge.range.1, edge.range.0)
+            };
+            // The azimuth is followed from node to node, so they go in turn.
+            let mut nodes = edge_quadrature(&edge.curve, start, end);
+            nodes.sort_by(|a, b| (a.0 - start).abs().total_cmp(&(b.0 - start).abs()));
+            // An edge leaves the axis at an azimuth its end point there does
+            // not tell: that of its tangent, read against a point beside it.
+            // One along the axis has none.
+            let azimuth_at_axis = |t: f64, beside: f64, ahead: f64| {
+                let off_axis = |q: nalgebra::Vector3<f64>| q - surface.dir * q.dot(&surface.dir);
+                let along = off_axis(edge.curve.derivative(t).ok()? * ahead);
+                let point = edge.curve.point(beside).ok()?;
+                let arm = off_axis(point - surface.origin);
+                if arm.norm() <= 1.0e-9 || along.norm() <= 1.0e-9 {
+                    return None;
                 }
-                prev = Some((u, v, antiderivative_at_v));
-                previous_u = u;
+                let (raw_u, _) = surface_to_uv(&parameterized, point).ok()?;
+                let sine = surface.dir.dot(&along.cross(&arm));
+                Some(raw_u - ocad_math::deterministic::atan2(sine, along.dot(&arm)))
+            };
+            let ahead = (end - start).signum();
+            let mut previous_u = initial_u;
+            if near_a
+                && let Some(&(beside, _)) = nodes.first()
+                && let Some(u) = azimuth_at_axis(start, beside, ahead)
+            {
+                let point = edge.curve.point(start).map_err(|_| MeasureError::Missing)?;
+                let (_, v) = surface_to_uv(&parameterized, point).map_err(domain_map)?;
+                previous_u = nearest(u, initial_u);
+                integral += antiderivative(v)? * (previous_u - initial_u);
             }
+            let mut last: Option<(f64, f64)> = None;
+            for &(t, weight) in &nodes {
+                let point = edge.curve.point(t).map_err(|_| MeasureError::Missing)?;
+                let along = edge
+                    .curve
+                    .derivative(t)
+                    .map_err(|_| MeasureError::Missing)?;
+                let (raw_u, v) = surface_to_uv(&parameterized, point).map_err(domain_map)?;
+                let up_to = match last {
+                    Some((from, sum)) => sum + gathered(from, v)?,
+                    None => antiderivative(v)?,
+                };
+                last = Some((v, up_to));
+                let arm = point - surface.origin;
+                let arm = arm - surface.dir * arm.dot(&surface.dir);
+                let square = arm.norm_squared();
+                if square > 1.0e-24 {
+                    let turning = surface.dir.dot(&arm.cross(&along)) / square;
+                    integral += weight * up_to * turning;
+                    previous_u = nearest(raw_u, previous_u);
+                }
+            }
+            let (_, pb) = crate::domain::traversal_endpoints(&edge.curve, edge.range, forward)
+                .map_err(domain_map)?;
+            let last_u = if crate::domain::on_revolution_axis(&parameterized, pb) {
+                nodes
+                    .last()
+                    .and_then(|&(beside, _)| azimuth_at_axis(end, beside, -ahead))
+            } else {
+                Some(surface_to_uv(&parameterized, pb).map_err(domain_map)?.0)
+            };
+            previous_u = last_u.map_or(previous_u, |u| nearest(u, previous_u));
             cursor = Some(previous_u);
         }
         let mut j = -integral;

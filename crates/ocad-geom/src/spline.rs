@@ -104,6 +104,53 @@ impl BSplineCurve {
         })
     }
 
+    /// The same curve with its first and last pieces run on, as the
+    /// polynomials they are, to `lo` and `hi`. Parameters keep their places.
+    /// `None` where a weight would not stay positive out there.
+    pub fn run_on(&self, lo: f64, hi: f64) -> Option<Self> {
+        let ahead = self.run_on_ahead(hi)?;
+        Some(ahead.turned_about().run_on_ahead(-lo)?.turned_about())
+    }
+
+    /// The curve run the other way, over the negated domain.
+    fn turned_about(&self) -> Self {
+        Self {
+            degree: self.degree,
+            knots: self.knots.iter().rev().map(|k| -k).collect(),
+            controls: self.controls.iter().rev().copied().collect(),
+        }
+    }
+
+    fn run_on_ahead(&self, to: f64) -> Option<Self> {
+        let (p, n) = (self.degree, self.controls.len());
+        if to <= self.knots[n] {
+            return Some(self.clone());
+        }
+        let lifted = |c: &Vector4<f64>| Vector4::new(c.x * c.w, c.y * c.w, c.z * c.w, c.w);
+        let span = n - 1;
+        let mut knots = self.knots.clone();
+        knots[n..].fill(to);
+        let mut controls = self.controls.clone();
+        for (i, control) in controls.iter_mut().enumerate().skip(n - p) {
+            // The piece's blossom at the knots the control point stands for.
+            let mut d: Vec<_> = self.controls[span - p..=span].iter().map(lifted).collect();
+            for r in 1..=p {
+                let x = knots[i + r];
+                for j in (r..=p).rev() {
+                    let (a, b) = (self.knots[span - p + j], self.knots[span + 1 + j - r]);
+                    let f = (x - a) / (b - a);
+                    d[j] = d[j - 1] * (1.0 - f) + d[j] * f;
+                }
+            }
+            let q = d[p];
+            if q.w <= 1.0e-6 {
+                return None;
+            }
+            *control = Vector4::new(q.x / q.w, q.y / q.w, q.z / q.w, q.w);
+        }
+        Self::try_new(p, knots, controls).ok()
+    }
+
     /// Degree of the polynomial pieces.
     pub fn degree(&self) -> usize {
         self.degree
@@ -3247,5 +3294,33 @@ mod tests {
         let (u, v) = bicubic.resolution(tol);
         close(u, 1.473_139_127_471_973_7e-9);
         close(v, 1.964_185_503_295_965_1e-9);
+    }
+
+    #[test]
+    fn a_curve_runs_on_as_its_end_pieces() {
+        let c = |x: f64, y: f64, z: f64, w: f64| Vector4::new(x, y, z, w);
+        let controls = vec![
+            c(0.0, 0.0, 0.0, 1.0),
+            c(1.0, 2.0, 0.5, 0.9),
+            c(3.0, 1.0, -1.0, 1.1),
+            c(4.0, 3.0, 0.0, 1.0),
+            c(6.0, 2.0, 1.0, 1.0),
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 0.4, 1.0, 1.0, 1.0, 1.0];
+        let curve = BSplineCurve::try_new(3, knots, controls).unwrap();
+        let longer = curve.run_on(-0.2, 1.3).unwrap();
+        assert_eq!(longer.domain(), (-0.2, 1.3));
+        for k in 0..=20 {
+            let u = f64::from(k) / 20.0;
+            let gap = (longer.point(u).unwrap() - curve.point(u).unwrap()).norm();
+            assert!(gap < 1.0e-12, "{u}: {gap}");
+        }
+        // No break where the old ends were.
+        for (end, side) in [(0.0, -1.0), (1.0, 1.0)] {
+            let slope = curve.derivative(end).unwrap();
+            let step = 1.0e-6 * side;
+            let ran = longer.point(end + step).unwrap() - longer.point(end).unwrap();
+            assert!((ran / step - slope).norm() < 1.0e-3);
+        }
     }
 }

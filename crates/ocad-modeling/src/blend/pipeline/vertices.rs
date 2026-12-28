@@ -44,16 +44,25 @@ pub(super) fn cuts(
 
 fn cut(strip: &Strip, end: &End, last: bool, t: &Tolerances) -> Result<Option<Cut>, BlendError> {
     let spread = spread(strip, if last { 1.0 } else { 0.0 });
+    let cut = through(|s| crossing(strip, end, last, spread(s)), t)?;
+    Ok(cut.map(|(curve, rails)| Cut { curve, rails }))
+}
+
+/// A curve over `[0, 1]` through the points `find` gives there, each with a
+/// value, and the values at its two ends. `None` where `find` has no point.
+pub(super) fn through(
+    find: impl Fn(f64) -> Option<(f64, Point3<f64>)>,
+    t: &Tolerances,
+) -> Result<Option<(Curve3, [f64; 2])>, BlendError> {
     let mut count = 16;
     let mut found: Vec<(f64, Point3<f64>)> = Vec::new();
-    let find = |s: f64| crossing(strip, end, last, spread(s));
     for k in 0..=count {
         let Some(point) = find(k as f64 / count as f64) else {
             return Ok(None);
         };
         found.push(point);
     }
-    let failed = || BlendError::Degenerate("the blend's end edge cannot be fitted".to_string());
+    let failed = || BlendError::Degenerate("an edge across the blend cannot be fitted".to_string());
     loop {
         let row: Vec<Vector4<f64>> = found
             .iter()
@@ -83,10 +92,7 @@ fn cut(strip: &Strip, end: &End, last: bool, t: &Tolerances) -> Result<Option<Cu
         finer.push(found[count]);
         if miss <= 1.0e-10 || 2 * count + 1 > LIMIT {
             return if miss <= t.linear {
-                Ok(Some(Cut {
-                    curve,
-                    rails: [found[0].0, found[count].0],
-                }))
+                Ok(Some((curve, [found[0].0, found[count].0])))
             } else {
                 Err(failed())
             };
@@ -149,8 +155,14 @@ fn crossing(strip: &Strip, end: &End, last: bool, v: f64) -> Option<(f64, Point3
         }
         out = x;
     }
-    let mut inside = inside?;
-    let (mut f_out, mut f_in) = (at(out)?.0, at(inside)?.0);
+    let x = zero(|x| Some(at(x)?.0), out, inside?)?;
+    Some((x, at(x)?.1))
+}
+
+/// Where `f` crosses zero between `out`, where it is positive, and `inside`,
+/// where it is not.
+pub(super) fn zero(f: impl Fn(f64) -> Option<f64>, mut out: f64, mut inside: f64) -> Option<f64> {
+    let (mut f_out, mut f_in) = (f(out)?, f(inside)?);
     let mut side = 0;
     // False position with the stale end's weight halved.
     for _ in 0..100 {
@@ -158,28 +170,27 @@ fn crossing(strip: &Strip, end: &End, last: bool, v: f64) -> Option<(f64, Point3
         if (out - inside).abs() <= 1.0e-15 || x == out || x == inside {
             break;
         }
-        let f = at(x)?.0;
-        if f > 0.0 {
-            (out, f_out) = (x, f);
+        let here = f(x)?;
+        if here > 0.0 {
+            (out, f_out) = (x, here);
             if side == 1 {
                 f_in *= 0.5;
             }
             side = 1;
         } else {
-            (inside, f_in) = (x, f);
+            (inside, f_in) = (x, here);
             if side == -1 {
                 f_out *= 0.5;
             }
             side = -1;
         }
-        if f.abs() <= 1.0e-15 {
+        if here.abs() <= 1.0e-15 {
             break;
         }
     }
-    let (a, b) = (at(out)?, at(inside)?);
-    Some(if a.0.abs() < b.0.abs() {
-        (out, a.1)
+    Some(if f(out)?.abs() < f(inside)?.abs() {
+        out
     } else {
-        (inside, b.1)
+        inside
     })
 }

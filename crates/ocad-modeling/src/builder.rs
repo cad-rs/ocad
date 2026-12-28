@@ -1348,10 +1348,17 @@ fn face_boundary_polylines(
 }
 
 /// Whether the face's outer wire winds counter-clockwise in the surface
-/// parameter plane (the reference forward-face convention); spheres keep
-/// their source sense because pole meridians jump parameter branches.
+/// parameter plane (the reference forward-face convention); spheres, and
+/// turned faces that reach their axis, keep their source sense because pole
+/// meridians jump parameter branches.
 fn face_loop_forward(body: &Body, def: &FaceDef) -> bool {
-    if matches!(def.surface, Surface::Sphere(_)) {
+    let at_pole = || {
+        let mut edges = def.loops.iter().flatten();
+        edges.any(|&(edge, _)| body.edge(edge).is_ok_and(|e| e.degenerated))
+    };
+    if matches!(def.surface, Surface::Sphere(_))
+        || (matches!(def.surface, Surface::Revolution(_)) && at_pole())
+    {
         return def.sense;
     }
     let period = match def.surface {

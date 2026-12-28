@@ -1,7 +1,8 @@
 //! Stage 5: the result built once from the shrunk faces and the strips.
 
+use super::bites::{Bite, Way};
 use super::classify::Rim;
-use super::sections::Strip;
+use super::sections::{Size, Strip};
 use super::vertices::Cut;
 use super::*;
 use ocad_geom::{Curve2, Line2};
@@ -10,6 +11,37 @@ use ocad_geom::{Curve2, Line2};
 struct Laid {
     rails: [Rail; 2],
     across: Across,
+    bites: Vec<Bitten>,
+}
+
+/// The edges round a bite cut out, from its first place on the rail to its
+/// second, and the vertices they join, those two among them. A ridden bite has
+/// no such edges, only those two.
+struct Bitten {
+    vertices: Vec<VertexId>,
+    edges: Vec<EdgeId>,
+    /// The sections a ride begins and ends with.
+    sections: Option<[EdgeId; 2]>,
+}
+
+impl Bitten {
+    /// The uses that lead round the bite between two of its vertices.
+    fn way(&self, from: VertexId, to: VertexId) -> Option<Vec<EdgeUse>> {
+        let place = |vertex| self.vertices.iter().position(|&v| v == vertex);
+        let (from, to) = (place(from)?, place(to)?);
+        let along = |range: std::ops::Range<usize>, sense| {
+            range.map(move |k| (k, sense)).collect::<Vec<_>>()
+        };
+        let mut steps = along(from.min(to)..from.max(to), Sense::from_bool(from < to));
+        if from > to {
+            steps.reverse();
+        }
+        let edge = |(k, sense): (usize, Sense)| EdgeUse {
+            edge: self.edges[k],
+            sense,
+        };
+        Some(steps.into_iter().map(edge).collect())
+    }
 }
 
 /// The edges across a strip, each from the first rail to the second.
@@ -24,7 +56,15 @@ enum Across {
 /// strip's start, and the edge from each to the next.
 struct Rail {
     stops: Vec<(f64, VertexId, Point3<f64>)>,
-    edges: Vec<(EdgeId, (f64, f64))>,
+    edges: Vec<Stretch>,
+}
+
+/// What leads from one stop of a rail to the next.
+#[derive(Clone, Copy)]
+enum Stretch {
+    Edge(EdgeId, (f64, f64)),
+    /// Nothing of the rail, but the way round this bite.
+    Bite(usize),
 }
 
 impl Rail {
@@ -32,9 +72,14 @@ impl Rail {
         self.stops.iter().position(|stop| stop.0 == x)
     }
 
+    /// The stop at an open rail's start or end.
+    fn end(&self, which: usize) -> usize {
+        which * (self.stops.len() - 1)
+    }
+
     /// The rail's edges in the rim's direction from one stop on to another,
     /// once round when they are the same.
-    fn run(&self, from: usize, to: usize) -> Vec<(EdgeId, (f64, f64))> {
+    fn run(&self, from: usize, to: usize) -> Vec<Stretch> {
         let n = self.edges.len();
         let count = if to > from { to - from } else { to + n - from };
         (0..count).map(|k| self.edges[(from + k) % n]).collect()
@@ -45,9 +90,10 @@ impl Rail {
 /// seam does not end on its rail.
 pub(super) fn assemble(
     body: &Body,
-    rims: &[Rim],
+    (rims, sizes): (&[Rim], &[Size]),
     strips: &[Strip],
     cuts: &[Vec<Cut>],
+    bites: &[Vec<Bite>],
     t: &Tolerances,
 ) -> Result<Option<Body>, BlendError> {
     let mut builder = BodyBuilder::new();
@@ -61,6 +107,13 @@ pub(super) fn assemble(
             ]
         })
         .flatten()
+        .chain(
+            bites
+                .iter()
+                .flatten()
+                .filter_map(Bite::cutout)
+                .flat_map(|cutout| cutout.gone.clone()),
+        )
         .collect();
     let mut vertices = BTreeMap::new();
     for index in 0..body.topo().len_vertices() {
@@ -73,11 +126,24 @@ pub(super) fn assemble(
         vertices.insert(vertex, builder.add_vertex_with_tolerance(point, tolerance));
     }
     let mut laid = Vec::with_capacity(rims.len());
-    for ((rim, strip), cuts) in rims.iter().zip(strips).zip(cuts) {
-        laid.push(lay(&mut builder, rim, strip, cuts, t)?);
+    for (((rim, strip), cuts), (bites, &size)) in rims
+        .iter()
+        .zip(strips)
+        .zip(cuts)
+        .zip(bites.iter().zip(sizes))
+    {
+        let Some(lay) = lay(&mut builder, rim, (strip, size), cuts, bites, t)? else {
+            return Ok(None);
+        };
+        laid.push(lay);
     }
+    let bitten: Vec<(&Bite, &Bitten)> = bites
+        .iter()
+        .zip(&laid)
+        .flat_map(|(bites, laid)| bites.iter().zip(&laid.bites))
+        .collect();
 
-    let mut edges = BTreeMap::new();
+    let mut edges: BTreeMap<EdgeId, Vec<Step>> = BTreeMap::new();
     for index in 0..body.topo().len_edges() {
         let edge = EdgeId(index as u32);
         if rims.iter().any(|rim| rim.has(edge)) {
@@ -85,11 +151,63 @@ pub(super) fn assemble(
         }
         let geometry = body.edge(edge).map_err(|_| BlendError::Missing)?;
         let ends = [body.topo().edge_start(edge), body.topo().edge_end(edge)];
+        let of = |(_, (bite, _)): &(usize, &(&Bite, &Bitten))| bite.parts.contains_key(&edge);
+        if let Some((k, (bite, round))) = bitten.iter().enumerate().find(of) {
+            let mut steps = Vec::new();
+            for part in &bite.parts[&edge] {
+                if part.inside && bite.ride().is_none() {
+                    steps.push(Step::Round(k));
+                    continue;
+                }
+                let mut mapped = Vec::with_capacity(2);
+                for (place, end) in part.ends.into_iter().zip(ends) {
+                    let last = round.vertices.len() - 1;
+                    let vertex = match place {
+                        Some(place) => Some(round.vertices[place * last]),
+                        None => end.and_then(|end| vertices.get(&end).copied()),
+                    };
+                    let Some(vertex) = vertex else {
+                        return Ok(None);
+                    };
+                    mapped.push(vertex);
+                }
+                let [from, to] = mapped[..] else {
+                    return Ok(None);
+                };
+                let added = builder
+                    .add_edge_unchecked(
+                        geometry.curve.clone(),
+                        part.range,
+                        from,
+                        to,
+                        geometry.tolerance,
+                    )
+                    .map_err(map_build_error)?;
+                steps.push(if part.inside {
+                    Step::Ridden(added, [from, to])
+                } else {
+                    Step::Edge(added, [from, to])
+                });
+            }
+            edges.insert(edge, steps);
+            continue;
+        }
         let mut range = [geometry.range.0, geometry.range.1];
         let mut mapped = Vec::with_capacity(2);
         for (which, end) in ends.into_iter().enumerate() {
             let end = end.ok_or(BlendError::Missing)?;
             if let Some(&vertex) = vertices.get(&end) {
+                mapped.push(vertex);
+                continue;
+            }
+            let shortened = bitten.iter().find_map(|(bite, round)| {
+                let of = |spoke: &(EdgeId, VertexId, f64, f64)| spoke.0 == edge && spoke.1 == end;
+                let spokes = &bite.cutout()?.spokes;
+                let k = spokes.iter().position(of)?;
+                Some((round.vertices[k + 1], spokes[k].2))
+            });
+            if let Some((vertex, at)) = shortened {
+                range[which] = at;
                 mapped.push(vertex);
                 continue;
             }
@@ -140,7 +258,11 @@ pub(super) fn assemble(
                 geometry.tolerance,
             )
         };
-        edges.insert(edge, added.map_err(map_build_error)?);
+        if range[0] >= range[1] && !geometry.degenerated && geometry.range.0 < geometry.range.1 {
+            return Ok(None);
+        }
+        let step = Step::Edge(added.map_err(map_build_error)?, [mapped[0], mapped[1]]);
+        edges.insert(edge, vec![step]);
     }
 
     let mut faces = Vec::with_capacity(body.topo().len_faces());
@@ -149,14 +271,36 @@ pub(super) fn assemble(
         let face = FaceId(index as u32);
         let geometry = body.face(face).map_err(|_| BlendError::Missing)?;
         let mut loops = Vec::new();
-        for loop_ in body.topo().face_loops(face).ok_or(BlendError::Missing)? {
-            let Some(uses) = shrunk_loop(body, face, &loop_.uses, rims, strips, &laid, &edges)
-            else {
+        let mut outer = Vec::new();
+        let old = body.topo().face_loops(face).ok_or(BlendError::Missing)?;
+        for (index, loop_) in old.iter().enumerate() {
+            // A bitten feature's rim is part of the loop its rail is in.
+            let merged = rims.iter().zip(bites).any(|(rim, bites)| {
+                let mut rims = bites
+                    .iter()
+                    .map(|bite| (rim.sides[bite.side].face, bite.rim));
+                rims.any(|rim| rim == (face, index))
+            });
+            if merged {
+                continue;
+            }
+            let new = Shrunk {
+                body,
+                face,
+                rims,
+                strips,
+                laid: &laid,
+                bites,
+                bitten: &bitten,
+                edges: &edges,
+            };
+            let Some(uses) = new.shrunk_loop(&loop_.uses) else {
                 return Ok(None);
             };
             loops.push(Loop { uses });
+            outer.extend(geometry.outer.get(index));
         }
-        let kept = loops.len() == geometry.outer.len();
+        let kept = loops.len() == outer.len();
         let added = builder
             .add_face(geometry.surface.clone(), geometry.sense, loops, t)
             .map_err(map_build_error)?;
@@ -165,20 +309,22 @@ pub(super) fn assemble(
                 .set_face_window(added, geometry.window)
                 .map_err(map_build_error)?;
         }
-        if kept && !geometry.outer.is_empty() {
+        if kept && !outer.is_empty() {
             builder
-                .set_face_outer(added, geometry.outer.clone())
+                .set_face_outer(added, outer)
                 .map_err(map_build_error)?;
         }
         for pcurve in &geometry.pcurves {
             let trimmed = rims.iter().any(|rim| {
                 rim.ends_on(pcurve.edge) || rim.spokes.iter().any(|spoke| spoke.edge == pcurve.edge)
-            });
-            if let (false, Some(&edge)) = (trimmed, edges.get(&pcurve.edge)) {
+            }) || bitten.iter().any(|(bite, _)| bite.touches(pcurve.edge));
+            if let (false, Some([Step::Edge(edge, _)])) =
+                (trimmed, edges.get(&pcurve.edge).map(Vec::as_slice))
+            {
                 builder
                     .add_face_pcurve_with_sense(
                         added,
-                        edge,
+                        *edge,
                         pcurve.curve.clone(),
                         pcurve.range,
                         pcurve.sense,
@@ -190,8 +336,20 @@ pub(super) fn assemble(
         faces.push(added);
     }
     let mut bands = Vec::with_capacity(rims.len());
-    for ((rim, strip), laid) in rims.iter().zip(strips).zip(&laid) {
-        bands.push(band(&mut builder, rim, strip, laid, t)?);
+    for (((rim, strip), laid), bites) in rims.iter().zip(strips).zip(&laid).zip(bites) {
+        let Some(mut faces) = strip_faces(&mut builder, rim, strip, laid, bites, t)? else {
+            return Ok(None);
+        };
+        for (bite, round) in bites.iter().zip(&laid.bites) {
+            if bite.ride().is_some() {
+                let Some(face) = ridden_band(&mut builder, rim, bite, laid, round, &edges, t)?
+                else {
+                    return Ok(None);
+                };
+                faces.push(face);
+            }
+        }
+        bands.push(faces);
     }
 
     let mut shells = Vec::with_capacity(body.topo().len_shells());
@@ -207,12 +365,12 @@ pub(super) fn assemble(
                 sense: use_.sense,
             })
             .collect();
-        for (rim, &face) in rims.iter().zip(&bands) {
+        for (rim, faces) in rims.iter().zip(&bands) {
             if let Some(use_) = old.iter().find(|use_| use_.face == rim.sides[0].face) {
-                uses.push(FaceUse {
+                uses.extend(faces.iter().map(|&face| FaceUse {
                     face,
                     sense: use_.sense,
-                });
+                }));
             }
         }
         shells.push(builder.add_shell(uses, t).map_err(map_build_error)?);
@@ -275,7 +433,8 @@ fn spoke_end(
         if end.vertex == vertex
             && let Some(side) = end.edges.iter().position(|&e| e == edge)
         {
-            let stop = laid.rails[side].stops[k];
+            let rail = &laid.rails[side];
+            let stop = rail.stops[rail.end(k)];
             return Some((stop.1, stop.2));
         }
     }
@@ -288,83 +447,181 @@ fn spoke_end(
     Some((stop.1, stop.2))
 }
 
-/// A loop with each run of a rim's edges replaced by the rail between the
-/// spokes the run lies between.
-fn shrunk_loop(
-    body: &Body,
+/// What stands for a stretch of an old edge.
+#[derive(Clone, Copy)]
+enum Step {
+    /// An edge from the first vertex to the second.
+    Edge(EdgeId, [VertexId; 2]),
+    /// The same, of a rim a ball rides: the face beside the rail loses it.
+    Ridden(EdgeId, [VertexId; 2]),
+    /// The way round a bite, from wherever the loop comes to it.
+    Round(usize),
+}
+
+/// One old face, with what its loops are made anew from.
+struct Shrunk<'a> {
+    body: &'a Body,
     face: FaceId,
-    uses: &[EdgeUse],
-    rims: &[Rim],
-    strips: &[Strip],
-    laid: &[Laid],
-    edges: &BTreeMap<EdgeId, EdgeId>,
-) -> Option<Vec<EdgeUse>> {
-    let rim_of = |use_: &EdgeUse| rims.iter().position(|rim| rim.has(use_.edge));
-    let n = uses.len();
-    // Start where no run is cut in two.
-    let first = (0..n).find(|&k| rim_of(&uses[k]).is_none());
-    let turned: Vec<EdgeUse> = (0..n).map(|k| uses[(first.unwrap_or(0) + k) % n]).collect();
-    let mut out = Vec::with_capacity(n);
-    let mut k = 0;
-    while k < n {
-        let Some(r) = rim_of(&turned[k]) else {
-            out.push(EdgeUse {
-                edge: *edges.get(&turned[k].edge)?,
-                sense: turned[k].sense,
-            });
-            // Round an end face, the strip's end comes between the two edges
-            // it cuts short.
-            let corner = head(body, &turned[k])?;
-            for (rim, laid) in rims.iter().zip(laid) {
-                let ends = rim.ends.iter().flatten().enumerate();
-                for (which, end) in ends {
-                    if end.face != face || end.vertex != corner {
-                        continue;
+    rims: &'a [Rim],
+    strips: &'a [Strip],
+    laid: &'a [Laid],
+    bites: &'a [Vec<Bite>],
+    /// Every rim's bites, one after another.
+    bitten: &'a [(&'a Bite, &'a Bitten)],
+    edges: &'a BTreeMap<EdgeId, Vec<Step>>,
+}
+
+impl Shrunk<'_> {
+    /// A loop with each run of a rim's edges replaced by the rail between the
+    /// spokes the run lies between.
+    fn shrunk_loop(&self, uses: &[EdgeUse]) -> Option<Vec<EdgeUse>> {
+        let (body, face, rims) = (self.body, self.face, self.rims);
+        let rim_of = |use_: &EdgeUse| rims.iter().position(|rim| rim.has(use_.edge));
+        let n = uses.len();
+        // Start where no run is cut in two.
+        let first = (0..n).find(|&k| rim_of(&uses[k]).is_none());
+        let turned: Vec<EdgeUse> = (0..n).map(|k| uses[(first.unwrap_or(0) + k) % n]).collect();
+        let mut out: Vec<(Step, Sense)> = Vec::with_capacity(n);
+        let mut k = 0;
+        while k < n {
+            let Some(r) = rim_of(&turned[k]) else {
+                out.extend(self.steps(turned[k])?);
+                // Round an end face, the strip's end comes between the two
+                // edges it cuts short.
+                let corner = head(body, &turned[k])?;
+                for (rim, laid) in rims.iter().zip(self.laid) {
+                    let ends = rim.ends.iter().flatten().enumerate();
+                    for (which, end) in ends {
+                        if end.face != face || end.vertex != corner {
+                            continue;
+                        }
+                        let Across::Ends(across) = &laid.across else {
+                            return None;
+                        };
+                        let corners = [0, 1].map(|side| {
+                            let rail = &laid.rails[side];
+                            rail.stops[rail.end(which)].1
+                        });
+                        out.push((
+                            Step::Edge(across[which], corners),
+                            Sense::from_bool(end.edges[0] == turned[k].edge),
+                        ));
                     }
-                    let Across::Ends(across) = &laid.across else {
-                        return None;
-                    };
-                    out.push(EdgeUse {
-                        edge: across[which],
-                        sense: Sense::from_bool(end.edges[0] == turned[k].edge),
-                    });
                 }
-            }
-            k += 1;
-            continue;
-        };
-        let mut end = k + 1;
-        while end < n && rim_of(&turned[end]) == Some(r) {
-            end += 1;
-        }
-        let side = usize::from(rims[r].sides[1].face == face);
-        let sense = turned[k].sense;
-        let rail = &laid[r].rails[side];
-        let run = if first.is_none() {
-            rail.run(0, 0)
-        } else {
-            let (from, to) = (tail(body, &turned[k])?, head(body, &turned[end - 1])?);
-            let stop = |vertex: VertexId| {
-                if let Some(ends) = &rims[r].ends {
-                    return ends.iter().position(|end| end.vertex == vertex);
-                }
-                let k = rims[r]
-                    .spokes
-                    .iter()
-                    .position(|spoke| spoke.side == side && spoke.vertex == vertex)?;
-                rail.stop(strips[r].crossings[k])
+                k += 1;
+                continue;
             };
-            let (from, to) = (stop(from)?, stop(to)?);
-            if sense.is_forward() {
-                rail.run(from, to)
-            } else {
-                rail.run(to, from)
+            let mut end = k + 1;
+            while end < n && rim_of(&turned[end]) == Some(r) {
+                end += 1;
             }
-        };
-        out.extend(rail_uses(&run, sense));
-        k = end;
+            let side = usize::from(rims[r].sides[1].face == face);
+            let sense = turned[k].sense;
+            let rail = &self.laid[r].rails[side];
+            let run = if first.is_none() {
+                rail.run(0, 0)
+            } else {
+                let (from, to) = (tail(body, &turned[k])?, head(body, &turned[end - 1])?);
+                let stop = |vertex: VertexId| {
+                    if let Some(ends) = &rims[r].ends {
+                        let which = ends.iter().position(|end| end.vertex == vertex)?;
+                        return Some(rail.end(which));
+                    }
+                    let k = rims[r]
+                        .spokes
+                        .iter()
+                        .position(|spoke| spoke.side == side && spoke.vertex == vertex)?;
+                    rail.stop(self.strips[r].crossings[k])
+                };
+                let (from, to) = (stop(from)?, stop(to)?);
+                if sense.is_forward() {
+                    rail.run(from, to)
+                } else {
+                    rail.run(to, from)
+                }
+            };
+            for stretch in ordered(&run, sense) {
+                match stretch {
+                    Stretch::Edge(edge, _) => {
+                        let ends = self.ends_of(rail, edge)?;
+                        out.push((Step::Edge(edge, ends), sense));
+                    }
+                    Stretch::Bite(k) => out.extend(self.rest_of_rim(&self.bites[r][k])?),
+                }
+            }
+            k = end;
+        }
+        self.joined(&out)
     }
-    Some(out)
+
+    /// The vertices a rail's edge joins.
+    fn ends_of(&self, rail: &Rail, edge: EdgeId) -> Option<[VertexId; 2]> {
+        let k = rail
+            .edges
+            .iter()
+            .position(|stretch| matches!(stretch, Stretch::Edge(e, _) if *e == edge))?;
+        let n = rail.stops.len();
+        Some([rail.stops[k].1, rail.stops[(k + 1) % n].1])
+    }
+
+    /// An old use as the new edges that stand for it, in its direction.
+    fn steps(&self, use_: EdgeUse) -> Option<Vec<(Step, Sense)>> {
+        let mut steps: Vec<_> = self
+            .edges
+            .get(&use_.edge)?
+            .iter()
+            .map(|&step| (step, use_.sense))
+            .collect();
+        if !use_.sense.is_forward() {
+            steps.reverse();
+        }
+        Some(steps)
+    }
+
+    /// What is left of a bitten feature's rim in the face the rail bounds.
+    fn rest_of_rim(&self, bite: &Bite) -> Option<Vec<(Step, Sense)>> {
+        let loop_ = self.body.topo().face_loops(self.face)?.get(bite.rim)?;
+        let mut steps = Vec::new();
+        for &use_ in &loop_.uses {
+            steps.extend(self.steps(use_)?);
+        }
+        let round = |step: &(Step, Sense)| matches!(step.0, Step::Round(_) | Step::Ridden(..));
+        // From where it leaves the strip's way.
+        let n = steps.len();
+        let start = (0..n).find(|&k| round(&steps[(k + n - 1) % n]) && !round(&steps[k]))?;
+        steps.rotate_left(start);
+        steps.retain(|step| !round(step));
+        Some(steps)
+    }
+
+    /// The uses the steps come to, those round a bite between the vertices
+    /// the steps beside them leave open.
+    fn joined(&self, steps: &[(Step, Sense)]) -> Option<Vec<EdgeUse>> {
+        let n = steps.len();
+        let first = steps
+            .iter()
+            .position(|step| !matches!(step.0, Step::Round(_)))?;
+        let mut uses = Vec::with_capacity(n);
+        let mut at: Option<VertexId> = None;
+        let mut open: Option<usize> = None;
+        for k in 0..=n {
+            let (step, sense) = steps[(first + k) % n];
+            match step {
+                Step::Round(bite) => open = Some(bite),
+                Step::Edge(edge, [a, b]) | Step::Ridden(edge, [a, b]) => {
+                    let (from, to) = if sense.is_forward() { (a, b) } else { (b, a) };
+                    if let Some(bite) = open.take() {
+                        uses.extend(self.bitten.get(bite)?.1.way(at?, from)?);
+                    }
+                    if k < n {
+                        uses.push(EdgeUse { edge, sense });
+                    }
+                    at = Some(to);
+                }
+            }
+        }
+        Some(uses)
+    }
 }
 
 fn tail(body: &Body, use_: &EdgeUse) -> Option<VertexId> {
@@ -383,18 +640,17 @@ fn head(body: &Body, use_: &EdgeUse) -> Option<VertexId> {
     }
 }
 
-/// Adds a strip's vertices, rail edges and seam.
+/// Adds a strip's vertices, its rails' edges, those across it and those round
+/// its bites. `None` where a bite takes in another stop of its rail.
 fn lay(
     builder: &mut BodyBuilder,
     rim: &Rim,
-    strip: &Strip,
+    (strip, size): (&Strip, Size),
     cuts: &[Cut],
+    bites: &[Bite],
     t: &Tolerances,
-) -> Result<Laid, BlendError> {
+) -> Result<Option<Laid>, BlendError> {
     let tolerance = t.linear.max(strip.error);
-    if let [start, end] = cuts {
-        return lay_open(builder, strip, [start, end], tolerance);
-    }
     let mut rails = Vec::with_capacity(2);
     for side in 0..2 {
         let mut places: Vec<f64> = rim
@@ -402,7 +658,16 @@ fn lay(
             .iter()
             .zip(&strip.crossings)
             .filter_map(|(spoke, &x)| (spoke.side == side).then_some(x))
-            .chain([0.0])
+            .chain(match cuts {
+                [start, end] => vec![start.rails[side], end.rails[side]],
+                _ => vec![0.0],
+            })
+            .chain(
+                bites
+                    .iter()
+                    .filter(|b| b.side == side || b.ride().is_some())
+                    .flat_map(|b| b.places),
+            )
             .collect();
         places.sort_by(f64::total_cmp);
         places.dedup();
@@ -420,6 +685,26 @@ fn lay(
         let mut edges = Vec::with_capacity(stops.len());
         for (k, stop) in stops.iter().enumerate() {
             let next = stops.get(k + 1);
+            if next.is_none() && !cuts.is_empty() {
+                break;
+            }
+            let from = |b: &Bite| (b.side == side || b.ride().is_some()) && b.places[0] == stop.0;
+            if let Some(bite) = bites.iter().position(from) {
+                let Some(next) = next.filter(|next| next.0 == bites[bite].places[1]) else {
+                    return Ok(None);
+                };
+                if let Some((ridden, _)) = bites[bite].ride().filter(|_| bites[bite].side != side) {
+                    let range = (0.0, 1.0);
+                    let curve = ridden.rails[side].clone();
+                    let edge = builder
+                        .add_edge_unchecked(curve, range, stop.1, next.1, tolerance)
+                        .map_err(map_build_error)?;
+                    edges.push(Stretch::Edge(edge, range));
+                    continue;
+                }
+                edges.push(Stretch::Bite(bite));
+                continue;
+            }
             let range = (stop.0, next.map_or(1.0, |next| next.0));
             let edge = builder
                 .add_edge_unchecked(
@@ -430,11 +715,38 @@ fn lay(
                     tolerance,
                 )
                 .map_err(map_build_error)?;
-            edges.push((edge, range));
+            edges.push(Stretch::Edge(edge, range));
         }
         rails.push(Rail { stops, edges });
     }
     let rails = <[Rail; 2]>::try_from(rails).map_err(|_| BlendError::Missing)?;
+    // A strip begins and ends whole.
+    let whole = |bite: &Bite| {
+        let rail = &rails[bite.side];
+        let [a, b] = bite.places.map(|x| rail.stop(x));
+        a != Some(0) && (cuts.is_empty() || b != Some(rail.end(1)))
+    };
+    if !bites.iter().all(whole) {
+        return Ok(None);
+    }
+    let mut round = Vec::with_capacity(bites.len());
+    for bite in bites {
+        round.push(lay_bite(builder, bite, &rails, size, tolerance)?);
+    }
+    if let [start, end] = cuts {
+        let mut across = |k: usize, cut: &Cut| {
+            let [from, to] = [0, 1].map(|side: usize| rails[side].stops[rails[side].end(k)].1);
+            builder
+                .add_edge_unchecked(cut.curve.clone(), (0.0, 1.0), from, to, tolerance)
+                .map_err(map_build_error)
+        };
+        let across = Across::Ends([across(0, start)?, across(1, end)?]);
+        return Ok(Some(Laid {
+            rails,
+            across,
+            bites: round,
+        }));
+    }
     let seam = builder
         .add_edge_unchecked(
             strip.seam.clone(),
@@ -444,86 +756,240 @@ fn lay(
             tolerance,
         )
         .map_err(map_build_error)?;
-    Ok(Laid {
+    Ok(Some(Laid {
         rails,
         across: Across::Seam(seam),
+        bites: round,
+    }))
+}
+
+/// Adds the edges round a bite, parted where the wall's own edges end.
+fn lay_bite(
+    builder: &mut BodyBuilder,
+    bite: &Bite,
+    rails: &[Rail; 2],
+    size: Size,
+    tolerance: f64,
+) -> Result<Bitten, BlendError> {
+    let on = |side: usize, k: usize| {
+        let rail = &rails[side];
+        let stop = rail.stop(bite.places[k]).ok_or(BlendError::Missing)?;
+        Ok::<VertexId, BlendError>(rail.stops[stop].1)
+    };
+    let at = |k: usize| on(bite.side, k);
+    let bite = match &bite.way {
+        Way::Cut(cutout) => cutout,
+        Way::Ride(strip, _) => {
+            let last = strip.last(size).ok_or(BlendError::Missing)?;
+            let mut sections = Vec::with_capacity(2);
+            for (k, curve) in [strip.seam.clone(), last].into_iter().enumerate() {
+                let added =
+                    builder.add_edge_unchecked(curve, (0.0, 1.0), on(0, k)?, on(1, k)?, tolerance);
+                sections.push(added.map_err(map_build_error)?);
+            }
+            return Ok(Bitten {
+                vertices: vec![at(0)?, at(1)?],
+                edges: Vec::new(),
+                sections: sections.try_into().ok(),
+            });
+        }
+    };
+    let mut vertices = vec![at(0)?];
+    let mut places = vec![0.0];
+    for &(.., s) in &bite.spokes {
+        let point = bite.curve.point(s).map_err(|_| BlendError::Missing)?;
+        vertices.push(builder.add_vertex_with_tolerance(point, tolerance));
+        places.push(s);
+    }
+    vertices.push(at(1)?);
+    places.push(1.0);
+    let mut edges = Vec::with_capacity(places.len() - 1);
+    for k in 1..places.len() {
+        let range = (places[k - 1], places[k]);
+        let curve = bite.curve.clone();
+        let added =
+            builder.add_edge_unchecked(curve, range, vertices[k - 1], vertices[k], tolerance);
+        edges.push(added.map_err(map_build_error)?);
+    }
+    Ok(Bitten {
+        vertices,
+        edges,
+        sections: None,
     })
 }
 
-/// Adds an open strip's four corners, its rails between them and its ends.
-fn lay_open(
-    builder: &mut BodyBuilder,
-    strip: &Strip,
-    cuts: [&Cut; 2],
-    tolerance: f64,
-) -> Result<Laid, BlendError> {
-    let mut rails = Vec::with_capacity(2);
-    for (side, curve) in strip.rails.iter().enumerate() {
-        let mut stops = Vec::with_capacity(2);
-        for cut in cuts {
-            let x = cut.rails[side];
-            let point = curve.point(x).map_err(|_| BlendError::Missing)?;
-            let vertex = builder.add_vertex_with_tolerance(point, tolerance);
-            stops.push((x, vertex, point));
-        }
-        let range = (stops[0].0, stops[1].0);
-        let edge = builder
-            .add_edge_unchecked(curve.clone(), range, stops[0].1, stops[1].1, tolerance)
-            .map_err(map_build_error)?;
-        rails.push(Rail {
-            stops,
-            edges: vec![(edge, range)],
-        });
+/// A run of a rail in the direction it is used in.
+fn ordered(run: &[Stretch], sense: Sense) -> Vec<Stretch> {
+    let mut run = run.to_vec();
+    if !sense.is_forward() {
+        run.reverse();
     }
-    let rails = <[Rail; 2]>::try_from(rails).map_err(|_| BlendError::Missing)?;
-    let mut end = |k: usize| {
-        let (from, to) = (rails[0].stops[k].1, rails[1].stops[k].1);
-        builder
-            .add_edge_unchecked(cuts[k].curve.clone(), (0.0, 1.0), from, to, tolerance)
-            .map_err(map_build_error)
-    };
-    let across = Across::Ends([end(0)?, end(1)?]);
-    Ok(Laid { rails, across })
+    run
 }
 
-fn rail_uses(rail: &[(EdgeId, (f64, f64))], sense: Sense) -> Vec<EdgeUse> {
-    let mut uses: Vec<EdgeUse> = rail
-        .iter()
-        .map(|&(edge, _)| EdgeUse { edge, sense })
-        .collect();
-    if !sense.is_forward() {
-        uses.reverse();
+/// A strip's own uses of a stretch of one of its rails, round its bites.
+fn rail_uses(laid: &Laid, run: &[Stretch], sense: Sense) -> Vec<EdgeUse> {
+    let mut uses = Vec::new();
+    for stretch in ordered(run, sense) {
+        match stretch {
+            Stretch::Edge(edge, _) => uses.push(EdgeUse { edge, sense }),
+            Stretch::Bite(k) => {
+                let mut round = laid.bites[k].edges.clone();
+                if !sense.is_forward() {
+                    round.reverse();
+                }
+                uses.extend(round.into_iter().map(|edge| EdgeUse { edge, sense }));
+            }
+        }
     }
     uses
 }
 
-/// Adds the strip's face, its outward side the one its two faces share.
+/// An edge across a strip, and the stops of the two rails it joins.
+#[derive(Clone, Copy)]
+struct Crosspiece {
+    edge: EdgeId,
+    stops: [usize; 2],
+}
+
+/// Adds the strip's faces, the ball's rides left out.
+fn strip_faces(
+    builder: &mut BodyBuilder,
+    rim: &Rim,
+    strip: &Strip,
+    laid: &Laid,
+    bites: &[Bite],
+    t: &Tolerances,
+) -> Result<Option<Vec<FaceId>>, BlendError> {
+    let at_end = |edge, which| Crosspiece {
+        edge,
+        stops: [0, 1].map(|side: usize| which * laid.rails[side].edges.len()),
+    };
+    let [start, end] = match laid.across {
+        Across::Seam(seam) => [at_end(seam, 0), at_end(seam, 1)],
+        Across::Ends([start, end]) => [at_end(start, 0), at_end(end, 1)],
+    };
+    let mut rides: Vec<(&Bite, [EdgeId; 2])> = bites
+        .iter()
+        .zip(&laid.bites)
+        .filter_map(|(bite, round)| Some((bite, round.sections?)))
+        .collect();
+    rides.sort_by(|a, b| a.0.places[0].total_cmp(&b.0.places[0]));
+    let mut crosspieces = vec![start];
+    for (bite, sections) in rides {
+        for (edge, x) in sections.into_iter().zip(bite.places) {
+            let [Some(a), Some(b)] = [0, 1].map(|side: usize| laid.rails[side].stop(x)) else {
+                return Ok(None);
+            };
+            crosspieces.push(Crosspiece {
+                edge,
+                stops: [a, b],
+            });
+        }
+    }
+    crosspieces.push(end);
+    let faces = crosspieces
+        .chunks_exact(2)
+        .map(|pair| band(builder, rim, strip, laid, [pair[0], pair[1]], t))
+        .collect::<Result<_, _>>()?;
+    Ok(Some(faces))
+}
+
+/// The loop round a stretch of a strip: along its first rail to one of the
+/// edges across it, over to the second rail, back along that and over the
+/// other edge.
+fn band_loop(rim: &Rim, rails: [Vec<EdgeUse>; 2], [start, end]: [EdgeId; 2]) -> Vec<EdgeUse> {
+    let [to, from] = if rim.sides[0].sense.is_forward() {
+        [start, end]
+    } else {
+        [end, start]
+    };
+    let [mut uses, second] = rails;
+    uses.push(EdgeUse {
+        edge: to,
+        sense: Sense::Forward,
+    });
+    uses.extend(second);
+    uses.push(EdgeUse {
+        edge: from,
+        sense: Sense::Reversed,
+    });
+    uses
+}
+
+/// Adds the face of the strip on which the ball rides a feature's rim, or
+/// `None` where the rim's edges do not lead from one end of it to the other.
+fn ridden_band(
+    builder: &mut BodyBuilder,
+    rim: &Rim,
+    bite: &Bite,
+    laid: &Laid,
+    round: &Bitten,
+    edges: &BTreeMap<EdgeId, Vec<Step>>,
+    t: &Tolerances,
+) -> Result<Option<FaceId>, BlendError> {
+    let (Some((strip, run)), Some(sections)) = (bite.ride(), round.sections) else {
+        return Ok(None);
+    };
+    let mut ridden = Vec::with_capacity(run.len());
+    for &(edge, range) in run {
+        let (low, forward) = (range.0.min(range.1), range.0 < range.1);
+        let part = bite.parts[&edge]
+            .iter()
+            .position(|part| part.range.0 == low);
+        let step = part.and_then(|k| edges.get(&edge)?.get(k));
+        let Some(&Step::Ridden(edge, _)) = step else {
+            return Ok(None);
+        };
+        ridden.push(EdgeUse {
+            edge,
+            sense: Sense::from_bool(forward),
+        });
+    }
+    let rails = [0, 1].map(|side: usize| {
+        let sense = rim.sides[side].sense.flipped();
+        if side != bite.side {
+            let rail = &laid.rails[side];
+            let from = rail.stop(bite.places[0]);
+            return from.map_or(Vec::new(), |k| rail_uses(laid, &rail.edges[k..=k], sense));
+        }
+        let mut uses = ridden.clone();
+        if !sense.is_forward() {
+            uses.reverse();
+            for use_ in &mut uses {
+                use_.sense = use_.sense.flipped();
+            }
+        }
+        uses
+    });
+    let uses = band_loop(rim, rails, sections);
+    let (x, outward) = strip.outward(rim.convex).ok_or(BlendError::Missing)?;
+    let (_, du, dv) = strip
+        .surface
+        .point_and_derivatives(x, 0.5)
+        .map_err(|_| BlendError::Missing)?;
+    let sense = du.cross(&dv).dot(&outward) >= 0.0;
+    builder
+        .add_face(strip.surface.clone(), sense, vec![Loop { uses }], t)
+        .map(Some)
+        .map_err(map_build_error)
+}
+
+/// Adds a strip's face from one edge across it to the next, its outward side
+/// the one its two faces share.
 fn band(
     builder: &mut BodyBuilder,
     rim: &Rim,
     strip: &Strip,
     laid: &Laid,
+    [start, end]: [Crosspiece; 2],
     t: &Tolerances,
 ) -> Result<FaceId, BlendError> {
-    // The edges across where the first rail's run comes to, and goes from.
-    let [to, from] = match laid.across {
-        Across::Seam(seam) => [seam, seam],
-        Across::Ends([start, end]) if rim.sides[0].sense.is_forward() => [start, end],
-        Across::Ends([start, end]) => [end, start],
-    };
-    let mut uses = rail_uses(&laid.rails[0].edges, rim.sides[0].sense.flipped());
-    uses.push(EdgeUse {
-        edge: to,
-        sense: Sense::Forward,
-    });
-    uses.extend(rail_uses(
-        &laid.rails[1].edges,
-        rim.sides[1].sense.flipped(),
-    ));
-    uses.push(EdgeUse {
-        edge: from,
-        sense: Sense::Reversed,
-    });
+    let runs =
+        [0, 1].map(|side: usize| &laid.rails[side].edges[start.stops[side]..end.stops[side]]);
+    let rails =
+        [0, 1].map(|side: usize| rail_uses(laid, runs[side], rim.sides[side].sense.flipped()));
+    let uses = band_loop(rim, rails, [start.edge, end.edge]);
     let station = &strip.stations[strip.stations.len() / 2];
     let (_, du, dv) = strip
         .surface
@@ -547,8 +1013,10 @@ fn band(
             .map_err(map_build_error)
     };
     for (side, v) in [(0, 0.0), (1, 1.0)] {
-        for &(edge, range) in &laid.rails[side].edges {
-            line(edge, [0.0, v], [1.0, 0.0], range, None)?;
+        for stretch in runs[side] {
+            if let &Stretch::Edge(edge, range) = stretch {
+                line(edge, [0.0, v], [1.0, 0.0], range, None)?;
+            }
         }
     }
     // The first rail, run forward, comes to the seam from its far end.
@@ -557,9 +1025,11 @@ fn band(
     } else {
         1.0
     };
-    let Across::Seam(seam) = laid.across else {
+    // Only a strip that goes round whole has both its ends on the seam.
+    if start.edge != end.edge {
         return Ok(face);
-    };
+    }
+    let seam = start.edge;
     line(
         seam,
         [far, 0.0],

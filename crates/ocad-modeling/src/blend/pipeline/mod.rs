@@ -7,7 +7,8 @@
 //! 2. [`sections`]: each edge's strip — the stations of the rolling ball, or
 //!    of the chamfer's two setbacks, and the surface and rails through them.
 //! 3. [`setbacks`]: each face shrinks to its rails; the rails must stay on
-//!    it, clear of its other edges and of each other.
+//!    it, clear of its other edges and of each other. A feature a rail runs
+//!    through is ridden, or cut out of the strip ([`bites`]).
 //! 4. [`vertices`]: every end closed — by the one face across it. Strips that
 //!    meet at a corner are not built: stage 1 declines them.
 //! 5. [`assemble`]: the result built once, from the shrunk faces and the
@@ -21,6 +22,7 @@
 use super::*;
 
 mod assemble;
+mod bites;
 mod classify;
 mod sections;
 mod setbacks;
@@ -184,7 +186,7 @@ pub(super) fn crossed(body: &Body, edges: &[EdgeId], spec: BlendSpec, t: &Tolera
     rims.iter_mut().zip(sizes).any(|(rim, size)| {
         sections::run_past_ends(rim, size).is_some()
             && matches!(sections::strip(rim, size, t), Ok(Some(strip))
-                if setbacks::crosses(body, rim, &strip).unwrap_or(false))
+                if setbacks::crosses(body, rim, &strip, &[]).unwrap_or(false))
     })
 }
 
@@ -197,6 +199,7 @@ fn build(
 ) -> Result<Option<Body>, BlendError> {
     let mut strips = Vec::with_capacity(rims.len());
     let mut cuts = Vec::with_capacity(rims.len());
+    let mut bites = Vec::with_capacity(rims.len());
     for (rim, &size) in rims.iter_mut().zip(sizes) {
         if sections::run_past_ends(rim, size).is_none() {
             return Ok(None);
@@ -207,13 +210,14 @@ fn build(
         let Some(cut) = vertices::cuts(rim, &strip, t)? else {
             return Ok(None);
         };
+        bites.push(bites::bites(body, rim, &strip, size, t)?);
         cuts.push(cut);
         strips.push(strip);
     }
-    if !setbacks::clear(body, &rims, &strips, &cuts, t)? {
+    if !setbacks::clear(body, &rims, &strips, &cuts, &bites, t)? {
         return Ok(None);
     }
-    let Some(result) = assemble::assemble(body, &rims, &strips, &cuts, t)? else {
+    let Some(result) = assemble::assemble(body, (&rims, sizes), &strips, &cuts, &bites, t)? else {
         return Ok(None);
     };
     validate_result_like(&result, body, t)?;

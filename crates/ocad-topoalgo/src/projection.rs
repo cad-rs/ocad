@@ -57,9 +57,8 @@ fn curve_period(curve: &Curve3) -> f64 {
 /// that does not wrap.
 pub fn surface_periods(surface: &Surface) -> (f64, f64) {
     match surface {
-        Surface::Cylinder(_) | Surface::Cone(_) | Surface::Sphere(_) | Surface::Revolution(_) => {
-            (TAU, 0.0)
-        }
+        Surface::Cylinder(_) | Surface::Cone(_) | Surface::Sphere(_) => (TAU, 0.0),
+        Surface::Revolution(s) => (TAU, curve_period(&s.basis)),
         Surface::Torus(_) => (TAU, TAU),
         Surface::Extrusion(s) => (curve_period(&s.basis), 0.0),
         Surface::Spline(s) => (s.u_period().unwrap_or(0.0), s.v_period().unwrap_or(0.0)),

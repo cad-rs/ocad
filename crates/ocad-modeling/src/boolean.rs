@@ -5616,6 +5616,21 @@ fn face_uv_pieces_raw(
                     }
                     last_v = Some(p.uv.1.1);
                 }
+                // A meridian has no points off its own domain, where a torus
+                // or a periodic spline wraps by itself.
+                if let Surface::Revolution(turned) = &surface {
+                    let least = loop_pieces
+                        .iter()
+                        .flat_map(|p| [p.uv.0.1, p.uv.1.1])
+                        .fold(f64::INFINITY, f64::min);
+                    let turns = ((least - turned.v_domain().0) / period_v + 1.0e-9).floor();
+                    if turns.is_finite() {
+                        for p in &mut loop_pieces {
+                            p.uv.0.1 -= turns * period_v;
+                            p.uv.1.1 -= turns * period_v;
+                        }
+                    }
+                }
             }
             let start = pieces.len();
             pieces.extend(loop_pieces);

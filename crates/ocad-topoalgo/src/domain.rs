@@ -2271,11 +2271,26 @@ impl SweptFaceDomain {
         // The periodic axes: a revolution turns the full u circle, an
         // extrusion is u-periodic exactly when its basis curve is closed
         // (the rim-circle wall), and a torus is periodic in both angles.
+        // A spline is unrolled like them where its face has a seam whose sides
+        // nothing else tells apart.
+        let bare_seam = body.topo().face_loops(face).is_some_and(|loops| {
+            loops.iter().any(|loop_| {
+                loop_.uses.iter().enumerate().any(|(k, use_)| {
+                    loop_.uses[..k].iter().any(|other| other.edge == use_.edge)
+                        && !body
+                            .face_pcurves(face, use_.edge)
+                            .any(|pcurve| pcurve.sense.is_some())
+                })
+            })
+        });
         let (period_u, period_v) = match &surface {
-            Surface::Revolution(_)
-            | Surface::Sphere(_)
-            | Surface::Cylinder(_)
-            | Surface::Cone(_) => (Some(std::f64::consts::TAU), None),
+            Surface::Spline(s) if bare_seam => (s.u_period(), s.v_period()),
+            Surface::Revolution(s) => {
+                (Some(std::f64::consts::TAU), closed_carrier_period(&s.basis))
+            }
+            Surface::Sphere(_) | Surface::Cylinder(_) | Surface::Cone(_) => {
+                (Some(std::f64::consts::TAU), None)
+            }
             Surface::Extrusion(s) => (closed_carrier_period(&s.basis), None),
             Surface::Torus(_) => (Some(std::f64::consts::TAU), Some(std::f64::consts::TAU)),
             _ => (None, None),
@@ -2316,13 +2331,16 @@ impl SweptFaceDomain {
                             .face_pcurves(face, use_.edge)
                             .any(|pcurve| pcurve.sense.is_some())
                 });
+            let mut pole_run: Option<bool> = None;
             for use_ in &uses.uses {
                 let is_seam_cut = edge_counts.get(&use_.edge).copied().unwrap_or(0) > 1;
                 let edge_geometry = body.edge(use_.edge).map_err(|_| DomainError::Missing)?;
                 if edge_geometry.degenerated {
                     walked.push(use_.edge);
+                    pole_run = Some(use_.sense.is_forward());
                     continue;
                 }
+                let arrived_by = pole_run.take();
                 let edge_index = edges.len();
                 edges.push((edge_geometry.curve.clone(), edge_geometry.range));
                 loop_edges.push(edge_index);
@@ -2444,7 +2462,9 @@ impl SweptFaceDomain {
                 // nearest-branch rule has nothing to lean on: it takes the
                 // next branch eastward so the two meridian copies close
                 // the uv window around the whole period (the reference's
-                // two seam pcurves at u and u+2π).
+                // two seam pcurves at u and u+2π). A turned face's collapsed
+                // pole edge tells which way round the loop goes there, and it
+                // matters where a section has cut a notch into one side.
                 let pole_anchored = chain.last().is_some_and(|&(_, _, pole)| pole);
                 let first_pu = branched
                     .iter()
@@ -2465,7 +2485,9 @@ impl SweptFaceDomain {
                         };
                     }
                     if pole_anchored && walked.contains(&use_.edge) {
-                        turns += 1.0;
+                        let back =
+                            matches!(surface, Surface::Revolution(_)) && arrived_by == Some(false);
+                        turns += if back { -1.0 } else { 1.0 };
                     }
                     let shift = turns * p;
                     if shift.abs() > 1.0e-9 {
@@ -4043,6 +4065,12 @@ pub fn swept_loop_density_integral(
         _ => None,
     };
     let revolution = matches!(surface, Surface::Revolution(_));
+    // Integrated by parts, `-u f(v) dv`: on a meridian that closes, both uses
+    // of the seam read one `v`, and `F(v) du` cannot tell them apart. Equal
+    // to `integral` up to that, wherever the loop does not run round the axis.
+    let closed_meridian =
+        matches!(&surface, Surface::Revolution(s) if closed_carrier_period(&s.basis).is_some());
+    let mut by_parts = 0.0;
     let mut cursor: Option<f64> = None;
     let mut loop_start: Option<f64> = None;
     for use_ in uses {
@@ -4212,6 +4240,10 @@ pub fn swept_loop_density_integral(
                         table.at(v) * du_dt
                     };
                     acc += weight * direction * integrand;
+                    if closed_meridian {
+                        let density = su.cross(&sv).norm();
+                        by_parts -= weight * direction * u * density * dv_dt;
+                    }
                     prev_u = u;
                 }
                 // At a revolution pole the endpoint azimuth is undefined;
@@ -4231,6 +4263,9 @@ pub fn swept_loop_density_integral(
     if revolution {
         if let (Some(start), Some(end)) = (loop_start, cursor) {
             let winding = ((end - start) / tau).round();
+            if winding == 0.0 && closed_meridian {
+                return Ok(by_parts);
+            }
             if winding != 0.0 {
                 if let Some(pole_v) = revolution_pole_parameter(&surface) {
                     integral -= winding * tau * table.at(pole_v);

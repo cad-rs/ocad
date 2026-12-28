@@ -815,4 +815,132 @@ mod tests {
             }
         }
     }
+
+    /// A quarter turn of a closed spline: the wall meets itself along the
+    /// circle its profile starts on. It has its own area, and a block round
+    /// all of it cuts out all of it.
+    #[test]
+    fn part_of_a_turn_of_a_closed_spline_keeps_its_wall() {
+        let t = Tolerances::spike();
+        let half = [(5.0, 0.0), (5.0, 1.2), (4.0, 2.2), (2.0, 2.2), (1.0, 1.0)];
+        let mirrored = half.iter().rev().map(|&(x, y)| (x, -y));
+        let controls: Vec<_> = half
+            .iter()
+            .copied()
+            .chain(mirrored)
+            .map(|(x, y): (f64, f64)| nalgebra::Vector4::new(x, y, 0.0, 1.0))
+            .collect();
+        let knots = (0..14).map(|k| f64::from((k - 3).clamp(0, 7))).collect();
+        let wall = ocad_geom::BSplineCurve::try_new(3, knots, controls).unwrap();
+        let steps = 6000;
+        let at = |k: usize| wall.point(7.0 * k as f64 / f64::from(steps)).unwrap();
+        let round: f64 = (0..steps as usize)
+            .map(|k| (at(k), at(k + 1)))
+            .map(|(a, b)| 0.5 * (a.x + b.x) * (b - a).norm())
+            .sum();
+        let profile = xz(vec![vec![Curve2::Spline(wall.clone())]]);
+        let quarter = revolve(&profile, Point3::origin(), Vector3::z(), PI / 2.0, &t).unwrap();
+        let caps: f64 = (0..steps as usize)
+            .map(|k| (at(k), at(k + 1)))
+            .map(|(a, b)| 0.5 * (a.x * b.y - a.y * b.x))
+            .sum();
+        let area = ocad_topoalgo::solid_area(&quarter, SolidId(0), &t).unwrap();
+        let want = 2.0 * caps.abs() + PI / 2.0 * round;
+        assert!((area - want).abs() < 1.0e-4, "{area} against {want}");
+
+        let square = |a: f64, b: f64| {
+            vec![
+                line([a, a], [b, a]),
+                line([b, a], [b, b]),
+                line([b, b], [a, b]),
+                line([a, b], [a, a]),
+            ]
+        };
+        let options = crate::operations::ExtrudeOptions::default();
+        let volume = |body: &ocad_brep::Body| -> f64 {
+            (0..body.topo().len_solids())
+                .map(|k| ocad_topoalgo::solid_volume(body, SolidId(k as u32), &t).unwrap())
+                .sum()
+        };
+        let whole = volume(&quarter);
+        let base =
+            |z: f64| Plane::try_new(Point3::new(0.0, 0.0, z), Vector3::x(), Vector3::y()).unwrap();
+        let block = Profile::new(base(-8.0), vec![square(-8.0, 8.0)]);
+        let block = crate::operations::extrude(&block, Vector3::z(), 16.0, &options, &t).unwrap();
+        let common =
+            crate::boolean_with_builder(crate::BoolOp::Common, &quarter, &block, &t).unwrap();
+        assert!((volume(&common) - whole).abs() < 1.0e-7);
+        // The upper and the lower half of it.
+        let upper = Profile::new(base(0.0), vec![square(-8.0, 8.0)]);
+        let upper = crate::operations::extrude(&upper, Vector3::z(), 8.0, &options, &t).unwrap();
+        for op in [crate::BoolOp::Common, crate::BoolOp::Cut] {
+            let half = crate::boolean_with_builder(op, &quarter, &upper, &t).unwrap();
+            assert!((volume(&half) - 0.5 * whole).abs() < 1.0e-6, "{op:?}");
+        }
+    }
+
+    /// Caps of an ellipsoid about a leaning axis, cut by planes every way: a
+    /// linear map takes them to caps of a ball.
+    #[test]
+    fn a_plane_cuts_its_cap_off_an_ellipsoid() {
+        let t = Tolerances::spike();
+        let (wide, tall) = (6.0, 3.0);
+        let frame = nalgebra::Rotation3::from_euler_angles(0.4, 1.1, -0.7);
+        let [x, y, z] = [Vector3::x(), Vector3::y(), Vector3::z()].map(|v| frame * v);
+        let centre = Point3::new(-4.5, -0.3, 1.0);
+        let at = |x: f64, y: f64, w: f64| nalgebra::Vector4::new(x, y, 0.0, w);
+        let arc = |from: [f64; 2], over: [f64; 2], to: [f64; 2]| {
+            let controls = vec![
+                at(from[0], from[1], 1.0),
+                at(over[0], over[1], 0.5_f64.sqrt()),
+                at(to[0], to[1], 1.0),
+            ];
+            let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+            Curve2::Spline(ocad_geom::BSplineCurve::try_new(2, knots, controls).unwrap())
+        };
+        let outline = vec![
+            arc([0.0, -tall], [wide, -tall], [wide, 0.0]),
+            arc([wide, 0.0], [wide, tall], [0.0, tall]),
+            line([0.0, tall], [0.0, -tall]),
+        ];
+        let profile = Profile::new(Plane::try_new(centre, x, y).unwrap(), vec![outline]);
+        let ball = revolve(&profile, centre, y, TAU, &t).unwrap();
+        let volume = |body: &ocad_brep::Body| -> f64 {
+            (0..body.topo().len_solids())
+                .map(|k| ocad_topoalgo::solid_volume(body, SolidId(k as u32), &t).unwrap())
+                .sum()
+        };
+        let whole = 4.0 / 3.0 * PI * wide * wide * tall;
+        assert!((volume(&ball) - whole).abs() < 1.0e-7);
+        let mut bad = Vec::new();
+        for k in [0, 3, 5, 7, 9] {
+            let turn = 2.4 * f64::from(k);
+            let up: f64 = -0.9 + 0.16 * f64::from(k);
+            let flat = (1.0 - up * up).sqrt();
+            let normal = x * (flat * turn.cos()) + z * (flat * turn.sin()) + y * up;
+            let reach = (wide * wide * flat * flat + tall * tall * up * up).sqrt();
+            let off = 0.25 * (1.7 * f64::from(k)).sin();
+            let side = normal.cross(&Vector3::new(0.3, -0.2, 0.9)).normalize();
+            let ahead = normal.cross(&side);
+            let from = centre + normal * (off * reach) - (side + ahead) * 9.0;
+            let base = Plane::try_new(from, side, ahead).unwrap();
+            let square = vec![
+                line([0.0, 0.0], [18.0, 0.0]),
+                line([18.0, 0.0], [18.0, 18.0]),
+                line([18.0, 18.0], [0.0, 18.0]),
+                line([0.0, 18.0], [0.0, 0.0]),
+            ];
+            let options = crate::operations::ExtrudeOptions::default();
+            let square = Profile::new(base, vec![square]);
+            let block = crate::operations::extrude(&square, normal, 9.0, &options, &t).unwrap();
+            let cap = crate::boolean_with_builder(crate::BoolOp::Common, &ball, &block, &t)
+                .map_or(f64::NAN, |cap| volume(&cap));
+            let expected = whole * 0.25 * (1.0 - off).powi(2) * (2.0 + off);
+            if (cap - expected).abs() < 1.0e-7 {
+                continue;
+            }
+            bad.push((k, up, cap, expected));
+        }
+        assert!(bad.is_empty(), "{bad:?}");
+    }
 }

@@ -25,6 +25,7 @@ pub mod query;
 pub mod resolution;
 mod ruled;
 pub mod shrink;
+mod turned;
 
 pub use crate::domain::{
     DomainError, DomainSide, FaceDomainCache, SweptFaceDomain, angle_in_range, count_ray_crossing,

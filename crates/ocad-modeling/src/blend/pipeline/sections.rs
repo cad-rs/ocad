@@ -123,6 +123,32 @@ pub(super) struct Strip {
 }
 
 impl Strip {
+    /// The section the strip ends with, over `v`.
+    pub fn last(&self, size: Size) -> Option<Curve3> {
+        let rows = across(self.stations.last()?, size, self.arcs)?;
+        let degree = size.degree();
+        let mut knots = vec![0.0; degree + 1];
+        if self.arcs == 2 {
+            knots.extend([0.5; 2]);
+        }
+        knots.extend(vec![1.0; degree + 1]);
+        let controls = rows
+            .iter()
+            .map(|p| Vector4::new(p.x / p.w, p.y / p.w, p.z / p.w, p.w))
+            .collect();
+        BSplineCurve::try_new(degree, knots, controls)
+            .map(Curve3::Spline)
+            .ok()
+    }
+
+    /// The outward normal's rough direction halfway along a rolling ball's
+    /// strip, with that place.
+    pub fn outward(&self, convex: bool) -> Option<(f64, Vector3<f64>)> {
+        let station = &self.stations[self.stations.len() / 2];
+        let out = self.surface.point(station.x, 0.5).ok()? - station.center;
+        Some((station.x, if convex { out } else { -out }))
+    }
+
     /// Whether `q` lies between the edge and the strip.
     pub fn swallows(&self, q: Point3<f64>) -> bool {
         // `p` along `a` and `b`, by least squares in their plane.
@@ -148,6 +174,16 @@ impl Strip {
             let (s, t) = parts(q - hub, a - hub, b - hub);
             s > 0.0 && t > 0.0 && (q - hub).norm() > (a - hub).norm()
         })
+    }
+
+    /// The place of the station whose contact on the side is nearest `q`.
+    pub fn nearest(&self, side: usize, q: Point3<f64>) -> Option<f64> {
+        let far = |station: &Station| (q - station.contacts[side]).norm_squared();
+        let nearest = self
+            .stations
+            .iter()
+            .min_by(|a, b| far(a).total_cmp(&far(b)));
+        nearest.map(|station| station.x)
     }
 
     /// Whether `q`, a point of the side's face, lies between edge and rail.
@@ -207,7 +243,11 @@ pub(super) fn strip(rim: &Rim, size: Size, t: &Tolerances) -> Result<Option<Stri
         crossings.push(x);
     }
     check_advance(rim, start, &stations)?;
-    fit(rim, size, start, stations, crossings, t).map(Some)
+    let mut strip = fit(size, rim.ends.is_none(), stations, t, |a, b, x| {
+        solve(rim, size, start, x, between(a, b, x))
+    })?;
+    strip.crossings = crossings;
+    Ok(Some(strip))
 }
 
 /// Stations once round the rim from `start`, the last on the first.
@@ -613,6 +653,83 @@ fn spoke_crossing(rim: &Rim, size: Size, spoke: &Spoke, coarse: &[Station]) -> O
     })
 }
 
+/// The strip of a ball that rolls on `side`'s fellow while it rides an edge
+/// where `side`'s own face ends. `edge` gives the edge's point and tangent
+/// over `[0, 1]`, and `seed` the other contact where the ride begins. `None`
+/// where the ball cannot follow the edge.
+pub(super) fn ridden(
+    rim: &Rim,
+    radius: f64,
+    side: usize,
+    edge: impl Fn(f64) -> Option<(Point3<f64>, Vector3<f64>)>,
+    seed: (f64, f64),
+    t: &Tolerances,
+) -> Option<Strip> {
+    let other = 1 - side;
+    let on = &rim.sides[other];
+    let reach = if rim.convex { -radius } else { radius };
+    let solve = |x: f64, mut uv: (f64, f64)| -> Option<Station> {
+        let (point, tangent) = edge(x)?;
+        let slack = 1.0e-10 * (1.0 + point.coords.norm() + radius);
+        let mut miss = f64::INFINITY;
+        for _ in 0..60 {
+            let (hub, du, dv) = offset_partials(on, uv, reach)?;
+            let arm = hub - point;
+            let f = arm.dot(&tangent);
+            let g = 0.5 * (arm.norm_squared() / radius - radius);
+            let now = f.hypot(g);
+            if now >= miss && now <= slack {
+                break;
+            }
+            miss = now;
+            let (fu, fv) = (du.dot(&tangent), dv.dot(&tangent));
+            let (gu, gv) = (arm.dot(&du) / radius, arm.dot(&dv) / radius);
+            let det = fu * gv - fv * gu;
+            if det.abs() <= 1.0e-14 * (du.norm() * dv.norm()) {
+                return None;
+            }
+            let (su, sv) = ((fv * g - gv * f) / det, (gu * f - fu * g) / det);
+            let limit = (0.5 * radius / (du * su + dv * sv).norm()).min(1.0);
+            uv = (uv.0 + su * limit, uv.1 + sv * limit);
+        }
+        let center = offset_partials(on, uv, reach)?.0;
+        let arm = center - point;
+        if arm.dot(&tangent).abs() > slack || (arm.norm() - radius).abs() > slack {
+            return None;
+        }
+        let mut contacts = [point; 2];
+        contacts[other] = on.partials(uv)?.0;
+        Some(Station {
+            x,
+            edge_point: point,
+            uv: [uv; 2],
+            contacts,
+            center,
+        })
+    };
+    let mut stations = vec![solve(0.0, seed)?];
+    for k in 1..=COARSE {
+        let last = &stations[k - 1];
+        let next = solve(k as f64 / COARSE as f64, last.uv[other])?;
+        // Neither the ball nor its contact turns back.
+        if k > 1 {
+            let before = &stations[k - 2];
+            let back = |at: fn(&Station, usize) -> Point3<f64>| {
+                let (a, b, c) = (at(before, other), at(last, other), at(&next, other));
+                (b - a).dot(&(c - b)) <= 0.0
+            };
+            if back(|s, side| s.contacts[side]) || back(|s, _| s.center) {
+                return None;
+            }
+        }
+        stations.push(next);
+    }
+    fit(Size::Ball(radius), false, stations, t, |a, b, x| {
+        solve(x, between(a, b, x)[other])
+    })
+    .ok()
+}
+
 /// Refuses a strip that folds: a contact running back against the edge.
 fn check_advance(rim: &Rim, start: f64, stations: &[Station]) -> Result<(), BlendError> {
     for pair in stations.windows(2) {
@@ -697,12 +814,11 @@ fn section_point(rows: &[Vector4<f64>], v: f64) -> Point3<f64> {
 /// Interpolates the stations, adding more where the strip misses the exact
 /// section between two of them.
 fn fit(
-    rim: &Rim,
     size: Size,
-    start: f64,
+    closed: bool,
     mut stations: Vec<Station>,
-    crossings: Vec<f64>,
     t: &Tolerances,
+    solve: impl Fn(&Station, &Station, f64) -> Option<Station>,
 ) -> Result<Strip, BlendError> {
     let widest = stations
         .iter()
@@ -720,7 +836,7 @@ fn fit(
     let target = 1.0e-10 * (1.0 + reach);
     let mut middles: BTreeMap<u64, Station> = BTreeMap::new();
     loop {
-        let (surface, rails, seam) = interpolate(&stations, size, arcs, rim.ends.is_none())?;
+        let (surface, rails, seam) = interpolate(&stations, size, arcs, closed)?;
         let mut error = 0.0_f64;
         let mut added = Vec::new();
         for pair in stations.windows(2) {
@@ -728,10 +844,9 @@ fn fit(
             let middle = match middles.get(&x.to_bits()) {
                 Some(middle) => middle.clone(),
                 None => {
-                    let middle = solve(rim, size, start, x, between(&pair[0], &pair[1], x))
-                        .ok_or_else(|| {
-                            BlendError::Degenerate("the blend section was lost".to_string())
-                        })?;
+                    let middle = solve(&pair[0], &pair[1], x).ok_or_else(|| {
+                        BlendError::Degenerate("the blend section was lost".to_string())
+                    })?;
                     middles.insert(x.to_bits(), middle.clone());
                     middle
                 }
@@ -765,7 +880,7 @@ fn fit(
                 surface,
                 rails,
                 seam,
-                crossings,
+                crossings: Vec::new(),
                 error,
                 flat: !round,
                 arcs,

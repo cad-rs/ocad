@@ -264,3 +264,165 @@ fn a_smooth_round_follows_its_section() {
     let ball = (1.0 - FRAC_PI_4) * r * r * 8.0;
     assert!((taken / ball - 1.0).abs() < 1.0e-3, "{taken} {ball}");
 }
+
+/// A rod of radius `r` along x from `from`.
+fn rod(from: Vector3<f64>, r: f64, length: f64) -> Body {
+    let turn = Matrix3::from_columns(&[Vector3::y(), Vector3::z(), Vector3::x()]);
+    ocad_build::transformed_body(
+        &cylinder_solid(r, length).unwrap(),
+        &ocad_math::Rigid3::new(turn, from),
+    )
+}
+
+fn line(a: [f64; 2], b: [f64; 2]) -> ocad_geom::Curve2 {
+    let (a, b) = (nalgebra::Point2::from(a), nalgebra::Point2::from(b));
+    ocad_geom::Curve2::Trimmed(Box::new(ocad_geom::TrimmedCurve2 {
+        basis: ocad_geom::Curve2::Line(ocad_geom::Line2::try_new(a, b - a).unwrap()),
+        u1: 0.0,
+        u2: (b - a).norm(),
+        sense: true,
+    }))
+}
+
+fn prism(
+    base: ocad_geom::Plane,
+    outline: Vec<ocad_geom::Curve2>,
+    along: Vector3<f64>,
+    height: f64,
+) -> Body {
+    let profile = crate::Profile::new(base, vec![outline]);
+    let options = crate::ExtrudeOptions::default();
+    crate::extrude(&profile, along, height, &options, &t()).unwrap()
+}
+
+/// A round whose rail would run through a hole's rim or a rod's root rides it
+/// instead. The volumes are the ones the conformance suite integrates.
+#[test]
+fn a_ball_rides_the_rim_that_stands_in_its_way() {
+    let foot = |p: Point3<f64>| (p.x - 12.0).abs() < 1.0e-9 && p.z.abs() < 1.0e-9;
+    let rod = rod(Vector3::new(9.0, 6.0, 3.25), 2.5, 8.0);
+    let spec = BlendSpec::Fillet { radius: 1.5 };
+
+    let block = ocad_build::prim::box_solid([0.0; 3], 12.0, 12.0, 9.0).unwrap();
+    let body = boolean_with_builder(BoolOp::Fuse, &block, &rod, &t()).unwrap();
+    let round = run(&body, &rims(&body, foot), spec);
+    assert!((volume(&round) - 1_388.789_471_805).abs() < 1.0e-6);
+
+    // The plate and the wall in one outline, for whole faces at the ends.
+    let base = ocad_geom::Plane::try_new(Point3::origin(), Vector3::x(), Vector3::z()).unwrap();
+    let corners = [
+        [0.0, -4.0],
+        [24.0, -4.0],
+        [24.0, 0.0],
+        [15.0, 0.0],
+        [15.0, 9.0],
+        [12.0, 9.0],
+        [12.0, 0.0],
+        [0.0, 0.0],
+    ];
+    let outline = (0..8)
+        .map(|k| line(corners[k], corners[(k + 1) % 8]))
+        .collect();
+    let plate = prism(base, outline, Vector3::y(), 12.0);
+    let body = boolean_with_builder(BoolOp::Cut, &plate, &rod, &t()).unwrap();
+    let round = run(&body, &rims(&body, foot), spec);
+    assert!((volume(&round) - 1_422.480_436_365).abs() < 1.0e-6);
+}
+
+/// The same on a wall bowed in plan.
+#[test]
+fn a_ball_rides_a_rods_root_on_a_bowed_wall() {
+    let at = |x: f64, y: f64| nalgebra::Vector4::new(x, y, 0.0, 1.0);
+    let bow = ocad_geom::BSplineCurve::try_new(
+        2,
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        vec![at(10.0, 0.0), at(10.9, 5.0), at(10.0, 10.0)],
+    )
+    .unwrap();
+    let base = ocad_geom::Plane::try_new(Point3::origin(), Vector3::x(), Vector3::y()).unwrap();
+    let outline = vec![
+        line([0.0, 1.8], [10.0, 0.0]),
+        ocad_geom::Curve2::Spline(bow),
+        line([10.0, 10.0], [0.0, 8.2]),
+        line([0.0, 8.2], [0.0, 1.8]),
+    ];
+    let room = prism(base, outline, Vector3::z(), 8.0);
+    let rod = rod(Vector3::new(7.45, 5.0, 2.5), 2.0, 10.0);
+    let body = boolean_with_builder(BoolOp::Fuse, &room, &rod, &t()).unwrap();
+    let edges = rims(&body, |p| {
+        p.z.abs() < 1.0e-9 && p.x > 10.0 - 1.0e-9 && p.x < 10.6
+    });
+    assert_eq!(edges.len(), 1);
+    run(&body, &edges, BlendSpec::Fillet { radius: 1.0 });
+    // An older construction would take it for a wall with nothing on it.
+    let round = crate::fillet(&body, &edges, 1.0, &t()).unwrap();
+    let volume = volume(&round);
+    assert!((volume - 766.183_295_928).abs() < 1.0e-5, "{volume}");
+
+    // The other way round: the ball outside, on the rim of a bore. The pocket's
+    // end faces look back along the rim.
+    let tub = ocad_build::transformed_body(
+        &ocad_build::prim::box_solid([0.0; 3], 16.0, 14.0, 11.0).unwrap(),
+        &ocad_math::Rigid3::new(Matrix3::identity(), Vector3::new(-2.0, -2.0, -3.0)),
+    );
+    let body = boolean_with_builder(BoolOp::Cut, &tub, &body, &t()).unwrap();
+    let edges = rims(&body, |p| {
+        p.z.abs() < 1.0e-9 && p.x > 10.0 - 1.0e-9 && p.x < 10.6
+    });
+    let round = crate::fillet(&body, &edges, 1.0, &t()).unwrap();
+    let filled = self::volume(&round) - self::volume(&body);
+    assert!((filled - 2.007_493_041).abs() < 1.0e-5, "{filled}");
+}
+
+/// A strip that closes on a seam with no curves of its own to tell the seam's
+/// two sides apart.
+#[test]
+fn a_turned_spline_ring_knows_its_inside_once_rounded() {
+    let controls = [
+        (11.030056647916, 6.597754053302),
+        (10.569401310833, 6.529342965611),
+        (9.236067977500, 6.018104902425),
+        (6.763932022500, 6.018104902425),
+        (4.763932022500, 6.784961997204),
+        (4.000000000000, 6.428571428571),
+        (4.763932022500, 4.097943701010),
+        (6.763932022500, 1.670417970790),
+        (9.236067977500, 1.670417970790),
+        (11.236067977500, 4.097943701010),
+        (12.000000000000, 6.428571428571),
+        (11.490711985000, 6.666165140993),
+        (11.030056647916, 6.597754053302),
+    ]
+    .map(|(x, y)| nalgebra::Vector4::new(x, y, 0.0, 1.0));
+    let knots = (0..17).map(|k| f64::from((k - 3).clamp(0, 10))).collect();
+    let loop_ = ocad_geom::BSplineCurve::try_new(3, knots, controls.to_vec()).unwrap();
+    let base = ocad_geom::Plane::try_new(Point3::origin(), Vector3::x(), Vector3::z()).unwrap();
+    let profile =
+        crate::operations::Profile::new(base, vec![vec![ocad_geom::Curve2::Spline(loop_)]]);
+    let ring =
+        crate::operations::revolve(&profile, Point3::origin(), Vector3::z(), TAU, &t()).unwrap();
+    let level = 4.193_641_194_608_181;
+    let block = ocad_build::transformed_body(
+        &ocad_build::prim::box_solid([0.0; 3], 40.0, 40.0, 20.0).unwrap(),
+        &ocad_math::Rigid3::new(
+            Matrix3::identity(),
+            Vector3::new(-20.0, -20.0, level - 20.0),
+        ),
+    );
+    let body = boolean_with_builder(BoolOp::Common, &ring, &block, &t()).unwrap();
+    let edges = rims(&body, |p| (p.z - level).abs() < 1.0e-7);
+    assert_eq!(edges.len(), 2);
+    for &edge in &edges {
+        let round = crate::fillet(&body, &[edge], 0.5, &t()).unwrap();
+        for (point, want) in [
+            ([2.0, 0.5, 3.6], "Outside"),
+            ([9.0, 0.5, 3.6], "Inside"),
+            ([0.0, 9.7, 3.7], "Inside"),
+            ([1.0, -2.8, 3.9], "Outside"),
+        ] {
+            let p = Point3::from(point);
+            let class = ocad_topoalgo::classify_point(&round, SolidId(0), p, &t()).unwrap();
+            assert_eq!(format!("{class:?}"), want, "{point:?}");
+        }
+    }
+}
