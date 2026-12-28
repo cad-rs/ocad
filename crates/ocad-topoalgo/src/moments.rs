@@ -329,7 +329,9 @@ impl Rule {
 
     /// The integral of `f` from `a` to `b` (either order), split into
     /// panels of at most `span` and bisected until each panel agrees with
-    /// its halves.
+    /// its halves. Without a `span` the integrand is a polynomial of low
+    /// degree: one panel is exact, and halves would only differ by rounding,
+    /// which can stay above the agreement down to the deepest level.
     fn integrate(
         &self,
         a: f64,
@@ -363,7 +365,11 @@ impl Rule {
                     x0 + step
                 };
                 let (whole, _) = self.panel(x0, x1, f)?;
-                let piece = self.refine(x0, x1, whole, 0, f)?;
+                let piece = if span.is_some() {
+                    self.refine(x0, x1, whole, 0, f)?
+                } else {
+                    whole
+                };
                 add_scaled(&mut total, &piece, 1.0);
             }
         }
@@ -664,10 +670,40 @@ impl<'a> Carrier<'a> {
         reference: Point3<f64>,
         rule: &Rule,
     ) -> Result<Density, MomentError> {
+        if matches!(self.surface, Surface::Revolution(_)) {
+            return self.along_turn((a, b), v, reference);
+        }
         let breaks = Self::breaks(&self.knots_u, self.period_u, a, b);
         rule.integrate(a, b, self.span(self.linear_u), &breaks, &mut |u| {
             self.density_at(u, v, reference)
         })
+    }
+
+    /// [`Self::along_u`] round an axis: a point there and the normal turn
+    /// with the angle, so the densities hold no harmonic beyond the third and
+    /// a few samples give their antiderivative exactly.
+    fn along_turn(
+        &self,
+        (a, b): (f64, f64),
+        v: f64,
+        reference: Point3<f64>,
+    ) -> Result<Density, MomentError> {
+        const SAMPLES: usize = 12;
+        const HARMONICS: usize = 3;
+        use ocad_math::deterministic::sin;
+        let mut total = [0.0; COMPONENTS];
+        for k in 0..SAMPLES {
+            let u = std::f64::consts::TAU * k as f64 / SAMPLES as f64;
+            // The antiderivative's share of this sample.
+            let mut share = b - a;
+            for m in 1..=HARMONICS {
+                let m = m as f64;
+                share += 2.0 / m * (sin(m * (b - u)) - sin(m * (a - u)));
+            }
+            let value = self.density_at(u, v, reference)?;
+            add_scaled(&mut total, &value, share / SAMPLES as f64);
+        }
+        Ok(total)
     }
 
     /// `integral_{a}^{b} f(u, y) dy` along `v`.
@@ -954,7 +990,10 @@ impl<'a> Carrier<'a> {
             && walks.iter().all(|w| w.poles.is_empty())
             && !jumps(|node| node.du)
             && (self.knots_v.len() < self.knots_u.len() || jumps(|node| node.dv));
-        if closed_u && net_v == 0 && !(crosses_pole && closed_v) && !across_v {
+        // Along its rulings an extruded wall's density is a polynomial; across
+        // them it breaks at every knot of the basis.
+        let ruled = matches!(self.surface, Surface::Extrusion(_)) && closed_v && net_u == 0;
+        if closed_u && net_v == 0 && !(crosses_pole && closed_v) && !across_v && !ruled {
             // `integral f du dv = loop integral of P dv`, `P = integral f du`.
             for walk in &walks {
                 for node in walk.nodes.iter().filter(|node| node.dv != 0.0) {

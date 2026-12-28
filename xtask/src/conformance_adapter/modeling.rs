@@ -8,7 +8,8 @@
 
 use super::*;
 
-use ocad_geom::{Circle2, Curve2, Line2, Plane, TrimmedCurve2};
+use nalgebra::{Point2, Vector4};
+use ocad_geom::{BSplineCurve, Circle2, Curve2, Line2, Plane, TrimmedCurve2};
 use ocad_modeling::{
     BlendError, ChamferRequest, ChamferSpec, ExtrudeOptions, OffsetError, OffsetJoin,
     OffsetOptions, OperationError, Profile, ShellOptions, ThickenSide,
@@ -80,7 +81,7 @@ fn operation_refusal(error: OperationError) -> Refusal {
     }
 }
 
-fn point2(value: &Value, what: &str) -> Result<nalgebra::Point2<f64>, Refusal> {
+fn point2(value: &Value, what: &str) -> Result<Point2<f64>, Refusal> {
     let pair = value
         .as_array()
         .filter(|pair| pair.len() == 2)
@@ -88,7 +89,7 @@ fn point2(value: &Value, what: &str) -> Result<nalgebra::Point2<f64>, Refusal> {
     let x = pair[0].as_f64();
     let y = pair[1].as_f64();
     match (x, y) {
-        (Some(x), Some(y)) if x.is_finite() && y.is_finite() => Ok(nalgebra::Point2::new(x, y)),
+        (Some(x), Some(y)) if x.is_finite() && y.is_finite() => Ok(Point2::new(x, y)),
         _ => Err(Refusal::invalid(format!(
             "{what} is not a point of two finite numbers"
         ))),
@@ -100,6 +101,137 @@ fn arc_number(arc: &Value, key: &str) -> Result<f64, Refusal> {
         .and_then(Value::as_f64)
         .filter(|value| value.is_finite())
         .ok_or_else(|| Refusal::invalid(format!("arc `{key}` is not a finite number")))
+}
+
+/// The two ends of a segment and the corner between them.
+fn legs(segment: &Value) -> Result<[Point2<f64>; 3], Refusal> {
+    let at = |key: &str| point2(segment.get(key).unwrap_or(&Value::Null), key);
+    Ok([at("a")?, at("apex")?, at("b")?])
+}
+
+/// A rational Bézier curve over points and their weights.
+fn bezier(controls: &[(Point2<f64>, f64)]) -> Result<Curve2, Refusal> {
+    let degree = controls.len() - 1;
+    let mut knots = vec![0.0; degree + 1];
+    knots.extend(vec![1.0; degree + 1]);
+    let controls = controls
+        .iter()
+        .map(|(p, w)| Vector4::new(p.x, p.y, 0.0, *w));
+    BSplineCurve::try_new(degree, knots, controls.collect())
+        .map(Curve2::Spline)
+        .map_err(|_| Refusal::invalid("a segment's weights make no curve"))
+}
+
+/// The product of two polynomials in Bernstein form.
+fn bernstein_product(a: &[f64], b: &[f64]) -> Vec<f64> {
+    let choose = |n: usize, k: usize| (0..k).fold(1.0, |c, i| c * (n - i) as f64 / (i + 1) as f64);
+    let (m, n) = (a.len() - 1, b.len() - 1);
+    let mut product = vec![0.0; m + n + 1];
+    for (i, x) in a.iter().enumerate() {
+        for (j, y) in b.iter().enumerate() {
+            product[i + j] += x * y * choose(m, i) * choose(n, j) / choose(m + n, i + j);
+        }
+    }
+    product
+}
+
+/// A blend section, over the common denominator of its two legs' shares.
+fn blend_section(section: &Value) -> Result<Curve2, Refusal> {
+    let [a, apex, b] = legs(section)?;
+    let w = arc_number(section, "w")?;
+    let order = section
+        .get("order")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| (1..=8).contains(n))
+        .ok_or_else(|| Refusal::unsupported("a blend section of this order"))?;
+    let rest = 1.0 - w;
+    let mut first = vec![0.0; order + 2];
+    first[0] = 1.0;
+    let last: Vec<f64> = first.iter().rev().copied().collect();
+    let both: Vec<f64> = first.iter().zip(&last).map(|(a, b)| a + b).collect();
+    let (d1, d2) = ([rest, 1.0], [1.0, rest]);
+    let weights = bernstein_product(&bernstein_product(&both, &d1), &d2);
+    let toward_a = bernstein_product(&bernstein_product(&first, &[rest, 0.0]), &d2);
+    let toward_b = bernstein_product(&bernstein_product(&last, &[0.0, rest]), &d1);
+    let controls: Vec<_> = (0..weights.len())
+        .map(|k| {
+            let arm = (a - apex) * toward_a[k] + (b - apex) * toward_b[k];
+            (apex + arm / weights[k], weights[k])
+        })
+        .collect();
+    bezier(&controls)
+}
+
+/// One period of a periodic spline as a clamped one.
+fn periodic_spline(spline: &Value) -> Result<Curve2, Refusal> {
+    let malformed = |what: &str| Refusal::invalid(format!("a spline's {what}"));
+    let list = |key: &str| {
+        spline
+            .get(key)
+            .and_then(Value::as_array)
+            .ok_or_else(|| malformed(&format!("`{key}` is not a list")))
+    };
+    let degree = spline
+        .get("degree")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n >= 1)
+        .ok_or_else(|| malformed("degree is not a positive integer"))?;
+    let mut knots = list("knots")?
+        .iter()
+        .map(|k| k.as_f64().ok_or_else(|| malformed("knot is not a number")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut controls = list("ctrl")?
+        .iter()
+        .map(|p| point2(p, "a spline's control point"))
+        .collect::<Result<Vec<_>, _>>()?;
+    if controls.len() < 2 * degree
+        || knots.len() != controls.len() + degree + 1
+        || knots.windows(2).any(|k| k[0] > k[1])
+    {
+        return Err(malformed("knots do not fit its control points"));
+    }
+    let (from, to) = (knots[degree], knots[controls.len()]);
+    for end in [from, to] {
+        let held = knots.iter().filter(|&&k| k == end).count();
+        for _ in held..degree {
+            insert_knot(degree, &mut knots, &mut controls, end);
+        }
+    }
+    let first = knots.partition_point(|&k| k <= from);
+    let last = knots.partition_point(|&k| k < to);
+    // The control a full end knot sits on, and the inner knots between.
+    let mut period = vec![from; degree + 1];
+    period.extend(&knots[first..last]);
+    period.extend(vec![to; degree + 1]);
+    let start = first - degree - 1;
+    let count = period.len() - degree - 1;
+    let controls = controls[start..start + count]
+        .iter()
+        .map(|p| Vector4::new(p.x, p.y, 0.0, 1.0))
+        .collect();
+    BSplineCurve::try_new(degree, period, controls)
+        .map(Curve2::Spline)
+        .map_err(|_| malformed("knots make no curve"))
+}
+
+/// Adds `knot` once more without moving the curve (Boehm).
+fn insert_knot(degree: usize, knots: &mut Vec<f64>, controls: &mut Vec<Point2<f64>>, knot: f64) {
+    let span = knots.partition_point(|&k| k <= knot) - 1;
+    let mut next = Vec::with_capacity(controls.len() + 1);
+    for i in 0..=controls.len() {
+        next.push(if i + degree <= span {
+            controls[i]
+        } else if i > span || i == controls.len() {
+            controls[i - 1]
+        } else {
+            let f = (knot - knots[i]) / (knots[i + degree] - knots[i]);
+            controls[i - 1] + (controls[i] - controls[i - 1]) * f
+        });
+    }
+    knots.insert(span + 1, knot);
+    *controls = next;
 }
 
 /// One wire profile segment as a trimmed 2D carrier.
@@ -140,12 +272,16 @@ fn profile_segment(segment: &Value) -> Result<Curve2, Refusal> {
             sense,
         })));
     }
-    for kind in ["spline", "conic", "gn"] {
-        if segment.get(kind).is_some() {
-            return Err(Refusal::unsupported(format!(
-                "extrude takes line and arc profile segments, not {kind}"
-            )));
-        }
+    if let Some(spline) = segment.get("spline") {
+        return periodic_spline(spline);
+    }
+    if let Some(conic) = segment.get("conic") {
+        let [a, apex, b] = legs(conic)?;
+        let w = arc_number(conic, "w")?;
+        return bezier(&[(a, 1.0), (apex, w), (b, 1.0)]);
+    }
+    if let Some(section) = segment.get("gn") {
+        return blend_section(section);
     }
     Err(Refusal::invalid(format!(
         "{segment} is not a profile segment"
@@ -529,9 +665,10 @@ mod tests {
         ] {
             assert_eq!(refused(&mut adapter, request), RefusalKind::Invalid);
         }
+        // A spline with no controls is no curve.
         let spline = json!({"cmd": "extrude", "frame": frame(), "height": 1.0,
             "profile": [[{"spline": {"degree": 3, "knots": [], "ctrl": []}}]]});
-        assert_eq!(refused(&mut adapter, spline), RefusalKind::Unsupported);
+        assert_eq!(refused(&mut adapter, spline), RefusalKind::Invalid);
     }
 
     /// The protocol's lathe: the example ring, a ball from a half disc and

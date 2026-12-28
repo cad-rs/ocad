@@ -1808,141 +1808,11 @@ impl Split {
     }
 }
 
+type BoundaryArcs = Vec<Vec<(f64, f64)>>;
+
 /// Stage 1 (face pairs through the closed-form dispatch, section curves
 /// trimmed, edge-face hits collected) fused with stage 2 (vertex pool and
 /// piece tables) so the piece numbering is fixed at construction.
-/// Exact section curves between a linear extrusion and a plane: an affine
-/// slice of the extrusion basis when the plane crosses the extrusion
-/// direction (`n . dir != 0`), and lines along the extrusion direction
-/// through the basis/plane crossings when the plane is parallel to it.
-/// `None` leaves an unsupported case to the generic surface-pair ladder.
-fn extrusion_plane_curves(
-    extrusion: &ocad_brep::ExtrusionSurface,
-    plane: &ocad_geom::Plane,
-    t: &Tolerances,
-) -> Option<Vec<SectionCurve>> {
-    let dir = extrusion.dir;
-    let normal = plane.normal();
-    let origin = plane.origin();
-    let nd = normal.dot(&dir);
-    if nd.abs() > t.angular {
-        return match &extrusion.basis {
-            Curve3::Spline(spline) => {
-                let mut controls = Vec::with_capacity(spline.controls().len());
-                for c in spline.controls() {
-                    let p = Point3::new(c.x, c.y, c.z);
-                    let v = normal.dot(&(origin - p)) / nd;
-                    let q = p + dir * v;
-                    controls.push(nalgebra::Vector4::new(q.x, q.y, q.z, c.w));
-                }
-                let mapped = ocad_geom::BSplineCurve::try_new(
-                    spline.degree(),
-                    spline.knots().to_vec(),
-                    controls,
-                )
-                .ok()?;
-                Some(vec![SectionCurve::Spline(mapped)])
-            }
-            Curve3::Line(line) => {
-                let q0 = line.point(0.0);
-                let q1 = line.point(1.0);
-                let a = q0 + dir * (-normal.dot(&(q0 - origin)) / nd);
-                let b = q1 + dir * (-normal.dot(&(q1 - origin)) / nd);
-                let d = b - a;
-                let len = d.norm();
-                if len <= 1.0e-12 {
-                    Some(Vec::new())
-                } else {
-                    let line = ocad_geom::Line3::try_new(a, d / len).ok()?;
-                    Some(vec![SectionCurve::Line(line)])
-                }
-            }
-            _ => None,
-        };
-    }
-    const SAMPLE: usize = 256;
-    match &extrusion.basis {
-        Curve3::Spline(spline) => {
-            let (lo, hi) = spline.domain();
-            if !(lo.is_finite() && hi.is_finite() && hi > lo) {
-                return None;
-            }
-            let eval =
-                |u: f64| -> Option<f64> { spline.point(u).ok().map(|p| normal.dot(&(p - origin))) };
-            let tol_f = t.linear.max(1.0e-9);
-            let mut roots = Vec::new();
-            let mut prev_u = lo;
-            let mut prev_f = eval(lo)?;
-            let mut all_zero = prev_f.abs() <= tol_f;
-            if prev_f.abs() <= tol_f {
-                roots.push(lo);
-            }
-            for k in 1..=SAMPLE {
-                let u = lo + (hi - lo) * k as f64 / SAMPLE as f64;
-                let cur = eval(u)?;
-                if cur.abs() > tol_f {
-                    all_zero = false;
-                }
-                if cur.abs() <= tol_f {
-                    roots.push(u);
-                } else if prev_f * cur < 0.0 {
-                    let (mut lo_b, mut hi_b, mut fa) = (prev_u, u, prev_f);
-                    for _ in 0..80 {
-                        let m = 0.5 * (lo_b + hi_b);
-                        let Some(fm) = eval(m) else { break };
-                        if (fa <= 0.0) == (fm <= 0.0) {
-                            lo_b = m;
-                            fa = fm;
-                        } else {
-                            hi_b = m;
-                        }
-                        if (hi_b - lo_b).abs() <= 1.0e-14 * (1.0 + m.abs()) {
-                            break;
-                        }
-                    }
-                    roots.push(0.5 * (lo_b + hi_b));
-                }
-                prev_u = u;
-                prev_f = cur;
-            }
-            if all_zero {
-                return None;
-            }
-            let mut lines = Vec::new();
-            let mut points: Vec<Point3<f64>> = Vec::new();
-            for u in roots {
-                let p = spline.point(u).ok()?;
-                if points.iter().any(|q| (*q - p).norm() <= tol_f * 10.0) {
-                    continue;
-                }
-                points.push(p);
-                lines.push(SectionCurve::Line(ocad_geom::Line3::try_new(p, dir).ok()?));
-            }
-            Some(lines)
-        }
-        Curve3::Line(line) => {
-            let q0 = line.point(0.0);
-            let q1 = line.point(1.0);
-            let f0 = normal.dot(&(q0 - origin));
-            let f1 = normal.dot(&(q1 - origin));
-            if f0.abs() <= 1.0e-12 && f1.abs() <= 1.0e-12 {
-                return None;
-            }
-            if (f1 - f0).abs() <= 1.0e-14 {
-                return Some(Vec::new());
-            }
-            let s = -f0 / (f1 - f0);
-            let p = q0 + (q1 - q0) * s;
-            Some(vec![SectionCurve::Line(
-                ocad_geom::Line3::try_new(p, dir).ok()?,
-            )])
-        }
-        _ => None,
-    }
-}
-
-type BoundaryArcs = Vec<Vec<(f64, f64)>>;
-
 fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, BoolError> {
     let mut section_data: Vec<SectionData> = Vec::new();
     let mut edge_cuts: BTreeMap<(Side, ocad_topo::EdgeId), Vec<f64>> = BTreeMap::new();
@@ -1973,10 +1843,10 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
             let window_b = face_uv_window(b, face_b, t);
             let extrusion_plane = match (&surface_a, &surface_b) {
                 (Surface::Extrusion(ext), Surface::Plane(plane)) => {
-                    extrusion_plane_curves(ext, plane, t)
+                    ocad_topoalgo::extrusion_plane_curves(ext, plane, t)
                 }
                 (Surface::Plane(plane), Surface::Extrusion(ext)) => {
-                    extrusion_plane_curves(ext, plane, t)
+                    ocad_topoalgo::extrusion_plane_curves(ext, plane, t)
                 }
                 _ => None,
             };
@@ -4894,8 +4764,10 @@ fn collect_regions(
                         || (periods.1 > 0.0 && (p.uv.1.1 - p.uv.0.1).abs() > 0.5 * periods.1))
             });
             let sheet_own = own.solid_faces(SolidId(0)).is_err();
-            let branch_nodes =
-                pieces.iter().any(|p| p.pcurve_backed) || (sheet_own && closed_branch);
+            let closed_wall = wall_has_seam(own, face, &face_surface);
+            let branch_nodes = closed_wall
+                || pieces.iter().any(|p| p.pcurve_backed)
+                || (sheet_own && closed_branch);
             let cycles = wire_walk_dcel(
                 &format!("{side:?} face {face:?}"),
                 &pieces,
@@ -5214,6 +5086,7 @@ const FLAT_AREA: f64 = 1.0e-9;
 /// the cycle does not turn round the carrier.
 fn band_winding(split: &Split, surface: &Surface, cycle: &Cycle) -> Option<f64> {
     const STEPS: usize = 32;
+    let period = ocad_topoalgo::projection::surface_periods(surface).0;
     let mut area = 0.0;
     for &(piece, forward) in &cycle.uses {
         let (curve, range) = (split.piece_curve(piece), split.piece_range(piece));
@@ -5222,7 +5095,7 @@ fn band_winding(split: &Split, surface: &Surface, cycle: &Cycle) -> Option<f64> 
             let at = range.0 + (range.1 - range.0) * k as f64 / STEPS as f64;
             let uv = ocad_topoalgo::surface_to_uv(surface, curve.point(at).ok()?).ok()?;
             if let Some(from) = last {
-                let step = 0.5 * (uv.1 + from.1) * wrap_half_period(uv.0 - from.0);
+                let step = 0.5 * (uv.1 + from.1) * wrap_half_period(uv.0 - from.0, period);
                 area += if forward { -step } else { step };
             }
             last = Some(uv);
@@ -5929,7 +5802,10 @@ fn face_uv_pieces_raw(
             counts.values().any(|&count| count > 1)
         })
     });
-    let cursor_face = matches!(surface, Surface::Revolution(_))
+    let period_u = ocad_topoalgo::projection::surface_periods(&surface).0;
+    let closed_wall = wall_has_seam(own, face, &surface);
+    let cursor_face = closed_wall
+        || matches!(surface, Surface::Revolution(_))
         || (matches!(surface, Surface::Cylinder(_) | Surface::Sphere(_))
             && (full_turn_ring || has_seam_edge));
     let seam_fix_face = matches!(surface, Surface::Cylinder(_)) && !cursor_face;
@@ -5989,7 +5865,7 @@ fn face_uv_pieces_raw(
                         if from == vertex {
                             uv_from.0 = cursor;
                         } else {
-                            shift_uv_branch(&mut uv_from, cursor);
+                            shift_uv_branch(&mut uv_from, cursor, period_u);
                         }
                     }
                     // The seam vertices' raw u carries ± whole-period noise
@@ -5998,11 +5874,11 @@ fn face_uv_pieces_raw(
                     // its near end.
                     {
                         let mut u = uv_to.0;
-                        while u - uv_from.0 > std::f64::consts::PI {
-                            u -= std::f64::consts::TAU;
+                        while u - uv_from.0 > 0.5 * period_u {
+                            u -= period_u;
                         }
-                        while uv_from.0 - u > std::f64::consts::PI {
-                            u += std::f64::consts::TAU;
+                        while uv_from.0 - u > 0.5 * period_u {
+                            u += period_u;
                         }
                         uv_to.0 = u;
                     }
@@ -6030,7 +5906,19 @@ fn face_uv_pieces_raw(
                     // range.0 returns the far end of the wrong leg (the arc
                     // collapses onto its own start and the chain's cursor
                     // runs away down the loop).
-                    if closed_turn || unwrap_arc {
+                    if closed_wall && !matches!(&piece.curve, Curve3::Line(_)) {
+                        if let Some(far) = unwrap_uv_along(
+                            &surface,
+                            &piece.curve,
+                            piece.range,
+                            uv_from,
+                            stored_raw_forward,
+                        ) {
+                            // The vertex's own parameter on that branch:
+                            // every piece there must name the same node.
+                            shift_uv_branch(&mut uv_to, far.0, period_u);
+                        }
+                    } else if closed_turn || unwrap_arc {
                         // A full-turn cylinder rim unwraps along its loop
                         // traversal so opposite rims of a band close the
                         // parameter rectangle.
@@ -6115,7 +6003,13 @@ fn face_uv_pieces_raw(
     let sections_start = pieces.len();
     // The rings' unwrapped u window (mean endpoint), the anchor the
     // section pieces shift into on a periodic face.
-    let ring_u_center = if cursor_face && sections_start > 0 {
+    let ring_u_center = if closed_wall && sections_start > 0 {
+        let ends = pieces.iter().flat_map(|p| [p.uv.0.0, p.uv.1.0]);
+        let (lo, hi) = ends.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), u| {
+            (lo.min(u), hi.max(u))
+        });
+        Some(0.5 * (lo + hi))
+    } else if cursor_face && sections_start > 0 {
         let mut total = 0.0;
         let mut count = 0usize;
         for piece in &pieces[..sections_start] {
@@ -6145,17 +6039,26 @@ fn face_uv_pieces_raw(
             // keeps its true span (per-endpoint shifts would fold one of
             // its ends onto the wrong branch).
             if let Some(center) = ring_u_center {
-                shift_uv_branch(&mut uv0, center);
+                shift_uv_branch(&mut uv0, center, period_u);
             }
             match unwrap_uv_along(&surface, &curve, piece.range, uv0, true) {
+                Some(far) if closed_wall => {
+                    shift_uv_branch(&mut uv1, far.0, period_u);
+                    if let Some(center) = ring_u_center {
+                        let mut mid = (0.5 * (uv0.0 + uv1.0), 0.0);
+                        let from = mid.0;
+                        shift_uv_branch(&mut mid, center, period_u);
+                        uv0.0 += mid.0 - from;
+                        uv1.0 += mid.0 - from;
+                    }
+                }
                 Some(far) => uv1 = far,
-                None => shift_uv_branch(&mut uv1, uv0.0),
+                None => shift_uv_branch(&mut uv1, uv0.0, period_u),
             }
         }
         // Center each section image in the face's principal period window;
         // section pieces cut at the seam must not sit on a neighbouring
         // branch from the other operand's frame.
-        let (period_u, _) = ocad_topoalgo::projection::surface_periods(&surface);
         if own.solid_faces(SolidId(0)).is_err() && period_u > 0.0 {
             let span = uv1.0 - uv0.0;
             if span.abs() <= period_u + 1.0e-9 {
@@ -6209,12 +6112,42 @@ fn face_uv_pieces_raw(
     Ok((pieces, outer_sign))
 }
 
+/// Whether a swept wall runs all the way round and holds its seam twice, away
+/// from any pole. The two uses then need nodes of their own: they leave the
+/// same vertex the same way, and only their `u` tells them apart.
+fn wall_has_seam(own: &Body, face: FaceId, surface: &Surface) -> bool {
+    match surface {
+        Surface::Extrusion(_) => ocad_topoalgo::projection::surface_periods(surface).0 > 0.0,
+        Surface::Revolution(_) => {
+            let loops = own.topo().face_loops(face).unwrap_or(&[]);
+            let mut met = BTreeSet::new();
+            let mut twice = false;
+            for use_ in loops.iter().flat_map(|loop_| &loop_.uses) {
+                let on_pole = own.edge(use_.edge).map_or(true, |edge| {
+                    edge.degenerated
+                        || [edge.range.0, edge.range.1].iter().any(|&end| {
+                            edge.curve
+                                .point(end)
+                                .is_ok_and(|p| ocad_topoalgo::on_revolution_axis(surface, p))
+                        })
+                });
+                if on_pole {
+                    return false;
+                }
+                twice |= !met.insert(use_.edge);
+            }
+            twice
+        }
+        _ => false,
+    }
+}
+
 /// Shifts one uv pair's u by whole periods onto the branch nearest
 /// `target` (the loop-order continuation rule).
-fn shift_uv_branch(uv: &mut (f64, f64), target: f64) {
-    let turns = ((target - uv.0) / std::f64::consts::TAU).round();
+fn shift_uv_branch(uv: &mut (f64, f64), target: f64, period: f64) {
+    let turns = ((target - uv.0) / period).round();
     if turns.abs() > 1.0e-9 {
-        uv.0 += turns * std::f64::consts::TAU;
+        uv.0 += turns * period;
     }
 }
 
@@ -6240,28 +6173,32 @@ fn unwrap_uv_along(
     } else {
         (range.1, range.0)
     };
+    let period = ocad_topoalgo::projection::surface_periods(surface).0;
     let mut last = uv_from;
     for k in 1..=SAMPLES {
         let step = k as f64 / SAMPLES as f64;
         let tt = t_from + (t_to - t_from) * step;
         let p = curve.point(tt).ok()?;
         let (raw_u, v) = ocad_topoalgo::surface_to_uv(surface, p).ok()?;
-        let u = last.0 + wrap_half_period(raw_u - last.0);
+        let u = last.0 + wrap_half_period(raw_u - last.0, period);
         last = (u, v);
     }
     Some(last)
 }
 
-/// A u difference wrapped into [−pi, pi]: the branch-nearest form of the
-/// step between two raw parameter values.
-fn wrap_half_period(du: f64) -> f64 {
-    let tau = std::f64::consts::TAU;
-    let mut du = du % tau;
-    if du > std::f64::consts::PI {
-        du -= tau;
+/// A u difference wrapped into half a period to either side: the
+/// branch-nearest form of the step between two raw parameter values. An
+/// axis without a period keeps it.
+fn wrap_half_period(du: f64, period: f64) -> f64 {
+    if period <= 0.0 {
+        return du;
     }
-    if du < -std::f64::consts::PI {
-        du += tau;
+    let mut du = du % period;
+    if du > 0.5 * period {
+        du -= period;
+    }
+    if du < -0.5 * period {
+        du += period;
     }
     du
 }
@@ -6322,14 +6259,8 @@ fn piece_uv_tangent_at(
     let p1 = curve.point(tb).ok()?;
     let uv0 = ocad_topoalgo::surface_to_uv(surface, p0).ok()?;
     let uv1 = ocad_topoalgo::surface_to_uv(surface, p1).ok()?;
-    let tau = std::f64::consts::TAU;
-    let mut du = (uv1.0 - uv0.0) % tau;
-    if du > std::f64::consts::PI {
-        du -= tau;
-    }
-    if du < -std::f64::consts::PI {
-        du += tau;
-    }
+    let period = ocad_topoalgo::projection::surface_periods(surface).0;
+    let du = wrap_half_period(uv1.0 - uv0.0, period);
     Some(uv_dir_straight(uv0, (uv0.0 + du, uv1.1), t))
 }
 
@@ -7084,7 +7015,7 @@ fn with_areas(
             }
         } else {
             let mut polyall: Vec<(f64, f64)> = Vec::new();
-            let tau = std::f64::consts::TAU;
+            let period = ocad_topoalgo::projection::surface_periods(&surface).0;
             // A band round the carrier runs its seam out and back and keeps
             // its zero area, which the exterior test of
             // `normalize_face_cycles` relies on.
@@ -7092,8 +7023,7 @@ fn with_areas(
             let band = !cycle
                 .iter()
                 .all(|&(piece, _)| walked.insert(pieces[piece].piece));
-            let turns_u =
-                sphere || (!band && ocad_topoalgo::projection::surface_periods(&surface).0 == tau);
+            let turns_u = sphere || (!band && period > 0.0);
             for &(piece, forward) in cycle {
                 let uv_piece = &pieces[piece];
                 let mut poly = piece_uv_polyline(uv_piece, &surface);
@@ -7102,7 +7032,7 @@ fn with_areas(
                 }
                 if turns_u && let (Some(&prev), Some(&first)) = (polyall.last(), poly.first()) {
                     let gap = prev.0 - first.0;
-                    let shift = (gap / tau).round() * tau;
+                    let shift = (gap / period).round() * period;
                     // A loop across the seam holds pieces of either branch;
                     // read apart, its area came out wrong even in sign. Off
                     // a sphere only a whole turn is such a change of branch:

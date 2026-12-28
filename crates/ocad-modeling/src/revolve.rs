@@ -1,5 +1,5 @@
 //! Revolution of a planar profile about an axis in its plane (O-202, first
-//! slice: profiles of straight segments and circle arcs).
+//! slice: profiles of straight segments, circle arcs and splines).
 //!
 //! The profile's `u` is the distance out from the axis and its `v` runs
 //! along the axis. Each segment sweeps one face with an exact carrier:
@@ -8,7 +8,8 @@
 //! - a segment square to the axis sweeps a planar disc or annulus, bounded
 //!   by the circles its ends turn;
 //! - any other line sweeps a cylinder (parallel to the axis) or a cone;
-//! - an arc sweeps a sphere (centred on the axis) or a torus.
+//! - an arc sweeps a sphere (centred on the axis) or a torus;
+//! - a spline sweeps a surface of revolution over itself.
 //!
 //! On a whole turn a curved face's seam is the segment itself, used twice,
 //! and its rims are the circles its ends turn, or a degenerate edge where an
@@ -33,7 +34,7 @@
 use std::collections::BTreeMap;
 
 use nalgebra::{Point2, Point3, Vector3};
-use ocad_brep::{Body, Curve3, Surface};
+use ocad_brep::{Body, Curve3, RevolutionSurface, Surface};
 use ocad_build::BodyBuilder;
 use ocad_geom::{Circle3, Cone, Cylinder, Plane, Sphere, Torus};
 use ocad_math::Tolerances;
@@ -73,7 +74,27 @@ fn least_radius(piece: &Piece) -> f64 {
                 ends
             }
         }
+        // Its controls bound it; where they do not settle it, its points do.
+        Piece::Spline(ref curve) => {
+            let bound = curve
+                .controls()
+                .iter()
+                .map(|c| c.x)
+                .fold(f64::INFINITY, f64::min);
+            if bound >= 0.0 { bound } else { piece.least_x() }
+        }
     }
+}
+
+/// Whether a curved piece touches the axis along its own direction. The body
+/// is pinched to a point there, and by part of a turn its two ends meet in it.
+fn grazes_axis(piece: &Piece, tol: f64) -> bool {
+    if matches!(piece, Piece::Line { .. }) || least_radius(piece) > tol {
+        return false;
+    }
+    let ends = [(piece.start(), 0.0), (piece.end(), 1.0)];
+    let mut touching = ends.iter().filter(|(p, _)| p.x <= tol).peekable();
+    touching.peek().is_none() || touching.any(|&(_, s)| piece.tangent_at(s).x.abs() <= 1.0e-6)
 }
 
 /// Revolves `profile` by `angle` about the axis through `axis_origin`
@@ -143,6 +164,11 @@ pub(crate) fn revolve_profile_with(
     if loops.iter().flatten().any(|p| least_radius(p) < -tol) {
         return Err(invalid("the profile crosses the axis"));
     }
+    if !full && loops.iter().flatten().any(|p| grazes_axis(p, tol)) {
+        return Err(unsupported(
+            "revolve by part of a turn where a curve runs tangent to the axis",
+        ));
+    }
 
     let origin = plane.origin();
     let side = a.cross(&e);
@@ -203,7 +229,7 @@ pub(crate) fn revolve_profile_with(
     // Each piece's edge in the profile plane at each end of the turn (one
     // edge on a whole turn, and for a piece on the axis), with whether it
     // runs along the piece's travel.
-    let pieces: Vec<Piece> = loops.iter().flatten().copied().collect();
+    let pieces: Vec<Piece> = loops.iter().flatten().cloned().collect();
     let mut seams: Vec<[(EdgeId, bool); 2]> = Vec::with_capacity(pieces.len());
     let straight = |p: &Piece| matches!(p, Piece::Line { .. });
     for piece in &pieces {
@@ -344,6 +370,13 @@ pub(crate) fn revolve_profile_with(
                             .map_err(|_| invalid("a profile arc makes no torus"))?,
                     )
                 }
+            }
+            Piece::Spline(ref curve) => {
+                let basis = Curve3::Spline(meridians[0].lifted(curve, Vector3::zeros()));
+                Surface::Revolution(
+                    RevolutionSurface::try_new(basis, origin, a)
+                        .map_err(|_| invalid("the revolution axis has no length"))?,
+                )
             }
         };
         let c0 = corner(&mut b, p0);
@@ -678,6 +711,18 @@ mod tests {
         ));
     }
 
+    /// A circle that touches the axis: a whole turn is a horn torus, part of
+    /// one is pinched where its two ends meet.
+    #[test]
+    fn part_of_a_turn_of_a_curve_tangent_to_the_axis_is_unsupported() {
+        let circle = xz(vec![vec![arc([1.5, 0.0], 1.5, 0.0, TAU)]]);
+        let t = Tolerances::spike();
+        assert!(matches!(
+            revolve(&circle, Point3::origin(), Vector3::z(), 1.5, &t),
+            Err(OperationError::UnsupportedGeometry { .. })
+        ));
+    }
+
     #[test]
     fn bad_angles_and_profiles_across_the_axis_are_invalid() {
         let t = Tolerances::spike();
@@ -703,5 +748,71 @@ mod tests {
             revolve(&across, Point3::origin(), Vector3::z(), TAU, &t),
             Err(OperationError::InvalidInput { .. })
         ));
+    }
+
+    /// Half an ellipse about the axis: a spheroid, its poles on the axis.
+    #[test]
+    fn half_an_ellipse_turns_into_a_spheroid() {
+        let w = 0.5_f64.sqrt();
+        let conic = |a: [f64; 2], apex: [f64; 2], b: [f64; 2]| {
+            let at = |p: [f64; 2], w: f64| nalgebra::Vector4::new(p[0], p[1], 0.0, w);
+            let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+            let controls = vec![at(a, 1.0), at(apex, w), at(b, 1.0)];
+            Curve2::Spline(ocad_geom::BSplineCurve::try_new(2, knots, controls).unwrap())
+        };
+        let half = vec![
+            conic([0.0, -2.0], [3.0, -2.0], [3.0, 0.0]),
+            conic([3.0, 0.0], [3.0, 2.0], [0.0, 2.0]),
+            line([0.0, 2.0], [0.0, -2.0]),
+        ];
+        let t = Tolerances::spike();
+        for angle in [2.0 * PI, 1.5] {
+            let profile = xz(vec![half.clone()]);
+            let body = revolve(&profile, Point3::origin(), Vector3::z(), angle, &t).unwrap();
+            let volume = ocad_topoalgo::solid_volume(&body, SolidId(0), &t).unwrap();
+            let want = angle * 9.0 * 2.0 * 2.0 / 3.0;
+            assert!((volume - want).abs() < 1.0e-8, "{volume} {want}");
+        }
+    }
+
+    /// A ring with a hyperbola for its inner wall, halved through its axis:
+    /// the wall's seam lies in one half and both cuts run along meridians.
+    #[test]
+    fn a_ring_with_a_curved_wall_is_halved_through_its_axis() {
+        let t = Tolerances::spike();
+        let (x, y) = ((8.0_f64 / 3.0).sqrt(), (1.0_f64 / 3.0).sqrt());
+        let w = (4.0_f64 / 3.0).sqrt();
+        let at = |x: f64, y: f64, w: f64| nalgebra::Vector4::new(x * w, y * w, 0.0, w);
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let controls = vec![at(x, y, 1.0), at(2.0 / x, 0.0, w), at(x, -y, 1.0)];
+        let wall = ocad_geom::BSplineCurve::try_new(2, knots, controls).unwrap();
+        let ring = xz(vec![vec![Curve2::Spline(wall), line([x, -y], [x, y])]]);
+        let ring = revolve(&ring, Point3::origin(), Vector3::z(), TAU, &t).unwrap();
+        let whole = ocad_topoalgo::solid_volume(&ring, SolidId(0), &t).unwrap();
+        for turn in [0.0, 0.7, 2.0, 3.5, 5.0] {
+            let (sin, cos) = f64::sin_cos(turn);
+            let (out, side) = (Vector3::new(cos, sin, 0.0), Vector3::new(-sin, cos, 0.0));
+            let corner = Point3::from(side * -4.0 - Vector3::z() * 4.0);
+            let square = vec![
+                line([0.0, 0.0], [8.0, 0.0]),
+                line([8.0, 0.0], [8.0, 8.0]),
+                line([8.0, 8.0], [0.0, 8.0]),
+                line([0.0, 8.0], [0.0, 0.0]),
+            ];
+            let base = Plane::try_new(corner, side, Vector3::z()).unwrap();
+            let options = crate::operations::ExtrudeOptions::default();
+            let square = Profile::new(base, vec![square]);
+            let half = crate::operations::extrude(&square, out, 8.0, &options, &t).unwrap();
+            for op in [crate::BoolOp::Common, crate::BoolOp::Cut] {
+                let body = crate::boolean_with_builder(op, &ring, &half, &t).unwrap();
+                let volume: f64 = (0..body.topo().len_solids())
+                    .map(|k| ocad_topoalgo::solid_volume(&body, SolidId(k as u32), &t).unwrap())
+                    .sum();
+                assert!(
+                    (volume - 0.5 * whole).abs() < 1.0e-7,
+                    "{op:?} {turn}: {volume}"
+                );
+            }
+        }
     }
 }

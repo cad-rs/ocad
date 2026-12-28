@@ -56,34 +56,40 @@ pub fn curve_closest_point(
     // g / g' with g' = P'·P' + (P - X)·P'' (the exact carrier second
     // derivative keeps the convergence quadratic). The best candidate
     // wins - a wayward step can never lose the sweep's start.
-    let mut t = best_t;
-    for _ in 0..24 {
-        let p = curve.value(t)?;
-        let d1 = curve.d1(t)?;
-        let d2 = curve.d2(t)?;
-        let g = (p - point).dot(&d1);
-        let slope = d1.dot(&d1) + (p - point).dot(&d2);
-        if slope.abs() < 1.0e-30 {
-            break;
-        }
-        let dt = (g / slope).clamp(-(hi - lo), hi - lo);
-        t -= dt;
-        if t < lo {
-            t = lo;
-        }
-        if t > hi {
-            t = hi;
-        }
-        let dist = (curve.value(t)? - point).norm();
-        // `<=` breaks ties toward the latest iterate: at a flat minimum
-        // the distance cannot see sub-ulp improvements, and the last
-        // Newton step is the converged root.
-        if dist <= best_dist {
-            best_dist = dist;
-            best_t = t;
-        }
-        if dt.abs() < 1.0e-14 * (hi - lo) {
-            break;
+    let mut starts = vec![best_t];
+    // The foot can lie on either side of a closed curve's seam.
+    if best_t == lo && (curve.value(lo)? - curve.value(hi)?).norm() <= 1.0e-7 {
+        starts.push(hi);
+    }
+    for mut t in starts {
+        for _ in 0..24 {
+            let p = curve.value(t)?;
+            let d1 = curve.d1(t)?;
+            let d2 = curve.d2(t)?;
+            let g = (p - point).dot(&d1);
+            let slope = d1.dot(&d1) + (p - point).dot(&d2);
+            if slope.abs() < 1.0e-30 {
+                break;
+            }
+            let dt = (g / slope).clamp(-(hi - lo), hi - lo);
+            t -= dt;
+            if t < lo {
+                t = lo;
+            }
+            if t > hi {
+                t = hi;
+            }
+            let dist = (curve.value(t)? - point).norm();
+            // `<=` breaks ties toward the latest iterate: at a flat minimum
+            // the distance cannot see sub-ulp improvements, and the last
+            // Newton step is the converged root.
+            if dist <= best_dist {
+                best_dist = dist;
+                best_t = t;
+            }
+            if dt.abs() < 1.0e-14 * (hi - lo) {
+                break;
+            }
         }
     }
     // Interior candidates compete with the window ends (a projection

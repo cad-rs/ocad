@@ -42,6 +42,13 @@ struct Domain {
 }
 
 impl Domain {
+    /// The turn after which an extruded wall on a closed basis repeats.
+    fn wall_period(&self) -> Option<f64> {
+        matches!(self.surface, ocad_brep::Surface::Extrusion(_))
+            .then(|| crate::projection::surface_periods(&self.surface).0)
+            .filter(|turn| *turn > 0.0)
+    }
+
     fn uv_of_point(&self, p: Point3<f64>) -> Option<(f64, f64)> {
         self.uv_of_point_seeded(p, None)
     }
@@ -975,6 +982,12 @@ fn uv_of_seeded(
 }
 
 fn in_rect(dom: &Domain, u: f64, v: f64, eps: f64) -> bool {
+    let u = match dom.wall_period() {
+        Some(turn) if u < dom.u0 - eps || u > dom.u1 + eps => {
+            u + ((0.5 * (dom.u0 + dom.u1) - u) / turn).round() * turn
+        }
+        _ => u,
+    };
     u >= dom.u0 - eps && u <= dom.u1 + eps && v >= dom.v0 - eps && v <= dom.v1 + eps
 }
 
@@ -1154,8 +1167,14 @@ fn boundary_cuts(
         }
         let mut lines: Vec<(usize, f64)> = Vec::new();
         if !dom.u_periodic {
-            lines.push((0, dom.u0));
-            lines.push((0, dom.u1));
+            let turn = dom.wall_period().unwrap_or(0.0);
+            for bound in [dom.u0, dom.u1] {
+                lines.push((0, bound));
+                if turn > 0.0 {
+                    lines.push((0, bound - turn));
+                    lines.push((0, bound + turn));
+                }
+            }
         }
         if !dom.v_periodic {
             lines.push((1, dom.v0));
@@ -1667,8 +1686,6 @@ fn spline_section_curves(
     let tol_f1 = tol1 + fuzzy * 0.5;
     let tol_f2 = tol2 + fuzzy * 0.5;
     let my_tol = tol_f1 + tol_f2;
-    // Converted spline patches carry the reference's lifted section tolerance.
-    let curve_tol = tol1.max(tol2).max(5.0e-6);
     let tang_tol = tol_f1.max(tol_f2);
     let (Some(d1), Some(d2)) = (
         domains.get(&f1).and_then(|d| d.as_ref()),
@@ -1699,7 +1716,32 @@ fn spline_section_curves(
     };
     let a1 = primitive(surface1);
     let a2 = primitive(surface2);
+    let swept = match (surface1, surface2) {
+        (ocad_brep::Surface::Extrusion(wall), _) if a1.is_none() => {
+            geometric_plane(surface2).map(|plane| (wall, plane))
+        }
+        (_, ocad_brep::Surface::Extrusion(wall)) if a2.is_none() => {
+            geometric_plane(surface1).map(|plane| (wall, plane))
+        }
+        _ => None,
+    };
+    let exact = match swept {
+        Some((wall, plane)) => crate::ruled::extrusion_plane_curves(wall, &plane, &tols),
+        None => crate::ruled::shared_rulings(
+            (surface1, surface2),
+            ((d1.u0, d1.u1), (d2.u0, d2.u1)),
+            &tols,
+        ),
+    };
+    // A marched section is only fitted to its surfaces; an exact one keeps
+    // near walls apart that a fitted one could not tell from each other.
+    let is_exact = exact.is_some();
+    let fitted = if is_exact { 0.0 } else { 5.0e-6 };
+    let curve_tol = tol1.max(tol2).max(fitted);
     let result = match (a1, a2) {
+        _ if exact.is_some() => Ok(ocad_geomalgo::SurfacePairResult::Curves(
+            exact.unwrap_or_default(),
+        )),
         (Some(p1), Some(p2)) => {
             let height_of = |d: &Domain| -> f64 {
                 if matches!(d.kind, SurfaceKind::Cylinder) && d.v0.is_finite() && d.v1.is_finite() {
@@ -1761,6 +1803,10 @@ fn spline_section_curves(
                 segments: Vec::new(),
             });
         }
+    }
+    // Exact pieces are arcs of one simple line, or parallel rulings.
+    if is_exact {
+        return curves;
     }
     let span = (world.1 - world.0).norm();
     split_mutual_section_crossings(curves, span * 1.0e-7, curve_tol)

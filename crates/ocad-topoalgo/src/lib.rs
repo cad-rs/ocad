@@ -23,13 +23,15 @@ mod process_de;
 pub mod projection;
 pub mod query;
 pub mod resolution;
+mod ruled;
 pub mod shrink;
 
 pub use crate::domain::{
     DomainError, DomainSide, FaceDomainCache, SweptFaceDomain, angle_in_range, count_ray_crossing,
-    edge_uv_distance, orient_face_loops, planar_arc_twice_area, point_in_domain,
-    surface_param_spans, surface_to_uv, surface_to_uv_seeded, swept_loop_density_integral,
-    swept_ray_carrier_hits, swept_surface_distance, uv_to_surface_point,
+    edge_uv_distance, on_revolution_axis, orient_face_loops, planar_arc_twice_area,
+    point_in_domain, surface_param_spans, surface_to_uv, surface_to_uv_seeded,
+    swept_loop_density_integral, swept_ray_carrier_hits, swept_surface_distance,
+    uv_to_surface_point,
 };
 pub use bounds::{BodyBounds, body_bounds, body_bounds_tight, curve_bounds};
 pub use classify::{
@@ -61,3 +63,4 @@ pub use query::{
     edge_at, face_at, inertia, interference, mass_moments, normal_at, raycast, raycast_cached,
     section, section_area,
 };
+pub use ruled::extrusion_plane_curves;

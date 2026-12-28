@@ -79,6 +79,34 @@ pub struct OffsetCurve3 {
 }
 
 impl Curve3 {
+    /// The parameter length after which a closed curve repeats: a full
+    /// conic's turn, or the domain of a spline that ends where it starts.
+    pub fn period(&self) -> Option<f64> {
+        match self {
+            Curve3::Circle(_) | Curve3::Ellipse(_) => Some(std::f64::consts::TAU),
+            Curve3::Spline(spline) => {
+                let (lo, hi) = spline.domain();
+                let (a, b) = (spline.point(lo).ok()?, spline.point(hi).ok()?);
+                let scale = a.coords.norm().max(b.coords.norm()).max(1.0);
+                (hi > lo && (a - b).norm() <= 1.0e-7 * scale).then_some(hi - lo)
+            }
+            _ => None,
+        }
+    }
+
+    /// `t` brought into the domain, where the curve is a closed spline: it is
+    /// evaluated there alone, but a surface on it is walked round and round.
+    pub fn wrapped(&self, t: f64) -> f64 {
+        let Curve3::Spline(spline) = self else {
+            return t;
+        };
+        let (lo, hi) = spline.domain();
+        if (lo..=hi).contains(&t) || self.period().is_none() {
+            return t;
+        }
+        lo + (t - lo).rem_euclid(hi - lo)
+    }
+
     /// Point at parameter `t`.
     pub fn point(&self, t: f64) -> Result<Point3<f64>, BodyError> {
         match self {
@@ -1111,7 +1139,7 @@ impl RevolutionSurface {
     /// (Rodrigues' formula — a rotation about `dir` is exact in
     /// `+ - * /` arithmetic).
     fn rotated(&self, v: f64, u: f64) -> Result<Point3<f64>, BodyError> {
-        let p = self.basis.point(v)?;
+        let p = self.basis.point(self.basis.wrapped(v))?;
         Ok(rotate_about(&p, self.origin, self.dir, u))
     }
 
@@ -1128,7 +1156,7 @@ impl RevolutionSurface {
 
     /// `dP/dv`: the basis tangent, carried through the same rotation.
     pub fn v_derivative(&self, u: f64, v: f64) -> Result<nalgebra::Vector3<f64>, BodyError> {
-        let t = self.basis.derivative(v)?;
+        let t = self.basis.derivative(self.basis.wrapped(v))?;
         Ok(rotate_about(&(self.origin + t), self.origin, self.dir, u) - self.origin)
     }
 
@@ -1141,7 +1169,7 @@ impl RevolutionSurface {
     /// `d2P/dv2`: the basis second derivative, carried through the same
     /// rotation.
     pub fn vv_derivative(&self, u: f64, v: f64) -> Result<nalgebra::Vector3<f64>, BodyError> {
-        let k = self.basis.second_derivative(v)?;
+        let k = self.basis.second_derivative(self.basis.wrapped(v))?;
         Ok(rotate_about(&(self.origin + k), self.origin, self.dir, u) - self.origin)
     }
 
@@ -1233,6 +1261,7 @@ impl ExtrusionSurface {
         &self,
         u: f64,
     ) -> Result<(Point3<f64>, nalgebra::Vector3<f64>), BodyError> {
+        let u = self.basis.wrapped(u);
         let (lo, hi) = self.basis.domain();
         if (lo..=hi).contains(&u) {
             self.basis.point_and_derivative(u)
@@ -1258,7 +1287,7 @@ impl ExtrusionSurface {
 
     /// `d2P/du2`: the basis second derivative.
     pub fn uu_derivative(&self, u: f64) -> Result<nalgebra::Vector3<f64>, BodyError> {
-        self.basis.second_derivative(u)
+        self.basis.second_derivative(self.basis.wrapped(u))
     }
 
     /// Position and the two first partials from one basis evaluation.

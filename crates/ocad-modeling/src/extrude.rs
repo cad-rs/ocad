@@ -1,9 +1,10 @@
 //! Linear extrusion of a planar profile (O-201, first slice): loops of
-//! straight segments and circular arcs swept along a direction into a
-//! prism solid with exact analytic walls.
+//! straight segments, circular arcs and splines swept along a direction into
+//! a prism solid with exact walls.
 //!
-//! Each straight segment sweeps a planar wall and each arc a cylindrical
-//! one, the profile and its translate close the solid as planar caps. The
+//! Each straight segment sweeps a planar wall, each arc a cylindrical one
+//! and each spline an extruded one; a spline is cut where it turns a corner,
+//! so every wall is smooth. The profile and its translate close the solid as planar caps. The
 //! walls share the lateral edges at the segment ends; a loop of one whole
 //! circle has one lateral seam edge, used twice by its cylinder wall.
 //!
@@ -23,10 +24,10 @@
 //! be an elliptic cylinder); straight walls take any direction off the
 //! profile plane.
 
-use nalgebra::{Point2, Point3, Vector2, Vector3};
-use ocad_brep::{Body, Curve3, Surface};
+use nalgebra::{Point2, Point3, Vector2, Vector3, Vector4};
+use ocad_brep::{Body, Curve3, ExtrusionSurface, Surface};
 use ocad_build::BodyBuilder;
-use ocad_geom::{Circle3, Curve2, Cylinder, Line3, Plane};
+use ocad_geom::{BSplineCurve, Circle3, Curve2, Cylinder, Line3, Plane};
 use ocad_math::Tolerances;
 use ocad_math::deterministic::{atan2, cos, sin};
 use ocad_topo::{EdgeId, EdgeUse, FaceUse, Loop, Sense, VertexId};
@@ -34,11 +35,12 @@ use ocad_topo::{EdgeId, EdgeUse, FaceUse, Loop, Sense, VertexId};
 use crate::operations::{ExtrudeOptions, OperationError, Profile};
 
 pub(crate) mod region;
+mod spline;
 
 const TAU: f64 = std::f64::consts::TAU;
 
 /// One profile segment in the extrusion frame's `(x, y)` coordinates.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Piece {
     /// From `a` to `b`.
     Line { a: Point2<f64>, b: Point2<f64> },
@@ -50,6 +52,8 @@ pub(crate) enum Piece {
         start: f64,
         sweep: f64,
     },
+    /// Over the whole domain, along the parameter.
+    Spline(BSplineCurve),
 }
 
 impl Piece {
@@ -62,6 +66,7 @@ impl Piece {
                 start,
                 ..
             } => center + radius * Vector2::new(cos(start), sin(start)),
+            Piece::Spline(ref curve) => spline::at(curve, 0.0).0,
         }
     }
 
@@ -74,6 +79,7 @@ impl Piece {
                 start,
                 sweep,
             } => center + radius * Vector2::new(cos(start + sweep), sin(start + sweep)),
+            Piece::Spline(ref curve) => spline::at(curve, 1.0).0,
         }
     }
 
@@ -91,6 +97,7 @@ impl Piece {
                 start: start + sweep,
                 sweep: -sweep,
             },
+            Piece::Spline(ref curve) => Piece::Spline(spline::reversed(curve)),
         }
     }
 
@@ -108,6 +115,7 @@ impl Piece {
                 0.5 * (radius * radius * sweep + radius * center.x * (sin(end) - sin(start))
                     - radius * center.y * (cos(end) - cos(start)))
             }
+            Piece::Spline(ref curve) => spline::area(curve),
         }
     }
 
@@ -128,6 +136,9 @@ impl Piece {
                 start: -start,
                 sweep: -sweep,
             },
+            Piece::Spline(ref curve) => {
+                Piece::Spline(spline::mapped(curve, |c| Vector4::new(c.x, -c.y, c.z, c.w)))
+            }
         }
     }
 }
@@ -144,8 +155,16 @@ pub(crate) fn unsupported(reason: impl Into<String>) -> OperationError {
     }
 }
 
-/// The piece a profile segment draws, in the profile plane's own
+/// The pieces a profile segment draws, in the profile plane's own
 /// coordinates.
+fn drawn(segment: &Curve2) -> Result<Vec<Piece>, OperationError> {
+    match segment {
+        Curve2::Spline(curve) => spline::pieces(curve),
+        _ => piece(segment).map(|piece| vec![piece]),
+    }
+}
+
+/// The piece a trimmed segment or a whole circle draws.
 fn piece(segment: &Curve2) -> Result<Piece, OperationError> {
     let (basis, from, to) = match segment {
         Curve2::Trimmed(trimmed) => {
@@ -159,7 +178,7 @@ fn piece(segment: &Curve2) -> Result<Piece, OperationError> {
         Curve2::Circle(_) => (segment, 0.0, TAU),
         _ => {
             return Err(unsupported(
-                "extrude takes trimmed lines and circle arcs or whole circles",
+                "extrude takes trimmed lines and circle arcs, whole circles and splines",
             ));
         }
     };
@@ -207,10 +226,12 @@ pub(crate) fn oriented_loops(
         if segments.is_empty() {
             return Err(invalid("a profile loop has no segments"));
         }
-        let mut pieces = segments
-            .iter()
-            .map(|segment| piece(segment).map(|p| if flip { p.flipped() } else { p }))
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut pieces = Vec::with_capacity(segments.len());
+        for segment in segments {
+            let run = drawn(segment)?.into_iter();
+            pieces.extend(run.map(|p| if flip { p.flipped() } else { p }));
+        }
+        let mut pieces = spline::joined(pieces);
         let area: f64 = pieces.iter().map(Piece::area).sum();
         if !area.is_finite() || area == 0.0 {
             return Err(invalid("a profile loop encloses no area"));
@@ -233,10 +254,18 @@ pub(crate) fn extent(loops: &[Vec<Piece>]) -> f64 {
     for p in loops.iter().flatten() {
         let a = p.start();
         size = size.max(a.x.abs()).max(a.y.abs());
-        if let Piece::Arc { center, radius, .. } = *p {
-            size = size
-                .max(center.x.abs() + radius)
-                .max(center.y.abs() + radius);
+        match p {
+            Piece::Line { .. } => {}
+            Piece::Arc { center, radius, .. } => {
+                size = size
+                    .max(center.x.abs() + radius)
+                    .max(center.y.abs() + radius);
+            }
+            Piece::Spline(curve) => {
+                for c in curve.controls() {
+                    size = size.max(c.x.abs()).max(c.y.abs());
+                }
+            }
         }
     }
     size
@@ -253,6 +282,13 @@ pub(crate) struct Frame {
 impl Frame {
     pub(crate) fn at(&self, p: Point2<f64>, lift: Vector3<f64>) -> Point3<f64> {
         self.origin + p.x * self.x + p.y * self.y + lift
+    }
+
+    /// A piece's spline on the cap at `lift`.
+    pub(crate) fn lifted(&self, curve: &BSplineCurve, lift: Vector3<f64>) -> BSplineCurve {
+        spline::mapped(curve, |c| {
+            self.at(Point2::new(c.x, c.y), lift).coords.push(c.w)
+        })
     }
 
     fn dir(&self, angle: f64) -> Vector3<f64> {
@@ -315,6 +351,19 @@ pub(crate) fn cap_edge(
                 .add_edge(Curve3::Circle(circle), (0.0, sweep.abs()), first, last, t)
                 .map_err(built)?;
             Ok((edge, along))
+        }
+        Piece::Spline(ref curve) => {
+            let range = curve.domain();
+            let edge = b
+                .add_edge(
+                    Curve3::Spline(frame.lifted(curve, lift)),
+                    range,
+                    start,
+                    end,
+                    t,
+                )
+                .map_err(built)?;
+            Ok((edge, true))
         }
     }
 }
@@ -479,9 +528,15 @@ pub(crate) fn extrude_profile(
                     .map_err(|_| invalid("a profile arc has no radius"))?;
                     Surface::Cylinder(cylinder)
                 }
+                Piece::Spline(ref curve) => {
+                    let basis = Curve3::Spline(frame.lifted(curve, base));
+                    let wall = ExtrusionSurface::try_new(basis, lateral)
+                        .map_err(|_| invalid("the extrusion has no length"))?;
+                    Surface::Extrusion(wall)
+                }
             };
             let sense = match p {
-                Piece::Line { .. } => true,
+                Piece::Line { .. } | Piece::Spline(_) => true,
                 Piece::Arc { sweep, .. } => *sweep > 0.0,
             };
             let uses = vec![
@@ -631,6 +686,80 @@ mod tests {
         let (volume, area) = measures(&body);
         close(volume, 6.0 * 2.0);
         close(area, 2.0 * 6.0 + 14.0 * 2.0);
+    }
+
+    /// A rational quadratic from `a` to `b` with its corner at `apex`.
+    fn conic(a: [f64; 2], apex: [f64; 2], b: [f64; 2], w: f64) -> Curve2 {
+        let at = |p: [f64; 2], w: f64| Vector4::new(p[0], p[1], 0.0, w);
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let controls = vec![at(a, 1.0), at(apex, w), at(b, 1.0)];
+        Curve2::Spline(BSplineCurve::try_new(2, knots, controls).unwrap())
+    }
+
+    /// The ellipse of half axes `a` and `b` in four arcs.
+    fn ellipse(a: f64, b: f64) -> Vec<Curve2> {
+        let w = 0.5_f64.sqrt();
+        vec![
+            conic([a, 0.0], [a, b], [0.0, b], w),
+            conic([0.0, b], [-a, b], [-a, 0.0], w),
+            conic([-a, 0.0], [-a, -b], [0.0, -b], w),
+            conic([0.0, -b], [a, -b], [a, 0.0], w),
+        ]
+    }
+
+    #[test]
+    fn an_ellipse_in_four_arcs_has_one_wall() {
+        let t = Tolerances::spike();
+        let profile = Profile::new(xy(), vec![ellipse(3.0, 2.0)]);
+        for direction in [Vector3::z(), -Vector3::z()] {
+            let options = ExtrudeOptions::default();
+            let body = extrude(&profile, direction, 2.0, &options, &t).unwrap();
+            assert_eq!(body.topo().len_faces(), 3);
+            close(measures(&body).0, 12.0 * PI);
+        }
+    }
+
+    #[test]
+    fn a_parabola_on_a_chord_is_two_thirds_of_its_box() {
+        let t = Tolerances::spike();
+        let arch = conic([2.0, 0.0], [0.0, 6.0], [-2.0, 0.0], 1.0);
+        let profile = Profile::new(xy(), vec![vec![line([-2.0, 0.0], [2.0, 0.0]), arch]]);
+        let options = ExtrudeOptions::default();
+        let body = extrude(&profile, Vector3::z(), 2.0, &options, &t).unwrap();
+        close(measures(&body).0, 2.0 * 4.0 * 3.0 * 2.0 / 3.0);
+    }
+
+    #[test]
+    fn a_spline_that_crosses_itself_or_its_hole_is_refused() {
+        let t = Tolerances::spike();
+        let made = |loops: Vec<Vec<Curve2>>| {
+            let options = ExtrudeOptions::default();
+            extrude(&Profile::new(xy(), loops), Vector3::z(), 1.0, &options, &t)
+        };
+        let hole = |r: f64| vec![arc([0.0, 0.0], r, 0.0, TAU)];
+        assert!(made(vec![ellipse(3.0, 2.0), hole(1.9)]).is_ok());
+        made(vec![ellipse(3.0, 2.0), hole(2.0)]).unwrap();
+        assert!(made(vec![ellipse(3.0, 2.0), hole(2.1)]).is_err());
+        assert!(made(vec![hole(1.0), ellipse(3.0, 2.0)]).is_err());
+        let at = |x: f64, y: f64| Vector4::new(x, y, 0.0, 1.0);
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let controls = vec![at(-1.0, 0.0), at(5.0, 4.0), at(-5.0, 4.0), at(1.0, 0.0)];
+        let twist = Curve2::Spline(BSplineCurve::try_new(3, knots, controls).unwrap());
+        assert!(made(vec![vec![twist, line([1.0, 0.0], [-1.0, 0.0])]]).is_err());
+    }
+
+    #[test]
+    fn a_spline_of_degree_one_is_its_polygon() {
+        let t = Tolerances::spike();
+        let at = |x: f64, y: f64| Vector4::new(x, y, 0.0, 1.0);
+        let knots = vec![0.0, 0.0, 1.0, 2.0, 3.0, 3.0];
+        let controls = vec![at(0.0, 0.0), at(3.0, 0.0), at(0.0, 2.0), at(0.0, 0.0)];
+        let triangle = Curve2::Spline(BSplineCurve::try_new(1, knots, controls).unwrap());
+        let profile = Profile::new(xy(), vec![vec![triangle]]);
+        let options = ExtrudeOptions::default();
+        let body = extrude(&profile, Vector3::z(), 2.0, &options, &t).unwrap();
+        assert_eq!(body.topo().len_faces(), 5);
+        close(measures(&body).0, 6.0);
     }
 
     #[test]
@@ -829,5 +958,97 @@ mod tests {
         );
         let body = extrude(&touching_hole, Vector3::z(), 2.0, &options, &t).unwrap();
         close(measures(&body).0, (16.0 - PI) * 2.0);
+    }
+
+    #[test]
+    fn spline_walls_cut_each_other_in_rulings() {
+        let t = Tolerances::spike();
+        let options = ExtrudeOptions::default();
+        let prism = |a: f64, b: f64, z: f64| {
+            let base = Plane::try_new(Point3::new(0.0, 0.0, z), Vector3::x(), Vector3::y());
+            let profile = Profile::new(base.unwrap(), vec![ellipse(a, b)]);
+            extrude(&profile, Vector3::z(), 4.0, &options, &t).unwrap()
+        };
+        let (round, other) = (prism(3.0, 2.0, 0.0), prism(2.0, 3.0, 1.0));
+        // Two ellipses crossed at a right angle share `4 a b atan(b / a)`.
+        let shared = 4.0 * 6.0 * (2.0_f64 / 3.0).atan() * 3.0;
+        let whole = 6.0 * PI * 4.0;
+        for (op, want) in [
+            (crate::BoolOp::Common, shared),
+            (crate::BoolOp::Fuse, 2.0 * whole - shared),
+            (crate::BoolOp::Cut, whole - shared),
+        ] {
+            let body = crate::boolean_with_builder(op, &round, &other, &t).unwrap();
+            close(measures(&body).0, want);
+        }
+    }
+
+    #[test]
+    fn a_spline_bar_runs_through_a_spline_post_across_both_seams() {
+        let t = Tolerances::spike();
+        let options = ExtrudeOptions::default();
+        let prism = |base: Plane, a: f64, b: f64, height: f64| {
+            let along = base.normal();
+            let profile = Profile::new(base, vec![ellipse(a, b)]);
+            extrude(&profile, along, height, &options, &t).unwrap()
+        };
+        let foot = Point3::new(0.0, 0.0, -4.0);
+        let post = Plane::try_new(foot, Vector3::x(), Vector3::y()).unwrap();
+        let start = Point3::new(-5.0, 0.0, 0.0);
+        let bar = Plane::try_new(start, Vector3::y(), Vector3::z()).unwrap();
+        let (post, bar) = (prism(post, 3.0, 2.0, 8.0), prism(bar, 1.5, 1.0, 10.0));
+        // `12 sqrt(1 - y^2 / 4) sqrt(1 - y^2 / 2.25)` over the bar's width.
+        let shared = 26.1131656461;
+        for (op, want) in [
+            (crate::BoolOp::Common, shared),
+            (crate::BoolOp::Cut, 48.0 * PI - shared),
+            (crate::BoolOp::Fuse, 63.0 * PI - shared),
+        ] {
+            let body = crate::boolean_with_builder(op, &post, &bar, &t).unwrap();
+            let got: f64 = (0..body.topo().len_solids())
+                .map(|k| ocad_topoalgo::solid_volume(&body, SolidId(k as u32), &t).unwrap())
+                .sum();
+            assert!(
+                (got - want).abs() <= 1.0e-5,
+                "{op:?}: got {got}, want {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn nearly_equal_spline_walls_cross_at_a_slight_angle() {
+        let t = Tolerances::spike();
+        let options = ExtrudeOptions::default();
+        let prism = |half: f64, x: f64, z: f64| {
+            let base = Plane::try_new(Point3::new(x, 0.0, z), Vector3::x(), Vector3::y());
+            let profile = Profile::new(base.unwrap(), vec![ellipse(half, 2.0)]);
+            extrude(&profile, Vector3::z(), 4.0, &options, &t).unwrap()
+        };
+        let volume = |op, a: &Body, b: &Body| -> f64 {
+            let body = crate::boolean_with_builder(op, a, b, &t).unwrap();
+            (0..body.topo().len_solids())
+                .map(|k| ocad_topoalgo::solid_volume(&body, SolidId(k as u32), &t).unwrap())
+                .sum()
+        };
+        // Two equal circles `d` apart share `2 acos(d / 2) - d sqrt(1 - d^2 / 4)`
+        // of a unit radius; the ellipse scales it by both half axes.
+        let d = 0.02_f64 / 3.0;
+        let even = 6.0 * (2.0 * (d / 2.0).acos() - d * (1.0 - d * d / 4.0).sqrt()) * 3.0;
+        // The second pair crosses unevenly: one wall runs outside the other
+        // over more than half a turn, the seam within.
+        for (half, x, shared) in [(3.0, 0.02, Some(even)), (3.02, 0.015, None)] {
+            let (round, other) = (prism(3.0, 0.0, 0.0), prism(half, x, 1.0));
+            let (whole, second) = (24.0 * PI, 8.0 * half * PI);
+            let common = volume(crate::BoolOp::Common, &round, &other);
+            assert!(common > 0.98 * 0.75 * whole && common < 0.75 * whole);
+            if let Some(shared) = shared {
+                assert!((common - shared).abs() < 1.0e-6, "{common} {shared}");
+            }
+            let cut = volume(crate::BoolOp::Cut, &round, &other);
+            assert!((cut - (whole - common)).abs() < 1.0e-6, "{cut} {common}");
+            let fuse = volume(crate::BoolOp::Fuse, &round, &other);
+            let sum = whole + second - common;
+            assert!((fuse - sum).abs() < 1.0e-6, "{fuse} {sum}");
+        }
     }
 }

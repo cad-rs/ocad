@@ -221,19 +221,11 @@ pub fn face_volume(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, 
     }
 }
 
-fn extrusion_knot_breaks(basis: &Curve3) -> Vec<f64> {
+pub(crate) fn extrusion_knot_breaks(basis: &Curve3) -> Vec<f64> {
     match basis {
         Curve3::Spline(spline) => spline.knots().to_vec(),
         Curve3::Trimmed(trimmed) => extrusion_knot_breaks(&trimmed.basis),
         _ => Vec::new(),
-    }
-}
-
-fn extrusion_period(basis: &Curve3) -> Option<f64> {
-    match basis {
-        Curve3::Circle(_) | Curve3::Ellipse(_) => Some(std::f64::consts::TAU),
-        Curve3::Trimmed(trimmed) => extrusion_period(&trimmed.basis),
-        _ => None,
     }
 }
 
@@ -279,7 +271,9 @@ fn extrusion_integral(
         let mid = 0.5 * (a + b);
         let half = 0.5 * (b - a);
         for (&x, &w) in xs.iter().zip(&ws) {
-            let value = extrusion_g(basis, dir, mid + half * x)?;
+            // Rounding can carry a node out of a very short panel, and there
+            // out of the basis's domain.
+            let value = extrusion_g(basis, dir, (mid + half * x).clamp(a, b))?;
             total += w * value * half;
         }
     }
@@ -300,7 +294,7 @@ fn extrusion_face_volume(
 ) -> Result<f64, MeasureError> {
     let parameterized = Surface::Extrusion(surface.clone());
     let (raw_lo, raw_hi) = surface.u_domain();
-    let period = extrusion_period(&surface.basis);
+    let period = crate::domain::closed_carrier_period(&surface.basis);
     if period.is_some() && !(raw_lo.is_finite() && raw_hi.is_finite() && raw_hi > raw_lo) {
         return Err(MeasureError::Unsupported);
     }
@@ -308,29 +302,28 @@ fn extrusion_face_volume(
     // natural left end; any finite anchor works because only potential
     // differences around a closed loop enter the integral.
     let domain_lo = if raw_lo.is_finite() { raw_lo } else { 0.0 };
-    let period_integral = match period {
-        Some(p) => Some(extrusion_integral(
-            &surface.basis,
-            &surface.dir,
-            domain_lo,
-            domain_lo + p,
-        )?),
-        None => None,
-    };
+    // The potential at every knot, so that a query integrates over no more
+    // than the span it lies in.
+    let end = period.map_or(raw_hi, |p| domain_lo + p);
+    let mut stops: Vec<(f64, f64)> = vec![(domain_lo, 0.0)];
+    let mut sum = 0.0;
+    let mut knots = extrusion_knot_breaks(&surface.basis);
+    knots.retain(|&k| k > domain_lo && k < end);
+    knots.extend(period.map(|_| end));
+    knots.sort_by(f64::total_cmp);
+    knots.dedup();
+    for knot in knots {
+        let from = stops.last().map_or(domain_lo, |stop| stop.0);
+        sum += extrusion_integral(&surface.basis, &surface.dir, from, knot)?;
+        stops.push((knot, sum));
+    }
     let potential = |u: f64| -> Result<f64, MeasureError> {
-        if let (Some(period), Some(full)) = (period, period_integral) {
-            let turns = ((u - domain_lo) / period).floor();
-            let residual = u - (domain_lo + turns * period);
-            Ok(turns * full
-                + extrusion_integral(
-                    &surface.basis,
-                    &surface.dir,
-                    domain_lo,
-                    domain_lo + residual,
-                )?)
-        } else {
-            extrusion_integral(&surface.basis, &surface.dir, domain_lo, u)
-        }
+        let turns = period.map_or(0.0, |p| ((u - domain_lo) / p).floor());
+        let inside = u - turns * period.unwrap_or(0.0);
+        let index = stops.partition_point(|stop| stop.0 <= inside).max(1) - 1;
+        let (from, before) = stops[index];
+        let rest = extrusion_integral(&surface.basis, &surface.dir, from, inside)?;
+        Ok(turns * sum + before + rest)
     };
     let loops = body.topo().face_loops(face).ok_or(MeasureError::Missing)?;
     let nearest = |x: f64, anchor: f64| match period {
@@ -359,7 +352,7 @@ fn extrusion_face_volume(
             } else {
                 (edge.range.1, edge.range.0)
             };
-            let mut nodes = edge_quadrature(&edge.curve, lo, hi);
+            let mut nodes = boundary_edge_quadrature(&edge.curve, lo, hi);
             nodes.sort_by(|a, b| a.0.total_cmp(&b.0));
             let direction = if forward {
                 (edge.range.1 - edge.range.0).signum()
@@ -376,7 +369,9 @@ fn extrusion_face_volume(
                     .curve
                     .derivative(t)
                     .map_err(|_| MeasureError::Missing)?;
-                let (raw_u, _) = surface_to_uv(&parameterized, point).map_err(domain_map)?;
+                let seed = Some((prev_u, 0.0));
+                let (raw_u, _) = crate::domain::surface_to_uv_seeded(&parameterized, point, seed)
+                    .map_err(domain_map)?;
                 let u = nearest(raw_u, prev_u);
                 prev_u = u;
                 let su = surface.u_derivative(u).map_err(|_| MeasureError::Missing)?;
@@ -1656,7 +1651,8 @@ const SPANS_PER_PANEL: usize = 8;
 /// many knot spans (a converted boolean curve) shares one Gauss rule among
 /// neighbouring spans rather than spending one on each. The panels follow
 /// the knots, which crowd where the curve turns sharply: a single rule over
-/// the whole edge missed such turns by up to 6e-5 of the volume.
+/// the whole edge missed such turns by up to 6e-5 of the volume. A curve of
+/// lower degree bends or breaks at its knots and gets a rule on every span.
 pub(crate) fn boundary_edge_quadrature(curve: &Curve3, start: f64, end: f64) -> Vec<(f64, f64)> {
     if let Curve3::Spline(spline) = curve {
         let (lo, hi) = if start <= end {
@@ -1672,7 +1668,7 @@ pub(crate) fn boundary_edge_quadrature(curve: &Curve3, start: f64, end: f64) -> 
             .collect();
         interior.sort_by(f64::total_cmp);
         interior.dedup();
-        if interior.len() > 32 {
+        if interior.len() > 32 && spline.degree() >= 3 {
             let sign = if end >= start { 1.0 } else { -1.0 };
             let xs = ocad_math::gauss_points::gauss_points(16);
             let ws = ocad_math::gauss_points::gauss_weights(16);

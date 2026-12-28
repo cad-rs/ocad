@@ -140,26 +140,8 @@ impl<'a> SurfaceEval<'a> {
                     self.closed_v.then_some(v1 - v0),
                 )
             }
-            Surface::Revolution(s) => {
-                let v_period = match &s.basis {
-                    Curve3::Circle(_) | Curve3::Ellipse(_) => {
-                        let (a, b) = s.basis.domain();
-                        Some((b - a).abs())
-                    }
-                    _ => None,
-                };
-                (Some(std::f64::consts::TAU), v_period)
-            }
-            Surface::Extrusion(s) => {
-                let period = match &s.basis {
-                    Curve3::Circle(_) | Curve3::Ellipse(_) => {
-                        let (a, b) = s.basis.domain();
-                        Some((b - a).abs())
-                    }
-                    _ => None,
-                };
-                (period, None)
-            }
+            Surface::Revolution(s) => (Some(std::f64::consts::TAU), s.basis.period()),
+            Surface::Extrusion(s) => (s.basis.period(), None),
             // The offset carrier keeps its basis's parameterization, so the
             // periodic axes are the basis's.
             Surface::Offset(s) => SurfaceEval::new(&s.basis).periods(),
@@ -422,7 +404,7 @@ impl<'a> SurfaceEval<'a> {
                 } else {
                     let (v0, v1) = s.basis.domain();
                     let profile = |v: f64| -> Option<(f64, f64)> {
-                        let c = s.basis.point(v).ok()? - origin;
+                        let c = s.basis.point(s.basis.wrapped(v)).ok()? - origin;
                         let z = c.dot(&axis);
                         let r = (c - z * axis).norm();
                         Some((z, r))
@@ -433,10 +415,14 @@ impl<'a> SurfaceEval<'a> {
                             None => f64::INFINITY,
                         }
                     };
-                    let periodic = matches!(&s.basis, Curve3::Circle(_) | Curve3::Ellipse(_));
+                    let periodic = s.basis.period().is_some();
                     minimize_1d(v0, v1, hint.map(|h| h.1), periodic, cost)?
                 };
-                let c = s.basis.point(v).map_err(|_| TessError::Evaluation)? - origin;
+                let c = s
+                    .basis
+                    .point(s.basis.wrapped(v))
+                    .map_err(|_| TessError::Evaluation)?
+                    - origin;
                 let c_perp = c - c.dot(&axis) * axis;
                 let u = if c_perp.norm() <= 1e-12 || target_p.norm() <= 1e-12 {
                     hint.map_or(0.0, |h| h.0)
@@ -467,7 +453,7 @@ impl<'a> SurfaceEval<'a> {
                     return Ok((u, v));
                 }
                 let cost = |u: f64| -> f64 {
-                    match s.basis.point(u) {
+                    match s.basis.point(s.basis.wrapped(u)) {
                         Ok(c) => {
                             let w = p - c;
                             let wd = w.dot(&dir);
@@ -477,9 +463,12 @@ impl<'a> SurfaceEval<'a> {
                         Err(_) => f64::INFINITY,
                     }
                 };
-                let period = matches!(&s.basis, Curve3::Circle(_) | Curve3::Ellipse(_));
+                let period = s.basis.period().is_some();
                 let u = minimize_1d(u0, u1, hint.map(|h| h.0), period, cost)?;
-                let c = s.basis.point(u).map_err(|_| TessError::Evaluation)?;
+                let c = s
+                    .basis
+                    .point(s.basis.wrapped(u))
+                    .map_err(|_| TessError::Evaluation)?;
                 let v = (p - c).dot(&dir);
                 Ok((u, v))
             }

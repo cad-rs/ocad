@@ -156,6 +156,18 @@ pub fn edge_face_parts_in(
             circle_torus(circle, range, tol, torus, domain)
         }
         _ => {
+            if let Surface::Extrusion(wall) = surface
+                && let Some(window) = finite_window(surface, uv_window)
+                && !curve_rides_surface(curve, range, tol, surface, window, domain)
+                && let Some(met) =
+                    crate::ruled::curve_through_wall(curve, range, wall, window.0, tol)
+            {
+                return met
+                    .into_iter()
+                    .filter(|(_, (u, v))| domain(*u, *v))
+                    .map(|(t, uv)| crossing_part(curve, surface, t, uv, tol))
+                    .collect();
+            }
             if let Curve3::Line(line) = curve
                 && let Some(parts) =
                     line_surface_parts(line, range, tol, surface, uv_window, domain)
@@ -283,28 +295,29 @@ fn generic_edge_face_parts(
         }
         candidates.push((t, d, uv));
     }
-    let mut parts = Vec::new();
-    for (t, _d, uv) in candidates {
-        let slope = surface
-            .derivatives(uv.0, uv.1)
-            .ok()
-            .map(|(du, dv)| {
-                let n = du.cross(&dv);
-                let len = n.norm();
-                if len <= 1.0e-14 {
-                    0.0
-                } else {
-                    let tangent = curve.derivative(t).unwrap_or_default();
-                    (n / len).dot(&tangent).abs()
-                }
-            })
-            .unwrap_or(0.0);
-        parts.push(EfPart::Point {
-            t,
-            window: crossing_window(t, slope, tol),
-        });
+    candidates
+        .into_iter()
+        .map(|(t, _, uv)| crossing_part(curve, surface, t, uv, tol))
+        .collect()
+}
+
+/// The part of a curve within the tolerance of a surface it goes through at
+/// `t`.
+fn crossing_part(curve: &Curve3, surface: &Surface, t: f64, uv: (f64, f64), tol: f64) -> EfPart {
+    let slope = surface.derivatives(uv.0, uv.1).map_or(0.0, |(du, dv)| {
+        let n = du.cross(&dv);
+        let len = n.norm();
+        if len <= 1.0e-14 {
+            0.0
+        } else {
+            let tangent = curve.derivative(t).unwrap_or_default();
+            (n / len).dot(&tangent).abs()
+        }
+    });
+    EfPart::Point {
+        t,
+        window: crossing_window(t, slope, tol),
     }
-    parts
 }
 
 /// The line/parametric-surface arm: a carrier grid in the face's uv

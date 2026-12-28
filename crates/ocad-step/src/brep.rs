@@ -302,6 +302,19 @@ fn assemble_edge(
             } else {
                 let mut t0 = project_onto_spline(s, p0).clamp(d0, d1);
                 let mut t1 = project_onto_spline(s, p1).clamp(d0, d1);
+                // A closed curve's seam is both its ends: an edge leaves it
+                // from the first and reaches it at the last.
+                let seam = |p: Point3<f64>| {
+                    closed
+                        && s.point(d0)
+                            .is_ok_and(|q| (q - p).norm() <= t.linear.max(1e-9))
+                };
+                if seam(p0) {
+                    t0 = d0;
+                }
+                if seam(p1) {
+                    t1 = d1;
+                }
                 let mut sv = forward_start;
                 let mut ev = forward_end;
                 if t0 > t1 {
@@ -11628,6 +11641,32 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(assembled.start_vertex, 7);
         assert_eq!(assembled.end_vertex, 9);
         assert!(assembled.gap < 1e-9, "gap {}", assembled.gap);
+    }
+
+    #[test]
+    fn an_edge_to_the_seam_of_a_closed_spline_keeps_its_own_arc() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=CARTESIAN_POINT('',(4.,0.,0.));\n\
+#3=CARTESIAN_POINT('',(0.,4.,0.));\n\
+#4=VERTEX_POINT('',#1);\n\
+#5=CARTESIAN_POINT('',(1.5,1.5,0.));\n\
+#6=VERTEX_POINT('',#5);\n\
+#7=B_SPLINE_CURVE_WITH_KNOTS('',3,(#1,#2,#3,#1),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.);\n\
+#8=EDGE_CURVE('',#6,#4,#7,.T.);\n\
+#9=EDGE_CURVE('',#4,#6,#7,.T.);\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        let range = |id: u64| {
+            let ec = file.edge_curves.iter().find(|e| e.id == id).unwrap();
+            assemble_edge(&file, ec, &Tolerances::spike())
+                .unwrap()
+                .range
+        };
+        let close = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).hypot(a.1 - b.1) < 1.0e-5;
+        assert!(close(range(8), (0.5, 1.0)), "{:?}", range(8));
+        assert!(close(range(9), (0.0, 0.5)), "{:?}", range(9));
     }
 
     #[test]

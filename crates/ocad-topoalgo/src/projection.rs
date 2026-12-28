@@ -47,10 +47,9 @@ const FIT_MAX_SAMPLES: usize = 512;
 /// The period of a closed basis curve; zero for open carriers.
 fn curve_period(curve: &Curve3) -> f64 {
     match curve {
-        Curve3::Circle(_) | Curve3::Ellipse(_) => TAU,
         Curve3::Trimmed(trimmed) => curve_period(&trimmed.basis),
         Curve3::Offset(offset) => curve_period(&offset.basis),
-        _ => 0.0,
+        _ => crate::domain::closed_carrier_period(curve).unwrap_or(0.0),
     }
 }
 

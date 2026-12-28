@@ -424,9 +424,19 @@ pub fn surface_to_uv_seeded(
                     best_u = u;
                 }
             }
-            let (mut u, converged) = refine(best_u)?;
+            let (mut u, mut converged) = refine(best_u)?;
+            // The foot can lie on either side of a closed basis's seam.
+            if (best_u == lo || best_u == hi) && closed_carrier_period(&s.basis).is_some() {
+                let (other, settled) = refine(if best_u == lo { hi } else { lo })?;
+                if residual(other)? < residual(u)? {
+                    (u, converged) = (other, settled);
+                }
+            }
             if !converged {
-                u = minimize_in_domain(&(lo, hi), &residual)?;
+                let other = minimize_in_domain(&(lo, hi), &residual)?;
+                if residual(other)? < residual(u)? {
+                    u = other;
+                }
             }
             let b = s.basis.point(u).map_err(|_| DomainError::Missing)?;
             let v = (p - b).dot(&s.dir);
@@ -507,7 +517,10 @@ pub fn surface_to_uv_seeded(
                 if matches!(&s.basis, Curve3::Circle(_) | Curve3::Ellipse(_)) {
                     minimize_periodic_in_domain(&s.v_domain(), &residual)?
                 } else {
-                    minimize_in_domain(&s.v_domain(), &residual)?
+                    match meridian_foot(s, (rho, axial))? {
+                        Some(v) => v,
+                        None => minimize_in_domain(&s.v_domain(), &residual)?,
+                    }
                 }
             };
             let b = s.basis.point(v).map_err(|_| DomainError::Missing)? - s.origin;
@@ -692,6 +705,87 @@ pub fn surface_to_uv_seeded(
             Ok((u, v))
         }
     }
+}
+
+/// The meridian parameter of a surface of revolution nearest a place given by
+/// its radius and height: Newton's method from the best of a scan along the
+/// knots, from both sides of the seam where the meridian is closed. `None`
+/// on an unbounded meridian, and where no start settles.
+fn meridian_foot(
+    s: &ocad_brep::RevolutionSurface,
+    place: (f64, f64),
+) -> Result<Option<f64>, DomainError> {
+    let (lo, hi) = s.v_domain();
+    if !(lo.is_finite() && hi.is_finite() && hi > lo) {
+        return Ok(None);
+    }
+    let missing = |_| DomainError::Missing;
+    let away = |v: f64| -> Result<f64, DomainError> {
+        let b = s.basis.point(v).map_err(missing)? - s.origin;
+        let z = b.dot(&s.dir);
+        let rho = (b - s.dir * z).norm();
+        Ok((rho - place.0).powi(2) + (z - place.1).powi(2))
+    };
+    // Newton's step on half the slope of the squared distance.
+    let step = |v: f64| -> Result<Option<f64>, DomainError> {
+        let b = s.basis.point(v).map_err(missing)? - s.origin;
+        let (d, a) = (
+            s.basis.derivative(v).map_err(missing)?,
+            s.basis.second_derivative(v).map_err(missing)?,
+        );
+        let z = b.dot(&s.dir);
+        let radial = b - s.dir * z;
+        let rho = radial.norm();
+        if rho <= 1.0e-12 {
+            return Ok(None);
+        }
+        // The meridian lies in one plane through the axis.
+        let out = radial / rho;
+        let (dr, dz) = (d.dot(&out), d.dot(&s.dir));
+        let (ar, az) = (a.dot(&out), a.dot(&s.dir));
+        let (er, ez) = (rho - place.0, z - place.1);
+        let bend = dr * dr + dz * dz + er * ar + ez * az;
+        Ok((bend > 1.0e-28).then_some(-(er * dr + ez * dz) / bend))
+    };
+    let stops = crate::ruled::stops(Some(&s.basis), (lo, hi));
+    let mut start = (lo, f64::INFINITY);
+    for &v in &stops {
+        let gap = away(v)?;
+        if gap < start.1 {
+            start = (v, gap);
+        }
+    }
+    let mut starts = vec![start.0];
+    if (start.0 == lo || start.0 == hi) && closed_carrier_period(&s.basis).is_some() {
+        starts = vec![lo, hi];
+    }
+    let mut best: Option<(f64, f64)> = None;
+    for mut v in starts {
+        let mut gap = away(v)?;
+        let mut settled = false;
+        for _ in 0..40 {
+            let Some(full) = step(v)? else { break };
+            let mut share = full;
+            let mut next = (v + share).clamp(lo, hi);
+            // Held back while it leads away; the last steps only move by
+            // rounding, which the distance no longer tells apart.
+            while away(next)? > gap && share.abs() > 1.0e-9 * (hi - lo) {
+                share *= 0.5;
+                next = (v + share).clamp(lo, hi);
+            }
+            let moved = (next - v).abs();
+            v = next;
+            gap = away(v)?;
+            if moved <= 1.0e-14 * (1.0 + v.abs()) {
+                settled = true;
+                break;
+            }
+        }
+        if settled && best.is_none_or(|(_, known)| gap < known) {
+            best = Some((v, gap));
+        }
+    }
+    Ok(best.map(|(v, _)| v))
 }
 
 /// Minimizes a nonnegative residual over a finite parameter domain: a
@@ -1065,7 +1159,7 @@ pub(crate) fn swept_ray_carrier_hits_in(
             // the perpendicular plane, so the grazing gate scales with
             // d_norm.
             let side = |u: f64| -> Result<f64, DomainError> {
-                let b = s.basis.point(u).map_err(|_| DomainError::Missing)?;
+                let b = s.point(u, 0.0).map_err(|_| DomainError::Missing)?;
                 let w = b - origin - s.dir * (b - origin).dot(&s.dir);
                 Ok(w.dot(&n))
             };
@@ -1076,62 +1170,29 @@ pub(crate) fn swept_ray_carrier_hits_in(
             if !(u0.is_finite() && u1.is_finite() && u1 > u0) {
                 return Ok(Vec::new());
             }
-            let samples = match &s.basis {
-                Curve3::Spline(sp) => (sp.knots().len().saturating_sub(1) * 4).clamp(16, 256),
-                _ => 64,
+            let at = |u: f64| -> Result<(Point3<f64>, f64), DomainError> {
+                let b = s.point(u, 0.0).map_err(|_| DomainError::Missing)?;
+                let w = b - origin - s.dir * (b - origin).dot(&s.dir);
+                Ok((b, w.dot(&d_perp) / (d_norm * d_norm)))
             };
-            let graze = d_norm * t.linear;
-            let mut prev_u = u0;
-            let mut prev_f = side(u0)?;
+            let stops = crate::ruled::stops(Some(&s.basis), (u0, u1));
+            let touches = |u: f64, f: f64| -> Result<bool, DomainError> {
+                Ok(f.abs() < d_norm * t.linear && at(u)?.1 > -t.linear)
+            };
             let mut hits = Vec::new();
-            for k in 1..=samples {
-                let u = u0 + (u1 - u0) * k as f64 / samples as f64;
-                let f = side(u)?;
-                if (prev_f > 0.0) != (f > 0.0) {
-                    // Transversal bracket: bisect the side function.
-                    let (mut a, mut fa) = (prev_u, prev_f);
-                    let mut b = u;
-                    for _ in 0..40 {
-                        let m = 0.5 * (a + b);
-                        let fm = side(m)?;
-                        if (fa > 0.0) != (fm > 0.0) {
-                            b = m;
-                        } else {
-                            a = m;
-                            fa = fm;
-                        }
+            for u in crossings_between(&stops, &side, &touches)? {
+                let (b, s_star) = at(u)?;
+                if s_star > t.linear {
+                    let v = (origin + s_star * direction - b).dot(&s.dir);
+                    if hit_grazes(surface, u, v, direction)? {
+                        return Err(DomainError::Unsupported);
                     }
-                    let u_star = 0.5 * (a + b);
-                    let b_pt = s.basis.point(u_star).map_err(|_| DomainError::Missing)?;
-                    let w = b_pt - origin - s.dir * (b_pt - origin).dot(&s.dir);
-                    let s_star = w.dot(&d_perp) / (d_norm * d_norm);
-                    if s_star > t.linear {
-                        let q = origin + s_star * direction;
-                        let v = (q - b_pt).dot(&s.dir);
-                        if hit_grazes(surface, u_star, v, direction)? {
-                            return Err(DomainError::Unsupported);
-                        }
-                        hits.push((u_star, v));
-                    }
-                } else if prev_f.abs().min(f.abs()) < graze {
-                    // A same-sign sample at grazing distance of the ray
-                    // line: the graze is genuine geometry ahead of the
-                    // origin (the scan starts past the origin) — discard
-                    // the ray, as the reference does for tangent
-                    // transitions.
-                    return Err(DomainError::Unsupported);
+                    hits.push((u, v));
                 }
-                prev_u = u;
-                prev_f = f;
             }
             Ok(hits)
         }
         Surface::Revolution(s) => {
-            // Meridian polyline in the (ring-radius, axial-height)
-            // half-plane: the carrier in that plane is exactly the
-            // meridian curve, the ray's image is its own profile.
-            const MERIDIAN: usize = 64;
-            const SCAN: usize = 128;
             let (v0, v1) = match v_range {
                 Some((a, b)) if a.is_finite() && b.is_finite() && b > a => (a, b),
                 _ => s.v_domain(),
@@ -1139,206 +1200,149 @@ pub(crate) fn swept_ray_carrier_hits_in(
             if !(v0.is_finite() && v1.is_finite() && v1 > v0) {
                 return Ok(Vec::new());
             }
-            let mut mer = Vec::with_capacity(MERIDIAN);
-            for k in 0..MERIDIAN {
-                let v = v0 + (v1 - v0) * k as f64 / (MERIDIAN - 1) as f64;
-                let b = s.basis.point(v).map_err(|_| DomainError::Missing)?;
-                let d = b - s.origin;
+            // The meridian's height and its offset from the axis.
+            let ring = |v: f64| -> Result<(f64, Vector3<f64>), DomainError> {
+                let d = s.point(0.0, v).map_err(|_| DomainError::Missing)? - s.origin;
                 let z = d.dot(&s.dir);
-                let rho = (d - s.dir * z).norm();
-                mer.push((v, rho, z));
-            }
-            // The scan range: the profile enters the meridian's own
-            // (rho, z) box — an exact analytic narrowing (the axial
-            // coordinate is linear in the ray parameter, the squared
-            // ring radius a quadratic), padded past the polyline's chord
-            // sagitta so a genuine hit at the box boundary stays in
-            // range.
-            let (rho_max, z_min, z_max) = mer.iter().fold(
-                (0.0f64, f64::INFINITY, f64::NEG_INFINITY),
-                |(r, zlo, zhi), m| (r.max(m.1), zlo.min(m.2), zhi.max(m.2)),
-            );
-            let pad = 0.01 * rho_max.max(z_max - z_min).max(v1 - v0).max(1.0);
-            let (rho_max, z_min, z_max) = (rho_max + pad, z_min - pad, z_max + pad);
+                Ok((z, d - s.dir * z))
+            };
             let d0 = origin - s.origin;
-            let z0 = d0.dot(&s.dir);
-            let zd = direction.dot(&s.dir);
-            let (mut s_lo, mut s_hi) = (t.linear, f64::INFINITY);
-            if zd.abs() > 1.0e-15 {
-                let (t1, t2) = ((z_min - z0) / zd, (z_max - z0) / zd);
-                s_lo = s_lo.max(t1.min(t2));
-                s_hi = s_hi.min(t1.max(t2));
-            } else if z0 < z_min || z0 > z_max {
-                return Ok(Vec::new());
-            }
-            let radial0 = d0 - s.dir * z0;
-            let radiald = direction - s.dir * zd;
-            let qa = radiald.norm_squared();
-            let qb = 2.0 * radial0.dot(&radiald);
-            let qc = radial0.norm_squared() - rho_max * rho_max;
-            if qa > 1.0e-30 {
-                let disc = qb * qb - 4.0 * qa * qc;
-                if disc < 0.0 {
-                    if qc > 0.0 {
-                        return Ok(Vec::new());
-                    }
-                } else {
-                    let root = disc.sqrt();
-                    let (r1, r2) = ((-qb - root) / (2.0 * qa), (-qb + root) / (2.0 * qa));
-                    s_lo = s_lo.max(r1.min(r2));
-                    s_hi = s_hi.min(r1.max(r2));
-                }
-            } else if qc > 0.0 {
-                return Ok(Vec::new());
-            }
-            if s_hi <= s_lo {
-                return Ok(Vec::new());
-            }
-            let profile = |s_star: f64| -> (f64, f64) {
-                let d = origin + s_star * direction - s.origin;
-                let z = d.dot(&s.dir);
-                let rho = (d - s.dir * z).norm();
-                (rho, z)
-            };
-            let nearest_vertex = |rho: f64, z: f64| -> usize {
-                let mut best = (f64::INFINITY, 0usize);
-                for (k, m) in mer.iter().enumerate() {
-                    let d2 = (rho - m.1) * (rho - m.1) + (z - m.2) * (z - m.2);
-                    if d2 < best.0 {
-                        best = (d2, k);
-                    }
-                }
-                best.1
-            };
-            // The exact side and squared distance at one ray parameter:
-            // the profile point's exact meridian foot (local refinement
-            // around the nearest sample), signed against the meridian's
-            // own tangent.
-            let exact_side = |s_star: f64| -> Result<(f64, f64), DomainError> {
-                let (rho_q, z_q) = profile(s_star);
-                let k = nearest_vertex(rho_q, z_q);
-                let dv = (v1 - v0) / (MERIDIAN - 1) as f64;
-                let (mut a, mut b) = ((mer[k].0 - 1.5 * dv).max(v0), (mer[k].0 + 1.5 * dv).min(v1));
-                let residual = |v: f64| -> Result<f64, DomainError> {
-                    let b_pt = s.basis.point(v).map_err(|_| DomainError::Missing)?;
-                    let d = b_pt - s.origin;
-                    let z = d.dot(&s.dir);
-                    let r = (d - s.dir * z).norm();
-                    Ok((r - rho_q) * (r - rho_q) + (z - z_q) * (z - z_q))
+            let (z0, zd) = (d0.dot(&s.dir), direction.dot(&s.dir));
+            let (radial0, radiald) = (d0 - s.dir * z0, direction - s.dir * zd);
+            let stops = crate::ruled::stops(Some(&s.basis), (v0, v1));
+            // The places along the ray, with the meridian parameter of each.
+            let mut places: Vec<(f64, f64)> = Vec::new();
+            let level = zd.abs() <= 1.0e-12;
+            if level {
+                // The ray stays at one height: the rings there are circles in
+                // its own plane.
+                let height = |v: f64| Ok(ring(v)?.0 - z0);
+                let reach = radiald.norm_squared();
+                let nearest = (radial0 - radiald * (radial0.dot(&radiald) / reach)).norm();
+                let touches = |v: f64, f: f64| -> Result<bool, DomainError> {
+                    Ok(f.abs() < t.linear && ring(v)?.1.norm() > nearest - t.linear)
                 };
-                for _ in 0..24 {
-                    let m1 = a + (b - a) / 3.0;
-                    let m2 = b - (b - a) / 3.0;
-                    if residual(m1)? <= residual(m2)? {
-                        b = m2;
-                    } else {
-                        a = m1;
+                for v in crossings_between(&stops, &height, &touches)? {
+                    let half = radial0.dot(&radiald) / reach;
+                    let rest = (radial0.norm_squared() - ring(v)?.1.norm_squared()) / reach;
+                    let root = half * half - rest;
+                    if root > 0.0 {
+                        places.push((-half - root.sqrt(), v));
+                        places.push((-half + root.sqrt(), v));
                     }
                 }
-                let v_star = 0.5 * (a + b);
-                let b_pt = s.basis.point(v_star).map_err(|_| DomainError::Missing)?;
-                let d_b = b_pt - s.origin;
-                let z_b = d_b.dot(&s.dir);
-                let radial_b = d_b - s.dir * z_b;
-                if radial_b.norm() <= 1.0e-12 * rho_q.max(1.0) {
-                    // The foot sits at the axis: the angle is undefined
-                    // there — the ray is unreliable.
-                    return Err(DomainError::Unsupported);
+            } else if zd.abs() <= 1.0e-5 {
+                // Too nearly level for either way: another ray tells better.
+                return Err(DomainError::Unsupported);
+            } else {
+                // Each height is passed once: the ray meets the wall where it
+                // is as far from the axis there as the meridian is.
+                let gap = |v: f64| -> Result<f64, DomainError> {
+                    let (z, r) = ring(v)?;
+                    let q = radial0 * zd + radiald * (z - z0);
+                    Ok(q.norm_squared() - r.norm_squared() * zd * zd)
+                };
+                let touches = |v: f64, f: f64| -> Result<bool, DomainError> {
+                    let (z, r) = ring(v)?;
+                    let across = 2.0 * zd * zd * r.norm().max(t.linear);
+                    Ok(f.abs() < across * t.linear && (z - z0) / zd > -t.linear)
+                };
+                for v in crossings_between(&stops, &gap, &touches)? {
+                    places.push(((ring(v)?.0 - z0) / zd, v));
                 }
-                let t_w = s
-                    .basis
-                    .derivative(v_star)
-                    .map_err(|_| DomainError::Missing)?;
-                let z_p = t_w.dot(&s.dir);
-                let radial_t = t_w - s.dir * z_p;
-                let rho_p = radial_t.dot(&(radial_b / radial_b.norm()));
-                let val = rho_p * (z_q - z_b) - z_p * (rho_q - radial_b.norm());
-                let d2 = (rho_q - radial_b.norm()).powi(2) + (z_q - z_b).powi(2);
-                // cross2((rho', z'), (rho_q - rho_m, z_q - z_m)).
-                Ok((val, d2))
-            };
-            let mut prev_s = s_lo;
-            let (mut prev_f, mut prev_d2) = exact_side(s_lo)?;
+            }
             let mut hits = Vec::new();
-            for k in 1..=SCAN {
-                let s_star = s_lo + (s_hi - s_lo) * k as f64 / SCAN as f64;
-                let (f, d2) = exact_side(s_star)?;
-                if (prev_f > 0.0) != (f > 0.0) {
-                    // Bisect the exact side between the bracket ends.
-                    let (mut a, mut fa) = (prev_s, prev_f);
-                    let mut b = s_star;
-                    let fb = f;
-                    if (fa > 0.0) != (fb > 0.0) {
-                        for _ in 0..40 {
-                            let m = 0.5 * (a + b);
-                            let fm = exact_side(m)?.0;
-                            if (fa > 0.0) != (fm > 0.0) {
-                                b = m;
-                            } else {
-                                a = m;
-                                fa = fm;
-                            }
-                        }
-                        let s_hit = 0.5 * (a + b);
-                        let q = origin + s_hit * direction;
-                        let d_q = q - s.origin;
-                        let z_q = d_q.dot(&s.dir);
-                        let radial_q = d_q - s.dir * z_q;
-                        if radial_q.norm() <= 1.0e-9 * (v1 - v0).abs().max(1.0) {
-                            // A hit at the axis: u undefined — the ray is
-                            // unreliable.
-                            return Err(DomainError::Unsupported);
-                        }
-                        let (rho_q, _) = profile(s_hit);
-                        let k = nearest_vertex(rho_q, z_q);
-                        let dv = (v1 - v0) / (MERIDIAN - 1) as f64;
-                        let (mut a2, mut b2) =
-                            ((mer[k].0 - 1.5 * dv).max(v0), (mer[k].0 + 1.5 * dv).min(v1));
-                        let residual = |v: f64| -> Result<f64, DomainError> {
-                            let b_pt = s.basis.point(v).map_err(|_| DomainError::Missing)?;
-                            let d = b_pt - s.origin;
-                            let z = d.dot(&s.dir);
-                            let r = (d - s.dir * z).norm();
-                            Ok((r - rho_q) * (r - rho_q) + (z - z_q) * (z - z_q))
-                        };
-                        for _ in 0..24 {
-                            let m1 = a2 + (b2 - a2) / 3.0;
-                            let m2 = b2 - (b2 - a2) / 3.0;
-                            if residual(m1)? <= residual(m2)? {
-                                b2 = m2;
-                            } else {
-                                a2 = m1;
-                            }
-                        }
-                        let v_star = 0.5 * (a2 + b2);
-                        let b_pt = s.basis.point(v_star).map_err(|_| DomainError::Missing)?;
-                        let d_b = b_pt - s.origin;
-                        let z_b = d_b.dot(&s.dir);
-                        let radial_b = d_b - s.dir * z_b;
-                        let scale = (radial_b.norm() * radial_q.norm()).max(1.0e-30);
-                        let cos = (radial_b.dot(&radial_q) / scale).clamp(-1.0, 1.0);
-                        let sin = (s.dir.dot(&radial_b.cross(&radial_q)) / scale).clamp(-1.0, 1.0);
-                        let u_star = ocad_math::deterministic::atan2(sin, cos)
-                            .rem_euclid(std::f64::consts::TAU);
-                        if hit_grazes(surface, u_star, v_star, direction)? {
-                            return Err(DomainError::Unsupported);
-                        }
-                        hits.push((u_star, v_star));
-                    }
-                } else if prev_d2.min(d2) < t.linear * t.linear {
-                    // A same-sign sample at grazing distance of the
-                    // profile polyline: the ray runs within tolerance of
-                    // the carrier — discard the ray.
+            for (along, v) in places {
+                if along <= t.linear {
+                    continue;
+                }
+                let r = ring(v)?.1;
+                let q = radial0 + radiald * along;
+                if r.norm() <= 1.0e-9 * (v1 - v0).abs().max(1.0) {
+                    // On the axis the angle is undefined.
                     return Err(DomainError::Unsupported);
                 }
-                prev_s = s_star;
-                prev_f = f;
-                prev_d2 = d2;
+                let turn = ocad_math::deterministic::atan2(s.dir.dot(&r.cross(&q)), r.dot(&q));
+                let u = turn.rem_euclid(std::f64::consts::TAU);
+                if hit_grazes(surface, u, v, direction)? {
+                    return Err(DomainError::Unsupported);
+                }
+                hits.push((u, v));
             }
             Ok(hits)
         }
         _ => Err(DomainError::Unsupported),
     }
+}
+
+/// Where a function sampled at `stops` changes sign. Two crossings between
+/// neighbouring samples show no change there, so every sample nearer zero
+/// than its neighbours is followed to the nearest approach; one that touches
+/// zero instead of crossing it makes the ray unreliable.
+pub(crate) fn crossings_between(
+    stops: &[f64],
+    f: &dyn Fn(f64) -> Result<f64, DomainError>,
+    touches: &dyn Fn(f64, f64) -> Result<bool, DomainError>,
+) -> Result<Vec<f64>, DomainError> {
+    let values = stops.iter().map(|&x| f(x)).collect::<Result<Vec<_>, _>>()?;
+    let bisect = |mut a: f64, mut b: f64| -> Result<f64, DomainError> {
+        let positive = f(a)? > 0.0;
+        for _ in 0..52 {
+            let m = 0.5 * (a + b);
+            if (f(m)? > 0.0) == positive {
+                a = m;
+            } else {
+                b = m;
+            }
+        }
+        Ok(0.5 * (a + b))
+    };
+    let mut found = Vec::new();
+    let last = stops.len() - 1;
+    for k in 0..=last {
+        let positive = values[k] > 0.0;
+        if k < last && (values[k + 1] > 0.0) != positive {
+            found.push(bisect(stops[k], stops[k + 1])?);
+        }
+        let (before, after) = (k.saturating_sub(1), (k + 1).min(last));
+        let lowest = [before, after]
+            .iter()
+            .all(|&n| (values[n] > 0.0) == positive && values[n].abs() >= values[k].abs());
+        if !lowest {
+            continue;
+        }
+        const GOLDEN: f64 = 0.618_033_988_749_894_9;
+        let (mut a, mut b) = (stops[before], stops[after]);
+        let mut near = (stops[k], values[k]);
+        for _ in 0..40 {
+            let (x, y) = (b - GOLDEN * (b - a), a + GOLDEN * (b - a));
+            let (fx, fy) = (f(x)?, f(y)?);
+            for tried in [(x, fx), (y, fy)] {
+                if (tried.1 > 0.0) != positive || tried.1.abs() < near.1.abs() {
+                    near = tried;
+                }
+            }
+            if (near.1 > 0.0) != positive {
+                break;
+            }
+            if fx.abs() < fy.abs() {
+                b = y;
+            } else {
+                a = x;
+            }
+        }
+        if (near.1 > 0.0) != positive {
+            found.push(bisect(stops[before], near.0)?);
+            found.push(bisect(near.0, stops[after])?);
+        } else if touches(near.0, near.1)? {
+            return Err(DomainError::Unsupported);
+        }
+    }
+    // Two samples equally near zero lead to the same crossings.
+    found.sort_by(f64::total_cmp);
+    let same = 1.0e-12 * (stops[last] - stops[0]);
+    found.dedup_by(|a, b| (*a - *b).abs() <= same);
+    Ok(found)
 }
 
 /// Shortest signed difference of two angles in (-pi, pi].
@@ -3678,83 +3682,95 @@ fn nearest_uv_branch(x: f64, anchor: f64, period: Option<f64>) -> f64 {
 /// whole-period extension on a periodic axis (the density is periodic,
 /// so each period adds the same total).
 struct DensityTable {
-    x0: f64,
-    dx: f64,
+    /// Where each cell starts; the last one ends at `end`.
+    starts: Vec<f64>,
+    end: f64,
+    /// The integral up to each cell's start, and up to `end`.
     cumulative: Vec<f64>,
-    values: Vec<f64>,
+    /// The density at both ends of each cell.
+    values: Vec<(f64, f64)>,
     period: Option<f64>,
 }
 
 impl DensityTable {
+    /// Cells follow `knots`: the density of a basis of low degree bends or
+    /// jumps there, and no cell may reach across.
     fn build(
-        x0: f64,
-        x1: f64,
+        (x0, x1): (f64, f64),
+        knots: &[f64],
         period: Option<f64>,
         density: &dyn Fn(f64) -> Result<f64, DomainError>,
     ) -> Result<Self, DomainError> {
         const N: usize = 256;
-        let dx = (x1 - x0) / N as f64;
-        let mut values = Vec::with_capacity(N + 1);
-        for k in 0..=N {
-            values.push(density(x0 + dx * k as f64)?);
-        }
+        let mut ends = vec![x0];
+        ends.extend(knots.iter().copied().filter(|&k| k > x0 && k < x1));
+        ends.push(x1);
+        ends.sort_by(f64::total_cmp);
+        ends.dedup_by(|a, b| (*a - *b).abs() <= 1.0e-12 * (x1 - x0));
         let xs = ocad_math::gauss_points::gauss_points(3);
         let ws = ocad_math::gauss_points::gauss_weights(3);
-        let mut cumulative = Vec::with_capacity(N + 1);
-        cumulative.push(0.0);
-        let mut acc = 0.0;
-        for k in 0..N {
-            let a = x0 + dx * k as f64;
-            let mid = a + 0.5 * dx;
-            let half = 0.5 * dx;
-            let mut sum = 0.0;
-            for (&x, &w) in xs.iter().zip(&ws) {
-                sum += w * density(mid + half * x)?;
-            }
-            acc += half * sum;
-            cumulative.push(acc);
-        }
-        Ok(Self {
-            x0,
-            dx,
-            cumulative,
-            values,
+        let mut table = Self {
+            starts: Vec::new(),
+            end: x1,
+            cumulative: vec![0.0],
+            values: Vec::new(),
             period,
-        })
+        };
+        let mut acc = 0.0;
+        for pair in ends.windows(2) {
+            let share = (pair[1] - pair[0]) / (x1 - x0);
+            let cells = ((share * N as f64).ceil() as usize).max(4);
+            let dx = (pair[1] - pair[0]) / cells as f64;
+            for k in 0..cells {
+                let a = pair[0] + dx * k as f64;
+                let half = 0.5 * dx;
+                let mut sum = 0.0;
+                for (&x, &w) in xs.iter().zip(&ws) {
+                    sum += w * density(a + half + half * x)?;
+                }
+                acc += half * sum;
+                // The far end is read from within: the density there may
+                // belong to the next span.
+                let inside = a + dx * (1.0 - 1.0e-9);
+                table.starts.push(a);
+                table.values.push((density(a)?, density(inside)?));
+                table.cumulative.push(acc);
+            }
+        }
+        Ok(table)
     }
 
     /// The antiderivative at `x`, unwrapped (whole periods accumulate).
     /// Cubic Hermite interpolation keeps the table's cumulative and node
     /// densities consistent.
     fn at(&self, x: f64) -> f64 {
-        let last = self.cumulative.len().saturating_sub(1);
+        let (x0, total) = (self.starts[0], self.cumulative[self.starts.len()]);
         let bounded = |y: f64| -> f64 {
-            let span = self.dx * last as f64;
-            if y <= self.x0 {
+            if y <= x0 {
                 return 0.0;
             }
-            if y >= self.x0 + span {
-                return self.cumulative[last];
+            if y >= self.end {
+                return total;
             }
-            let pos = (y - self.x0) / self.dx;
-            let i = (pos.floor() as usize).min(last - 1);
-            let t = pos - i as f64;
+            let i = self.starts.partition_point(|&start| start <= y) - 1;
+            let dx = self.starts.get(i + 1).unwrap_or(&self.end) - self.starts[i];
+            let t = (y - self.starts[i]) / dx;
             let (t2, t3) = (t * t, t * t * t);
             let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
             let h10 = t3 - 2.0 * t2 + t;
             let h01 = -2.0 * t3 + 3.0 * t2;
             let h11 = t3 - t2;
             h00 * self.cumulative[i]
-                + h10 * self.dx * self.values[i]
+                + h10 * dx * self.values[i].0
                 + h01 * self.cumulative[i + 1]
-                + h11 * self.dx * self.values[i + 1]
+                + h11 * dx * self.values[i].1
         };
         match self.period {
             None => bounded(x),
             Some(p) => {
-                let folded = x - self.x0;
+                let folded = x - x0;
                 let periods = folded.div_euclid(p);
-                bounded(self.x0 + folded - periods * p) + periods * self.cumulative[last]
+                bounded(x0 + folded - periods * p) + periods * total
             }
         }
     }
@@ -3807,20 +3823,11 @@ fn swept_density_range(
     Ok((lo, hi))
 }
 
-/// The parameter period of a closed planar carrier curve (circle,
-/// ellipse, or a trimmed form of either).
-fn closed_carrier_period(curve: &Curve3) -> Option<f64> {
+/// [`Curve3::period`], looking through a trim at the curve it cuts.
+pub(crate) fn closed_carrier_period(curve: &Curve3) -> Option<f64> {
     match curve {
-        Curve3::Circle(_) | Curve3::Ellipse(_) => Some(std::f64::consts::TAU),
         Curve3::Trimmed(trimmed) => closed_carrier_period(&trimmed.basis),
-        Curve3::Spline(spline) => {
-            let (lo, hi) = spline.domain();
-            let p0 = spline.point(lo).ok()?;
-            let p1 = spline.point(hi).ok()?;
-            let scale = p0.coords.norm().max(p1.coords.norm()).max(1.0);
-            ((p1 - p0).norm() <= 1.0e-7 * scale && hi > lo).then_some(hi - lo)
-        }
-        _ => None,
+        curve => curve.period(),
     }
 }
 
@@ -3836,7 +3843,7 @@ fn revolution_axis_radius(surface: &Surface, p: Point3<f64>) -> Option<f64> {
 
 /// Whether `p` lies on the revolution axis, where its azimuth is
 /// undefined and must inherit the neighbouring path's unwrapped u.
-pub(crate) fn on_revolution_axis(surface: &Surface, p: Point3<f64>) -> bool {
+pub fn on_revolution_axis(surface: &Surface, p: Point3<f64>) -> bool {
     revolution_axis_radius(surface, p).is_some_and(|rho| rho <= 1.0e-10 * (1.0 + p.coords.norm()))
 }
 
@@ -3980,7 +3987,11 @@ pub fn swept_loop_density_integral(
                 let c = s.basis.derivative(u).map_err(|_| DomainError::Missing)?;
                 Ok(c.cross(&dir).norm())
             };
-            (DensityTable::build(u0, u1, period, &density)?, true)
+            let knots = crate::measure::extrusion_knot_breaks(&s.basis);
+            (
+                DensityTable::build((u0, u1), &knots, period, &density)?,
+                true,
+            )
         }
         Surface::Revolution(s) => {
             let (v0, v1) =
@@ -4004,7 +4015,11 @@ pub fn swept_loop_density_integral(
                 let mr = m.dot(&radial_hat);
                 Ok(rho * (mr * mr + mz * mz).sqrt())
             };
-            (DensityTable::build(v0, v1, None, &density)?, false)
+            let knots = crate::measure::extrusion_knot_breaks(&s.basis);
+            (
+                DensityTable::build((v0, v1), &knots, None, &density)?,
+                false,
+            )
         }
         _ => return Err(DomainError::Unsupported),
     };
@@ -4016,12 +4031,10 @@ pub fn swept_loop_density_integral(
         _ => None,
     };
     let tau = std::f64::consts::TAU;
-    let wrapped_delta = |a: f64, b: f64| -> f64 {
-        let mut d = (a - b + std::f64::consts::PI).rem_euclid(tau) - std::f64::consts::PI;
-        if d <= -std::f64::consts::PI {
-            d += tau;
-        }
-        d
+    let same_ruling = |a: f64, b: f64| -> bool {
+        let turn = u_period.unwrap_or(tau);
+        let turns = u_period.map_or(0.0, |turn| ((a - b) / turn).round());
+        (a - b - turns * turn).abs() <= turn * 1.0e-9
     };
     let mut integral = 0.0;
     let carrier_axis = match &surface {
@@ -4121,9 +4134,7 @@ pub fn swept_loop_density_integral(
         // otherwise.
         let contribution = match (&surface, &edge_geometry.curve) {
             // A ruling on the extrusion wall: u holds, v moves.
-            (Surface::Extrusion(_), Curve3::Line(_))
-                if wrapped_delta(ura, urb).abs() <= tau * 1.0e-9 =>
-            {
+            (Surface::Extrusion(_), Curve3::Line(_)) if same_ruling(ura, urb) => {
                 table.at(ua) * (vb - va)
             }
             // A latitude rim on the revolution wall: v holds, u moves.
