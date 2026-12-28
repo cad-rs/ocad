@@ -2031,6 +2031,90 @@ mod tests {
     }
 
     #[test]
+    fn slice_divides_the_common_part_of_crossing_cylinders() {
+        // Solids walled by the spline sections of two cylinders. The first
+        // had an edge loose enough (1.4e-3) to misjudge the cut; in the
+        // second a face's sampled window fell short of its boundary, and the
+        // cut's section loop stayed open there; the third misjudged the
+        // section face by the same shortfall in the face's own bounds.
+        let turned = |radius: f64, origin: [f64; 3], axes: [[f64; 3]; 3]| {
+            let rotation = Matrix3::from_columns(&axes.map(Vector3::from));
+            ocad_build::transformed_body(
+                &cylinder_solid(radius, 30.0).unwrap(),
+                &ocad_math::Rigid3::new(rotation, Vector3::from(origin)),
+            )
+        };
+        let upright = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let cases = [
+            (
+                2.1607168148032927,
+                turned(
+                    2.916114924931594,
+                    [3.1260475644894816, -5.425303293542028, -16.32875582448873],
+                    [
+                        [0.9524707535676055, 0.11424812727882626, 0.28239481052533394],
+                        [0.0, 0.9270090598526406, -0.3750389352468938],
+                        [-0.3046300438209569, 0.3572136172718012, 0.8829490178018418],
+                    ],
+                ),
+                Point3::new(0.0, 0.0, -1.461566466116702),
+                Vector3::new(
+                    -0.7053738110720449,
+                    0.7086065394265626,
+                    0.018015519298961558,
+                ),
+            ),
+            (
+                3.221728302293296,
+                turned(
+                    6.718318859715576,
+                    [-8.189274338636164, 6.119688626349151, -7.033863475838443],
+                    [
+                        [0.7234698058744318, 0.4965390966062459, -0.47962523445859806],
+                        [0.0, 0.6947505601845384, 0.7192507623376359],
+                        [0.6903560240832348, -0.5203562094034465, 0.5026310529078608],
+                    ],
+                ),
+                Point3::origin(),
+                Vector3::new(0.9365045566662573, 0.06393210174557194, 0.34477804702406833),
+            ),
+            (
+                4.761326608440553,
+                turned(
+                    4.3725719246166594,
+                    [-2.3231060756156037, -6.2967787115538725, -7.710722226146077],
+                    [
+                        [
+                            0.9562115329871309,
+                            -0.18833204946957807,
+                            -0.22403246042703187,
+                        ],
+                        [0.0, 0.7654611797138063, -0.6434820761692963],
+                        [0.2926764496545651, 0.6153049825035845, 0.7319428080962764],
+                    ],
+                ),
+                Point3::new(0.0, 0.0, 1.7480040334679936),
+                Vector3::new(0.8832472499046806, 0.2366433182859597, 0.40481382813143707),
+            ),
+        ];
+        for (radius, other, origin, normal) in cases {
+            let first = turned(radius, [0.0, 0.0, -15.0], upright);
+            let common = boolean_with_builder(BoolOp::Common, &first, &other, &tols()).unwrap();
+            // Refused while one quadrature rule spanned a whole wall edge.
+            assert!(ocad_topoalgo::centroid(&common, &tols()).is_ok());
+            let halves = slice(
+                &common,
+                SliceTool::Plane { origin, normal },
+                Keep::Both,
+                &tols(),
+            )
+            .unwrap();
+            let sum = volume(&halves.front.unwrap()) + volume(&halves.behind.unwrap());
+            assert!((sum - volume(&common)).abs() < 1.0e-6, "sum {sum}");
+        }
+    }
+
+    #[test]
     fn slice_oblique_planes_preserve_analytic_surfaces() {
         let box_body = box_solid([0.0, 0.0, 0.0], 2.0, 3.0, 4.0).unwrap();
         let box_result = slice(

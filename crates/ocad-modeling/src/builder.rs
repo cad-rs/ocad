@@ -916,6 +916,7 @@ fn face_uv_bounds(body: &Body, def: &FaceDef, flip: bool) -> Option<FaceBounds> 
             }
             let dir_eff = dir ^ flip;
             let samples = 16usize;
+            let mut seen = Vec::with_capacity(samples + 1);
             for k in 0..=samples {
                 let mut f = k as f64 / samples as f64;
                 if !dir_eff {
@@ -949,6 +950,14 @@ fn face_uv_bounds(body: &Body, def: &FaceDef, flip: bool) -> Option<FaceBounds> 
                 }
                 prev = Some((u, v));
                 any = true;
+                seen.push((param, (u, v)));
+            }
+            let turns = ocad_topoalgo::boundary_turns(&seen, (pu, pv), |param, near| {
+                let p = eg.curve.point(param).ok()?;
+                let uv = surface_to_uv(&def.surface, p).ok()?;
+                Some(nearest_uv_to(&def.surface, uv, near))
+            });
+            for (u, v) in seen.into_iter().map(|(_, uv)| uv).chain(turns) {
                 lo_u = lo_u.min(u);
                 hi_u = hi_u.max(u);
                 lo_v = lo_v.min(v);

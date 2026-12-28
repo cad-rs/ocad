@@ -52,8 +52,8 @@ pub use measure::{
 };
 pub use ocad_topo;
 pub use projection::{
-    CurveImage, adjust_to_window, fit_target, image_deviation, point_to_uv, project_curve,
-    surface_periods,
+    CurveImage, adjust_to_window, boundary_turns, fit_target, image_deviation, point_to_uv,
+    project_curve, surface_periods,
 };
 pub use query::{
     Interference, MassMoments, QueryError, betti, centroid, closest_point, curvature_at, distance,

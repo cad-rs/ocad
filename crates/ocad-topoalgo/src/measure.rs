@@ -1649,9 +1649,14 @@ fn edge_quadrature(curve: &Curve3, start: f64, end: f64) -> Vec<(f64, f64)> {
     nodes
 }
 
+/// Knot spans of a long spline edge one Gauss panel covers.
+const SPANS_PER_PANEL: usize = 8;
+
 /// Boundary quadrature for volume/area loop integrals; a spline edge with
-/// many knot spans (a converted boolean curve) uses one Gauss rule over the
-/// whole window rather than a rule per span.
+/// many knot spans (a converted boolean curve) shares one Gauss rule among
+/// neighbouring spans rather than spending one on each. The panels follow
+/// the knots, which crowd where the curve turns sharply: a single rule over
+/// the whole edge missed such turns by up to 6e-5 of the volume.
 pub(crate) fn boundary_edge_quadrature(curve: &Curve3, start: f64, end: f64) -> Vec<(f64, f64)> {
     if let Curve3::Spline(spline) = curve {
         let (lo, hi) = if start <= end {
@@ -1669,15 +1674,26 @@ pub(crate) fn boundary_edge_quadrature(curve: &Curve3, start: f64, end: f64) -> 
         interior.dedup();
         if interior.len() > 32 {
             let sign = if end >= start { 1.0 } else { -1.0 };
-            let order = ocad_math::gauss_points::GAUSS_POINTS_MAX;
-            let xs = ocad_math::gauss_points::gauss_points(order);
-            let ws = ocad_math::gauss_points::gauss_weights(order);
-            let mid = 0.5 * (lo + hi);
-            let half = 0.5 * (hi - lo) * sign;
-            return xs
-                .iter()
-                .zip(ws.iter())
-                .map(|(&x, &w)| (mid + half * x, half * w))
+            let xs = ocad_math::gauss_points::gauss_points(16);
+            let ws = ocad_math::gauss_points::gauss_weights(16);
+            let mut breaks = vec![lo];
+            breaks.extend(
+                interior
+                    .iter()
+                    .copied()
+                    .skip(SPANS_PER_PANEL - 1)
+                    .step_by(SPANS_PER_PANEL),
+            );
+            breaks.push(hi);
+            return breaks
+                .windows(2)
+                .flat_map(|pair| {
+                    let mid = 0.5 * (pair[0] + pair[1]);
+                    let half = 0.5 * (pair[1] - pair[0]);
+                    xs.iter()
+                        .zip(ws.iter())
+                        .map(move |(&x, &w)| (mid + half * x, half * sign * w))
+                })
                 .collect();
         }
     }

@@ -2827,132 +2827,132 @@ fn periodic_u_admits(x: f64, range: (f64, f64)) -> bool {
     d <= width + 1.0e-12 * (1.0 + TAU)
 }
 
-struct PolylineBuilder<'a> {
-    eval: &'a dyn Fn(f64) -> Option<Point3<f64>>,
-    tol: f64,
-    out: Vec<(f64, Point3<f64>)>,
+/// The parameter of one branch between two cuts `a < b` of the first
+/// cylinder's angle, as a smooth function of `tau` in `[0, 1]`.
+///
+/// Where the branch ends at a joint (`g = ±1`) its points move as the square
+/// root of the distance in angle, which no polynomial in the angle follows;
+/// a map that arrives there at zero speed makes them smooth in `tau`.
+#[derive(Clone, Copy)]
+struct BranchMap {
+    a: f64,
+    b: f64,
+    joint_a: bool,
+    joint_b: bool,
 }
 
-impl PolylineBuilder<'_> {
-    fn rec(&mut self, ua: f64, pa: Point3<f64>, ub: f64, pb: Point3<f64>, depth: u32) -> bool {
-        if depth < 14 && self.out.len() < 4096 {
-            let um = 0.5 * (ua + ub);
-            if let Some(pm) = (self.eval)(um) {
-                let ab = pb - pa;
-                let l2 = ab.norm_squared();
-                let dev = if l2 > 1.0e-300 {
-                    let t = (pm - pa).dot(&ab) / l2;
-                    ((pa + ab * t) - pm).norm()
-                } else {
-                    (pm - pa).norm()
-                };
-                if dev > self.tol {
-                    if !self.rec(ua, pa, um, pm, depth + 1) {
-                        return false;
-                    }
-                    if !self.rec(um, pm, ub, pb, depth + 1) {
-                        return false;
-                    }
-                    return true;
-                }
+impl BranchMap {
+    fn angle(&self, tau: f64) -> f64 {
+        let width = self.b - self.a;
+        match (self.joint_a, self.joint_b) {
+            (true, true) => {
+                let half = ocad_math::deterministic::sin(0.5 * std::f64::consts::PI * tau);
+                self.a + width * half * half
             }
+            (true, false) => self.a + width * tau * tau,
+            (false, true) => self.b - width * (1.0 - tau) * (1.0 - tau),
+            (false, false) => self.a + width * tau,
         }
-        self.out.push((ub, pb));
-        true
+    }
+
+    fn tau(&self, u: f64) -> f64 {
+        let x = ((u - self.a) / (self.b - self.a)).clamp(0.0, 1.0);
+        match (self.joint_a, self.joint_b) {
+            (true, true) => {
+                2.0 * std::f64::consts::FRAC_1_PI * ocad_math::deterministic::asin(x.sqrt())
+            }
+            (true, false) => x.sqrt(),
+            (false, true) => 1.0 - (1.0 - x).sqrt(),
+            (false, false) => x,
+        }
     }
 }
 
-fn adapt_polyline(
-    eval: &dyn Fn(f64) -> Option<Point3<f64>>,
-    s0: f64,
-    s1: f64,
-    tol: f64,
-) -> Option<Vec<(f64, Point3<f64>)>> {
-    let p0 = eval(s0)?;
-    let p1 = eval(s1)?;
-    let mut builder = PolylineBuilder {
-        eval,
-        tol,
-        out: vec![(s0, p0)],
-    };
-    if !builder.rec(s0, p0, s1, p1, 0) {
-        return None;
-    }
-    Some(builder.out)
-}
+/// The most samples one branch arc is fitted through.
+const BRANCH_SAMPLES: usize = 1025;
 
-fn arc_param_at(poly: &[(f64, Point3<f64>)], cum: &[f64], total: f64, frac: f64) -> f64 {
-    let target = total * frac;
-    let mut idx = 0usize;
-    while idx + 2 < poly.len() && cum[idx + 1] < target {
-        idx += 1;
-    }
-    let seg = cum[idx + 1] - cum[idx];
-    let f = if seg > 1.0e-300 {
-        ((target - cum[idx]) / seg).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    poly[idx].0 + f * (poly[idx + 1].0 - poly[idx].0)
-}
-
-/// One explicit branch arc, sampled at its exact curve points and fitted
-/// by a clamped cubic spline: the sample count doubles until the midpoint
-/// fit error meets the resolution target (the spline stays accurate on
-/// both scale-free and tiny-radius pairs).
+/// One explicit branch arc from `s0` to `s1`, fitted by a clamped cubic
+/// spline through exact curve points at their arc lengths.
+///
+/// Every span whose midpoint lies off the spline by more than the
+/// resolution target is halved until none is left, so the samples gather
+/// where the arc turns sharply.
 fn cycy_branch_spline(
     eval: &dyn Fn(f64) -> Option<Point3<f64>>,
+    map: &BranchMap,
     s0: f64,
     s1: f64,
     scale: f64,
 ) -> Option<SectionCurve> {
-    let ref_tol = 1.0e-6 * (1.0 + scale);
-    let poly = adapt_polyline(eval, s0, s1, ref_tol)?;
-    if poly.len() < 2 {
-        return None;
-    }
-    let mut cum = vec![0.0f64; poly.len()];
-    for k in 1..poly.len() {
-        cum[k] = cum[k - 1] + (poly[k].1 - poly[k - 1].1).norm();
-    }
-    let total = *cum.last()?;
-    if !(total.is_finite() && total > 1.0e-12) {
-        return None;
-    }
     let target = 1.0e-9 * (1.0 + scale);
-    let make_point =
+    let (tau0, tau1) = (map.tau(s0), map.tau(s1));
+    let at = |tau: f64| eval(map.angle(tau).clamp(s0, s1));
+    let homogeneous =
         |p: Point3<f64>| -> nalgebra::Vector4<f64> { nalgebra::Vector4::new(p.x, p.y, p.z, 1.0) };
-    let mut n = 17usize;
+    let first = 17usize;
+    // The samples, and the exact point halfway (in `tau`) along each span.
+    let mut samples: Vec<(f64, Point3<f64>)> = Vec::with_capacity(first);
+    for k in 0..first {
+        let tau = tau0 + (tau1 - tau0) * k as f64 / (first - 1) as f64;
+        let point = match k {
+            0 => eval(s0)?,
+            k if k == first - 1 => eval(s1)?,
+            _ => at(tau)?,
+        };
+        samples.push((tau, point));
+    }
+    let mut middles: Vec<Point3<f64>> = samples
+        .windows(2)
+        .map(|pair| at(0.5 * (pair[0].0 + pair[1].0)))
+        .collect::<Option<_>>()?;
     loop {
-        let mut pts: Vec<nalgebra::Vector4<f64>> = Vec::with_capacity(n);
-        for k in 0..n {
-            let frac = k as f64 / (n - 1) as f64;
-            let p = if k == 0 {
-                poly[0].1
-            } else if k == n - 1 {
-                poly[poly.len() - 1].1
-            } else {
-                let u = arc_param_at(&poly, &cum, total, frac);
-                eval(u)?
-            };
-            pts.push(make_point(p));
+        // Richardson's correction of the chord sums: the length of each span
+        // to fifth order, so that uneven spans do not kink the parameter.
+        let mut lengths = Vec::with_capacity(samples.len());
+        lengths.push(0.0f64);
+        for (pair, middle) in samples.windows(2).zip(&middles) {
+            let halves = (middle - pair[0].1).norm() + (pair[1].1 - middle).norm();
+            let whole = (pair[1].1 - pair[0].1).norm();
+            lengths.push(lengths[lengths.len() - 1] + (4.0 * halves - whole) / 3.0);
         }
-        let domain = (0.0, total);
-        let spline = ocad_geom::interpolate::interpolate_curve(&pts, domain).ok()?;
-        let mut err = 0.0f64;
-        for k in 0..(n - 1) {
-            let frac = (k as f64 + 0.5) / (n - 1) as f64;
-            let u = arc_param_at(&poly, &cum, total, frac);
-            let pe = eval(u)?;
-            let Ok(ps) = spline.point(domain.0 + (domain.1 - domain.0) * frac) else {
-                return None;
-            };
-            err = err.max((ps - pe).norm());
+        let total = lengths[lengths.len() - 1];
+        if !(total.is_finite() && total > 1.0e-12) {
+            return None;
         }
-        if err <= target || n >= 257 {
+        let points: Vec<_> = samples.iter().map(|&(_, p)| homogeneous(p)).collect();
+        let spline =
+            ocad_geom::interpolate::interpolate_curve_with_params(&points, &lengths).ok()?;
+        let mut coarse = Vec::with_capacity(middles.len());
+        for (k, middle) in middles.iter().enumerate() {
+            let before = (middle - samples[k].1).norm();
+            let after = (samples[k + 1].1 - middle).norm();
+            let share = before / (before + after);
+            let t = lengths[k] + (lengths[k + 1] - lengths[k]) * share;
+            let (point, speed) = spline.point_and_derivative(t).ok()?;
+            let off = middle - point;
+            let along = off.dot(&speed) / speed.norm_squared().max(f64::MIN_POSITIVE);
+            coarse.push((off - speed * along).norm() > target);
+        }
+        let halved = coarse.iter().filter(|&&coarse| coarse).count();
+        if halved == 0 || samples.len() + halved > BRANCH_SAMPLES {
             return Some(SectionCurve::Spline(spline));
         }
-        n = (2 * n - 1).min(257);
+        let mut finer = Vec::with_capacity(samples.len() + halved);
+        let mut finer_middles = Vec::with_capacity(middles.len() + halved);
+        for (k, pair) in samples.windows(2).enumerate() {
+            finer.push(pair[0]);
+            if coarse[k] {
+                let tau = 0.5 * (pair[0].0 + pair[1].0);
+                finer.push((tau, middles[k]));
+                finer_middles.push(at(0.5 * (pair[0].0 + tau))?);
+                finer_middles.push(at(0.5 * (tau + pair[1].0))?);
+            } else {
+                finer_middles.push(middles[k]);
+            }
+        }
+        finer.push(samples[samples.len() - 1]);
+        samples = finer;
+        middles = finer_middles;
     }
 }
 
@@ -3029,6 +3029,13 @@ fn cylinder_cylinder_general(
         if eq.g(mid).abs() > 1.0 + 1.0e-9 {
             continue;
         }
+        let is_joint = |u: f64| joints.iter().any(|&(at, _)| at.to_bits() == u.to_bits());
+        let map = BranchMap {
+            a,
+            b,
+            joint_a: is_joint(a),
+            joint_b: is_joint(b),
+        };
         for &sign in &[1.0f64, -1.0f64] {
             let eval = |u: f64| -> Option<(f64, f64, f64, Point3<f64>)> {
                 let (u2, v1, v2) = eq.params(u, sign);
@@ -3140,7 +3147,7 @@ fn cylinder_cylinder_general(
                     }
                     Some(a_cyl.point(u, v1))
                 };
-                if let Some(curve) = cycy_branch_spline(&point_eval, s0, s1, scale) {
+                if let Some(curve) = cycy_branch_spline(&point_eval, &map, s0, s1, scale) {
                     curves.push(curve);
                 }
             }
@@ -3605,6 +3612,48 @@ mod tests {
             }
         }
         assert!(joints >= 2, "{joints} joints");
+    }
+
+    #[test]
+    fn crossing_cylinder_branches_stay_on_both_cylinders() {
+        // The branches run into their joints as a square root of the angle;
+        // fitted over the angle they left the cylinders by up to 2.5e-5.
+        let c1 = Cylinder::try_new(point![0.0, 0.0, -15.0], Z, X, Y, 2.1607168148032927).unwrap();
+        let c2 = Cylinder::try_new(
+            point![3.1260475644894816, -5.425303293542028, -16.32875582448873],
+            vector![-0.3046300438209569, 0.3572136172718012, 0.8829490178018418],
+            vector![0.9524707535676055, 0.11424812727882626, 0.28239481052533394],
+            vector![0.0, 0.9270090598526406, -0.3750389352468938],
+            2.916114924931594,
+        )
+        .unwrap();
+        let window = Some((0.0, std::f64::consts::TAU, 0.0, 30.0));
+        let r = intersect_analytic_in(
+            &AnalyticSurface::Cylinder(c1.clone()),
+            &AnalyticSurface::Cylinder(c2.clone()),
+            &tols(),
+            window,
+            window,
+        )
+        .unwrap();
+        let SurfacePairResult::Curves(curves) = r else {
+            panic!("expected curves, got {r:?}");
+        };
+        assert!(!curves.is_empty());
+        for curve in &curves {
+            let SectionCurve::Spline(spline) = curve else {
+                panic!("expected a spline, got {curve:?}");
+            };
+            let (t0, t1) = spline.domain();
+            for k in 0..=4000 {
+                let p = spline.point(t0 + (t1 - t0) * k as f64 / 4000.0).unwrap();
+                for c in [&c1, &c2] {
+                    let d = p - c.origin();
+                    let off = (d - c.axis() * d.dot(&c.axis())).norm() - c.radius();
+                    assert!(off.abs() < 1.0e-8, "{off:e} off at sample {k}");
+                }
+            }
+        }
     }
 
     #[test]

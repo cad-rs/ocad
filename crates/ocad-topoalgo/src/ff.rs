@@ -362,12 +362,19 @@ fn add_plane_curve_bounds(
         add(cu - hu, cv - hv);
         add(cu + hu, cv + hv);
     } else {
+        let mut samples = Vec::with_capacity(65);
         for i in 0..=64 {
             let t = range.0 + (range.1 - range.0) * (i as f64) / 64.0;
             let Ok(p) = curve.point(t) else {
                 return false;
             };
             let (u, v) = to_uv(p);
+            samples.push((t, (u, v)));
+            add(u, v);
+        }
+        for (u, v) in crate::projection::boundary_turns(&samples, (0.0, 0.0), |t, _| {
+            curve.point(t).ok().map(to_uv)
+        }) {
             add(u, v);
         }
     }
@@ -446,13 +453,26 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
                 let eg = body.edge(u.edge).ok()?;
                 let mut seed = None;
                 let mut arc = Vec::with_capacity(33);
+                let mut samples = Vec::with_capacity(33);
                 for i in 0..=32 {
                     let t = eg.range.0 + (eg.range.1 - eg.range.0) * (i as f64) / 32.0;
                     let p = eg.curve.point(t).ok()?;
                     let uv = surface_to_uv_seeded(&geo.surface, p, seed).ok()?;
                     seed = Some(uv);
                     arc.push(uv);
+                    samples.push((t, uv));
                     let (_, v) = uv;
+                    vmin = vmin.min(v);
+                    vmax = vmax.max(v);
+                }
+                for (_, v) in crate::projection::boundary_turns(
+                    &samples,
+                    crate::projection::surface_periods(&geo.surface),
+                    |t, near| {
+                        let p = eg.curve.point(t).ok()?;
+                        surface_to_uv_seeded(&geo.surface, p, Some(near)).ok()
+                    },
+                ) {
                     vmin = vmin.min(v);
                     vmax = vmax.max(v);
                 }
@@ -513,12 +533,24 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
                 let eg = body.edge(u.edge).ok()?;
                 let mut seed = None;
                 let mut arc = Vec::with_capacity(33);
+                let mut samples = Vec::with_capacity(33);
                 for i in 0..=32 {
                     let t = eg.range.0 + (eg.range.1 - eg.range.0) * (i as f64) / 32.0;
                     let p = eg.curve.point(t).ok()?;
                     let (uu, vv) = surface_to_uv_seeded(&geo.surface, p, seed).ok()?;
                     seed = Some((uu, vv));
                     arc.push((uu, vv));
+                    samples.push((t, (uu, vv)));
+                }
+                let turns = crate::projection::boundary_turns(
+                    &samples,
+                    crate::projection::surface_periods(&geo.surface),
+                    |t, near| {
+                        let p = eg.curve.point(t).ok()?;
+                        surface_to_uv_seeded(&geo.surface, p, Some(near)).ok()
+                    },
+                );
+                for &(uu, vv) in arc.iter().chain(&turns) {
                     if u_periodic_surface {
                         us.push(uu);
                         vmin = vmin.min(vv);

@@ -7013,15 +7013,29 @@ fn with_areas(
         } else {
             let mut polyall: Vec<(f64, f64)> = Vec::new();
             let tau = std::f64::consts::TAU;
+            // A band round the carrier runs its seam out and back and keeps
+            // its zero area, which the exterior test of
+            // `normalize_face_cycles` relies on.
+            let mut walked = BTreeSet::new();
+            let band = !cycle
+                .iter()
+                .all(|&(piece, _)| walked.insert(pieces[piece].piece));
+            let turns_u =
+                sphere || (!band && ocad_topoalgo::projection::surface_periods(&surface).0 == tau);
             for &(piece, forward) in cycle {
                 let uv_piece = &pieces[piece];
                 let mut poly = piece_uv_polyline(uv_piece, &surface);
                 if !forward {
                     poly.reverse();
                 }
-                if sphere && let (Some(&prev), Some(&first)) = (polyall.last(), poly.first()) {
-                    let shift = ((prev.0 - first.0) / tau).round() * tau;
-                    if shift != 0.0 {
+                if turns_u && let (Some(&prev), Some(&first)) = (polyall.last(), poly.first()) {
+                    let gap = prev.0 - first.0;
+                    let shift = (gap / tau).round() * tau;
+                    // A loop across the seam holds pieces of either branch;
+                    // read apart, its area came out wrong even in sign. Off
+                    // a sphere only a whole turn is such a change of branch:
+                    // at a cone's apex the longitude jumps by any amount.
+                    if shift != 0.0 && (sphere || (gap - shift).abs() <= 1.0e-6) {
                         for p in poly.iter_mut() {
                             p.0 += shift;
                         }

@@ -615,6 +615,81 @@ pub fn adjust_to_window(
     translate_curve2(image, du, dv).unwrap_or_else(|| image.clone())
 }
 
+/// The points between the samples of a boundary curve where either surface
+/// parameter turns back, found from the samples `(t, uv)` in curve order.
+///
+/// The samples alone put a curved boundary's extent short by the curve's sag
+/// between them; whatever is clipped or clamped to that window stops short of
+/// the boundary. `periods` are the surface's, zero where it has none.
+pub fn boundary_turns(
+    samples: &[(f64, (f64, f64))],
+    periods: (f64, f64),
+    mut uv_at: impl FnMut(f64, (f64, f64)) -> Option<(f64, f64)>,
+) -> Vec<(f64, f64)> {
+    const GOLDEN: f64 = 0.618_033_988_749_894_9;
+    let mut turns = Vec::new();
+    let last = samples.len().saturating_sub(1);
+    for axis in 0..2 {
+        let coordinate = |uv: (f64, f64)| if axis == 0 { uv.0 } else { uv.1 };
+        let period = if axis == 0 { periods.0 } else { periods.1 };
+        let jump = if period > 0.0 {
+            0.5 * period
+        } else {
+            f64::INFINITY
+        };
+        for sign in [1.0f64, -1.0] {
+            for i in 0..samples.len() {
+                let (t, uv) = samples[i];
+                let height = sign * coordinate(uv);
+                let (before, after) = (i.saturating_sub(1), (i + 1).min(last));
+                let neighbours = [before, after].map(|j| sign * coordinate(samples[j].1));
+                // Higher than a neighbour, lower than none; a jump is a
+                // periodic seam, not a turn.
+                if neighbours.iter().any(|&n| n > height || height - n > jump)
+                    || neighbours.iter().all(|&n| height - n <= 1.0e-12)
+                {
+                    continue;
+                }
+                let (mut lo, mut hi) = (samples[before].0, samples[after].0);
+                // A curve that already falls away from its end turns nowhere.
+                if before == i || after == i {
+                    let probe = t + 1.0e-3 * if before == i { hi - lo } else { lo - hi };
+                    if uv_at(probe, uv).is_none_or(|p| sign * coordinate(p) <= height) {
+                        continue;
+                    }
+                }
+                let mut best = uv;
+                let mut climb = |t: f64| -> f64 {
+                    let Some(uv) = uv_at(t, best) else {
+                        return f64::NEG_INFINITY;
+                    };
+                    let value = sign * coordinate(uv);
+                    if value > sign * coordinate(best) && value - height < jump {
+                        best = uv;
+                    }
+                    value
+                };
+                let mut x1 = hi - GOLDEN * (hi - lo);
+                let mut x2 = lo + GOLDEN * (hi - lo);
+                let (mut f1, mut f2) = (climb(x1), climb(x2));
+                for _ in 0..32 {
+                    if f1 > f2 {
+                        (hi, x2, f2) = (x2, x1, f1);
+                        x1 = hi - GOLDEN * (hi - lo);
+                        f1 = climb(x1);
+                    } else {
+                        (lo, x1, f1) = (x1, x2, f2);
+                        x2 = lo + GOLDEN * (hi - lo);
+                        f2 = climb(x2);
+                    }
+                }
+                turns.push(best);
+            }
+        }
+    }
+    turns
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -835,5 +910,22 @@ mod tests {
             Some((-std::f64::consts::TAU, 0.0, -1.0, 1.0)),
         );
         assert_eq!(kept, image.curve);
+    }
+
+    #[test]
+    fn boundary_turns_reach_the_extremes_between_samples() {
+        // An arc whose top and right-hand turn fall between its samples.
+        let at = |t: f64| (30.0 * (t - 0.1).cos(), 20.0 * (t - 0.1).sin());
+        let samples: Vec<_> = (0..=8)
+            .map(|k| f64::from(k) * 0.35)
+            .map(|t| (t, at(t)))
+            .collect();
+        let turns = boundary_turns(&samples, (0.0, 0.0), |t, _| Some(at(t)));
+        let most = |f: fn(&(f64, f64)) -> f64| turns.iter().map(f).fold(f64::MIN, f64::max);
+        assert!((most(|p| p.0) - 30.0).abs() < 1.0e-12, "{turns:?}");
+        assert!((most(|p| p.1) - 20.0).abs() < 1.0e-12, "{turns:?}");
+        // A straight run turns nowhere.
+        let line: Vec<_> = (0..=8).map(f64::from).map(|t| (t, (t, -t))).collect();
+        assert!(boundary_turns(&line, (0.0, 0.0), |t, _| Some((t, -t))).is_empty());
     }
 }
