@@ -2403,6 +2403,11 @@ impl SweptFaceDomain {
                             let axial = d.dot(&s.z_dir());
                             (d - s.z_dir() * axial).norm() <= 1.0e-9 * s.radius()
                         }
+                        Surface::Cone(s) => {
+                            let d = sp - s.apex();
+                            let axial = d.dot(&s.axis());
+                            (d - s.axis() * axial).norm() <= 1.0e-9 * d.norm().max(1.0)
+                        }
                         Surface::Torus(s) => {
                             let d = sp - s.center();
                             let axial = d.dot(&s.z_dir());
@@ -2485,8 +2490,8 @@ impl SweptFaceDomain {
                         };
                     }
                     if pole_anchored && walked.contains(&use_.edge) {
-                        let back =
-                            matches!(surface, Surface::Revolution(_)) && arrived_by == Some(false);
+                        let back = matches!(surface, Surface::Revolution(_) | Surface::Cone(_))
+                            && arrived_by == Some(false);
                         turns += if back { -1.0 } else { 1.0 };
                     }
                     let shift = turns * p;

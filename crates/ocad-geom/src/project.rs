@@ -58,8 +58,8 @@ pub fn curve_closest_point(
     // wins - a wayward step can never lose the sweep's start.
     let mut starts = vec![best_t];
     // The foot can lie on either side of a closed curve's seam.
-    if best_t == lo && (curve.value(lo)? - curve.value(hi)?).norm() <= 1.0e-7 {
-        starts.push(hi);
+    if (best_t == lo || best_t == hi) && (curve.value(lo)? - curve.value(hi)?).norm() <= 1.0e-7 {
+        starts.push(if best_t == lo { hi } else { lo });
     }
     for mut t in starts {
         for _ in 0..24 {
@@ -150,6 +150,20 @@ mod tests {
         let (t, dist) = curve_closest_point(&line, (0.0, 4.0), p_far).unwrap();
         assert_eq!(t, 4.0);
         assert!((dist - 94.0).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn a_foot_by_the_seam_is_found_from_either_end() {
+        let circle = unit_circle();
+        for start in 0..200 {
+            let lo = start as f64 * 0.05;
+            let hi = lo + 2.0 * std::f64::consts::PI;
+            for foot in [lo + 0.007, hi - 0.007] {
+                let p = Point3::new(cos(foot), sin(foot), 0.0);
+                let (t, dist) = curve_closest_point(&circle, (lo, hi), p).unwrap();
+                assert!(dist < 1.0e-12, "{foot} from {lo}: {t}, {dist}");
+            }
+        }
     }
 
     #[test]

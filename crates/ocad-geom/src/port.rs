@@ -102,6 +102,10 @@ impl ParamCurve3 for Line3 {
         Ok(Self::derivative(self))
     }
 
+    fn d2(&self, _t: f64) -> Result<Vector3<f64>, GeomError> {
+        Ok(Self::second_derivative(self))
+    }
+
     fn bounds(&self) -> (f64, f64) {
         (f64::NEG_INFINITY, f64::INFINITY)
     }
@@ -118,6 +122,10 @@ impl ParamCurve3 for Circle3 {
 
     fn d1(&self, t: f64) -> Result<Vector3<f64>, GeomError> {
         Ok(Self::derivative(self, t))
+    }
+
+    fn d2(&self, t: f64) -> Result<Vector3<f64>, GeomError> {
+        Ok(Self::second_derivative(self, t))
     }
 
     fn bounds(&self) -> (f64, f64) {
@@ -138,6 +146,10 @@ impl ParamCurve3 for Ellipse3 {
         Ok(Self::derivative(self, t))
     }
 
+    fn d2(&self, t: f64) -> Result<Vector3<f64>, GeomError> {
+        Ok(Self::second_derivative(self, t))
+    }
+
     fn bounds(&self) -> (f64, f64) {
         (0.0, std::f64::consts::TAU)
     }
@@ -156,6 +168,10 @@ impl ParamCurve3 for Parabola3 {
         Ok(Self::derivative(self, t))
     }
 
+    fn d2(&self, _t: f64) -> Result<Vector3<f64>, GeomError> {
+        Ok(Self::second_derivative(self))
+    }
+
     fn bounds(&self) -> (f64, f64) {
         (f64::NEG_INFINITY, f64::INFINITY)
     }
@@ -172,6 +188,10 @@ impl ParamCurve3 for Hyperbola3 {
 
     fn d1(&self, t: f64) -> Result<Vector3<f64>, GeomError> {
         Ok(Self::derivative(self, t))
+    }
+
+    fn d2(&self, t: f64) -> Result<Vector3<f64>, GeomError> {
+        Ok(Self::second_derivative(self, t))
     }
 
     fn bounds(&self) -> (f64, f64) {

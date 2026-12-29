@@ -135,11 +135,9 @@ fn project_on_curve(curve: &Curve3, range: (f64, f64), p: Point3<f64>) -> Option
             best
         }
         _ => {
-            // The bounded closest-point primitive (sweep + exact-Hessian
-            // Newton) over the carrier's own domain; the converted
-            // splines' domain equals their edge range.
-            let domain = curve.domain();
-            ocad_geom::project::curve_closest_point(curve, domain, p).ok()
+            // Over the edge's own stretch: an ellipse arc may run past a full
+            // turn, and a hyperbola has no finite domain to search.
+            ocad_geom::project::curve_closest_point(curve, range, p).ok()
         }
     }
 }
@@ -3645,6 +3643,23 @@ mod tests {
             intersect_line_circle(line, (0.0, 4.0), 1e-7, &circle, (0.0, 6.0), 1e-7).len()
         };
         assert_eq!((hits(&above), hits(&across)), (0, 2));
+    }
+
+    #[test]
+    fn a_vertex_lands_on_the_stretch_its_edge_runs_over() {
+        // The arc runs on past a full turn of its ellipse.
+        let ellipse =
+            ocad_geom::Ellipse3::try_new(Point3::origin(), Vector3::x(), Vector3::y(), 3.0, 1.0)
+                .unwrap();
+        let curve = Curve3::Ellipse(ellipse);
+        let (t, _) = project_on_curve(&curve, (6.6, 7.5), curve.point(7.2).unwrap()).unwrap();
+        assert!((t - 7.2).abs() < 1.0e-9, "{t}");
+        let hyperbola =
+            ocad_geom::Hyperbola3::try_new(Point3::origin(), Vector3::x(), Vector3::y(), 2.0, 1.0)
+                .unwrap();
+        let curve = Curve3::Hyperbola(hyperbola);
+        let (t, _) = project_on_curve(&curve, (-0.3, 0.1), curve.point(-0.05).unwrap()).unwrap();
+        assert!((t + 0.05).abs() < 1.0e-9, "{t}");
     }
     use crate::ledger::SplitTolerance;
     use ocad_build::prim;
