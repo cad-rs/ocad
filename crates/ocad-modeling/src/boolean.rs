@@ -5138,6 +5138,85 @@ fn select_pcurve_branch(pc: &PiecePcurve, sense: Sense) -> &Curve2 {
     }
 }
 
+/// A vertex and which of its images on a periodic face is meant.
+type ImageNode = (usize, usize);
+
+/// The nodes at the two ends of every piece. Images of one vertex a turn
+/// apart, or at different longitudes of a pole, are different nodes; images
+/// that differ by the pieces' own error are one, wherever they lie.
+fn image_nodes(pieces: &[UvPiece], periods: (f64, f64)) -> Vec<(ImageNode, ImageNode)> {
+    const SAME_IMAGE: f64 = 1.0e-5;
+    let near = |a: f64, b: f64, period: f64| period <= 0.0 || (a - b).abs() <= SAME_IMAGE * period;
+    let mut images: BTreeMap<usize, Vec<(f64, f64)>> = BTreeMap::new();
+    let mut node = |vertex: usize, uv: (f64, f64)| {
+        let known = images.entry(vertex).or_default();
+        let found = known
+            .iter()
+            .position(|at| near(at.0, uv.0, periods.0) && near(at.1, uv.1, periods.1));
+        let image = found.unwrap_or_else(|| {
+            known.push(uv);
+            known.len() - 1
+        });
+        (vertex, image)
+    };
+    pieces
+        .iter()
+        .map(|p| (node(p.ends.0, p.uv.0), node(p.ends.1, p.uv.1)))
+        .collect()
+}
+
+/// Moves each hole of a periodic face by whole periods to where the outer
+/// loop was unwrapped. A loop the outer one does not span on an axis, such
+/// as the far rim of a band, stays where it is on that axis.
+fn holes_into_window(
+    pieces: &mut [UvPiece],
+    loops: &[(usize, usize)],
+    outer: usize,
+    periods: (f64, f64),
+) {
+    let span = |pieces: &[UvPiece], axis: usize| {
+        pieces
+            .iter()
+            .flat_map(|p| [p.uv.0, p.uv.1])
+            .map(|uv| if axis == 0 { uv.0 } else { uv.1 })
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| {
+                (lo.min(x), hi.max(x))
+            })
+    };
+    let Some(&(from, len)) = loops.get(outer) else {
+        return;
+    };
+    for (axis, period) in [(0, periods.0), (1, periods.1)] {
+        if period <= 0.0 {
+            continue;
+        }
+        let (lo, hi) = span(&pieces[from..from + len], axis);
+        let slack = 1.0e-9 * period;
+        for (index, &(start, count)) in loops.iter().enumerate() {
+            if index == outer || count == 0 {
+                continue;
+            }
+            let hole = &mut pieces[start..start + count];
+            let (low, high) = span(hole, axis);
+            let shift = (0.5 * (lo + hi - low - high) / period).round() * period;
+            if shift == 0.0 || low + shift < lo - slack || high + shift > hi + slack {
+                continue;
+            }
+            for uv in hole.iter_mut().flat_map(|p| [&mut p.uv.0, &mut p.uv.1]) {
+                let x = if axis == 0 { &mut uv.0 } else { &mut uv.1 };
+                *x += shift;
+            }
+        }
+    }
+}
+
+/// The middle of a section's stored image on one of its faces.
+fn pcurve_middle(split: &Split, index: usize, side: Side, face: FaceId) -> Option<(f64, f64)> {
+    let pc = split.pcurves.get(&(index, side, face))?;
+    let at = 0.5 * (pc.param_range.0 + pc.param_range.1);
+    pc.curve.value(at).ok().map(|p| (p.x, p.y))
+}
+
 /// Builds one uv piece from a stored table pcurve. `forward` says whether
 /// the traversal runs along the piece's raw parameter direction; `sense`
 /// selects the pcurve branch for boundary uses (the section pieces pass
@@ -5637,6 +5716,12 @@ fn face_uv_pieces_raw(
             loop_ranges.push((start, pieces.len() - start));
         }
         if ok {
+            holes_into_window(
+                &mut pieces,
+                &loop_ranges,
+                outer_loop_index,
+                (period_u, period_v),
+            );
             let mut sections: Vec<UvPiece> = Vec::new();
             for (index, piece) in split.sections.iter().enumerate() {
                 if !piece
@@ -5682,7 +5767,10 @@ fn face_uv_pieces_raw(
                     // shift that brings the middle into the window wins,
                     // the least shift among those, and the least of all
                     // where none does (a section crossing a seam of a torus
-                    // otherwise met its own vertex on the far copy).
+                    // otherwise met its own vertex on the far copy). The
+                    // middle is the image's own: that of the two ends lies
+                    // on the seam itself where both of them do.
+                    let middle_uv = pcurve_middle(split, section.piece, side, face);
                     for axis in 0..2 {
                         let period = if axis == 0 { period_u } else { period_v };
                         if period <= 0.0 {
@@ -5690,7 +5778,8 @@ fn face_uv_pieces_raw(
                         }
                         let pick = |uv: (f64, f64)| if axis == 0 { uv.0 } else { uv.1 };
                         let (lo, hi) = (pick(window_lo), pick(window_hi));
-                        let middle = 0.5 * (pick(section.uv.0) + pick(section.uv.1));
+                        let middle = middle_uv
+                            .map_or_else(|| 0.5 * (pick(section.uv.0) + pick(section.uv.1)), pick);
                         let slack = 1.0e-9 * period;
                         let mut best: Option<(bool, f64)> = None;
                         for (vertex, uv) in [
@@ -6653,14 +6742,6 @@ fn wire_walk_dcel(
     branch_nodes: bool,
 ) -> Result<Vec<Vec<(usize, bool)>>, BoolError> {
     let n = pieces.len();
-    let ends_of = |he: usize| {
-        let piece = &pieces[he / 2];
-        if he.is_multiple_of(2) {
-            piece.ends
-        } else {
-            (piece.ends.1, piece.ends.0)
-        }
-    };
     let uv_ends_of = |he: usize| {
         let piece = &pieces[he / 2];
         if he.is_multiple_of(2) {
@@ -6669,27 +6750,10 @@ fn wire_walk_dcel(
             (piece.uv.1, piece.uv.0)
         }
     };
-    let node_key = |he: usize, at_end: bool| -> (usize, i64, i64) {
-        let ends = ends_of(he);
-        let uv = uv_ends_of(he);
-        let (vertex, uv) = if at_end {
-            (ends.1, uv.1)
-        } else {
-            (ends.0, uv.0)
-        };
-        let branch_of = |value: f64, period: f64| -> i64 {
-            if !branch_nodes || period <= 0.0 {
-                return 0;
-            }
-            // Quantize the unwrapped coordinate on a fine period grid:
-            // copies one turn apart stay distinct, while same-position
-            // endpoints within roundoff merge; at a singular pole, copies
-            // at genuinely different longitudes also stay distinct.
-            ((value / period) * 1.0e6).round() as i64
-        };
-        let bu = branch_of(uv.0, periods.0);
-        let bv = branch_of(uv.1, periods.1);
-        (vertex, bu, bv)
+    let nodes = image_nodes(pieces, if branch_nodes { periods } else { (0.0, 0.0) });
+    let start_node = |he: usize| -> ImageNode {
+        let (from, to) = nodes[he / 2];
+        if he.is_multiple_of(2) { from } else { to }
     };
     let dir_of = |he: usize| {
         let piece = &pieces[he / 2];
@@ -6776,10 +6840,10 @@ fn wire_walk_dcel(
             _ => false,
         }
     };
-    let mut outgoing: BTreeMap<(usize, i64, i64), Vec<usize>> = BTreeMap::new();
+    let mut outgoing: BTreeMap<ImageNode, Vec<usize>> = BTreeMap::new();
     for he in 0..(2 * n) {
         if rep_of[he] == he && !collapsed_loop(he / 2) {
-            outgoing.entry(node_key(he, false)).or_default().push(he);
+            outgoing.entry(start_node(he)).or_default().push(he);
         }
     }
     for list in outgoing.values_mut() {
@@ -6801,7 +6865,7 @@ fn wire_walk_dcel(
     // vertex). The predecessor wraps cyclically.
     let successor_of = |he: usize| -> usize {
         let twin = rep_of[he ^ 1];
-        let list = &outgoing[&node_key(twin, false)];
+        let list = &outgoing[&start_node(twin)];
         let index = position[&twin];
         list[(index + list.len() - 1) % list.len()]
     };
@@ -6918,34 +6982,17 @@ fn split_touching_cycles(
     pieces: &[UvPiece],
     periods: (f64, f64),
 ) -> Vec<Vec<(usize, bool)>> {
-    type Node = (usize, i64, i64);
-    let branch = |value: f64, period: f64| -> i64 {
-        if period <= 0.0 {
-            0
-        } else {
-            ((value / period) * 1.0e6).round() as i64
-        }
-    };
-    let node = |vertex: usize, uv: (f64, f64)| -> Node {
-        (vertex, branch(uv.0, periods.0), branch(uv.1, periods.1))
-    };
+    let ends_of = image_nodes(pieces, periods);
     let mut out = Vec::new();
     for cycle in cycles {
         let mut path: Vec<(usize, bool)> = Vec::new();
-        let mut nodes: Vec<Node> = Vec::new();
-        let mut index: std::collections::BTreeMap<Node, usize> = std::collections::BTreeMap::new();
+        let mut nodes: Vec<ImageNode> = Vec::new();
+        let mut index: BTreeMap<ImageNode, usize> = BTreeMap::new();
         let mut loops = Vec::new();
         let mut valid = true;
         for &(pi, forward) in &cycle {
-            let ends = pieces[pi].ends;
-            let uv = pieces[pi].uv;
-            let (v0, v1, uv0, uv1) = if forward {
-                (ends.0, ends.1, uv.0, uv.1)
-            } else {
-                (ends.1, ends.0, uv.1, uv.0)
-            };
-            let n0 = node(v0, uv0);
-            let n1 = node(v1, uv1);
+            let (from, to) = ends_of[pi];
+            let (n0, n1) = if forward { (from, to) } else { (to, from) };
             if nodes.is_empty() {
                 nodes.push(n0);
                 index.insert(n0, 0);
@@ -11055,6 +11102,38 @@ mod torus_seam_tests {
     /// seam. The common, cut and fuse agree with each other and with the
     /// torus (the common was empty while those sections met their seam
     /// vertex on the far copy of the seam).
+    #[test]
+    fn images_of_a_vertex_apart_by_their_error_are_one_node() {
+        let tau = std::f64::consts::TAU;
+        let piece = |ends, uv| UvPiece {
+            piece: 0,
+            ends,
+            uv,
+            dir: (1.0, 0.0),
+            dir_to: (1.0, 0.0),
+            curve: Curve3::Line(ocad_geom::Line3::try_new(Point3::origin(), Vector3::x()).unwrap()),
+            range: (0.0, 1.0),
+            face_forward: true,
+            pcurve_backed: true,
+            curvature: 0.0,
+        };
+        // Half a cell of a grid of a millionth of a turn.
+        let edge = 1.5e-6 * tau;
+        let pieces = [
+            piece((3, 4), ((0.0, edge - 1.0e-9), (1.0, 2.0))),
+            piece((4, 3), ((1.0, 2.0), (0.0, edge + 1.0e-9))),
+            piece((3, 3), ((tau, edge), (0.0, edge + tau))),
+        ];
+        let nodes = image_nodes(&pieces, (tau, tau));
+        assert_eq!(nodes[0].0, nodes[1].1);
+        assert_eq!(nodes[0].1, nodes[1].0);
+        assert_ne!(nodes[2].0, nodes[0].0);
+        assert_ne!(nodes[2].1, nodes[0].0);
+        assert_ne!(nodes[2].0, nodes[2].1);
+        let nodes = image_nodes(&pieces, (0.0, 0.0));
+        assert_eq!(nodes[2].0, nodes[0].0);
+    }
+
     #[test]
     fn sections_across_a_torus_seam_split_the_torus() {
         let t = Tolerances::spike();

@@ -951,7 +951,7 @@ fn include_curve(curve: &Curve3, range: (f64, f64), depth: usize, out: &mut Accu
     }
 }
 
-fn include_surface(
+pub(crate) fn include_surface(
     surface: &Surface,
     face_edges: Option<BodyBounds>,
     depth: usize,

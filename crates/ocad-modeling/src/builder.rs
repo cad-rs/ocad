@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nalgebra::{Point3, Vector3};
-use ocad_brep::{Body, Curve3, Surface};
+use ocad_brep::{Body, Curve3, DEFAULT_VERTEX_TOLERANCE, Surface};
 use ocad_build::BodyBuilder;
 use ocad_kernel::fast_path::{self, PathId};
 use ocad_math::Tolerances;
@@ -722,7 +722,8 @@ struct CellData {
 /// The general-fuse build data kept for the final boolean selection.
 struct FuseBuild {
     body: Body,
-    points: Vec<Point3<f64>>,
+    /// Each point with the tolerance that holds its edges' ends.
+    points: Vec<(Point3<f64>, f64)>,
     edge_defs: BTreeMap<EdgeId, EdgeDef>,
     faces: BTreeMap<FaceId, FaceDef>,
     cells: Vec<CellData>,
@@ -2070,16 +2071,6 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
     let split = split_table_to_split(engine, t)?;
     let regions = all_regions(&engine.bodies, &split, t)?;
 
-    let mut builder = BodyBuilder::new();
-    let vertex_ids: Vec<ocad_topo::VertexId> = split
-        .points
-        .iter()
-        .enumerate()
-        .map(|(index, &p)| {
-            builder.add_vertex_with_tolerance(p, split.point_tolerance(index).max(t.linear))
-        })
-        .collect();
-
     // Collect the pieces used by any region boundary.
     let mut used_pieces = BTreeSet::new();
     for region in &regions {
@@ -2089,6 +2080,33 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
             }
         }
     }
+
+    // A vertex holds the ends of its edges. One left outside its tolerance
+    // makes the next operation take the edge for one it cannot split.
+    let mut reaches: Vec<f64> = (0..split.points.len())
+        .map(|index| split.point_tolerance(index).max(DEFAULT_VERTEX_TOLERANCE))
+        .collect();
+    for &piece in &used_pieces {
+        let (curve, range) = (split.piece_curve(piece), split.piece_range(piece));
+        let (p0, p1) = split.piece_ends(piece);
+        // A pole's edge has a line standing in for its curve.
+        if p0 == p1 && matches!(curve, Curve3::Line(_)) {
+            continue;
+        }
+        for (point, at) in [(p0, range.0), (p1, range.1)] {
+            if let Ok(end) = curve.point(at) {
+                reaches[point] = reaches[point].max((end - split.point(point)).norm());
+            }
+        }
+    }
+    let mut builder = BodyBuilder::new();
+    let vertex_ids: Vec<ocad_topo::VertexId> = split
+        .points
+        .iter()
+        .zip(&reaches)
+        .map(|(&p, &reach)| builder.add_vertex_with_tolerance(p, reach))
+        .collect();
+
     let used_points: BTreeSet<usize> = used_pieces
         .iter()
         .flat_map(|&piece| {
@@ -2331,7 +2349,9 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
                     }
                 }
             }
+            let mut distinct = BTreeSet::new();
             let all_closed = uses.len() > 1
+                && uses.iter().all(|u| distinct.insert(u.edge))
                 && uses.iter().all(|u| {
                     let body = builder.peek();
                     let topo = body.topo();
@@ -2342,7 +2362,8 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
                 });
             if all_closed {
                 // Closed boundary edges touching at one vertex (tangent
-                // circles) stay distinct wires in the reference result.
+                // circles) stay distinct wires in the reference result. An
+                // edge used twice is a seam: its wire bounds the face whole.
                 for use_ in uses {
                     loops.push(Loop { uses: vec![use_] });
                 }
@@ -2832,7 +2853,7 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
     }
     Ok(FuseBuild {
         body: builder.build(),
-        points: split.points.clone(),
+        points: split.points.iter().copied().zip(reaches).collect(),
         edge_defs,
         faces: rep_faces,
         cells,
@@ -3027,10 +3048,10 @@ fn build_selection(
     let mut builder = BodyBuilder::new();
     let mut new_vertices: BTreeMap<usize, VertexId> = BTreeMap::new();
     for &point in &old_points {
-        let Some(&p) = fuse.points.get(point) else {
+        let Some(&(p, reach)) = fuse.points.get(point) else {
             continue;
         };
-        new_vertices.insert(point, builder.add_vertex(p));
+        new_vertices.insert(point, builder.add_vertex_with_tolerance(p, reach));
     }
     let mut new_edges: BTreeMap<EdgeId, EdgeId> = BTreeMap::new();
     for &edge in &old_edges {

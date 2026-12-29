@@ -742,10 +742,7 @@ impl SplitTable {
             // (a meridian and two poles on a sphere) do not span the
             // face, and the missing extent drops wall pairs at the scan.
             if twice_used
-                && matches!(
-                    geo.surface,
-                    Surface::Cylinder(_) | Surface::Cone(_) | Surface::Sphere(_)
-                )
+                && matches!(geo.surface, Surface::Cylinder(_) | Surface::Cone(_))
                 && v_lo.is_finite()
                 && v_hi.is_finite()
             {
@@ -759,12 +756,16 @@ impl SplitTable {
                         }
                     }
                 }
-                if let Surface::Sphere(sphere) = &geo.surface {
-                    let r = sphere.radius();
-                    sampled.add_point(sphere.center() - nalgebra::Vector3::repeat(r));
-                    sampled.add_point(sphere.center() + nalgebra::Vector3::repeat(r));
-                }
                 bounds.union(&sampled);
+            }
+            // A sphere or torus bulges past its boundary edges whatever
+            // they are, and its seams span little of it: the box of the
+            // whole carrier holds any part.
+            if matches!(geo.surface, Surface::Sphere(_) | Surface::Torus(_))
+                && let Some(whole) = crate::bounds::include_surface(&geo.surface, None, 0)
+            {
+                bounds.add_point(whole.min);
+                bounds.add_point(whole.max);
             }
             bounds.set_gap(geo.tolerance + t);
             face_bounds.push(bounds);

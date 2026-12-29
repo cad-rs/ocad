@@ -2137,6 +2137,14 @@ fn cone_loop_integral(
     Ok(total)
 }
 
+/// Nodes and weights of the four-point Gauss rule on `[0, 1]`.
+const GAUSS_4: [(f64, f64); 4] = [
+    (0.069_431_844_202_973_71, 0.173_927_422_568_726_93),
+    (0.330_009_478_207_571_9, 0.326_072_577_431_273_1),
+    (0.669_990_521_792_428_1, 0.326_072_577_431_273_1),
+    (0.930_568_155_797_026_3, 0.173_927_422_568_726_93),
+];
+
 /// Green boundary integral of a torus carrier's density antiderivative
 /// along all face loops, in traversal order; the loop closure is included
 /// with the nearest whole-period branch.
@@ -2159,6 +2167,44 @@ fn torus_loop_integral(
             radial.norm() <= 1.0e-12 * (s.major_radius() + s.minor_radius())
         }
         _ => false,
+    };
+    // The Gauss sum over a stretch of an edge off the axis, whose `v` is
+    // read on the branch nearest `near`.
+    let gauss = |curve: &Curve3, from: f64, to: f64, near: f64| -> Result<f64, MeasureError> {
+        let Surface::Torus(s) = surface else {
+            return Err(MeasureError::Unsupported);
+        };
+        let mut sum = 0.0;
+        for (at, weight) in GAUSS_4 {
+            let t = from + (to - from) * at;
+            let p = curve.point(t).map_err(|_| MeasureError::Missing)?;
+            let way = curve.derivative(t).map_err(|_| MeasureError::Missing)?;
+            let rel = p - s.center();
+            let (x, y) = (rel.dot(&s.x_dir()), rel.dot(&s.y_dir()));
+            let du = (x * way.dot(&s.y_dir()) - y * way.dot(&s.x_dir())) / (x * x + y * y);
+            let v = surface_to_uv(surface, p).map_err(domain_map)?.1;
+            sum += weight * (to - from) * du * pot(v + ((near - v) / tau).round() * tau);
+        }
+        Ok(sum)
+    };
+    // The same integral, halved where the halves disagree with the whole: a
+    // section turns sharply where its cutter all but touches the tube.
+    let stretch = |curve: &Curve3, from: f64, to: f64, near: f64| -> Result<f64, MeasureError> {
+        const DEEPEST: usize = 7;
+        let mut sum = 0.0;
+        let mut open = vec![(from, to, gauss(curve, from, to, near)?, 0)];
+        while let Some((from, to, whole, depth)) = open.pop() {
+            let mid = 0.5 * (from + to);
+            let halves = (gauss(curve, from, mid, near)?, gauss(curve, mid, to, near)?);
+            let both = halves.0 + halves.1;
+            if depth == DEEPEST || (both - whole).abs() <= 1.0e-9 * both.abs() {
+                sum += both;
+            } else {
+                open.push((mid, to, halves.1, depth + 1));
+                open.push((from, mid, halves.0, depth + 1));
+            }
+        }
+        Ok(sum)
     };
     let pole_v = |edge: &ocad_brep::EdgeGeometry| -> Result<f64, MeasureError> {
         let p = edge
@@ -2213,6 +2259,7 @@ fn torus_loop_integral(
         uses.rotate_left(first.unwrap_or(0));
         let mut prev: Option<(f64, f64)> = None;
         let mut start: Option<(f64, f64)> = None;
+        let mut left = (0.0, false);
         for (k, &(use_, edge_geometry)) in uses.iter().enumerate() {
             if edge_geometry.degenerated {
                 let v = pole_v(edge_geometry)?;
@@ -2265,10 +2312,15 @@ fn torus_loop_integral(
                             raw_u + ((pu - raw_u) / tau).round() * tau
                         };
                         let v = raw_v + ((pv - raw_v) / tau).round() * tau;
-                        total += 0.5 * (pot(pv) + pot(v)) * (u - pu);
+                        total += if step == 0 || apex || left.1 {
+                            0.5 * (pot(pv) + pot(v)) * (u - pu)
+                        } else {
+                            stretch(&edge_geometry.curve, left.0, param, pv)?
+                        };
                         prev = Some((u, v));
                     }
                 }
+                left = (param, apex);
             }
         }
         if let (Some((pu, pv)), Some((su, sv))) = (prev, start) {

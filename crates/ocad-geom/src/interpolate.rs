@@ -10,7 +10,7 @@
 //! chord-length parameters instead, because its vertices are unevenly
 //! spaced on the carriers.
 
-use nalgebra::Vector4;
+use nalgebra::{Matrix5, Matrix5x4, Vector4, Vector5};
 
 use crate::spline::{basis_funs, span};
 use crate::{BSplineCurve, GeomError};
@@ -120,12 +120,11 @@ fn interpolate_clamped(
     if knots.len() != n_ctrl + DEGREE + 1 {
         return None;
     }
-    // The outgoing end tangents: a local least-squares quadratic through
-    // the points within 1% of the parameter span from each end (at least
-    // the four nearest points). The reference repositories hold the exact
-    // surface-normal tangents, which the polyline fit does not see; a
-    // chord direction is biased by half the end span's turn and noisy on
-    // clustered ends.
+    // The outgoing end tangents: a local least-squares polynomial through
+    // the points within 1% of the parameter span from each end. The
+    // reference repositories hold the exact surface-normal tangents, which
+    // the polyline fit does not see; a chord direction is biased by half
+    // the end span's turn and noisy on clustered ends.
     let speed = total / span_;
     let unit_xyz = |d: Vector4<f64>| -> Option<Vector4<f64>> {
         let norm = (d.x * d.x + d.y * d.y + d.z * d.z).sqrt();
@@ -180,27 +179,33 @@ fn interpolate_clamped(
     BSplineCurve::try_new(DEGREE, knots, controls).ok()
 }
 
-/// Derivative at the first or last kept point of the local least-squares
-/// quadratic through the points within 1% of the parameter span (at least
-/// the four nearest points), with respect to the parameter.
+/// Derivative at the first or last kept point, with respect to the
+/// parameter, of a local least-squares polynomial through the points within
+/// 1% of the parameter span: a quartic through at least the six nearest on
+/// a dense polyline, a quadratic through at least the four nearest on a
+/// coarse one. A quadratic's error grows with the square of the window and
+/// throws the end spans of a dense, curved polyline much farther off than
+/// the spline strays elsewhere.
 fn end_tangent(
     points: &[Vector4<f64>],
     params: &[f64],
     keep: &[usize],
     at_start: bool,
 ) -> Vector4<f64> {
+    const DENSE: usize = 32;
     let n = keep.len();
+    let least = if n >= DENSE { 6 } else { 4 };
     let end = if at_start { 0 } else { n - 1 };
     let t_end = params[keep[end]];
     let window = 0.01 * (params[keep[n - 1]] - params[keep[0]]).abs();
     let mut idx: Vec<usize> = (0..n)
         .filter(|&k| (params[keep[k]] - t_end).abs() <= window)
         .collect();
-    if idx.len() < 4 {
+    if idx.len() < least {
         idx = if at_start {
-            (0..n.min(4)).collect()
+            (0..n.min(least)).collect()
         } else {
-            (n.saturating_sub(4)..n).collect()
+            (n.saturating_sub(least)..n).collect()
         };
     }
     let h = idx
@@ -209,6 +214,22 @@ fn end_tangent(
         .fold(0.0f64, f64::max);
     if !h.is_finite() || h <= 0.0 {
         return Vector4::zeros();
+    }
+    if n >= DENSE {
+        let mut normal = Matrix5::<f64>::zeros();
+        let mut rhs = Matrix5x4::<f64>::zeros();
+        for &k in &idx {
+            let u = (params[keep[k]] - t_end) / h;
+            let powers = Vector5::new(1.0, u, u * u, u * u * u, u * u * u * u);
+            normal += powers * powers.transpose();
+            rhs += powers * points[keep[k]].transpose();
+        }
+        if let Some(fit) = normal.lu().solve(&rhs) {
+            let slope = fit.row(1).transpose() / h;
+            if slope.iter().all(|x| x.is_finite()) {
+                return slope;
+            }
+        }
     }
     let (mut s1, mut s2, mut s3, mut s4) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
     let (mut b0, mut b1, mut b2) = (Vector4::zeros(), Vector4::zeros(), Vector4::zeros());
@@ -524,6 +545,44 @@ mod tests {
             worst = worst.max(((got.x * got.x + got.y * got.y).sqrt() - radius).abs());
         }
         assert!(worst < 1e-4, "circle deviation {worst}");
+    }
+
+    /// The first spans of a closed, dense polyline follow the curve as
+    /// closely as the spans between.
+    #[test]
+    fn end_spans_stray_no_farther_than_the_rest() {
+        let at = |a: f64| (a.cos() * (2.0 + 0.5 * (2.0 * a + 1.0).cos()), a.sin());
+        let points: Vec<Vector4<f64>> = (0..=400)
+            .map(|k| {
+                let (x, y) = at(std::f64::consts::TAU * f64::from(k) / 400.0);
+                v4(x, y, 0.0)
+            })
+            .collect();
+        let curve = interpolate_curve_chord(&points, (0.0, 1.0)).unwrap();
+        // How far the curve strays from a fine chain of the true points.
+        let stray = |from: f64| {
+            let near = from * std::f64::consts::TAU;
+            let truth: Vec<(f64, f64)> = (-4000..=4000)
+                .map(|k| at(near + 0.5 * f64::from(k) / 4000.0))
+                .collect();
+            let mut worst = 0.0_f64;
+            for k in 0..=40 {
+                let p = curve.point(from + 0.004 * f64::from(k) / 40.0).unwrap();
+                let gap = truth
+                    .windows(2)
+                    .map(|w| {
+                        let (dx, dy) = (w[1].0 - w[0].0, w[1].1 - w[0].1);
+                        let (px, py) = (p.x - w[0].0, p.y - w[0].1);
+                        let along = ((px * dx + py * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+                        (px - along * dx).hypot(py - along * dy)
+                    })
+                    .fold(f64::INFINITY, f64::min);
+                worst = worst.max(gap);
+            }
+            worst
+        };
+        let (ends, inside) = (stray(0.0), stray(0.5));
+        assert!(ends < 1.0e-7, "ends {ends:e}, inside {inside:e}");
     }
 
     /// Clustered, slightly noisy end points (the walk shrinks its steps
