@@ -2209,6 +2209,21 @@ fn blend_dispatch_with_plan(
     plan: Option<&ChamferPlan>,
     t: &Tolerances,
 ) -> Result<Body, BlendError> {
+    if let Some((body, map)) = pipeline::reseamed(body, edges, t)? {
+        let to = |edge: &EdgeId| map.get(edge).copied().ok_or(BlendError::Missing);
+        let edges = edges.iter().map(to).collect::<Result<Vec<_>, _>>()?;
+        let plan = plan
+            .map(|plan| {
+                let entries = plan
+                    .entries
+                    .iter()
+                    .map(|(edge, &entry)| Ok((to(edge)?, entry)));
+                let entries = entries.collect::<Result<_, BlendError>>()?;
+                Ok::<_, BlendError>(ChamferPlan { entries })
+            })
+            .transpose()?;
+        return blend_dispatch_with_plan(&body, &edges, spec, plan.as_ref(), t);
+    }
     if let Some(result) = pipeline::try_blend(body, edges, spec, plan, t)? {
         return Ok(result);
     }

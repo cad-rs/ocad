@@ -40,9 +40,13 @@ fn lies_together(result: &Body) {
             .flat_map(|l| &l.uses)
         {
             let geometry = result.edge(use_.edge).unwrap();
+            let (a, b) = geometry.range;
             for k in 0..=40 {
-                let s =
-                    geometry.range.0 + (geometry.range.1 - geometry.range.0) * f64::from(k) / 40.0;
+                let s = if k == 40 {
+                    b
+                } else {
+                    a + (b - a) * f64::from(k) / 40.0
+                };
                 let p = geometry.curve.point(s).unwrap();
                 let (u, v) = ocad_topoalgo::surface_to_uv(surface, p).unwrap();
                 let gap = (surface.point(u, v).unwrap() - p).norm();
@@ -434,6 +438,23 @@ fn a_ball_rides_a_root_or_a_mouth_on_a_turned_wall() {
     lies_together(&round);
     let filled = volume(&round) - volume(&body);
     assert!((filled - 7.952_241).abs() < 1.0e-5, "{filled}");
+}
+
+/// It does not matter where the wall's seam runs, not even through the bore or
+/// the rod in the round's way.
+#[test]
+fn a_seam_through_the_feature_moves_out_of_the_way() {
+    let end = |body: &Body| rims(body, |p| (p.z - 9.0).abs() < 1.0e-9);
+    let feature = rod(Vector3::new(2.0, 0.0, 6.9), 2.0, 9.0);
+    for op in [BoolOp::Cut, BoolOp::Fuse] {
+        let [clear, through] = [post(), cylinder_solid(6.0, 9.0).unwrap()].map(|post| {
+            let body = boolean_with_builder(op, &post, &feature, &t()).unwrap();
+            let round = crate::fillet(&body, &end(&body), 1.0, &t()).unwrap();
+            lies_together(&round);
+            volume(&round)
+        });
+        assert!((clear - through).abs() < 1.0e-8, "{clear} {through}");
+    }
 }
 
 /// A strip that closes on a seam with no curves of its own to tell the seam's

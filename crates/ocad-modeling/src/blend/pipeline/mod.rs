@@ -15,6 +15,9 @@
 //!    strips.
 //! 6. The checks every blend passes, which know nothing of the construction.
 //!
+//! [`seams`] comes before them, and before the older constructions: it moves
+//! a turned wall's seam out of the way of the wall's holes.
+//!
 //! [`chains`] runs the same stages for a chain that passes from wall to wall
 //! round a plane face.
 //!
@@ -29,9 +32,12 @@ mod assemble;
 mod bites;
 mod chains;
 mod classify;
+mod seams;
 mod sections;
 mod setbacks;
 mod vertices;
+
+pub(super) use seams::reseamed;
 
 /// Blends `edges` through the stages, or `None` where one does not cover
 /// the request yet.
