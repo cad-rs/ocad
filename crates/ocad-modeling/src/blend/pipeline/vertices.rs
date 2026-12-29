@@ -103,7 +103,7 @@ pub(super) fn through(
 
 /// Even steps of the section's angle as places across the strip: a section of
 /// two arcs has a kink in its own parameter, not in its angle.
-fn spread(strip: &Strip, x: f64) -> impl Fn(f64) -> f64 + use<> {
+pub(super) fn spread(strip: &Strip, x: f64) -> impl Fn(f64) -> f64 + use<> {
     let at = |v: f64| strip.surface.point(x, v).ok();
     // The half arc's turn, from its chord and its rise.
     let half = (!strip.flat && strip.arcs == 2)

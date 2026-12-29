@@ -379,6 +379,63 @@ fn a_ball_rides_a_rods_root_on_a_bowed_wall() {
     assert!((filled - 2.007_493_041).abs() < 1.0e-5, "{filled}");
 }
 
+/// A post of radius 6 and height 9, its seam turned away from the x axis.
+fn post() -> Body {
+    let turn = nalgebra::Rotation3::from_axis_angle(&Vector3::z_axis(), 2.0);
+    ocad_build::transformed_body(
+        &cylinder_solid(6.0, 9.0).unwrap(),
+        &ocad_math::Rigid3::new(turn.into_inner(), Vector3::zeros()),
+    )
+}
+
+/// A bore through a turned wall reaches into the round of its end: the round
+/// is what boring the rounded post leaves, above and below the middle of the
+/// section.
+#[test]
+fn a_bore_in_a_turned_wall_goes_on_through_the_round() {
+    let end = |body: &Body| rims(body, |p| (p.z - 9.0).abs() < 1.0e-9);
+    let round = crate::fillet(&post(), &end(&post()), 1.0, &t()).unwrap();
+    for (r, z) in [(1.0, 7.3), (2.0, 6.9)] {
+        let bore = rod(Vector3::new(2.0, 0.0, z), r, 9.0);
+        let body = boolean_with_builder(BoolOp::Cut, &post(), &bore, &t()).unwrap();
+        let after = crate::fillet(&body, &end(&body), 1.0, &t()).unwrap();
+        lies_together(&after);
+        let before = boolean_with_builder(BoolOp::Cut, &round, &bore, &t()).unwrap();
+        let (found, expected) = (volume(&after), volume(&before));
+        assert!((found - expected).abs() < 1.0e-7, "{r}: {found} {expected}");
+    }
+}
+
+/// Where a rod's root or a bore's mouth takes the turned wall away from under
+/// the ball, the ball falls out onto it. The volumes are integrals of the
+/// reach of balls kept clear of what is left of the wall.
+#[test]
+fn a_ball_rides_a_root_or_a_mouth_on_a_turned_wall() {
+    let post = post();
+    let stub = rod(Vector3::new(2.0, 0.0, 6.9), 2.0, 9.0);
+    let body = boolean_with_builder(BoolOp::Fuse, &post, &stub, &t()).unwrap();
+    let edges = rims(&body, |p| (p.z - 9.0).abs() < 1.0e-9);
+    let round = crate::fillet(&body, &edges, 1.0, &t()).unwrap();
+    lies_together(&round);
+    let taken = volume(&body) - volume(&round);
+    assert!((taken - 7.384_983).abs() < 1.0e-5, "{taken}");
+
+    let plate = ocad_build::transformed_body(
+        &ocad_build::prim::box_solid([0.0; 3], 30.0, 30.0, 3.0).unwrap(),
+        &ocad_math::Rigid3::new(Matrix3::identity(), Vector3::new(-15.0, -15.0, -3.0)),
+    );
+    let bore = rod(Vector3::new(2.0, 0.0, 2.1), 2.0, 9.0);
+    let body = boolean_with_builder(BoolOp::Fuse, &post, &plate, &t()).unwrap();
+    let body = boolean_with_builder(BoolOp::Cut, &body, &bore, &t()).unwrap();
+    let edges = rims(&body, |p| {
+        p.z.abs() < 1.0e-9 && (p.x.hypot(p.y) - 6.0).abs() < 1.0e-7
+    });
+    let round = crate::fillet(&body, &edges, 1.0, &t()).unwrap();
+    lies_together(&round);
+    let filled = volume(&round) - volume(&body);
+    assert!((filled - 7.952_241).abs() < 1.0e-5, "{filled}");
+}
+
 /// A strip that closes on a seam with no curves of its own to tell the seam's
 /// two sides apart.
 #[test]

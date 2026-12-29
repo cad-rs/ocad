@@ -2253,6 +2253,15 @@ fn blend_dispatch_by_shape(
     plan: Option<&ChamferPlan>,
     t: &Tolerances,
 ) -> Result<Body, BlendError> {
+    // For those that read only the faces' surfaces, not what else lies on them.
+    let unless_crossed = |result: Body| {
+        if pipeline::crossed(body, edges, spec, t) {
+            return Err(BlendError::Unsupported(
+                "another edge of the solid runs through the round".to_string(),
+            ));
+        }
+        Ok(result)
+    };
     // A selected edge tangent to a longer chain belongs to the reference's
     // smooth-chain pass even when a single-rim handler could blend it alone;
     // the chain blend also rounds the tangent continuation edges.
@@ -2276,7 +2285,7 @@ fn blend_dispatch_by_shape(
         }
     }
     if let Some(result) = try_blend_revolved_rims(body, edges, spec, t)? {
-        return Ok(result);
+        return unless_crossed(result);
     }
     if let Some(result) = try_blend_revolved_sector_rims(body, edges, spec, t)? {
         return Ok(result);
@@ -2288,13 +2297,7 @@ fn blend_dispatch_by_shape(
         return Ok(result);
     }
     if let Some(result) = try_blend_developable_line(body, edges, spec, t, false)? {
-        // It reads only the faces' surfaces, not what else lies on them.
-        if pipeline::crossed(body, edges, spec, t) {
-            return Err(BlendError::Unsupported(
-                "another edge of the solid runs through the round".to_string(),
-            ));
-        }
-        return Ok(result);
+        return unless_crossed(result);
     }
     if let Some(result) = try_blend_apex_cone_rim(body, edges, spec, t)? {
         return Ok(result);
@@ -2305,28 +2308,28 @@ fn blend_dispatch_by_shape(
         }
     }
     if let Some(result) = try_blend_plane_revolved_rims(body, edges, spec, t)? {
-        return Ok(result);
+        return unless_crossed(result);
     }
     if let Some(result) = try_blend_plane_sphere_rim(body, edges, spec, t)? {
-        return Ok(result);
+        return unless_crossed(result);
     }
     if let Some(result) = try_blend_plane_torus_rims(body, edges, spec, t)? {
-        return Ok(result);
+        return unless_crossed(result);
     }
     if let Some(result) = try_blend_torus_revolved_rim(body, edges, spec, t)? {
-        return Ok(result);
+        return unless_crossed(result);
     }
     if let Some(result) = try_blend_torus_sphere_rim(body, edges, spec, t)? {
-        return Ok(result);
+        return unless_crossed(result);
     }
     if let Some(result) = try_blend_revolved_pair_rims(body, edges, spec, t)? {
-        return Ok(result);
+        return unless_crossed(result);
     }
     if let Some(result) = try_blend_sphere_revolved_rim(body, edges, spec, t)? {
-        return Ok(result);
+        return unless_crossed(result);
     }
     if let Some(result) = try_blend_sphere_sphere_rim(body, edges, spec, t)? {
-        return Ok(result);
+        return unless_crossed(result);
     }
     if let Some(result) = try_blend_trihedral_corner(body, edges, spec, t)? {
         return Ok(result);

@@ -9,7 +9,7 @@
 
 use super::classify::{Rim, beyond};
 use super::sections::{Size, Strip, ridden};
-use super::vertices::{through, zero};
+use super::vertices::{spread, through, zero};
 use super::*;
 
 /// One feature cut out of a strip at one of its rails.
@@ -124,7 +124,10 @@ fn bite(
             return Ok(None);
         }
         let (a, b) = geometry.range;
-        let at = |k: usize| a + (b - a) * k as f64 / SAMPLES as f64;
+        let at = |k: usize| match k {
+            SAMPLES => b,
+            _ => a + (b - a) * k as f64 / SAMPLES as f64,
+        };
         let mut within = Vec::with_capacity(SAMPLES + 1);
         for k in 0..=SAMPLES {
             let q = geometry.curve.point(at(k));
@@ -377,7 +380,10 @@ fn ride(
     // Each stretch has the share of the way its length is.
     let mut shares = vec![0.0];
     for (_, curve, (a, b)) in run {
-        let at = |k: usize| curve.point(a + (b - a) * k as f64 / PANELS as f64).ok();
+        let at = |k: usize| {
+            let s = a + (b - a) * k as f64 / PANELS as f64;
+            curve.point(if k == PANELS { *b } else { s }).ok()
+        };
         let mut length = shares[shares.len() - 1];
         for k in 0..PANELS {
             length += (at(k + 1)? - at(k)?).norm();
@@ -387,7 +393,7 @@ fn ride(
     let whole = shares[run.len()];
     let place = |k: usize, f: f64| {
         let (_, curve, (a, b)) = run[k];
-        let s = a + (b - a) * f;
+        let s = if f == 1.0 { b } else { a + (b - a) * f };
         let along = curve.derivative(s).ok()? * (b - a);
         let point = curve.point(s).ok()?;
         let along = along.try_normalize(1.0e-12)?;
@@ -467,8 +473,9 @@ fn section(
         let (sin, cos) = (std::f64::consts::PI * s).sin_cos();
         let at = |r: f64| {
             let x = middle - half * r * cos;
-            let v = edge + inward * r * sin.max(0.0) * span / width;
-            ((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&v)).then(|| point(x, v))?
+            let turn = edge + inward * r * sin.max(0.0) * span / width;
+            let on = (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&turn);
+            on.then(|| point(x, spread(strip, x)(turn)))?
         };
         let out = |r: f64| Some(-hub.signum() * beyond(surface, 1.0, at(r)?)?);
         const STEP: f64 = 0.0625;

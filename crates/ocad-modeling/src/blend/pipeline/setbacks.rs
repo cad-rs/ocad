@@ -87,7 +87,8 @@ pub(super) fn clear(
     Ok(true)
 }
 
-/// Whether an edge clear of the rim runs between it and its strip.
+/// Whether an edge clear of the rim runs between it and its strip, or over
+/// one of its faces in the strip's way.
 pub(super) fn crosses(
     body: &Body,
     rim: &Rim,
@@ -97,6 +98,13 @@ pub(super) fn crosses(
     for edge in (0..body.topo().len_edges() as u32).map(EdgeId) {
         let known = rim.touches(edge) || bites.iter().any(|bite| bite.touches(edge));
         if !known && edge_points(body, edge)?.iter().any(|&q| strip.swallows(q)) {
+            return Ok(true);
+        }
+    }
+    // On a straight wall those points are on the wedge's own side.
+    for side in 0..2 {
+        let others = other_edge_points(body, rim.sides[side].face, rim, bites)?;
+        if others.iter().any(|&q| strip.covers(side, q)) {
             return Ok(true);
         }
     }

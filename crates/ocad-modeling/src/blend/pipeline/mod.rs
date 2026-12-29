@@ -57,14 +57,20 @@ pub(super) fn try_blend(
     if rims.iter().any(|rim| rim.ends.is_some()) {
         return Ok(None);
     }
-    // Stage 2 has no exact surfaces yet; the older constructions do.
-    if rims.iter().all(|rim| rim.is_turned(match_tol(t, 1.0))) {
+    // Stage 2 has no exact surfaces yet; the older constructions do, but round
+    // a free-form wall they fit more coarsely.
+    let turned = rims.iter().all(|rim| rim.is_turned(match_tol(t, 1.0)));
+    let mut sides = rims.iter().flat_map(|rim| &rim.sides);
+    if turned && !sides.any(|side| matches!(side.surface, Surface::Revolution(_))) {
         return Ok(None);
     }
     let Some(sizes) = asked(&rims, spec, plan) else {
         return Ok(None);
     };
-    build(body, rims, &sizes, t)
+    match build(body, rims, &sizes, t) {
+        Err(_) if turned => Ok(None),
+        result => result,
+    }
 }
 
 /// What is asked for along each rim.
@@ -153,7 +159,8 @@ pub(super) fn tapered(
     build(body, rims, &[size], t)
 }
 
-/// Blends `edges` where some of them end on a face, or `None` where a stage
+/// Blends `edges` through the stages where the older constructions cannot:
+/// some end on a face, or a feature stands in their way. `None` where a stage
 /// does not cover the request yet.
 pub(super) fn try_open(
     body: &Body,
@@ -165,7 +172,7 @@ pub(super) fn try_open(
     let Some(rims) = classify::rims(body, edges, t)? else {
         return Ok(None);
     };
-    if rims.iter().all(|rim| rim.ends.is_none()) || !stand_apart(&rims) {
+    if !stand_apart(&rims) {
         return Ok(None);
     }
     let Some(sizes) = asked(&rims, spec, plan) else {
