@@ -2335,20 +2335,21 @@ impl SweptFaceDomain {
         // The periodic axes: a revolution turns the full u circle, an
         // extrusion is u-periodic exactly when its basis curve is closed
         // (the rim-circle wall), and a torus is periodic in both angles.
-        // A spline is unrolled like them where its face has a seam whose sides
-        // nothing else tells apart.
-        let bare_seam = body.topo().face_loops(face).is_some_and(|loops| {
+        // A spline closed on itself is unrolled like them unless the face's own
+        // curves tell the sides of its seam apart: a piece of it may run along
+        // one side only.
+        let told_seam = body.topo().face_loops(face).is_some_and(|loops| {
             loops.iter().any(|loop_| {
                 loop_.uses.iter().enumerate().any(|(k, use_)| {
                     loop_.uses[..k].iter().any(|other| other.edge == use_.edge)
-                        && !body
+                        && body
                             .face_pcurves(face, use_.edge)
                             .any(|pcurve| pcurve.sense.is_some())
                 })
             })
         });
         let (period_u, period_v) = match &surface {
-            Surface::Spline(s) if bare_seam => (s.u_period(), s.v_period()),
+            Surface::Spline(s) if !told_seam => (s.u_period(), s.v_period()),
             Surface::Revolution(s) => {
                 (Some(std::f64::consts::TAU), closed_carrier_period(&s.basis))
             }

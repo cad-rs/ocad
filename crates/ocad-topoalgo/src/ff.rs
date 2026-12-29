@@ -1771,6 +1771,24 @@ fn spline_section_curves(
                 _ => return None,
             };
             crate::ruled::extrusion_quadric_curves(wall, window, quadric, &tols)
+        })
+        .or_else(|| {
+            let (wall, window, tube) = match (surface1, &a1, surface2, &a2) {
+                (
+                    ocad_brep::Surface::Revolution(wall),
+                    None,
+                    _,
+                    Some(AnalyticSurface::Cylinder(tube)),
+                ) => (wall, (d1.v0, d1.v1), tube),
+                (
+                    _,
+                    Some(AnalyticSurface::Cylinder(tube)),
+                    ocad_brep::Surface::Revolution(wall),
+                    None,
+                ) => (wall, (d2.v0, d2.v1), tube),
+                _ => return None,
+            };
+            crate::turned::revolution_cylinder_curves(wall, window, tube, &tols)
         }),
     };
     // A marched section is only fitted to its surfaces; an exact one keeps

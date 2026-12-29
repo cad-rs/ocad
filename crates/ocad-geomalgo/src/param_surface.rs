@@ -371,6 +371,36 @@ fn level_correct(
     level(view, ps, uv[0], uv[1]).is_some_and(|(f, _, _, _, _, grad)| level_ok(f, &grad, tol))
 }
 
+/// Where the level set near `uv` crosses the window border nearest `uv`, a
+/// border of constant `u` if `across_u`: Newton along the border.
+fn level_on_border(
+    view: &ImplicitView<'_>,
+    ps: &dyn ParamSurface,
+    uv: [f64; 2],
+    across_u: bool,
+    win: &Window,
+    tol: f64,
+) -> Option<[f64; 2]> {
+    let (held, free) = if across_u { (0, 1) } else { (1, 0) };
+    let spans = [win.0, win.1];
+    let nearest = |x: f64, (lo, hi): (f64, f64)| if x - lo <= hi - x { lo } else { hi };
+    let mut on = uv;
+    on[held] = nearest(uv[held], spans[held]);
+    for _ in 0..16 {
+        let (f, gu, gv, _, _, _) = level(view, ps, on[0], on[1])?;
+        let step = f / [gu, gv][free];
+        if !step.is_finite() {
+            return None;
+        }
+        on[free] = (on[free] - step).clamp(spans[free].0, spans[free].1);
+        if step.abs() <= 1.0e-14 * (spans[free].1 - spans[free].0) {
+            break;
+        }
+    }
+    let (f, _, _, _, _, grad) = level(view, ps, on[0], on[1])?;
+    level_ok(f, &grad, tol).then_some(on)
+}
+
 /// The reference's interior seed search: minimum-norm Newton on the level
 /// set, bounded to the local sample window (periodic seam folding stays
 /// with the caller's widened walking window).
@@ -2039,6 +2069,16 @@ pub fn march_imp_param_in(
                     {
                         landing = (uvt, pt);
                         hit_singular = true;
+                    }
+                    // The correction moves both parameters, so it leaves the
+                    // border it was pinned to: find the crossing on it.
+                    if !hit_singular
+                        && cadre_u != cadre_v
+                        && let Some(on) = level_on_border(&view, ps, cand, cadre_u, &win, tol_point)
+                        && let Ok(pt) = ps.point(on[0], on[1])
+                        && (pt - p).norm() <= chord.norm()
+                    {
+                        landing = (on, pt);
                     }
                     sink.push(landing.1);
                     uv = landing.0;

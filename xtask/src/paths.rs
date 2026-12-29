@@ -394,6 +394,12 @@ const CORPUS: &[Case] = &[
         truth: Some(bowed_prism_truth),
     },
     Case {
+        name: "barrel-cross-bore",
+        quick: true,
+        run: barrel_cross_bore,
+        truth: Some(barrel_bore_truth),
+    },
+    Case {
         name: "boxes-apart-fuse",
         quick: true,
         run: boxes_apart_fuse,
@@ -605,6 +611,31 @@ fn bowed_prism_truth() -> Truth {
     )
 }
 
+/// How deep the barrel reaches along the bore from `x = 0`, over the bore's
+/// disc: spokes evenly, and Simpson's rule out along each.
+fn barrel_bore_truth() -> Truth {
+    const STEPS: usize = 400;
+    let mut volume = 0.0;
+    for i in 0..=STEPS {
+        let r = i as f64 / STEPS as f64;
+        let weight = match i {
+            0 | STEPS => 1.0,
+            _ if i % 2 == 1 => 4.0,
+            _ => 2.0,
+        };
+        for k in 0..STEPS {
+            let (sin, cos) = (TAU * k as f64 / STEPS as f64).sin_cos();
+            let (y, s) = (0.7 + r * cos, (5.0 + r * sin) / 9.0);
+            let radius = 5.5 + 2.0 * s * (1.0 - s);
+            volume += weight * (radius * radius - y * y).sqrt() * r;
+        }
+    }
+    Truth::Measures {
+        volume: volume * TAU / (3 * STEPS * STEPS) as f64,
+        area: None,
+    }
+}
+
 fn plate_truth(side: usize) -> Truth {
     let (s, r, h) = (2.0, 0.6, 2.0);
     let w = side as f64 * s;
@@ -740,6 +771,31 @@ fn bowed_prism_sphere(t: &Tolerances) -> Result<Answer, String> {
     )?;
     let ball = built(ocad_build::prim::sphere_solid(3.0))?;
     boolean(BoolOp::Common, &placed(&prism, [0.0, 0.0, -4.0]), &ball, t)
+}
+
+/// What a bore across a barrel, beside its axis, takes from one half of it.
+fn barrel_cross_bore(t: &Tolerances) -> Result<Answer, String> {
+    let poles = [(5.5, 0.0), (6.5, 4.5), (5.5, 9.0)].map(|(x, z)| Vector4::new(x, z, 0.0, 1.0));
+    let bow = built(ocad_geom::BSplineCurve::try_new(
+        2,
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        poles.to_vec(),
+    ))?;
+    let barrel = turned(
+        vec![
+            segment([0.0, 0.0], [5.5, 0.0])?,
+            Curve2::Spline(bow),
+            segment([5.5, 9.0], [0.0, 9.0])?,
+            segment([0.0, 9.0], [0.0, 0.0])?,
+        ],
+        t,
+    )?;
+    let across = Matrix3::new(0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0);
+    let tool = ocad_build::transformed_body(
+        &built(ocad_build::prim::cylinder_solid(1.0, 9.0))?,
+        &Rigid3::new(across, Vector3::new(0.0, 0.7, 5.0)),
+    );
+    boolean(BoolOp::Common, &barrel, &tool, t)
 }
 
 fn boxes_apart_fuse(t: &Tolerances) -> Result<Answer, String> {

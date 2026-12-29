@@ -482,16 +482,21 @@ fn a_bore_through_the_seam_of_a_fitted_round_is_cut() {
         (p.z - 9.0).abs() < 1.0e-9 && p.x.hypot(p.y) > 5.0
     });
     let round = crate::fillet(&barrel, &end, 1.0, &t()).unwrap();
-    let bore = rod(Vector3::new(2.0, 0.0, 7.5), 1.0, 9.0);
-    let taken = [0.0, 0.1, 1.1].map(|turn| {
-        let turn = nalgebra::Rotation3::from_axis_angle(&Vector3::z_axis(), turn);
-        let motion = ocad_math::Rigid3::new(turn.into_inner(), Vector3::zeros());
-        let bore = ocad_build::transformed_body(&bore, &motion);
-        let bored = boolean_with_builder(BoolOp::Cut, &round, &bore, &t()).unwrap();
-        volume(&round) - volume(&bored)
-    });
-    for taken in taken {
-        assert!((taken - 11.776_38).abs() < 1.0e-5, "{taken}");
+    let whole = volume(&round);
+    for (height, turns, want) in [
+        (7.3, [-0.1, 1.1], 11.870_75),
+        (7.5, [0.1, 1.1], 11.776_38),
+        (7.9, [0.0, 0.02], 11.501_26),
+    ] {
+        let bore = rod(Vector3::new(2.0, 0.0, height), 1.0, 9.0);
+        for turn in turns {
+            let spin = nalgebra::Rotation3::from_axis_angle(&Vector3::z_axis(), turn);
+            let motion = ocad_math::Rigid3::new(spin.into_inner(), Vector3::zeros());
+            let bore = ocad_build::transformed_body(&bore, &motion);
+            let bored = boolean_with_builder(BoolOp::Cut, &round, &bore, &t()).unwrap();
+            let taken = whole - volume(&bored);
+            assert!((taken - want).abs() < 1.0e-5, "{height} {turn}: {taken}");
+        }
     }
 }
 

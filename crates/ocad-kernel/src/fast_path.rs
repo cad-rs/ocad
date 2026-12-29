@@ -166,6 +166,10 @@ registry! {
     /// rulings of an extruded wall, or a sphere by a cylinder's or cone's,
     /// at the roots of a quadratic, instead of a marched section.
     RuledQuadricSection = "ruled-quadric-section", ClosedForm, on;
+    /// `ocad-topoalgo` `turned::revolution_cylinder_curves`: a turned surface
+    /// cut by a cylinder lying square across its axis, circle by circle,
+    /// instead of a marched section.
+    TurnedCylinderSection = "turned-cylinder-section", ClosedForm, on;
 
     // Recognitions.
     /// `ocad-brep` `Surface::analytic_primitive`: an extrusion recognised
