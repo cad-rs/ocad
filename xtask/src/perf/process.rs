@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use cadperf_protocol::{ProtocolError, Request, Response};
 use serde_json::Value;
+use wait4::Wait4;
 
 pub enum CallError {
     Refused(ProtocolError),
@@ -140,12 +141,11 @@ impl AdapterProcess {
         }
     }
 
-    /// Stop the worker and return its peak RSS in bytes, using the child's rusage.
+    /// Stop the worker and return its peak RSS in bytes.
     pub fn stop_and_peak_rss(&mut self) -> Option<u64> {
         if self.dead {
             return None;
         }
-        let pid = self.child.id() as libc::pid_t;
         let stopped = self
             .call("shutdown", Value::Null, Duration::from_secs(1))
             .is_ok();
@@ -156,21 +156,9 @@ impl AdapterProcess {
             return None;
         }
         self.dead = true;
-        let mut status: libc::c_int = 0;
-        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-        let waited = unsafe { libc::wait4(pid, &mut status, 0, &mut usage) };
-        if waited != pid {
-            return None;
-        }
-        let raw = usage.ru_maxrss as u64;
-        #[cfg(target_os = "macos")]
-        {
-            Some(raw)
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            Some(raw.saturating_mul(1024))
-        }
+        // A zero means the system did not say.
+        let peak = self.child.wait4().ok()?.rusage.maxrss;
+        (peak > 0).then_some(peak)
     }
 
     pub fn stop(&mut self) {

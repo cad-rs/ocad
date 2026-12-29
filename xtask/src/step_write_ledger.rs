@@ -31,8 +31,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let content = generate()?;
     let path = repo_root().join(OUTPUT);
     if check {
-        let current = fs::read_to_string(&path)
-            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let current =
+            read_checked_in(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         if current != content {
             return Err(format!(
                 "{OUTPUT} is stale; run `cargo xtask gen-step-write-ledger`"
@@ -357,6 +357,12 @@ fn skip_character_literal(source: &str, start: usize) -> usize {
     }
 }
 
+/// The checked-in file with the line ends the generator writes, whichever
+/// ones the checkout gave it.
+fn read_checked_in(path: &std::path::Path) -> std::io::Result<String> {
+    Ok(fs::read_to_string(path)?.replace("\r\n", "\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,7 +371,7 @@ mod tests {
     fn generated_write_ledger_is_current() {
         let expected = generate().expect("generate write ledger");
         let path = repo_root().join(OUTPUT);
-        let actual = fs::read_to_string(&path).expect("read generated write ledger");
+        let actual = read_checked_in(&path).expect("read generated write ledger");
         assert_eq!(actual, expected, "run `cargo xtask gen-step-write-ledger`");
     }
 }

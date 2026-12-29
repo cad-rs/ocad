@@ -11,7 +11,7 @@ description = "Repository tooling driver, invoked as `cargo xtask <command>`."
 flate2 = "1"
 rayon = "1"
 sha2 = "0.10"
-libc = "0.2"
+wait4 = "0.1.3"
 ocad-step = { path = "../crates/ocad-step" }
 serde = { version = "1", features = ["derive"] }
 # Floats parse exactly (`float_roundtrip`): the suite sends the shortest
@@ -35,3 +35,13 @@ ocad-tess = { path = "../crates/ocad-tess" }
 ocad-hlr = { path = "../crates/ocad-hlr" }
 ocad-modeling = { path = "../crates/ocad-modeling" }
 ocad-healing = { path = "../crates/ocad-healing" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
