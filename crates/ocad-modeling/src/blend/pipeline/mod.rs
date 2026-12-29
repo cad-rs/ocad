@@ -15,6 +15,9 @@
 //!    strips.
 //! 6. The checks every blend passes, which know nothing of the construction.
 //!
+//! [`chains`] runs the same stages for a chain that passes from wall to wall
+//! round a plane face, turning more tightly than its ball somewhere.
+//!
 //! A shape the stages do not cover is added to the stage that lacks it, not
 //! as a construction of its own. `Ok(None)` says a stage lacks the shape, and
 //! the request goes to the older per-shape constructions until it has it.
@@ -23,6 +26,7 @@ use super::*;
 
 mod assemble;
 mod bites;
+mod chains;
 mod classify;
 mod sections;
 mod setbacks;
@@ -37,6 +41,11 @@ pub(super) fn try_blend(
     plan: Option<&ChamferPlan>,
     t: &Tolerances,
 ) -> Result<Option<Body>, BlendError> {
+    if let BlendSpec::Fillet { radius } = spec
+        && let Some(result) = chains::try_turning(body, edges, radius, t)?
+    {
+        return Ok(Some(result));
+    }
     let Some(rims) = classify::rims(body, edges, t)? else {
         return Ok(None);
     };

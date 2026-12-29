@@ -18,7 +18,7 @@
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::time::Instant;
 
-use nalgebra::{Matrix3, Point2, Point3, Vector2, Vector3};
+use nalgebra::{Matrix3, Point2, Point3, Vector2, Vector3, Vector4};
 use ocad_brep::{Body, Curve3, Surface};
 use ocad_geom::{Circle2, Curve2, Line2, Plane, TrimmedCurve2};
 use ocad_kernel::fast_path::{self, PathId, Policy};
@@ -382,6 +382,18 @@ const CORPUS: &[Case] = &[
         }),
     },
     Case {
+        name: "cylinder-off-axis-sphere",
+        quick: true,
+        run: cylinder_off_axis_sphere,
+        truth: Some(|| ball_column_truth(2.0, &[&rod_outline])),
+    },
+    Case {
+        name: "bowed-prism-sphere",
+        quick: true,
+        run: bowed_prism_sphere,
+        truth: Some(bowed_prism_truth),
+    },
+    Case {
         name: "boxes-apart-fuse",
         quick: true,
         run: boxes_apart_fuse,
@@ -521,6 +533,66 @@ const CORPUS: &[Case] = &[
     },
 ];
 
+/// A plane point and its velocity.
+type Moving = ([f64; 2], [f64; 2]);
+
+/// The part of a ball about the origin inside an upright column through it:
+/// the chord height over the column's section, turned by Green's theorem into
+/// one integral round the outline, whose pieces run over `[0, 1]`.
+fn ball_column_truth(radius: f64, outline: &[&dyn Fn(f64) -> Moving]) -> Truth {
+    const STEPS: usize = 2000;
+    let density = |([x, y], [dx, dy]): Moving| {
+        let square = x * x + y * y;
+        let within = 2.0 / 3.0 * (radius.powi(3) - (radius * radius - square).powf(1.5));
+        within * (x * dy - y * dx) / square
+    };
+    let simpson = |piece: &dyn Fn(f64) -> Moving| {
+        let sum: f64 = (0..=STEPS)
+            .map(|k| {
+                let weight = match k {
+                    0 | STEPS => 1.0,
+                    _ if k % 2 == 1 => 4.0,
+                    _ => 2.0,
+                };
+                weight * density(piece(k as f64 / STEPS as f64))
+            })
+            .sum();
+        sum / (3.0 * STEPS as f64)
+    };
+    Truth::Measures {
+        volume: outline.iter().map(|piece| simpson(*piece)).sum(),
+        area: None,
+    }
+}
+
+/// The outline of `cylinder_off_axis_sphere`'s cylinder.
+fn rod_outline(s: f64) -> Moving {
+    let (sin, cos) = (TAU * s).sin_cos();
+    ([0.6 + cos, 0.2 + sin], [-TAU * sin, TAU * cos])
+}
+
+fn bowed_prism_truth() -> Truth {
+    let side = |a: [f64; 2], b: [f64; 2]| {
+        let way = [b[0] - a[0], b[1] - a[1]];
+        move |s: f64| ([a[0] + way[0] * s, a[1] + way[1] * s], way)
+    };
+    let bow = |s: f64| {
+        (
+            [1.3 - 2.0 * s, 1.2 + 2.0 * s * (1.0 - s)],
+            [-2.0, 2.0 - 4.0 * s],
+        )
+    };
+    ball_column_truth(
+        3.0,
+        &[
+            &side([-0.7, -0.8], [1.3, -0.8]),
+            &side([1.3, -0.8], [1.3, 1.2]),
+            &bow,
+            &side([-0.7, 1.2], [-0.7, -0.8]),
+        ],
+    )
+}
+
 fn plate_truth(side: usize) -> Truth {
     let (s, r, h) = (2.0, 0.6, 2.0);
     let w = side as f64 * s;
@@ -628,6 +700,34 @@ fn cylinder_common_sphere(t: &Tolerances) -> Result<Answer, String> {
     let a = rod([0.0, 0.0, -2.0], 1.0, 4.0)?;
     let b = built(ocad_build::prim::sphere_solid(1.6))?;
     boolean(BoolOp::Common, &a, &b, t)
+}
+
+fn cylinder_off_axis_sphere(t: &Tolerances) -> Result<Answer, String> {
+    let a = rod([0.6, 0.2, -4.0], 1.0, 8.0)?;
+    let b = built(ocad_build::prim::sphere_solid(2.0))?;
+    boolean(BoolOp::Common, &a, &b, t)
+}
+
+/// A prism whose fourth wall is a parabola's, in a ball about the origin.
+fn bowed_prism_sphere(t: &Tolerances) -> Result<Answer, String> {
+    let poles = [(1.3, 1.2), (0.3, 2.2), (-0.7, 1.2)].map(|(x, y)| Vector4::new(x, y, 0.0, 1.0));
+    let bow = built(ocad_geom::BSplineCurve::try_new(
+        2,
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        poles.to_vec(),
+    ))?;
+    let prism = extruded(
+        vec![vec![
+            segment([-0.7, -0.8], [1.3, -0.8])?,
+            segment([1.3, -0.8], [1.3, 1.2])?,
+            Curve2::Spline(bow),
+            segment([-0.7, 1.2], [-0.7, -0.8])?,
+        ]],
+        8.0,
+        t,
+    )?;
+    let ball = built(ocad_build::prim::sphere_solid(3.0))?;
+    boolean(BoolOp::Common, &placed(&prism, [0.0, 0.0, -4.0]), &ball, t)
 }
 
 fn boxes_apart_fuse(t: &Tolerances) -> Result<Answer, String> {

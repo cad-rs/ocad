@@ -730,6 +730,39 @@ pub(super) fn ridden(
     .ok()
 }
 
+/// The arc of a ball between two places on it, about `center`.
+pub(super) struct Arc {
+    pub center: Point3<f64>,
+    pub contacts: [Point3<f64>; 2],
+}
+
+/// The strip of the arcs `at` gives over `[0, 1]`, its first rail through
+/// their first ends and its second through the others. The arcs may shrink to
+/// a point where the strip starts.
+pub(super) fn arcs_strip(
+    radius: f64,
+    at: impl Fn(f64) -> Option<Arc>,
+    t: &Tolerances,
+) -> Option<Strip> {
+    let station = |x: f64| {
+        let arc = at(x)?;
+        Some(Station {
+            x,
+            edge_point: arc.center,
+            uv: [(0.0, 0.0); 2],
+            contacts: arc.contacts,
+            center: arc.center,
+        })
+    };
+    let stations = (0..=COARSE)
+        .map(|k| station(k as f64 / COARSE as f64))
+        .collect::<Option<Vec<_>>>()?;
+    fit(Size::Tapered([radius; 2]), false, stations, t, |_, _, x| {
+        station(x)
+    })
+    .ok()
+}
+
 /// Refuses a strip that folds: a contact running back against the edge.
 fn check_advance(rim: &Rim, start: f64, stations: &[Station]) -> Result<(), BlendError> {
     for pair in stations.windows(2) {

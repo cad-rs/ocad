@@ -122,7 +122,7 @@ fn other_edge_points(
     Ok(points)
 }
 
-fn edge_points(body: &Body, edge: EdgeId) -> Result<Vec<Point3<f64>>, BlendError> {
+pub(super) fn edge_points(body: &Body, edge: EdgeId) -> Result<Vec<Point3<f64>>, BlendError> {
     const SAMPLES: usize = 24;
     let geometry = body.edge(edge).map_err(|_| BlendError::Missing)?;
     if geometry.degenerated {

@@ -492,9 +492,16 @@ fn put_ef_paves_on_curve(
     }
     for v in mv {
         let v_pt = engine.table.vertex_point(v);
-        let Some((_, dist)) = project_on_curve(&state.curve, state.t_range, v_pt) else {
+        let Some((t, dist)) = project_on_curve(&state.curve, state.t_range, v_pt) else {
             continue;
         };
+        // A vertex past the curve's end has no foot on it: it lies on the
+        // next piece, however near.
+        let (lo, hi) = state.t_range;
+        let at_end = (t - lo).min(hi - t) <= P_CONFUSION * (hi - lo);
+        if at_end && dist > 2.0 * (engine.table.tolerance_of(v) + state.tol_r3d()) {
+            continue;
+        }
         put_pave_on_curve(engine, state, v, dist, mi, mv_tol, dm_vlv, 0, fuzzy);
     }
 }

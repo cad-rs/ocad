@@ -1537,57 +1537,10 @@ pub fn face_area(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, Me
         // trimmed uv domain: Green's theorem along the boundary loops with
         // F(v) = |k| sqrt(1 + k^2) v |v| / 2, F'(v) = |v| |k| sqrt(1 + k^2).
         Surface::Cone(s) => {
-            let tau = std::f64::consts::TAU;
             let k = s.semi_angle().tan().abs();
             let scale = k * (1.0 + k * k).sqrt();
-            let surface = Surface::Cone(s.clone());
-            let mut total = 0.0;
-            for loop_ in loops {
-                let uses = &loop_.uses;
-                let mut prev: Option<(f64, f64)> = None;
-                for use_ in uses {
-                    let edge_geometry = body.edge(use_.edge).map_err(|_| MeasureError::Missing)?;
-                    if edge_geometry.degenerated {
-                        continue;
-                    }
-                    let (t0, t1) = edge_geometry.range;
-                    let (start, end) = if use_.sense.is_forward() {
-                        (t0, t1)
-                    } else {
-                        (t1, t0)
-                    };
-                    const STEPS: usize = 64;
-                    for step in 0..=STEPS {
-                        let param = if step == STEPS {
-                            end
-                        } else {
-                            start + (end - start) * step as f64 / STEPS as f64
-                        };
-                        let p = edge_geometry
-                            .curve
-                            .point(param)
-                            .map_err(|_| MeasureError::Missing)?;
-                        let (raw_u, raw_v) = surface_to_uv(&surface, p).map_err(domain_map)?;
-                        // At the apex `u` means nothing: a step into or out
-                        // of it runs along a ruling at constant `u`, and the
-                        // potential vanishes there, so it adds nothing (the
-                        // apex's own `u` would add a spurious turn).
-                        let at_apex = |vv: f64| vv.abs() <= APEX_V * (1.0 + s.apex().coords.norm());
-                        match prev {
-                            None => prev = Some((raw_u, raw_v)),
-                            Some((pu, _)) if at_apex(raw_v) => prev = Some((pu, raw_v)),
-                            Some((_, pv)) if at_apex(pv) => prev = Some((raw_u, raw_v)),
-                            Some((pu, pv)) => {
-                                let u = raw_u + ((pu - raw_u) / tau).round() * tau;
-                                let pot = |vv: f64| 0.5 * scale * vv * vv.abs();
-                                total += 0.5 * (pot(pv) + pot(raw_v)) * (u - pu);
-                                prev = Some((u, raw_v));
-                            }
-                        }
-                    }
-                }
-            }
-            Ok(total.abs())
+            let turn = cone_loop_integral(body, use_.face, s, &|_, v| 0.5 * scale * v * v.abs())?;
+            Ok(turn.abs())
         }
         Surface::Torus(s) => {
             let big = s.major_radius();
@@ -2132,55 +2085,56 @@ fn cone_loop_volume(
     face: ocad_topo::FaceId,
     cone: &ocad_geom::Cone,
 ) -> Result<f64, MeasureError> {
-    let surface = Surface::Cone(cone.clone());
-    let loops = body.topo().face_loops(face).ok_or(MeasureError::Missing)?;
-    let tau = std::f64::consts::TAU;
     let k = cone.semi_angle().tan();
     let apex = cone.apex().coords;
     let axis_anchor = apex.dot(&cone.axis());
     let handedness = cone.x_dir().cross(&cone.y_dir()).dot(&cone.axis()).signum();
-    let potential = |u: f64, v: f64| -> f64 {
-        let rho = cone.x_dir() * ocad_math::deterministic::cos(u)
-            + cone.y_dir() * ocad_math::deterministic::sin(u);
-        let g = apex.dot(&rho) - k * axis_anchor;
-        0.5 * k * v * v * g
-    };
+    let potential =
+        |rho: nalgebra::Vector3<f64>, v: f64| 0.5 * k * v * v * (apex.dot(&rho) - k * axis_anchor);
+    Ok(-handedness * cone_loop_integral(body, face, cone, &potential)? / 3.0)
+}
+
+/// The contour integral of `potential du` round a cone face's loops, the
+/// potential given the direction off the axis and the height from the apex.
+/// It must vanish at the apex, where a loop may turn at will.
+fn cone_loop_integral(
+    body: &Body,
+    face: ocad_topo::FaceId,
+    cone: &ocad_geom::Cone,
+    potential: &dyn Fn(nalgebra::Vector3<f64>, f64) -> f64,
+) -> Result<f64, MeasureError> {
+    let loops = body.topo().face_loops(face).ok_or(MeasureError::Missing)?;
+    let k = cone.semi_angle().tan();
+    let (axis, x, y) = (cone.axis(), cone.x_dir(), cone.y_dir());
     let mut total = 0.0;
-    for loop_ in loops {
-        let mut prev: Option<(f64, f64)> = None;
-        for use_ in &loop_.uses {
-            let edge = body.edge(use_.edge).map_err(|_| MeasureError::Missing)?;
-            if edge.degenerated {
+    for use_ in loops.iter().flat_map(|loop_| &loop_.uses) {
+        let edge = body.edge(use_.edge).map_err(|_| MeasureError::Missing)?;
+        if edge.degenerated {
+            continue;
+        }
+        let (start, end) = if use_.sense.is_forward() {
+            edge.range
+        } else {
+            (edge.range.1, edge.range.0)
+        };
+        for (t, weight) in boundary_edge_quadrature(&edge.curve, start, end) {
+            let arm = edge.curve.point(t).map_err(|_| MeasureError::Missing)? - cone.apex();
+            let way = edge
+                .curve
+                .derivative(t)
+                .map_err(|_| MeasureError::Missing)?;
+            let v = arm.dot(&axis);
+            // Negative on the nappe behind the apex, as the frame has it.
+            let radius = k * v;
+            if radius.abs() <= APEX_V * (1.0 + cone.apex().coords.norm()) {
                 continue;
             }
-            let (t0, t1) = edge.range;
-            let (start, end) = if use_.sense.is_forward() {
-                (t0, t1)
-            } else {
-                (t1, t0)
-            };
-            const STEPS: usize = 64;
-            for step in 0..=STEPS {
-                let param = if step == STEPS {
-                    end
-                } else {
-                    start + (end - start) * step as f64 / STEPS as f64
-                };
-                let point = edge.curve.point(param).map_err(|_| MeasureError::Missing)?;
-                let (raw_u, v) = surface_to_uv(&surface, point).map_err(domain_map)?;
-                let u = match prev {
-                    None => raw_u,
-                    Some((prev_u, _)) => raw_u + ((prev_u - raw_u) / tau).round() * tau,
-                };
-                let pot = potential(u, v);
-                if let Some((prev_u, prev_pot)) = prev {
-                    total += 0.5 * (prev_pot + pot) * (u - prev_u);
-                }
-                prev = Some((u, pot));
-            }
+            let (cos, sin) = (arm.dot(&x) / radius, arm.dot(&y) / radius);
+            let du = (way.dot(&y) * cos - way.dot(&x) * sin) / radius;
+            total += weight * du * potential(x * cos + y * sin, v);
         }
     }
-    Ok(-handedness * total / 3.0)
+    Ok(total)
 }
 
 /// Green boundary integral of a torus carrier's density antiderivative

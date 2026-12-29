@@ -352,6 +352,28 @@ pub(super) fn assemble(
         bands.push(faces);
     }
 
+    let beside: Vec<(FaceId, &[FaceId])> = rims
+        .iter()
+        .zip(&bands)
+        .map(|(rim, bands)| (rim.sides[0].face, bands.as_slice()))
+        .collect();
+    close(&mut builder, body, &faces, &beside, t)?;
+    let mut result = builder.build();
+    for (face, tolerance) in tolerances {
+        let _ = result.set_face_tolerance(face, tolerance);
+    }
+    Ok(Some(result))
+}
+
+/// Adds the shells and solids of `body` anew: `faces` stand for its faces, in
+/// their order, and each new face joins the shell of the old one it is beside.
+pub(super) fn close(
+    builder: &mut BodyBuilder,
+    body: &Body,
+    faces: &[FaceId],
+    beside: &[(FaceId, &[FaceId])],
+    t: &Tolerances,
+) -> Result<(), BlendError> {
     let mut shells = Vec::with_capacity(body.topo().len_shells());
     for index in 0..body.topo().len_shells() {
         let old = body
@@ -365,9 +387,9 @@ pub(super) fn assemble(
                 sense: use_.sense,
             })
             .collect();
-        for (rim, faces) in rims.iter().zip(&bands) {
-            if let Some(use_) = old.iter().find(|use_| use_.face == rim.sides[0].face) {
-                uses.extend(faces.iter().map(|&face| FaceUse {
+        for (home, added) in beside {
+            if let Some(use_) = old.iter().find(|use_| use_.face == *home) {
+                uses.extend(added.iter().map(|&face| FaceUse {
                     face,
                     sense: use_.sense,
                 }));
@@ -394,11 +416,7 @@ pub(super) fn assemble(
             .add_solid_with_voids(shell(solid.shell)?, voids)
             .map_err(map_build_error)?;
     }
-    let mut result = builder.build();
-    for (face, tolerance) in tolerances {
-        let _ = result.set_face_tolerance(face, tolerance);
-    }
-    Ok(Some(result))
+    Ok(())
 }
 
 /// An edge's range with its end `which` run on along the edge's own curve: a
@@ -624,7 +642,7 @@ impl Shrunk<'_> {
     }
 }
 
-fn tail(body: &Body, use_: &EdgeUse) -> Option<VertexId> {
+pub(super) fn tail(body: &Body, use_: &EdgeUse) -> Option<VertexId> {
     if use_.sense.is_forward() {
         body.topo().edge_start(use_.edge)
     } else {
@@ -632,7 +650,7 @@ fn tail(body: &Body, use_: &EdgeUse) -> Option<VertexId> {
     }
 }
 
-fn head(body: &Body, use_: &EdgeUse) -> Option<VertexId> {
+pub(super) fn head(body: &Body, use_: &EdgeUse) -> Option<VertexId> {
     if use_.sense.is_forward() {
         body.topo().edge_end(use_.edge)
     } else {

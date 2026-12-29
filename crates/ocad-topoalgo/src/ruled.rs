@@ -1,16 +1,20 @@
 //! Exact sections of extruded walls.
 //!
-//! An extruded wall is its basis curve times a line, so two of its sections
+//! An extruded wall is its basis curve times a line, so three of its sections
 //! need no marching: a plane cuts it in an image of the basis or in rulings,
-//! and a wall extruded the same way meets it in the rulings through the points
-//! where the two bases, seen along the rulings, cross.
+//! a wall extruded the same way meets it in the rulings through the points
+//! where the two bases, seen along the rulings, cross, and each ruling meets
+//! a quadric at the roots of a quadratic.
 
 use nalgebra::{Point3, Vector3};
 use ocad_brep::{Curve3, ExtrusionSurface, Surface};
-use ocad_geomalgo::SectionCurve;
+use ocad_geom::AnalyticSurface;
+use ocad_geomalgo::{QuadricForm, SectionCurve};
+use ocad_kernel::fast_path::{self, PathId};
 use ocad_math::Tolerances;
 
 use crate::domain::{DomainError, crossings_between};
+use crate::paired::{Pair, carrier_domain, paired_curves};
 
 /// Exact section curves between a linear extrusion and a plane: an affine
 /// slice of the extrusion basis when the plane crosses the extrusion
@@ -480,6 +484,97 @@ pub(crate) fn shared_rulings(
         }
     }
     Some(lines.into_iter().map(SectionCurve::Line).collect())
+}
+
+/// The curves in which a cylinder, cone or sphere cuts an extruded wall over
+/// the `window` of its basis. `None` where the rulings all but run along the
+/// quadric, or it touches the wall too nearly to tell.
+pub(crate) fn extrusion_quadric_curves(
+    wall: &ExtrusionSurface,
+    window: (f64, f64),
+    quadric: &AnalyticSurface,
+    t: &Tolerances,
+) -> Option<Vec<SectionCurve>> {
+    let along = wall.dir.normalize();
+    let domain = carrier_domain(&wall.basis, window)?;
+    let ruling = |u: f64| Some((wall.basis.point(u).ok()?, along));
+    rulings_through(&wall.basis, domain, &ruling, quadric, t)
+}
+
+/// The curves in which a sphere cuts a whole cylinder or cone, as
+/// [`extrusion_quadric_curves`].
+pub(crate) fn round_sphere_curves(
+    wall: &AnalyticSurface,
+    sphere: &AnalyticSurface,
+    t: &Tolerances,
+) -> Option<Vec<SectionCurve>> {
+    use ocad_math::deterministic::{cos, sin};
+    if !matches!(sphere, AnalyticSurface::Sphere(_)) {
+        return None;
+    }
+    let (origin, x, y, along, radius, tilt) = match wall {
+        AnalyticSurface::Cylinder(tube) => {
+            let frame = (tube.x_dir(), tube.y_dir());
+            (
+                tube.origin(),
+                frame.0,
+                frame.1,
+                tube.axis(),
+                tube.radius(),
+                0.0,
+            )
+        }
+        AnalyticSurface::Cone(cone) => {
+            let frame = (cone.x_dir(), cone.y_dir());
+            (
+                cone.apex(),
+                frame.0,
+                frame.1,
+                cone.axis(),
+                0.0,
+                cone.semi_angle(),
+            )
+        }
+        _ => return None,
+    };
+    let turn = ocad_geom::Circle3::try_new(origin, x, y, 1.0).ok()?;
+    let ruling = |u: f64| {
+        let arm = x * cos(u) + y * sin(u);
+        Some((origin + arm * radius, along * cos(tilt) + arm * sin(tilt)))
+    };
+    let whole = (0.0, std::f64::consts::TAU);
+    rulings_through(&Curve3::Circle(turn), whole, &ruling, sphere, t)
+}
+
+/// Where rulings, each a point and a unit direction over the `domain` of
+/// `carrier`, pass through a quadric.
+fn rulings_through(
+    carrier: &Curve3,
+    domain: (f64, f64),
+    ruling: &dyn Fn(f64) -> Option<(Point3<f64>, Vector3<f64>)>,
+    quadric: &AnalyticSurface,
+    t: &Tolerances,
+) -> Option<Vec<SectionCurve>> {
+    /// Below this a ruling's far root is too far off to be placed well.
+    const LEVEL: f64 = 1.0e-6;
+    let form = QuadricForm::of(quadric)?;
+    let place = |u: f64| {
+        let (base, along) = ruling(u)?;
+        let bend = along.dot(&form.apply(along));
+        if bend.abs() <= LEVEL {
+            return None;
+        }
+        let from = base - form.origin();
+        let middle = -along.dot(&form.apply(from)) / bend;
+        Some(Pair {
+            middle: base + along * middle,
+            across: along,
+            square: form.discriminant(from, along) / (bend * bend),
+        })
+    };
+    fast_path::attempt(PathId::RuledQuadricSection, || {
+        paired_curves(carrier, domain, &place, t)
+    })
 }
 
 /// Where a curve meets an extruded wall, as its own parameter and the wall's

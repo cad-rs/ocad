@@ -960,7 +960,7 @@ fn cone_sphere_coaxial(c: &Cone, sp: &Sphere, t: &Tolerances) -> SurfacePairResu
 /// The quadric form `(x - origin)^T M (x - origin) + k = 0` of the analytic
 /// quadric kinds, with `M x = c x - axis (axis . x)` (a cone's squashed
 /// isotropic form, a cylinder's axial projection, a sphere's identity).
-struct QuadricForm {
+pub struct QuadricForm {
     kind: QuadricKind,
     axis: Vector3<f64>,
     /// `cos^2(semi-angle)` for a cone, 1 otherwise.
@@ -981,7 +981,8 @@ enum QuadricKind {
 }
 
 impl QuadricForm {
-    fn of(surface: &AnalyticSurface) -> Option<Self> {
+    /// `None` for a surface that is no such quadric.
+    pub fn of(surface: &AnalyticSurface) -> Option<Self> {
         match surface {
             AnalyticSurface::Cylinder(cy) => {
                 let r2 = cy.radius() * cy.radius();
@@ -1024,7 +1025,12 @@ impl QuadricForm {
         }
     }
 
-    fn apply(&self, x: Vector3<f64>) -> Vector3<f64> {
+    pub fn origin(&self) -> Point3<f64> {
+        self.origin
+    }
+
+    /// `M x`.
+    pub fn apply(&self, x: Vector3<f64>) -> Vector3<f64> {
         x * self.c - self.axis * self.axis.dot(&x)
     }
 
@@ -1036,7 +1042,7 @@ impl QuadricForm {
     /// `|d|^2 R^2 - |q x d|^2`. The naive `beta^2 - alpha gamma` cancels
     /// five digits near a turn (large apex offsets), leaving the sampled
     /// points off the surfaces there.
-    fn discriminant(&self, q: Vector3<f64>, d: Vector3<f64>) -> f64 {
+    pub fn discriminant(&self, q: Vector3<f64>, d: Vector3<f64>) -> f64 {
         match self.kind {
             QuadricKind::Cone => {
                 let zqd = self.axis.cross(&q.cross(&d));

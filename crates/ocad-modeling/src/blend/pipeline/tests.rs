@@ -28,12 +28,8 @@ fn rims(body: &Body, on: impl Fn(Point3<f64>) -> bool) -> Vec<EdgeId> {
         .collect()
 }
 
-fn run(body: &Body, edges: &[EdgeId], spec: BlendSpec) -> Body {
-    let rims = classify::rims(body, edges, &t()).unwrap().unwrap();
-    let result = {
-        let sizes = asked(&rims, spec, None).unwrap();
-        build(body, rims, &sizes, &t()).unwrap().unwrap()
-    };
+/// Every edge runs on the surfaces it bounds.
+fn lies_together(result: &Body) {
     for face in (0..result.topo().len_faces() as u32).map(FaceId) {
         let surface = &result.face(face).unwrap().surface;
         for use_ in result
@@ -54,6 +50,15 @@ fn run(body: &Body, edges: &[EdgeId], spec: BlendSpec) -> Body {
             }
         }
     }
+}
+
+fn run(body: &Body, edges: &[EdgeId], spec: BlendSpec) -> Body {
+    let rims = classify::rims(body, edges, &t()).unwrap().unwrap();
+    let result = {
+        let sizes = asked(&rims, spec, None).unwrap();
+        build(body, rims, &sizes, &t()).unwrap().unwrap()
+    };
+    lies_together(&result);
     result
 }
 
@@ -425,4 +430,148 @@ fn a_turned_spline_ring_knows_its_inside_once_rounded() {
             assert_eq!(format!("{class:?}"), want, "{point:?}");
         }
     }
+}
+
+/// A box of half-width `half` with its corners rounded by `corner`.
+fn rounded_box(half: f64, height: f64, corner: f64) -> Body {
+    let flat = half - corner;
+    let base = ocad_geom::Plane::try_new(Point3::origin(), Vector3::x(), Vector3::y()).unwrap();
+    let outline = (0..4)
+        .flat_map(|k| {
+            let (sin, cos) = [(0.0, 1.0), (1.0, 0.0), (0.0, -1.0), (-1.0, 0.0)][k];
+            let at = |x: f64, y: f64| [x * cos - y * sin, x * sin + y * cos];
+            let circle = ocad_geom::Circle2::try_new(
+                nalgebra::Point2::from(at(flat, flat)),
+                nalgebra::Vector2::new(cos, sin),
+                None,
+                corner,
+            );
+            let arc = ocad_geom::Curve2::Trimmed(Box::new(ocad_geom::TrimmedCurve2 {
+                basis: ocad_geom::Curve2::Circle(circle.unwrap()),
+                u1: 0.0,
+                u2: 0.5 * PI,
+                sense: true,
+            }));
+            [line(at(half, -flat), at(half, flat)), arc]
+        })
+        .collect();
+    prism(base, outline, Vector3::z(), height)
+}
+
+/// What a ball of radius `r` leaves over one quarter of a square corner
+/// rounded by `s < r`, above its centre: the two runs up to the contacts of
+/// the ball of radius `s` that rolls along their crease, that ball between.
+fn turned_corner(r: f64, s: f64) -> f64 {
+    let contact = 1.0 - s / r;
+    // The top of the rolling ball over a point: its section there is square
+    // to the path of centres.
+    let top = |a: f64, b: f64| {
+        let side = |turn: f64| {
+            let (sin, cos) = turn.sin_cos();
+            let level = (r - s) * cos;
+            let off = (s * s - (a - level).powi(2) - (b - level).powi(2)).max(0.0);
+            (a + b - 2.0 * level) * sin - off.sqrt() * cos
+        };
+        // No centre further out than this has the point in its ball.
+        let diff = 0.5 * (a - b);
+        let reach = 0.5 * (a + b) - (0.5 * s * s - diff * diff).max(0.0).sqrt();
+        let (mut lo, mut hi) = (0.0, (reach / (r - s)).clamp(0.0, 1.0).acos());
+        for _ in 0..60 {
+            let middle = 0.5 * (lo + hi);
+            if side(middle) < 0.0 {
+                lo = middle;
+            } else {
+                hi = middle;
+            }
+        }
+        let (sin, cos) = lo.sin_cos();
+        let level = (r - s) * cos;
+        let off = s * s - (a - level).powi(2) - (b - level).powi(2);
+        (r - s) * sin + off.max(0.0).sqrt()
+    };
+    const N: usize = 200;
+    let simpson = |f: &dyn Fn(f64) -> f64, from: f64, to: f64| {
+        let step = (to - from) / N as f64;
+        let sum: f64 = (0..=N)
+            .map(|k| {
+                let weight = [2.0, 4.0][k % 2] - f64::from(u8::from(k % N == 0));
+                weight * f(from + step * k as f64)
+            })
+            .sum();
+        sum * step / 3.0
+    };
+    let wedge = |ratio: f64| {
+        // Where the ray leaves the corner's own arc.
+        let (square, half) = (1.0 + ratio * ratio, (r - s) * (1.0 + ratio));
+        let rest = 2.0 * (r - s).powi(2) - s * s;
+        let far = (half + (half * half - square * rest).sqrt()) / square;
+        let along = |turn: f64| {
+            let a = far * turn.sin();
+            top(a, ratio * a) * a * far * turn.cos()
+        };
+        simpson(&along, 0.0, 0.5 * PI)
+    };
+    2.0 * (contact * r.powi(3) / 3.0 + simpson(&wedge, contact, 1.0))
+}
+
+/// A ball wider than the corners of the loop it runs round.
+#[test]
+fn a_ball_turns_a_corner_tighter_than_itself() {
+    let (half, height, corner, r) = (5.0, 6.0, 0.6, 1.5);
+    let body = rounded_box(half, height, corner);
+    let top = rims(&body, |p| (p.z - height).abs() < 1.0e-9);
+    assert_eq!(top.len(), 8);
+    let round = chains::try_turning(&body, &top, r, &t()).unwrap().unwrap();
+    lies_together(&round);
+    let core = half - r;
+    let below = (4.0 * half * half - (4.0 - PI) * corner * corner) * (height - r);
+    let runs = 4.0 * core * core * r + 8.0 * core * PI * r * r / 4.0;
+    let expected = below + runs + 4.0 * turned_corner(r, corner);
+    let found = volume(&round);
+    assert!((found - expected).abs() < 1.0e-5, "{found} {expected}");
+}
+
+/// Turning a ball about its own axis moves its seam over the walls it cuts
+/// and nothing else.
+#[test]
+fn a_balls_seam_may_cross_a_wall_near_its_edge() {
+    let body = rounded_box(5.0, 6.0, 0.6);
+    let taken = |angle: f64| {
+        let turn = nalgebra::Rotation3::from_axis_angle(&Vector3::z_axis(), angle).into_inner();
+        let ball = ocad_build::transformed_body(
+            &ocad_build::prim::sphere_solid(3.0).unwrap(),
+            &ocad_math::Rigid3::new(turn, Vector3::new(3.0, 3.0, 5.0)),
+        );
+        let cut = boolean_with_builder(BoolOp::Cut, &body, &ball, &t()).unwrap();
+        volume(&body) - volume(&cut)
+    };
+    // The wall ends and the rounded corner starts at this angle.
+    let crease = f64::atan2(1.4, 2.0);
+    let whole = taken(PI);
+    for off in [-1.0e-2, 2.0e-3, 1.0e-2] {
+        let found = taken(crease + off);
+        assert!((found - whole).abs() < 1.0e-6, "{off}: {found} {whole}");
+    }
+}
+
+/// A cone's wall within a ball off its axis, against the lenses its level
+/// sections make with the ball's.
+#[test]
+fn a_cone_in_a_ball_measures_its_curved_rim() {
+    let cone = ocad_build::prim::cone_solid(
+        0.546_449_095_228_884_2,
+        2.025_771_496_974_259_7,
+        9.602_529_044_553_99,
+    )
+    .unwrap();
+    let ball = ocad_build::transformed_body(
+        &ocad_build::prim::sphere_solid(4.242_701_117_460_159).unwrap(),
+        &ocad_math::Rigid3::new(
+            Matrix3::identity(),
+            Vector3::new(0.960_932_3, 0.960_932_3, 1.757_384_343_947_483_7),
+        ),
+    );
+    let shared = boolean_with_builder(BoolOp::Common, &cone, &ball, &t()).unwrap();
+    let found = volume(&shared);
+    assert!((found - 18.262_899_224_8).abs() < 1.0e-8, "{found}");
 }

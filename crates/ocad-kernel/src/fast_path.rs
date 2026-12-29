@@ -162,6 +162,10 @@ registry! {
     /// against a spline by the dedicated intersectors, instead of the
     /// general curve/curve common parts.
     SplineEdgesMeet = "spline-edges-meet", ClosedForm, on;
+    /// `ocad-topoalgo` `ruled::rulings_through`: a quadric cut by the
+    /// rulings of an extruded wall, or a sphere by a cylinder's or cone's,
+    /// at the roots of a quadratic, instead of a marched section.
+    RuledQuadricSection = "ruled-quadric-section", ClosedForm, on;
 
     // Recognitions.
     /// `ocad-brep` `Surface::analytic_primitive`: an extrusion recognised

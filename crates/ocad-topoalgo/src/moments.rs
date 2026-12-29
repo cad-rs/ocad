@@ -822,11 +822,10 @@ impl<'a> Carrier<'a> {
             let edge = body.edge(use_.edge).map_err(|_| MomentError::Missing)?;
             if edge.degenerated {
                 // A collapsed edge marks a pole; how far the loop runs along
-                // it follows from the nodes on either side.
+                // it follows from the nodes on either side. On a carrier that
+                // does not close, that is the step from one to the other.
                 if self.period_u.is_none() {
-                    return Err(unsupported(
-                        "a collapsed edge lies on a non-periodic carrier",
-                    ));
+                    continue;
                 }
                 let vertex = topo.edge_start(use_.edge).ok_or(MomentError::Missing)?;
                 let pole = body.point(vertex).map_err(|_| MomentError::Missing)?;

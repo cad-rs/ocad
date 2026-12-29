@@ -1743,7 +1743,19 @@ fn spline_section_curves(
             (surface1, surface2),
             ((d1.u0, d1.u1), (d2.u0, d2.u1)),
             &tols,
-        ),
+        )
+        .or_else(|| {
+            let (wall, window, quadric) = match (surface1, &a1, surface2, &a2) {
+                (ocad_brep::Surface::Extrusion(wall), None, _, Some(quadric)) => {
+                    (wall, (d1.u0, d1.u1), quadric)
+                }
+                (_, Some(quadric), ocad_brep::Surface::Extrusion(wall), None) => {
+                    (wall, (d2.u0, d2.u1), quadric)
+                }
+                _ => return None,
+            };
+            crate::ruled::extrusion_quadric_curves(wall, window, quadric, &tols)
+        }),
     };
     // A marched section is only fitted to its surfaces; an exact one keeps
     // near walls apart that a fitted one could not tell from each other.
@@ -2330,9 +2342,19 @@ pub(crate) fn run_ff(engine: &mut SplitEngine) {
         }
         let world = pair_world_box(engine, f1, f2);
         let eps_uv = 1.0e-7f64.max(my_tol * 0.5);
+        let mut marched = source_curves
+            .iter()
+            .any(|sc| matches!(sc, ocad_geomalgo::SectionCurve::Spline(_)));
+        if (marched || source_curves.is_empty())
+            && let Some(exact) = crate::ruled::round_sphere_curves(&a1, &a2, &tols)
+                .or_else(|| crate::ruled::round_sphere_curves(&a2, &a1, &tols))
+        {
+            source_curves = exact;
+            marched = false;
+        }
         let mut curves: Vec<SectionCurve> = Vec::new();
         for sc in &source_curves {
-            let Some(fc) = ff_curve_of(sc) else {
+            let Some(mut fc) = ff_curve_of(sc) else {
                 continue;
             };
             if plane_pair && plane_line_rejected_by_boundary(&fc, &d1, &d2, my_tol) {
@@ -2357,17 +2379,35 @@ pub(crate) fn run_ff(engine: &mut SplitEngine) {
             let on_boundary2 = fc.param_range(world).is_some_and(|range| {
                 curve_carries_single_edge_boundary(engine, f2, &fc, range, boundary_tol)
             });
-            let pieces = clip_curve(
-                &fc,
-                &d1,
-                &d2,
-                world,
-                eps_uv,
-                my_tol.max(1.0e-9),
-                &intrinsic,
-                !on_boundary1,
-                !on_boundary2,
-            );
+            let clip = |fc: &FfCurve| {
+                clip_curve(
+                    fc,
+                    &d1,
+                    &d2,
+                    world,
+                    eps_uv,
+                    my_tol.max(1.0e-9),
+                    &intrinsic,
+                    !on_boundary1,
+                    !on_boundary2,
+                )
+            };
+            let mut pieces = clip(&fc);
+            // A closed curve begins at a place that means nothing to either
+            // face: begin it where it is cut anyway, not in a face's middle.
+            if let Curve3::Spline(spline) = fc.to_curve3() {
+                let (lo, hi) = spline.domain();
+                let runs_over =
+                    pieces.iter().any(|&(a, _)| a <= lo) && pieces.iter().any(|&(_, b)| b >= hi);
+                if runs_over
+                    && let Some(&(_, at)) = pieces.iter().find(|&&(_, b)| b < hi)
+                    && let Some(turned) = crate::paired::begun_at(&spline, at)
+                    && let Some(turned) = ff_curve_of(&ocad_geomalgo::SectionCurve::Spline(turned))
+                {
+                    fc = turned;
+                    pieces = clip(&fc);
+                }
+            }
             let cylinder_sphere_pair = (k1 == SurfaceKind::Cylinder && k2 == SurfaceKind::Sphere)
                 || (k1 == SurfaceKind::Sphere && k2 == SurfaceKind::Cylinder);
             let curve3 = fc.to_curve3();
@@ -2375,6 +2415,7 @@ pub(crate) fn run_ff(engine: &mut SplitEngine) {
                 let mut piece_tol = curve_tol;
                 let mut piece_tang = tang_tol;
                 if cylinder_sphere_pair
+                    && marched
                     && is_spline_curve(&curve3)
                     && let Some((cyl_surface, _)) = &cylinder_raw
                     && let (Ok(pa), Ok(pb)) = (curve3.point(a), curve3.point(b))
@@ -2404,9 +2445,6 @@ pub(crate) fn run_ff(engine: &mut SplitEngine) {
         }
         let cylinder_sphere = (k1 == SurfaceKind::Cylinder && k2 == SurfaceKind::Sphere)
             || (k1 == SurfaceKind::Sphere && k2 == SurfaceKind::Cylinder);
-        let marched = source_curves
-            .iter()
-            .any(|sc| matches!(sc, ocad_geomalgo::SectionCurve::Spline(_)));
         if cylinder_sphere
             && marched
             && !curves.is_empty()
