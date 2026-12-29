@@ -924,7 +924,7 @@ fn interpolate(
     let plain = |p: &Vector4<f64>| Vector4::new(p.x / p.w, p.y / p.w, p.z / p.w, p.w);
     let mut knots = Vec::new();
     let mut rows: Vec<Vec<Vector4<f64>>> = Vec::with_capacity(sections[0].len());
-    for k in 0..sections[0].len() {
+    for (k, _) in sections[0].iter().enumerate() {
         let row: Vec<Vector4<f64>> = places.iter().map(|&at| sections[at][k]).collect();
         let curve = ocad_geom::interpolate::interpolate_curve_of_degree(&row, &params, DEGREE)
             .map_err(|_| failed())?;

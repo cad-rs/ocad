@@ -461,7 +461,7 @@ fn shells_whole_through_simple_edges(
 /// themselves along curves this way, four faces meeting at the edge.
 fn touching_edge(uses: &[(FaceId, Sense)], whole: &BTreeMap<FaceId, bool>) -> bool {
     let forward = uses.iter().filter(|(_, sense)| sense.is_forward()).count();
-    uses.len() % 2 == 0
+    uses.len().is_multiple_of(2)
         && 2 * forward == uses.len()
         && uses
             .iter()
