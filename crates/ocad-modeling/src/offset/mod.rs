@@ -6834,10 +6834,44 @@ mod tests {
         assert_eq!(result.topo().len_vertices(), 8);
         // Every vertex sits exactly on an offset cap plane and on at least
         // both incident walls' offset sections; the mitre crossings sit
-        // past the bezier wall's natural domain. The volume integration
-        // bounds itself by the loops' projected uv reach.
+        // past the bezier wall's natural domain, and the wall's volume
+        // runs on to them along the carrier's continuation.
         let measured = ocad_topoalgo::solid_volume(&result, SolidId(0), &tolerances).unwrap();
-        assert!(measured.is_finite() && measured > 0.0, "volume {measured}");
+        // The bezier is x = 2 + 2u(1 - u), y = 2u; its offset is followed
+        // between the offset side walls y = -0.1 and y = 2.1.
+        let section = |u: f64| {
+            let slope = 1.0 - 2.0 * u;
+            let speed = slope.hypot(1.0);
+            (
+                2.0 + 2.0 * u * (1.0 - u) + 0.1 / speed,
+                2.0 * u - 0.1 * slope / speed,
+            )
+        };
+        let (mut low, mut high) = (-0.5, 0.5);
+        for _ in 0..60 {
+            let mid = 0.5 * (low + high);
+            if section(mid).1 < -0.1 {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        const STEPS: u32 = 20_000;
+        let step = (1.0 - 2.0 * low) / f64::from(STEPS);
+        let area: f64 = (0..STEPS)
+            .map(|k| {
+                let (from, to) = (
+                    section(low + step * f64::from(k)),
+                    section(low + step * f64::from(k + 1)),
+                );
+                (0.5 * (from.0 + to.0) + 0.1) * (to.1 - from.1)
+            })
+            .sum();
+        assert!(
+            (measured - 1.2 * area).abs() < 1.0e-6,
+            "volume {measured}, expected {}",
+            1.2 * area
+        );
         let u_windows = [(0.0, 2.0), (0.0, 1.0), (0.0, 2.0), (0.0, 2.0)];
         let walls: Vec<ExtrusionWall> = (0..4)
             .map(|segment| {
@@ -7075,6 +7109,13 @@ mod tests {
         // both incident walls' offset sections.
         let measured = ocad_topoalgo::solid_volume(&result, SolidId(0), &tolerances).unwrap();
         assert!(measured.is_finite() && measured > 0.0, "volume {measured}");
+        // Faces that close up enclose the same volume wherever they stand.
+        let moved = ocad_build::transformed_body(
+            &result,
+            &ocad_math::Rigid3::new(nalgebra::Matrix3::identity(), Vector3::new(5.0, -3.0, 7.0)),
+        );
+        let again = ocad_topoalgo::solid_volume(&moved, SolidId(0), &tolerances).unwrap();
+        assert!((again - measured).abs() < 1.0e-6, "{again} for {measured}");
         let u_windows = [(0.0, 2.0); 4];
         let walls: Vec<ExtrusionWall> = (0..4)
             .map(|segment| {

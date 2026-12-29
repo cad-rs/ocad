@@ -1830,9 +1830,7 @@ fn offset_face_area(
     loops: &[ocad_topo::Loop],
 ) -> Result<f64, MeasureError> {
     let integrand = |u: f64, v: f64| -> Result<f64, MeasureError> {
-        let (_, du, dv) = surface
-            .point_and_derivatives(u, v)
-            .map_err(|_| MeasureError::Unsupported)?;
+        let (_, du, dv) = offset_partials(surface, u, v)?;
         Ok(du.cross(&dv).norm())
     };
     Ok(offset_face_integral(body, surface, window, loops, integrand)?.abs())
@@ -1841,8 +1839,7 @@ fn offset_face_area(
 /// Divergence volume contribution of a face on a non-canonical offset
 /// surface: `(1/3) integral p . n_out dA`, with the density `p . (Du x Dv)`
 /// integrated over the face domain by the same boundary quadrature as
-/// [`offset_face_area`]. The face sense selects the outward orientation
-/// relative to the offset carrier's parametrization.
+/// [`offset_face_area`].
 fn offset_face_volume(
     body: &Body,
     surface: &Surface,
@@ -1851,14 +1848,28 @@ fn offset_face_volume(
     sense: bool,
 ) -> Result<f64, MeasureError> {
     let integrand = |u: f64, v: f64| -> Result<f64, MeasureError> {
-        let (point, du, dv) = surface
-            .point_and_derivatives(u, v)
-            .map_err(|_| MeasureError::Unsupported)?;
+        let (point, du, dv) = offset_partials(surface, u, v)?;
         Ok(point.coords.dot(&du.cross(&dv)))
     };
     let integral = offset_face_integral(body, surface, window, loops, integrand)?;
-    let sign = if sense { 1.0 } else { -1.0 };
+    // Loops wind about the outward normal, so an integral along them has the
+    // face's sense in it already; one over the whole carrier does not.
+    let whole = loops.is_empty() || cancelled_loops_ignoring_degenerate(body, loops)?;
+    let sign = if whole && !sense { -1.0 } else { 1.0 };
     Ok(sign * integral / 3.0)
+}
+
+/// An offset carrier's point and partials, on its continuation where a
+/// mitred face reaches past the natural domain.
+fn offset_partials(
+    surface: &Surface,
+    u: f64,
+    v: f64,
+) -> Result<ocad_brep::SurfacePartials, MeasureError> {
+    surface
+        .point_and_derivatives(u, v)
+        .or_else(|_| surface.point_and_derivatives_extended(u, v))
+        .map_err(|_| MeasureError::Unsupported)
 }
 
 /// Scalar integral of `integrand` over a face on a non-canonical offset
@@ -1935,9 +1946,6 @@ where
     if !(u1 > u0 && v1 > v0) {
         return Err(MeasureError::Unsupported);
     }
-    let value = |u: f64, v: f64| -> Result<f64, MeasureError> {
-        integrand(u.clamp(u0, u1), v.clamp(v0, v1))
-    };
     let order = 24usize;
     let xs = ocad_math::gauss_points::gauss_points(order);
     let ws = ocad_math::gauss_points::gauss_weights(order);
@@ -1950,7 +1958,7 @@ where
             let u = u0 + half_u * (xu + 1.0);
             for (iv, &xv) in xs.iter().enumerate() {
                 let v = v0 + half_v * (xv + 1.0);
-                total += ws[iu] * ws[iv] * value(u, v)?;
+                total += ws[iu] * ws[iv] * integrand(u, v)?;
             }
         }
         return Ok(total * half_u * half_v);
@@ -1964,7 +1972,7 @@ where
         let mid = u0 + half;
         let mut total = 0.0;
         for (&x, &w) in xs.iter().zip(ws.iter()) {
-            total += w * value(mid + half * x, v)?;
+            total += w * integrand(mid + half * x, v)?;
         }
         Ok(half * total)
     };
@@ -2009,9 +2017,7 @@ where
                 let u = unwrap_near(raw_u, prev.map(|q| q.0), period_u);
                 let v = unwrap_near(raw_v, prev.map(|q| q.1), period_v);
                 prev = Some((u, v));
-                let (_, su, sv) = surface
-                    .point_and_derivatives(u, v)
-                    .map_err(|_| MeasureError::Unsupported)?;
+                let (_, su, sv) = offset_partials(surface, u, v)?;
                 let (g00, g01, g11) = (su.dot(&su), su.dot(&sv), sv.dot(&sv));
                 let det = g00 * g11 - g01 * g01;
                 if !det.is_finite() || det <= 1.0e-30 {

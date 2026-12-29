@@ -2226,85 +2226,63 @@ impl MeshTri {
 /// One crossing: the 3D point plus both sides' `(u, v)`.
 type Crossing = (Point3<f64>, [f64; 2], [f64; 2]);
 
-/// The intersection segment of two triangles (empty when disjoint or
-/// coplanar-degenerate). Returns the crossing point with
-/// barycentric-interpolated parameters on both triangles.
+/// Where two triangles cross: the middle of the stretch of their planes'
+/// common line that lies in both, with its parameters on each. `None` when
+/// they miss each other or are coplanar.
 fn tri_tri_pair(p: &MeshTri, q: &MeshTri) -> Option<Crossing> {
     let n_p = (p.b - p.a).cross(&(p.c - p.a));
     let n_q = (q.b - q.a).cross(&(q.c - q.a));
-    if n_p.norm_squared() <= 1.0e-30 || n_q.norm_squared() <= 1.0e-30 {
+    let line = n_p.cross(&n_q);
+    if line.norm_squared() <= 1.0e-24 * n_p.norm_squared() * n_q.norm_squared() {
         return None;
     }
-    // The segment of `q`'s plane crossing `p`: clip q's edges against
-    // p's plane, symmetric for the other direction, then intersect the
-    // two coplanar segments.
-    let clip =
-        |tri: &MeshTri, n: &Vector3<f64>, other: &MeshTri| -> Option<(Point3<f64>, Point3<f64>)> {
-            let d = |x: Point3<f64>| (x - other.a).dot(n);
-            let (da, db, dc) = (d(tri.a), d(tri.b), d(tri.c));
-            let mut pts: Vec<(Point3<f64>, [f64; 2])> = Vec::new();
-            let mut edge =
-                |x0: Point3<f64>, x1: Point3<f64>, f: f64, g: f64, uv0: [f64; 2], uv1: [f64; 2]| {
-                    if (f > 0.0) != (g > 0.0) && f.abs() > 1.0e-30 {
-                        let frac = f / (f - g);
-                        pts.push((
-                            x0 + (x1 - x0) * frac,
-                            [
-                                uv0[0] + (uv1[0] - uv0[0]) * frac,
-                                uv0[1] + (uv1[1] - uv0[1]) * frac,
-                            ],
-                        ));
-                    }
-                };
-            edge(tri.a, tri.b, da, db, tri.ua, tri.ub);
-            edge(tri.b, tri.c, db, dc, tri.ub, tri.uc);
-            edge(tri.c, tri.a, dc, da, tri.uc, tri.ua);
-            if pts.len() == 2 {
-                Some((pts[0].0, pts[1].0))
-            } else {
-                None
+    // Each triangle is cut by the other's plane in a stretch of that line.
+    let cut = |tri: &MeshTri, other: &MeshTri, n: &Vector3<f64>| -> Option<[Point3<f64>; 2]> {
+        let corners = [tri.a, tri.b, tri.c];
+        let sides = corners.map(|x| (x - other.a).dot(n));
+        let mut ends = [Point3::origin(); 2];
+        let mut found = 0;
+        for k in 0..3 {
+            let (f, g) = (sides[k], sides[(k + 1) % 3]);
+            if (f > 0.0) != (g > 0.0) {
+                *ends.get_mut(found)? =
+                    corners[k] + (corners[(k + 1) % 3] - corners[k]) * (f / (f - g));
+                found += 1;
             }
-        };
-    let seg_p = clip(p, &n_q, q)?; // p cut by q's plane
-    let seg_q = clip(q, &n_p, p)?; // q cut by p's plane
-    // Intersect the two segments in p's plane (2D along the dominant axes).
-    let dir_p = seg_p.1 - seg_p.0;
-    let dir_q = seg_q.1 - seg_q.0;
-    // Solve seg_p.0 + s·dir_p = seg_q.0 + r·dir_q via Cramer on the two
-    // most independent axes.
-    let mut axes = [0usize, 1, 2];
-    axes.sort_by(|&i, &j| {
-        let vi = [dir_p[i], dir_q[i]];
-        let vj = [dir_p[j], dir_q[j]];
-        (vi[0] * vi[1]).abs().total_cmp(&(vj[0] * vj[1]).abs())
-    });
-    let (i, j) = (axes[2], axes[1]);
-    let det = dir_p[i] * dir_q[j] - dir_p[j] * dir_q[i];
-    if det.abs() <= 1.0e-30 {
+        }
+        if found < 2 {
+            return None;
+        }
+        if (ends[1] - ends[0]).dot(&line) < 0.0 {
+            ends.swap(0, 1);
+        }
+        Some(ends)
+    };
+    let of_p = cut(p, q, &n_q)?;
+    let of_q = cut(q, p, &n_p)?;
+    let along = |x: &Point3<f64>| x.coords.dot(&line);
+    let from = if along(&of_p[0]) > along(&of_q[0]) {
+        of_p[0]
+    } else {
+        of_q[0]
+    };
+    let to = if along(&of_p[1]) < along(&of_q[1]) {
+        of_p[1]
+    } else {
+        of_q[1]
+    };
+    if along(&from) > along(&to) {
         return None;
     }
-    let rhs_i = seg_q.0[i] - seg_p.0[i];
-    let rhs_j = seg_q.0[j] - seg_p.0[j];
-    let s = (rhs_i * dir_q[j] - rhs_j * dir_q[i]) / det;
-    let r = (dir_p[i] * rhs_j - dir_p[j] * rhs_i) / det;
-    if !(-1.0e-9..=1.0 + 1.0e-9).contains(&s) || !(-1.0e-9..=1.0 + 1.0e-9).contains(&r) {
-        return None;
-    }
-    let x0 = seg_p.0 + dir_p * s.clamp(0.0, 1.0);
-    let uv_p0 = lerp_uv(seg_p.0, p, &dir_p, s);
-    let uv_q0 = lerp_uv(seg_q.0, q, &dir_q, r);
-    Some((x0, uv_p0, uv_q0))
+    let middle = nalgebra::center(&from, &to);
+    Some((middle, uv_in_triangle(middle, p), uv_in_triangle(middle, q)))
 }
 
-/// The `(u, v)` at the crossing point: barycentric coordinates of the
-/// clipped-segment anchor inside the triangle, shifted once along the
-/// segment direction through the triangle's own parametric Jacobian.
-fn lerp_uv(anchor: Point3<f64>, tri: &MeshTri, dir: &Vector3<f64>, frac: f64) -> [f64; 2] {
-    // Locate `anchor` inside the triangle by barycentric coordinates in
-    // 3D, then carry `frac` along the segment direction in UV space.
+/// The parameters at a point of a triangle, by its barycentric coordinates.
+fn uv_in_triangle(at: Point3<f64>, tri: &MeshTri) -> [f64; 2] {
     let v0 = tri.b - tri.a;
     let v1 = tri.c - tri.a;
-    let v2 = anchor - tri.a;
+    let v2 = at - tri.a;
     let d00 = v0.dot(&v0);
     let d01 = v0.dot(&v1);
     let d11 = v1.dot(&v1);
@@ -2317,33 +2295,7 @@ fn lerp_uv(anchor: Point3<f64>, tri: &MeshTri, dir: &Vector3<f64>, frac: f64) ->
     let beta = (d11 * d20 - d01 * d21) / den;
     let gamma = (d00 * d21 - d01 * d20) / den;
     let alpha = 1.0 - beta - gamma;
-    let mut uv = [
-        alpha * tri.ua[0] + beta * tri.ub[0] + gamma * tri.uc[0],
-        alpha * tri.ua[1] + beta * tri.ub[1] + gamma * tri.uc[1],
-    ];
-    // Walk `frac` along the segment: the segment direction in UV space is
-    // approximated by the triangle's parametric gradient applied to the
-    // 3D direction; one projection step suffices for seeds.
-    let j_inv = |du: &Vector3<f64>, dv: &Vector3<f64>, d: &Vector3<f64>| -> [f64; 2] {
-        let a = du.dot(du);
-        let b = du.dot(dv);
-        let c = dv.dot(dv);
-        let det = a * c - b * b;
-        if det.abs() <= 1.0e-30 {
-            return [0.0, 0.0];
-        }
-        [
-            (c * du.dot(d) - b * dv.dot(d)) / det,
-            (a * dv.dot(d) - b * du.dot(d)) / det,
-        ]
-    };
-    // Cheap Jacobian estimate from the triangle edges: the solved
-    // coefficients are relative to the triangle's edge vectors, so carry
-    // them into parameter space through the edges' own parameter spans.
-    let delta = j_inv(&v0, &v1, &(dir * frac));
-    uv[0] += delta[0] * (tri.ub[0] - tri.ua[0]) + delta[1] * (tri.uc[0] - tri.ua[0]);
-    uv[1] += delta[0] * (tri.ub[1] - tri.ua[1]) + delta[1] * (tri.uc[1] - tri.ua[1]);
-    uv
+    [0, 1].map(|k| alpha * tri.ua[k] + beta * tri.ub[k] + gamma * tri.uc[k])
 }
 
 /// Builds the evaluation mesh over a window (two triangles per cell).
@@ -6816,6 +6768,31 @@ mod tests {
             let radial = p.x.hypot(p.y);
             assert!((radial - 2.0).abs() < 1e-2, "off the border: {p:?}");
         }
+    }
+
+    /// Two crossing triangles meet in the middle of the stretch they share,
+    /// not wherever roundoff puts it; ones whose stretches are apart miss.
+    #[test]
+    fn crossing_triangles_meet_in_the_middle_of_their_common_stretch() {
+        let upright = |z: f64| MeshTri {
+            a: point![-1.0, 0.0, z],
+            b: point![1.0, 0.0, z],
+            c: point![0.0, 0.0, z + 2.0],
+            ua: [0.0, 0.0],
+            ub: [1.0, 0.0],
+            uc: [0.0, 1.0],
+        };
+        let across = MeshTri {
+            a: point![0.0, -1.0, 0.0],
+            b: point![0.0, 1.0, 0.0],
+            c: point![0.0, 0.0, 2.0],
+            ..upright(0.0)
+        };
+        let (at, of_p, of_q) = tri_tri_pair(&upright(1.0), &across).unwrap();
+        assert!((at - point![0.0, 0.0, 1.5]).norm() < 1.0e-12, "{at:?}");
+        assert!((of_p[0] - 0.375).abs() < 1.0e-12 && (of_p[1] - 0.25).abs() < 1.0e-12);
+        assert!((of_q[0] - 0.125).abs() < 1.0e-12 && (of_q[1] - 0.75).abs() < 1.0e-12);
+        assert!(tri_tri_pair(&upright(2.5), &across).is_none());
     }
 
     /// Two extruded circles = two parallel-axis cylinders: the exact

@@ -470,7 +470,15 @@ pub fn surface_to_uv_seeded(
                 let span = 1.0 + su.abs().max(sv.abs());
                 (su - span, su + span, sv - span, sv + span)
             };
+            // A walk already past the natural domain goes on from there.
+            if let Some((u, v)) = seed
+                && !((bounds.0..=bounds.1).contains(&u) && (bounds.2..=bounds.3).contains(&v))
+                && let Some(uv) = extended_surface_uv(surface, p, bounds, seed)
+            {
+                return Ok(uv);
+            }
             project_surface_uv(surface, p, bounds, basis_seed)
+                .or_else(|error| extended_surface_uv(surface, p, bounds, None).ok_or(error))
         }
         Surface::Revolution(s) => {
             // The meridian foot: the basis point carrying the point's
@@ -962,6 +970,62 @@ pub(crate) fn project_surface_uv(
     } else {
         Err(DomainError::Unsupported)
     }
+}
+
+/// The parameters of a point on the continuation of a carrier past its
+/// natural domain, where a mitred offset face reaches, followed from `seed`
+/// or else from the window's nearest sample. `None` when no point within one
+/// window's width of the window lands on `p`.
+fn extended_surface_uv(
+    surface: &Surface,
+    p: Point3<f64>,
+    (u0, u1, v0, v1): (f64, f64, f64, f64),
+    seed: Option<(f64, f64)>,
+) -> Option<(f64, f64)> {
+    const GRID: usize = 8;
+    let gap = |u: f64, v: f64| {
+        let (q, du, dv) = surface.point_and_derivatives_extended(u, v).ok()?;
+        Some((p - q, du, dv))
+    };
+    let grid = (0..=GRID).flat_map(|i| {
+        (0..=GRID).map(move |j| {
+            (
+                u0 + (u1 - u0) * i as f64 / GRID as f64,
+                v0 + (v1 - v0) * j as f64 / GRID as f64,
+            )
+        })
+    });
+    let starts: Vec<(f64, f64)> = seed.map_or_else(|| grid.collect(), |at| vec![at]);
+    let ((mut u, mut v), mut distance) = starts
+        .into_iter()
+        .filter_map(|(u, v)| Some(((u, v), gap(u, v)?.0.norm())))
+        .min_by(|a, b| a.1.total_cmp(&b.1))?;
+    for _ in 0..32 {
+        let (off, du, dv) = gap(u, v)?;
+        let (a, b, c) = (du.dot(&du), du.dot(&dv), dv.dot(&dv));
+        let det = a * c - b * b;
+        if det <= 1.0e-30 {
+            break;
+        }
+        let (along_u, along_v) = (off.dot(&du), off.dot(&dv));
+        let step = (
+            (c * along_u - b * along_v) / det,
+            (a * along_v - b * along_u) / det,
+        );
+        let nearer = (0..8).find_map(|halvings| {
+            let part = 0.5_f64.powi(halvings);
+            let (nu, nv) = (u + part * step.0, v + part * step.1);
+            let near = gap(nu, nv)?.0.norm();
+            (near < distance).then_some((nu, nv, near))
+        });
+        let Some((nu, nv, near)) = nearer else {
+            break;
+        };
+        (u, v, distance) = (nu, nv, near);
+    }
+    let (wide, tall) = (u1 - u0, v1 - v0);
+    let within = (u0 - wide..=u1 + wide).contains(&u) && (v0 - tall..=v1 + tall).contains(&v);
+    (within && distance <= 1.0e-7 * (1.0 + p.coords.norm())).then_some((u, v))
 }
 
 /// Offset over an extrusion reduces exactly to a 1D profile projection:

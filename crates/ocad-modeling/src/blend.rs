@@ -39507,8 +39507,18 @@ mod cone_rim_tests {
         let base = ocad_build::prim::cone_solid(1.0, 3.0, 4.0).unwrap();
         let t = Tolerances::spike();
         let original = frustum_volume(1.0, 3.0, 4.0);
+        // A blend numbers the edges anew.
+        let small_rim = |body: &Body| {
+            (0..body.topo().len_edges() as u32)
+                .map(EdgeId)
+                .find(|&edge| {
+                    let edge = body.edge(edge).unwrap();
+                    matches!(&edge.curve, Curve3::Circle(c) if c.center().z.abs() < 1.0e-9)
+                })
+                .unwrap()
+        };
         let first = fillet(&base, &[EdgeId(0)], 0.5, &t).unwrap();
-        let second = fillet(&first, &[EdgeId(0)], 0.6, &t).unwrap();
+        let second = fillet(&first, &[small_rim(&first)], 0.6, &t).unwrap();
         let expected = original
             - cone_fillet_removed(1.0, 3.0, 4.0, true, 0.5)
             - cone_fillet_removed(1.0, 3.0, 4.0, false, 0.6);
@@ -39522,7 +39532,7 @@ mod cone_rim_tests {
         assert_eq!(second.topo().len_faces(), 5);
 
         let chamfered = chamfer(&base, &[EdgeId(0)], ChamferSpec::Symmetric(0.5), &t).unwrap();
-        let mixed = fillet(&chamfered, &[EdgeId(0)], 0.6, &t).unwrap();
+        let mixed = fillet(&chamfered, &[small_rim(&chamfered)], 0.6, &t).unwrap();
         let expected_mixed = original
             - cone_chamfer_removed(1.0, 3.0, 4.0, true, 0.5, 0.5)
             - cone_fillet_removed(1.0, 3.0, 4.0, false, 0.6);

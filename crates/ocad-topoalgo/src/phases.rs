@@ -3716,7 +3716,9 @@ mod tests {
         // one fused row's tolerance and marking it increased makes the
         // repeat pass re-fuse its two source vertices together with the
         // surviving target row: the point moves to the three-sphere mean
-        // and the tolerance covers the grown sphere.
+        // and the tolerance covers the grown sphere. The fused row is
+        // first moved off its sources' midpoint, or the mean would be
+        // where it already is.
         let side = std::f64::consts::FRAC_1_SQRT_2;
         let s1 = prim::box_solid([0.0; 3], side, side, 1.0).unwrap();
         let rot: nalgebra::Matrix3<f64> = nalgebra::Rotation3::from_axis_angle(
@@ -3762,15 +3764,19 @@ mod tests {
         assert!(engine.table.is_increased(target));
         let pa = engine.table.vertex_point(row);
         let pb = engine.table.vertex_point(other);
-        let old_target = engine.table.vertex_point(target);
+        let old_target =
+            engine.table.vertex_point(target) + nalgebra::Vector3::new(3.0e-7, 0.0, 0.0);
+        engine.table.set_vertex_point(target, old_target, grown);
         phase_repeat_intersection(&mut engine);
-        let new_target = engine.table.vertex_point(target);
+        let new_target = engine
+            .table
+            .vertex_point(engine.table.resolve_same_surface(row));
         let expected = Point3::from((pa.coords + old_target.coords + pb.coords) / 3.0);
         assert!(
-            (new_target - expected).norm() < 1.0e-20,
+            (new_target - expected).norm() < 1.0e-14,
             "three-sphere mean: got {new_target:?}, expected {expected:?}"
         );
-        assert!((new_target - old_target).norm() > 0.0);
+        assert!((new_target - old_target).norm() > 1.0e-7);
         assert!(engine.table.tolerance_of(target) >= grown);
     }
 
