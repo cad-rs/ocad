@@ -95,6 +95,15 @@ impl<'a> Builder<'a> {
     ) -> Result<(Body, Vec<StageSnapshot>), BoolError> {
         let summary = self.engine.summary();
         let fuse = build_general_fuse(self.engine, &self.tolerance)?;
+        if let [a, b] = self.engine.bodies.as_slice()
+            && !fuse.cells.iter().any(|cell| cell.sides.len() > 1)
+            && share_material(a, b)
+        {
+            return Err(BoolError::InvalidResult(
+                "the operands overlap, but no common part was found: an intersection was missed"
+                    .into(),
+            ));
+        }
         let general_counts = topology_counts(&fuse.body);
         let result = build_boolean_result(&fuse, self.operation, &self.tolerance)?;
         let final_counts = topology_counts(&result);
@@ -127,6 +136,40 @@ impl<'a> Builder<'a> {
             .collect();
         Ok((result, stages))
     }
+}
+
+/// Whether a vertex or the middle of an edge of one solid is well inside the
+/// other. Only such points are read: an overlap they all miss is not found.
+fn share_material(a: &Body, b: &Body) -> bool {
+    /// How many times the bodies' own tolerance a point must be clear of the
+    /// other's faces.
+    const CLEAR: f64 = 10.0;
+    let edges = |body: &Body| (0..body.topo().len_edges() as u32).map(EdgeId);
+    let widest = [a, b].iter().fold(PRECISION_CONFUSION, |widest, body| {
+        edges(body)
+            .filter_map(|edge| body.edge(edge).ok())
+            .fold(widest, |widest, edge| widest.max(edge.tolerance))
+    });
+    let deep = Tolerances {
+        linear: CLEAR * widest,
+        angular: PRECISION_ANGULAR,
+    };
+    let within = |of: &Body, other: &Body| {
+        let vertices = (0..of.topo().len_vertices() as u32).map(ocad_topo::VertexId);
+        let middles = edges(of).filter_map(|edge| {
+            let edge = of.edge(edge).ok().filter(|edge| !edge.degenerated)?;
+            edge.curve.point(0.5 * (edge.range.0 + edge.range.1)).ok()
+        });
+        let mut cache = ClassifyCache::new();
+        vertices
+            .filter_map(|vertex| of.point(vertex).ok())
+            .chain(middles)
+            .any(|p| {
+                ocad_topoalgo::classify_point_in_body(other, p, &deep, &mut cache)
+                    == Ok(PointClass::Inside)
+            })
+    };
+    within(a, b) || within(b, a)
 }
 
 /// Runs the reference two-stage boolean pipeline over two solid bodies:
@@ -4005,4 +4048,25 @@ fn assemble_shells(
         }
     }
     shells
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use ocad_build::prim::box_solid;
+
+    #[test]
+    fn solids_share_material_only_where_they_overlap() {
+        let at = |x: f64, size: f64| {
+            let motion = ocad_math::Rigid3::new(nalgebra::Matrix3::identity(), Vector3::repeat(x));
+            ocad_build::transformed_body(&box_solid([0.0; 3], size, size, size).unwrap(), &motion)
+        };
+        let whole = at(0.0, 2.0);
+        assert!(share_material(&whole, &at(1.0, 2.0)));
+        assert!(!share_material(&whole, &at(2.0, 2.0)));
+        assert!(!share_material(&whole, &at(2.0 - 1.0e-7, 2.0)));
+        assert!(!share_material(&whole, &at(3.0, 2.0)));
+        assert!(share_material(&whole, &at(0.5, 1.0)));
+    }
 }
