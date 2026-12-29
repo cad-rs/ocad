@@ -3506,7 +3506,7 @@ fn inside_face_strict(body: &Body, face: FaceId, point: Point3<f64>, t: &Toleran
 fn edge_lies_on_surface(surface: &Surface, edge: &EdgeGeometry, t: &Tolerances) -> bool {
     let tol = (t.linear * 1000.0).max(1.0e-7);
     for k in 0..=4 {
-        let param = edge.range.0 + (edge.range.1 - edge.range.0) * k as f64 / 4.0;
+        let param = ocad_topoalgo::projection::parameter_at(edge.range, k, 4);
         let Ok(p) = edge.curve.point(param) else {
             return false;
         };
@@ -3912,7 +3912,7 @@ fn swept_face_hits(
     };
     let mut accepted: Vec<f64> = Vec::new();
     for k in 0..=samples {
-        let t_seed = range.0 + (range.1 - range.0) * k as f64 / samples as f64;
+        let t_seed = ocad_topoalgo::projection::parameter_at(range, k, samples);
         let Ok(seed_point) = curve.point(t_seed) else {
             continue;
         };
@@ -10731,12 +10731,11 @@ mod table_split {
                     let valid = surface.as_ref().is_none_or(|surface| {
                         let tol = table.tolerance_of(entry.edge).max(t.linear).max(1.0e-9) * 50.0;
                         (0..=4).all(|k| {
-                            let f = k as f64 / 4.0;
-                            let tp = piece_range.0 + f * (piece_range.1 - piece_range.0);
+                            let tp = ocad_topoalgo::projection::parameter_at(piece_range, k, 4);
                             let Some(p3) = curve3.point(tp).ok() else {
                                 return false;
                             };
-                            let tq = param_range.0 + f * (param_range.1 - param_range.0);
+                            let tq = ocad_topoalgo::projection::parameter_at(param_range, k, 4);
                             let Some(uv) = entry.curve.value(tq).ok() else {
                                 return false;
                             };

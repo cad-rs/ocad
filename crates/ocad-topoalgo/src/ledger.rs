@@ -2190,7 +2190,7 @@ pub(crate) fn curve_extent_box(curve: &Curve3, range: (f64, f64)) -> Result<Boun
         let mut max_chord = 0.0f64;
         let mut prev = curve.point(range.0).map_err(|_| LedgerError::Evaluation)?;
         for i in 1..=SAMPLE_STEPS {
-            let t = range.0 + (range.1 - range.0) * (i as f64) / SAMPLE_STEPS as f64;
+            let t = crate::projection::parameter_at(range, i, SAMPLE_STEPS);
             let p = curve.point(t).map_err(|_| LedgerError::Evaluation)?;
             bounds.add_point(p);
             max_chord = max_chord.max((p - prev).norm() * 0.5);

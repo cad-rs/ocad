@@ -25,12 +25,15 @@ pub fn interpolate_curve(
 ) -> Result<BSplineCurve, GeomError> {
     validate(points, domain)?;
     let n = points.len();
-    let params: Vec<f64> = (0..n)
+    let mut params: Vec<f64> = (0..n)
         .map(|k| {
             let t = k as f64 / (n - 1) as f64;
             domain.0 + (domain.1 - domain.0) * t
         })
         .collect();
+    // Worked out, the last can round short of the domain asked for, whose end
+    // the curve then has no point at.
+    params[n - 1] = domain.1;
     interpolate_with_params(points, &params, 3)
 }
 
@@ -55,10 +58,11 @@ pub fn interpolate_curve_chord(
         return Err(GeomError::NonFinite);
     }
     let span_ = domain.1 - domain.0;
-    let params: Vec<f64> = lengths
+    let mut params: Vec<f64> = lengths
         .iter()
         .map(|&l| domain.0 + span_ * (l / total))
         .collect();
+    params[n - 1] = domain.1;
     // A cubic spline with clamped end tangents: the walked polyline's
     // vertices cluster near the ends (the walk shrinks its steps), and the
     // unconstrained averaged-knot interpolation swings inside the tiny end
@@ -391,6 +395,29 @@ mod tests {
 
     fn v4(x: f64, y: f64, z: f64) -> Vector4<f64> {
         Vector4::new(x, y, z, 1.0)
+    }
+
+    #[test]
+    fn the_curve_reaches_the_very_ends_of_its_domain() {
+        let points = [
+            v4(0.0, 0.0, 0.0),
+            v4(1.0, 2.0, 0.0),
+            v4(2.0, 1.0, 0.0),
+            v4(3.0, 3.0, 0.0),
+        ];
+        let hi = 6.283_185_307_179_598;
+        let mut rounded = 0;
+        for k in 0..200 {
+            let lo = 2.0 + f64::from(k) * 0.017;
+            rounded += usize::from(lo + (hi - lo) != hi);
+            for curve in [
+                interpolate_curve(&points, (lo, hi)).unwrap(),
+                interpolate_curve_chord(&points, (lo, hi)).unwrap(),
+            ] {
+                assert_eq!(curve.domain(), (lo, hi));
+            }
+        }
+        assert!(rounded > 0, "no domain here puts the rounding to the test");
     }
 
     /// A9.1's own contract: the interpolant passes through every sample.

@@ -11,7 +11,9 @@ use nalgebra::{Point3, Vector3};
 use ocad_brep::{Curve3, Surface};
 use ocad_geom::{Circle3, Cylinder, Line3, Plane, Sphere};
 
-use crate::domain::{canonical_curve, canonical_surface};
+use crate::domain::{
+    DomainError, canonical_curve, canonical_surface, crossings_between, surface_to_uv,
+};
 
 /// The angular equality bound for the parallel arms.
 const TOLANG: f64 = 1.0e-9;
@@ -179,9 +181,70 @@ pub fn edge_face_parts_in(
             {
                 return vec![EfPart::Ride { window: range }];
             }
+            if let Some(parts) = implicit_parts(curve, range, tol, surface, domain) {
+                return parts;
+            }
             generic_edge_face_parts(curve, range, tol, surface, uv_window, domain)
         }
     }
+}
+
+/// Where a curve goes through or touches a plane, quadric or torus: where its
+/// signed distance from the whole surface changes sign or comes to nothing.
+/// A seam or a pole of the surface means nothing to that distance. `None` for
+/// other surfaces, and for a curve that runs along this one.
+fn implicit_parts(
+    curve: &Curve3,
+    range: (f64, f64),
+    tol: f64,
+    surface: &Surface,
+    domain: &Domain<'_>,
+) -> Option<Vec<EfPart>> {
+    const SAMPLES: usize = 96;
+    let whole = surface.analytic()?;
+    let (lo, hi) = (range.0.min(range.1), range.0.max(range.1));
+    let span = hi - lo;
+    if !(span.is_finite() && span > 1.0e-12) {
+        return None;
+    }
+    let distance = |t: f64| {
+        let p = curve.point(t).map_err(|_| DomainError::Missing)?;
+        let (value, slope) =
+            ocad_geomalgo::implicit_value_gradient(&whole, p).ok_or(DomainError::Unsupported)?;
+        let steep = slope.norm();
+        Ok(if steep > 1.0e-9 { value / steep } else { value })
+    };
+    let stops: Vec<f64> = (0..=SAMPLES)
+        .map(|k| crate::projection::parameter_at((lo, hi), k, SAMPLES))
+        .collect();
+    let mut along = true;
+    for &t in &stops {
+        along &= distance(t).ok()?.abs() <= tol;
+    }
+    if along {
+        return None;
+    }
+    let accept = tol.max(1.0e-9);
+    let touched = std::cell::RefCell::new(Vec::new());
+    let touches = |t: f64, gap: f64| {
+        if gap.abs() <= accept {
+            touched.borrow_mut().push(t);
+        }
+        Ok(false)
+    };
+    let mut met = crossings_between(&stops, &distance, &touches).ok()?;
+    met.extend(touched.take());
+    met.sort_by(f64::total_cmp);
+    met.dedup_by(|b, a| *b - *a <= 1.0e-9 * span);
+    let part = |t: f64| {
+        let p = curve.point(t).ok()?;
+        let (u, v) = surface_to_uv(surface, p).ok()?;
+        // The implicit form of a cone has a second sheet, which is no part
+        // of the surface.
+        let on = (surface.point(u, v).ok()? - p).norm() <= accept;
+        (on && domain(u, v)).then(|| crossing_part(curve, surface, t, (u, v), tol))
+    };
+    Some(met.into_iter().filter_map(part).collect())
 }
 
 /// The general curve/surface arm: sample the curve's distance to the
@@ -221,7 +284,7 @@ fn generic_edge_face_parts(
     let mut ts = [0.0f64; SAMPLES + 1];
     let mut ds = [f64::INFINITY; SAMPLES + 1];
     for i in 0..=SAMPLES {
-        let t = lo + span * (i as f64) / (SAMPLES as f64);
+        let t = crate::projection::parameter_at((lo, hi), i, SAMPLES);
         ts[i] = t;
         ds[i] = dist(t);
     }
@@ -1893,5 +1956,29 @@ mod tests {
             &inside_all,
         );
         assert_eq!(parts, vec![EfPart::Ride { window: (0.0, 1.0) }]);
+    }
+
+    #[test]
+    fn a_curve_that_passes_a_seam_before_it_enters_a_ball_is_found() {
+        let (x, y, z) = (Vector3::x(), Vector3::y(), Vector3::z());
+        let ball = Surface::Sphere(Sphere::try_new(Point3::origin(), x, y, z, 1.0).unwrap());
+        // It draws in from radius 1.2 to 0.8 while it turns past the seam.
+        for turn in [1.0, -1.0] {
+            let points: Vec<nalgebra::Vector4<f64>> = (0..=32)
+                .map(|k| f64::from(k) / 32.0)
+                .map(|s| {
+                    let (sin, cos) = (turn * (s - 0.25)).sin_cos();
+                    let r = 1.2 - 0.4 * s;
+                    nalgebra::Vector4::new(r * cos, r * sin, 0.0, 1.0)
+                })
+                .collect();
+            let curve = ocad_geom::interpolate::interpolate_curve(&points, (0.0, 1.0)).unwrap();
+            let curve = Curve3::Spline(curve);
+            let parts = edge_face_parts(&curve, (0.0, 1.0), 2.0e-7, &ball, &inside_all);
+            let [EfPart::Point { t, .. }] = parts[..] else {
+                panic!("one crossing, not {parts:?}");
+            };
+            assert!((curve.point(t).unwrap().coords.norm() - 1.0).abs() < 1.0e-12);
+        }
     }
 }

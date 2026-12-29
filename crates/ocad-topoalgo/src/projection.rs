@@ -402,6 +402,16 @@ fn surface_point_near(surface: &Surface, u: f64, v: f64) -> Option<Point3<f64>> 
     surface.point(clamp(u, u0, u1)?, clamp(v, v0, v1)?).ok()
 }
 
+/// The parameter `step` of `count` even steps along a range. The last is the
+/// range's own end: worked out, it can round past it, off a spline's domain.
+pub fn parameter_at(range: (f64, f64), step: usize, count: usize) -> f64 {
+    if step == count {
+        range.1
+    } else {
+        range.0 + (range.1 - range.0) * step as f64 / count as f64
+    }
+}
+
 /// The largest distance between the curve and the lifted image over
 /// `count` uniform parameter steps; `None` where either carrier fails
 /// to evaluate.
@@ -414,7 +424,7 @@ pub fn image_deviation(
 ) -> Option<f64> {
     let mut worst = 0.0f64;
     for step in 0..=count {
-        let t = range.0 + (range.1 - range.0) * step as f64 / count as f64;
+        let t = parameter_at(range, step, count);
         let on_curve = curve.point(t).ok()?;
         let uv = image.value(t).ok()?;
         let on_surface = surface_point_near(surface, uv.x, uv.y)?;
@@ -441,7 +451,7 @@ fn sampled_image(
     let mut previous: Option<(f64, f64)> = None;
     let mut leading_pole: Option<usize> = None;
     for step in 0..=count {
-        let t = range.0 + (range.1 - range.0) * step as f64 / count as f64;
+        let t = parameter_at(range, step, count);
         let p = curve.point(t).ok()?;
         let (raw_u, raw_v) = point_to_uv_seeded(surface, p, previous)?;
         let (mut u, v) = match previous {

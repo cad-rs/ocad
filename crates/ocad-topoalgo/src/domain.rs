@@ -1672,7 +1672,7 @@ fn world_distance_to_curve(
     let mut best_t = range.0;
     let mut best_d = f64::INFINITY;
     for k in 0..=samples {
-        let tt = range.0 + (range.1 - range.0) * k as f64 / samples as f64;
+        let tt = crate::projection::parameter_at(range, k, samples);
         let Ok(p) = curve.point(tt) else {
             continue;
         };
@@ -3400,7 +3400,7 @@ fn count_ray_crossing_sampled(
     // and unwrap the chain.
     let mut raw: Vec<(f64, f64)> = Vec::with_capacity(SAMPLES + 1);
     for k in 0..=SAMPLES {
-        let tt = range.0 + (range.1 - range.0) * k as f64 / SAMPLES as f64;
+        let tt = crate::projection::parameter_at(range, k, SAMPLES);
         let Ok(sp) = curve.point(tt) else {
             continue;
         };

@@ -371,7 +371,7 @@ fn add_plane_curve_bounds(
     } else {
         let mut samples = Vec::with_capacity(65);
         for i in 0..=64 {
-            let t = range.0 + (range.1 - range.0) * (i as f64) / 64.0;
+            let t = crate::projection::parameter_at(range, i, 64);
             let Ok(p) = curve.point(t) else {
                 return false;
             };
@@ -462,7 +462,7 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
                 let mut arc = Vec::with_capacity(33);
                 let mut samples = Vec::with_capacity(33);
                 for i in 0..=32 {
-                    let t = eg.range.0 + (eg.range.1 - eg.range.0) * (i as f64) / 32.0;
+                    let t = crate::projection::parameter_at(eg.range, i, 32);
                     let p = eg.curve.point(t).ok()?;
                     let uv = surface_to_uv_seeded(&geo.surface, p, seed).ok()?;
                     seed = Some(uv);
@@ -542,7 +542,7 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
                 let mut arc = Vec::with_capacity(33);
                 let mut samples = Vec::with_capacity(33);
                 for i in 0..=32 {
-                    let t = eg.range.0 + (eg.range.1 - eg.range.0) * (i as f64) / 32.0;
+                    let t = crate::projection::parameter_at(eg.range, i, 32);
                     let p = eg.curve.point(t).ok()?;
                     let (uu, vv) = surface_to_uv_seeded(&geo.surface, p, seed).ok()?;
                     seed = Some((uu, vv));
@@ -1868,7 +1868,7 @@ fn curve_carries_single_edge_boundary(
         return false;
     };
     for k in 0..=16 {
-        let t = range.0 + (range.1 - range.0) * (k as f64) / 16.0;
+        let t = crate::projection::parameter_at(range, k, 16);
         let Some(p) = curve.point(t) else {
             return false;
         };
