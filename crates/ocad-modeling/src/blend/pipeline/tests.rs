@@ -457,6 +457,44 @@ fn a_seam_through_the_feature_moves_out_of_the_way() {
     }
 }
 
+/// Boring a rounded barrel takes the same away wherever its seam runs: the
+/// round's fitted face closes on itself there.
+#[test]
+fn a_bore_through_the_seam_of_a_fitted_round_is_cut() {
+    let at = |x: f64, y: f64| nalgebra::Vector4::new(x, y, 0.0, 1.0);
+    let bow = ocad_geom::BSplineCurve::try_new(
+        2,
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        vec![at(5.5, 0.0), at(6.5, 4.5), at(5.5, 9.0)],
+    )
+    .unwrap();
+    let base = ocad_geom::Plane::try_new(Point3::origin(), Vector3::x(), Vector3::z()).unwrap();
+    let outline = vec![
+        line([0.0, 0.0], [5.5, 0.0]),
+        ocad_geom::Curve2::Spline(bow),
+        line([5.5, 9.0], [0.0, 9.0]),
+        line([0.0, 9.0], [0.0, 0.0]),
+    ];
+    let profile = crate::operations::Profile::new(base, vec![outline]);
+    let barrel =
+        crate::operations::revolve(&profile, Point3::origin(), Vector3::z(), TAU, &t()).unwrap();
+    let end = rims(&barrel, |p| {
+        (p.z - 9.0).abs() < 1.0e-9 && p.x.hypot(p.y) > 5.0
+    });
+    let round = crate::fillet(&barrel, &end, 1.0, &t()).unwrap();
+    let bore = rod(Vector3::new(2.0, 0.0, 7.5), 1.0, 9.0);
+    let taken = [0.0, 0.1, 1.1].map(|turn| {
+        let turn = nalgebra::Rotation3::from_axis_angle(&Vector3::z_axis(), turn);
+        let motion = ocad_math::Rigid3::new(turn.into_inner(), Vector3::zeros());
+        let bore = ocad_build::transformed_body(&bore, &motion);
+        let bored = boolean_with_builder(BoolOp::Cut, &round, &bore, &t()).unwrap();
+        volume(&round) - volume(&bored)
+    });
+    for taken in taken {
+        assert!((taken - 11.776_38).abs() < 1.0e-5, "{taken}");
+    }
+}
+
 /// A strip that closes on a seam with no curves of its own to tell the seam's
 /// two sides apart.
 #[test]

@@ -611,6 +611,22 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
                 if !bb.0.is_finite() {
                     return None;
                 }
+                // Samples that pass the seam of a closed surface stop short of
+                // it on both sides; the face does not.
+                if matches!(geo.surface, ocad_brep::Surface::Spline(_)) {
+                    let (pu, pv) = crate::projection::surface_periods(&geo.surface);
+                    let (u0, u1, v0, v1) = geo.surface.uv_bounds();
+                    let passes = |period: f64, of: fn(&(f64, f64)) -> f64| {
+                        let jumps = |w: &[(f64, f64)]| (of(&w[1]) - of(&w[0])).abs() > 0.5 * period;
+                        period > 0.0 && boundary_arcs.iter().any(|arc| arc.windows(2).any(jumps))
+                    };
+                    if passes(pu, |uv| uv.0) {
+                        (bb.0, bb.1) = (u0, u1);
+                    }
+                    if passes(pv, |uv| uv.1) {
+                        (bb.2, bb.3) = (v0, v1);
+                    }
+                }
                 (bb.0, bb.1, bb.2, bb.3)
             };
             Some(Domain {
