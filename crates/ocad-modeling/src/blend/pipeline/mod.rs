@@ -16,13 +16,14 @@
 //! 6. The checks every blend passes, which know nothing of the construction.
 //!
 //! [`chains`] runs the same stages for a chain that passes from wall to wall
-//! round a plane face, turning more tightly than its ball somewhere.
+//! round a plane face.
 //!
 //! A shape the stages do not cover is added to the stage that lacks it, not
 //! as a construction of its own. `Ok(None)` says a stage lacks the shape, and
 //! the request goes to the older per-shape constructions until it has it.
 
 use super::*;
+use ocad_kernel::fast_path::{self, PathId};
 
 mod assemble;
 mod bites;
@@ -42,7 +43,9 @@ pub(super) fn try_blend(
     t: &Tolerances,
 ) -> Result<Option<Body>, BlendError> {
     if let BlendSpec::Fillet { radius } = spec
-        && let Some(result) = chains::try_turning(body, edges, radius, t)?
+        && let Some(result) = fast_path::attempt_result(PathId::SmoothChainRound, || {
+            chains::try_chains(body, edges, radius, t)
+        })?
     {
         return Ok(Some(result));
     }

@@ -2334,7 +2334,14 @@ fn blend_dispatch_by_shape(
     if swings_over_an_upright(body, edges, spec) {
         return blend_planar(body, edges, spec, plan, t);
     }
-    if let Some(result) = try_blend_patch_corner(body, edges, spec, t)? {
+    // One smooth chain has no corner to patch.
+    let one_chain = edges.len() > 1 && {
+        let (chain, _) = blend_smooth_chain(body, &blend_edge_face_map(body), edges[0]);
+        edges
+            .iter()
+            .all(|&edge| chain.iter().any(|part| part.edge == edge))
+    };
+    if !one_chain && let Some(result) = try_blend_patch_corner(body, edges, spec, t)? {
         return Ok(result);
     }
     if let Some(result) = try_blend_open_circle_torus(body, edges, spec, t)? {
@@ -14487,6 +14494,8 @@ struct CurvedSectionBall {
     contacts: [Point3<f64>; 2],
 }
 
+/// The ball that touches both surfaces with its centre in the plane: where
+/// their two offsets and the plane meet, by Newton from `guess`.
 #[allow(clippy::too_many_arguments)]
 fn solve_section_ball(
     surfaces: &[Surface; 2],
@@ -14501,38 +14510,30 @@ fn solve_section_ball(
     struct ContactEval {
         point: Point3<f64>,
         center: Point3<f64>,
-        point_du: Vector3<f64>,
-        point_dv: Vector3<f64>,
         center_du: Vector3<f64>,
         center_dv: Vector3<f64>,
     }
     let plane_normal = plane_normal
         .try_normalize(1.0e-9)
         .ok_or_else(|| BlendError::Degenerate("degenerate curl section plane".to_string()))?;
-    let helper = if plane_normal.x.abs() < 0.9 {
-        Vector3::x()
-    } else {
-        Vector3::y()
+    // No ball touches a cone square to its generator near the apex. There the
+    // normals are taken within the section, which is only nearly a ball's.
+    let along_generator = surfaces.iter().any(|surface| {
+        matches!(surface, Surface::Cone(cone)
+            if (plane_point - cone.apex()).cross(&plane_normal).norm() <= 10.0 * tol)
+    });
+    let contact_normal = |surface: &Surface, sign: f64, uv: (f64, f64)| {
+        let normal = circle_face_normal(surface, sign, uv)?;
+        if along_generator {
+            (normal - plane_normal * normal.dot(&plane_normal)).try_normalize(1.0e-9)
+        } else {
+            Some(normal)
+        }
     };
-    let axis_u = plane_normal
-        .cross(&helper)
-        .try_normalize(1.0e-9)
-        .ok_or_else(|| BlendError::Degenerate("degenerate section basis".to_string()))?;
-    let axis_v = plane_normal
-        .cross(&axis_u)
-        .try_normalize(1.0e-9)
-        .ok_or_else(|| BlendError::Degenerate("degenerate section basis".to_string()))?;
     let eval_contact =
         |surface: &Surface, sign: f64, uv: (f64, f64)| -> Result<ContactEval, BlendError> {
             let (point, point_du, point_dv) = surface_partials_extended(surface, uv.0, uv.1)?;
-            let normal = circle_face_normal(surface, sign, uv).ok_or_else(|| {
-                BlendError::Degenerate("degenerate blend contact normal".to_string())
-            })?;
-            let project = |vector: Vector3<f64>| -> Vector3<f64> {
-                vector - plane_normal * vector.dot(&plane_normal)
-            };
-            let raw_projected = project(normal);
-            let projected_norm = raw_projected.try_normalize(1.0e-9).ok_or_else(|| {
+            let normal = contact_normal(surface, sign, uv).ok_or_else(|| {
                 BlendError::Degenerate("degenerate blend contact normal".to_string())
             })?;
             let normal_derivative = |along_u: bool| -> Vector3<f64> {
@@ -14548,14 +14549,14 @@ fn solve_section_ball(
                     (uv.0, uv.1 - step)
                 };
                 if !along_u && uv.1 - step < 0.0 && matches!(surface, Surface::Cone(_)) {
-                    match circle_face_normal(surface, sign, plus) {
+                    match contact_normal(surface, sign, plus) {
                         Some(np) => (np - normal) / step,
                         None => Vector3::zeros(),
                     }
                 } else {
                     match (
-                        circle_face_normal(surface, sign, plus),
-                        circle_face_normal(surface, sign, minus),
+                        contact_normal(surface, sign, plus),
+                        contact_normal(surface, sign, minus),
                     ) {
                         (Some(np), Some(nm)) => (np - nm) / (2.0 * step),
                         (Some(np), None) => (np - normal) / step,
@@ -14564,21 +14565,11 @@ fn solve_section_ball(
                     }
                 }
             };
-            let raw_norm = raw_projected.norm();
-            let projected_derivative = |dn: Vector3<f64>| -> Vector3<f64> {
-                if raw_norm <= 1.0e-12 {
-                    return Vector3::zeros();
-                }
-                let projected_dn = project(dn);
-                (projected_dn - projected_norm * projected_norm.dot(&projected_dn)) / raw_norm
-            };
-            let center_du = point_du + projected_derivative(normal_derivative(true)) * k;
-            let center_dv = point_dv + projected_derivative(normal_derivative(false)) * k;
+            let center_du = point_du + normal_derivative(true) * k;
+            let center_dv = point_dv + normal_derivative(false) * k;
             Ok(ContactEval {
                 point,
-                center: Point3::from(point.coords + projected_norm * k),
-                point_du,
-                point_dv,
+                center: point + normal * k,
                 center_du,
                 center_dv,
             })
@@ -14587,13 +14578,9 @@ fn solve_section_ball(
     let scale = 1.0 + plane_point.coords.norm() + radius;
     let mut converged = false;
     let residual_of = |a: &ContactEval, b: &ContactEval| -> nalgebra::Vector4<f64> {
-        let center_diff = a.center - b.center;
-        nalgebra::Vector4::new(
-            (a.point - plane_point).dot(&plane_normal),
-            (b.point - plane_point).dot(&plane_normal),
-            center_diff.dot(&axis_u),
-            center_diff.dot(&axis_v),
-        )
+        let apart = a.center - b.center;
+        let along = (a.center - plane_point).dot(&plane_normal);
+        nalgebra::Vector4::new(apart.x, apart.y, apart.z, along)
     };
     for iteration in 0..80 {
         let a = eval_contact(&surfaces[0], orient_sign[0], uv[0])?;
@@ -14603,24 +14590,13 @@ fn solve_section_ball(
             converged = true;
             break;
         }
-        let matrix = nalgebra::Matrix4::new(
-            a.point_du.dot(&plane_normal),
-            a.point_dv.dot(&plane_normal),
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            b.point_du.dot(&plane_normal),
-            b.point_dv.dot(&plane_normal),
-            a.center_du.dot(&axis_u),
-            a.center_dv.dot(&axis_u),
-            -b.center_du.dot(&axis_u),
-            -b.center_dv.dot(&axis_u),
-            a.center_du.dot(&axis_v),
-            a.center_dv.dot(&axis_v),
-            -b.center_du.dot(&axis_v),
-            -b.center_dv.dot(&axis_v),
-        );
+        let column = |d: Vector3<f64>, along: f64| nalgebra::Vector4::new(d.x, d.y, d.z, along);
+        let matrix = nalgebra::Matrix4::from_columns(&[
+            column(a.center_du, a.center_du.dot(&plane_normal)),
+            column(a.center_dv, a.center_dv.dot(&plane_normal)),
+            column(-b.center_du, 0.0),
+            column(-b.center_dv, 0.0),
+        ]);
         let Some(step) = matrix.lu().solve(&(-residual)) else {
             return Err(BlendError::Degenerate(
                 "singular curved blend section".to_string(),
@@ -14658,8 +14634,7 @@ fn solve_section_ball(
     let b = eval_contact(&surfaces[1], orient_sign[1], uv[1])?;
     let check_tol = 10.0 * (tol + radius * 1.0e-7);
     if (a.center - b.center).norm() > check_tol
-        || (a.point - plane_point).dot(&plane_normal).abs() > check_tol
-        || (b.point - plane_point).dot(&plane_normal).abs() > check_tol
+        || (a.center - plane_point).dot(&plane_normal).abs() > check_tol
     {
         return Err(BlendError::Degenerate(
             "the curved blend section missed its plane".to_string(),
@@ -27114,6 +27089,16 @@ fn try_blend_smooth_chain(
                 "the ball is wider than a corner of the chain".to_string(),
             ));
         }
+        // One that fills a turn stands still there: the face is a ball's, and
+        // the sections do not say where it touches.
+        let stands = sections.windows(2).any(|pair| {
+            (0..2).any(|side| (pair[1].contacts[side] - pair[0].contacts[side]).norm() <= tol)
+        });
+        if stands {
+            return Err(BlendError::Unsupported(
+                "the ball only turns in a corner of the chain".to_string(),
+            ));
+        }
         let (surface, rails) = curved_strip_surface(&sections, &params, radius, tol)?;
         groups.push(SmoothChainGroup {
             a: ga,
@@ -27259,10 +27244,22 @@ fn try_blend_smooth_chain(
             });
         let (curve, range) = match circle {
             Some(pair) => pair,
+            // The strip's own section there, which ends on both contacts.
             None => {
-                let curve =
-                    uniform_interpolating_curve(&[p[0], mid, p[1]]).ok_or(BlendError::Missing)?;
-                (curve, (0.0, 1.0))
+                let half = 0.5 * u0.angle(&u1);
+                let apex = center + bisector * (arc_radius / half.cos());
+                let control = |q: Point3<f64>, w: f64| nalgebra::Vector4::new(q.x, q.y, q.z, w);
+                let arc = ocad_geom::BSplineCurve::try_new(
+                    2,
+                    vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                    vec![
+                        control(p[0], 1.0),
+                        control(apex, half.cos()),
+                        control(p[1], 1.0),
+                    ],
+                )
+                .map_err(|_| BlendError::Degenerate("degenerate chain arc".to_string()))?;
+                (Curve3::Spline(arc), (0.0, 1.0))
             }
         };
         let edge = builder

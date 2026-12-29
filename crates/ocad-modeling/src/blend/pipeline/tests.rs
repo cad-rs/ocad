@@ -521,7 +521,7 @@ fn a_ball_turns_a_corner_tighter_than_itself() {
     let body = rounded_box(half, height, corner);
     let top = rims(&body, |p| (p.z - height).abs() < 1.0e-9);
     assert_eq!(top.len(), 8);
-    let round = chains::try_turning(&body, &top, r, &t()).unwrap().unwrap();
+    let round = chains::try_chains(&body, &top, r, &t()).unwrap().unwrap();
     lies_together(&round);
     let core = half - r;
     let below = (4.0 * half * half - (4.0 - PI) * corner * corner) * (height - r);
@@ -529,6 +529,117 @@ fn a_ball_turns_a_corner_tighter_than_itself() {
     let expected = below + runs + 4.0 * turned_corner(r, corner);
     let found = volume(&round);
     assert!((found - expected).abs() < 1.0e-5, "{found} {expected}");
+}
+
+/// A ball as wide as the corners only turns in them, and leaves itself there.
+#[test]
+fn a_ball_as_wide_as_a_corner_leaves_a_ball_in_it() {
+    let (half, height, r) = (5.0, 6.0, 0.8);
+    let body = rounded_box(half, height, r);
+    let top = rims(&body, |p| (p.z - height).abs() < 1.0e-9);
+    let round = chains::try_chains(&body, &top, r, &t()).unwrap().unwrap();
+    lies_together(&round);
+    let balls = (0..round.topo().len_faces() as u32)
+        .filter(|&f| matches!(round.face(FaceId(f)).unwrap().surface, Surface::Sphere(_)))
+        .count();
+    assert_eq!(balls, 4);
+    let flat = half - r;
+    let slab = (4.0 * flat * flat + 8.0 * flat * r + PI * r * r) * (height - r);
+    let rounded =
+        4.0 * flat * flat * r + 8.0 * flat * PI * r * r / 4.0 + 2.0 * PI * r.powi(3) / 3.0;
+    let found = volume(&round);
+    assert!(
+        (found - slab - rounded).abs() < 1.0e-9,
+        "{found} {}",
+        slab + rounded
+    );
+}
+
+/// A block whose four walls lean in by `lean`, `half` wide at its top.
+fn leaning_block(half: f64, height: f64, lean: f64) -> Body {
+    let wide = half + height * lean.tan().max(0.0) + 1.0;
+    let mut body = ocad_build::transformed_body(
+        &ocad_build::prim::box_solid([0.0; 3], 2.0 * wide, 2.0 * wide, height).unwrap(),
+        &ocad_math::Rigid3::new(Matrix3::identity(), Vector3::new(-wide, -wide, 0.0)),
+    );
+    for k in 0..4 {
+        let turn =
+            nalgebra::Rotation3::from_axis_angle(&Vector3::z_axis(), 0.5 * PI * f64::from(k));
+        // A slab leaning on the wall's plane from outside.
+        let tilt = nalgebra::Rotation3::from_axis_angle(&Vector3::y_axis(), -lean);
+        let slab = ocad_build::prim::box_solid([0.0, -20.0, -20.0], 40.0, 40.0, 40.0).unwrap();
+        let slab = ocad_build::transformed_body(
+            &slab,
+            &ocad_math::Rigid3::new(
+                (turn * tilt).into_inner(),
+                turn * Vector3::new(half, 0.0, height),
+            ),
+        );
+        body = boolean_with_builder(BoolOp::Cut, &body, &slab, &t()).unwrap();
+    }
+    body
+}
+
+/// Rounding the uprights of a leaning block and then its top by one radius
+/// comes to rounding them all at once; a wider upright leaves a pipe about an
+/// ellipse, which stays the radius from the wall and the top.
+#[test]
+fn leaning_walls_hand_the_ball_on_along_the_line_they_touch_in() {
+    let (half, height, r) = (4.0, 5.0, 0.8);
+    for lean in [-0.17, 0.17, 0.5] {
+        let block = leaning_block(half, height, lean);
+        let wall = |p: Point3<f64>| half + (height - p.z) * f64::tan(lean);
+        let uprights = rims(&block, |p| {
+            (p.x.abs() - wall(p)).abs() < 1.0e-7 && (p.y.abs() - wall(p)).abs() < 1.0e-7
+        });
+        assert_eq!(uprights.len(), 4);
+        let top = |body: &Body| rims(body, |p| (p.z - height).abs() < 1.0e-7);
+        let every: Vec<EdgeId> = uprights.iter().copied().chain(top(&block)).collect();
+        let at_once = crate::fillet(&block, &every, r, &t()).unwrap();
+        let sides = crate::fillet(&block, &uprights, r, &t()).unwrap();
+        let after = crate::fillet(&sides, &top(&sides), r, &t()).unwrap();
+        lies_together(&after);
+        let (found, expected) = (volume(&after), volume(&at_once));
+        assert!(
+            (found - expected).abs() < 1.0e-8,
+            "{lean}: {found} {expected}"
+        );
+
+        let (wide, axis) = (1.5, {
+            let corner = Vector3::new(-lean.tan(), -lean.tan(), 1.0);
+            corner.normalize()
+        });
+        let sides = crate::fillet(&block, &uprights, wide, &t()).unwrap();
+        let round = crate::fillet(&sides, &top(&sides), r, &t()).unwrap();
+        lies_together(&round);
+        // The upright's axis: `wide` in from both walls.
+        let (sin, cos) = lean.sin_cos();
+        let level = half + height * lean.tan() - wide / cos;
+        let foot = Point3::new(level, level, 0.0);
+        let mut pipes = 0;
+        for face in (0..round.topo().len_faces() as u32).map(FaceId) {
+            let surface = &round.face(face).unwrap().surface;
+            let Surface::Spline(_) = surface else {
+                continue;
+            };
+            let (p, du, dv) = surface.point_and_derivatives(0.4, 0.3).unwrap();
+            if p.x < 0.0 || p.y < 0.0 {
+                continue;
+            }
+            pipes += 1;
+            let normal = du.cross(&dv).normalize();
+            let center = [normal, -normal]
+                .map(|n| p + n * r)
+                .into_iter()
+                .min_by(|a, b| a.z.total_cmp(&b.z))
+                .unwrap();
+            assert!((center.z - (height - r)).abs() < 1.0e-7, "{center:?} {sin}");
+            let arm = center - foot;
+            let off = (arm - axis * arm.dot(&axis)).norm();
+            assert!((off - (wide - r)).abs() < 1.0e-7, "{lean}: {off}");
+        }
+        assert_eq!(pipes, 1);
+    }
 }
 
 /// Turning a ball about its own axis moves its seam over the walls it cuts

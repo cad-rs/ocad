@@ -463,6 +463,18 @@ const CORPUS: &[Case] = &[
         }),
     },
     Case {
+        name: "rounded-box-rim",
+        quick: true,
+        run: rounded_box_rim,
+        truth: Some(|| rim_round_truth(9.0, 7.0, 5.0, 1.6, 0.7)),
+    },
+    Case {
+        name: "rounded-box-rim-ball",
+        quick: true,
+        run: rounded_box_rim_ball,
+        truth: Some(|| rim_round_truth(9.0, 7.0, 5.0, 0.8, 0.8)),
+    },
+    Case {
         name: "rounded-box-shell",
         quick: true,
         run: rounded_box_shell,
@@ -971,6 +983,40 @@ fn rounded_box(w: f64, d: f64, rho: f64, h: f64, t: &Tolerances) -> Result<Body,
 fn rounded_box_shell(t: &Tolerances) -> Result<Answer, String> {
     let body = rounded_box(10.0, 8.0, 1.2, 6.0, t)?;
     round_shell(&body, &[cap(&body, true)?], 0.5, t)
+}
+
+/// The edges round the top of a rounded box, rounded by `r`.
+fn rim_round(rho: f64, r: f64, t: &Tolerances) -> Result<Answer, String> {
+    let body = rounded_box(9.0, 7.0, rho, 5.0, t)?;
+    let loops = body.topo().face_loops(cap(&body, true)?).ok_or("no loop")?;
+    let rim: Vec<EdgeId> = loops
+        .iter()
+        .flat_map(|l| l.uses.iter().map(|use_| use_.edge))
+        .collect();
+    built(ocad_modeling::fillet(&body, &rim, r, t)).map(Answer::Body)
+}
+
+fn rounded_box_rim(t: &Tolerances) -> Result<Answer, String> {
+    rim_round(1.6, 0.7, t)
+}
+
+fn rounded_box_rim_ball(t: &Tolerances) -> Result<Answer, String> {
+    rim_round(0.8, 0.8, t)
+}
+
+/// A `w` by `d` box of height `h`, its uprights rounded by `rho` and its top
+/// by `r`, at most `rho`: level slices, each the core grown by a disc.
+fn rim_round_truth(w: f64, d: f64, h: f64, rho: f64, r: f64) -> Truth {
+    let (core, around) = ((w - 2.0 * rho) * (d - 2.0 * rho), 2.0 * (w + d - 4.0 * rho));
+    let slice = |q: f64| core + around * q + PI * q * q;
+    let run = rho - r;
+    let rounded = core
+        + around * (run + r * PI / 4.0)
+        + PI * (run * run + 2.0 * run * r * PI / 4.0 + r * r * 2.0 / 3.0);
+    Truth::Measures {
+        volume: slice(rho) * (h - r) + r * rounded,
+        area: None,
+    }
 }
 
 fn cylinder_shell_open(t: &Tolerances) -> Result<Answer, String> {

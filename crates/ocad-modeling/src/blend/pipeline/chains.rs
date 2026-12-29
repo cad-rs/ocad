@@ -1,14 +1,17 @@
-//! A smooth chain round a plane face, from wall to wall, where a wall turns
-//! more tightly than the ball.
+//! A smooth chain round a plane face, from wall to wall.
 //!
-//! Every wall leans alike on the plane, the floor, so the ball's centre runs
-//! level with it, a fixed way in from the chain: a straight run leaves a
-//! cylinder, an arc a torus. Where an arc is smaller than that way in, the
-//! path of centres turns sharply instead. The runs on either side are then
-//! laid as if the arc were not there, and the crease between them is rounded
-//! by the ball that touches the arc's own wall, shrinking to nothing on the
-//! floor where the runs' centres meet: what the same rounds leave when the
-//! narrow one is made last.
+//! The ball's centre runs level with the plane, the floor, where the offsets
+//! of the floor and of each wall meet: a straight run leaves a cylinder, an
+//! arc on a wall that leans evenly a torus, or a sphere where the ball fills
+//! the arc and only turns in it. Round a leaning cylinder the centre follows
+//! an ellipse, and one strip passes into the next along the line the walls
+//! touch in, not square to the edge.
+//!
+//! Where an arc is smaller than the ball, the path of centres turns sharply
+//! instead. The runs on either side are then laid as if the arc were not
+//! there, and the crease between them is rounded by the ball that touches the
+//! arc's own wall, shrinking to nothing on the floor where the runs' centres
+//! meet: what the same rounds leave when the narrow one is made last.
 
 use super::assemble::{close, head, tail};
 use super::sections::{Arc, Size, arcs_strip};
@@ -21,6 +24,9 @@ struct Piece {
     edge: EdgeId,
     wall: FaceId,
     path: Path,
+    /// How far the wall's contact stands above the ball's centre, as an
+    /// angle: all along a [`Path::Slant`] it changes, and this is its start's.
+    lean: f64,
     ends: [VertexId; 2],
 }
 
@@ -40,6 +46,16 @@ enum Path {
         start: Vector3<f64>,
         sweep: f64,
         /// One where the ball is inside the arc, minus one outside.
+        side: f64,
+    },
+    /// Round a cylinder that does not stand square on the floor.
+    Slant {
+        /// Where its axis meets the floor.
+        foot: Point3<f64>,
+        radius: f64,
+        about: Vector3<f64>,
+        start: Vector3<f64>,
+        sweep: f64,
         side: f64,
     },
 }
@@ -64,6 +80,9 @@ impl Path {
                 };
                 (center + arm * *radius, arm * *side)
             }
+            Path::Slant {
+                foot, start, side, ..
+            } => (*foot, *start * *side),
         }
     }
 }
@@ -78,12 +97,12 @@ struct Chain {
     floor: FaceId,
     /// From the ball to the floor, square to it.
     up: Vector3<f64>,
-    /// How far the walls' contacts stand above the ball's centre, as an angle.
-    lean: f64,
     radius: f64,
     convex: bool,
     pieces: Vec<Piece>,
     closed: bool,
+    /// The way of a centre no longer than this is a point.
+    still: f64,
 }
 
 /// A curve over a range.
@@ -106,31 +125,73 @@ struct Joint {
 }
 
 impl Chain {
-    /// How far the ball's centre stands in from the chain.
-    fn inset(&self) -> f64 {
-        self.radius * (1.0 - self.lean.sin()) / self.lean.cos()
+    /// How far the ball's centre stands in from an edge whose wall leans so.
+    fn inset(&self, lean: f64) -> f64 {
+        self.radius * (1.0 - lean.sin()) / lean.cos()
     }
 
     /// From the ball's centre to its contact with a wall.
-    fn toward_wall(&self, out: Vector3<f64>) -> Vector3<f64> {
-        out * self.lean.cos() + self.up * self.lean.sin()
+    fn toward_wall(&self, out: Vector3<f64>, lean: f64) -> Vector3<f64> {
+        out * lean.cos() + self.up * lean.sin()
     }
 
-    fn center(&self, at: (Point3<f64>, Vector3<f64>)) -> Point3<f64> {
-        at.0 - at.1 * self.inset() - self.up * self.radius
+    fn center(&self, at: (Point3<f64>, Vector3<f64>), lean: f64) -> Point3<f64> {
+        at.0 - at.1 * self.inset(lean) - self.up * self.radius
     }
 
     /// The radius the ball's centre turns with along an arc.
-    fn run_radius(&self, path: &Path) -> Option<f64> {
-        match path {
+    fn run_radius(&self, piece: &Piece) -> Option<f64> {
+        match &piece.path {
             Path::Straight { .. } => None,
-            Path::Round { radius, side, .. } => Some(radius - side * self.inset()),
+            Path::Round { radius, side, .. } => Some(radius - side * self.inset(piece.lean)),
+            Path::Slant { radius, side, .. } => Some(radius - side * self.radius),
         }
     }
 
+    /// The ball fills the arc and turns in it on one spot.
+    fn pivots(&self, k: usize) -> bool {
+        self.run_radius(&self.pieces[k])
+            .is_some_and(|radius| radius.abs() <= self.still)
+    }
+
     fn swallowed(&self, k: usize) -> bool {
-        self.run_radius(&self.pieces[k].path)
-            .is_some_and(|radius| radius < 0.0)
+        self.run_radius(&self.pieces[k])
+            .is_some_and(|radius| radius < -self.still)
+    }
+
+    /// Whether the piece's strip leaves nothing along the floor.
+    fn lost(&self, k: usize) -> bool {
+        self.pivots(k) || self.swallowed(k)
+    }
+
+    /// The ball a part `x` of the way round a slant: its centre, and the way
+    /// from there to the wall.
+    fn on_slant(&self, path: &Path, x: f64) -> Option<(Point3<f64>, Vector3<f64>)> {
+        let Path::Slant {
+            foot,
+            radius,
+            about,
+            start,
+            sweep,
+            side,
+        } = path
+        else {
+            return None;
+        };
+        let arm = turned(*start, *about, sweep * x);
+        let run = arm * (radius - side * self.radius);
+        let along = -(self.radius + run.dot(&self.up)) / about.dot(&self.up);
+        Some((foot + run + about * along, arm * *side))
+    }
+
+    /// The ball at the start or the end of a piece.
+    fn ball(&self, k: usize, last: bool) -> (Point3<f64>, Vector3<f64>) {
+        let Piece { path, lean, .. } = &self.pieces[k];
+        self.on_slant(path, f64::from(u8::from(last)))
+            .unwrap_or_else(|| {
+                let at = path.end(last);
+                (self.center(at, *lean), self.toward_wall(at.1, *lean))
+            })
     }
 
     fn joints(&self) -> usize {
@@ -142,14 +203,13 @@ impl Chain {
         (k + usize::from(last)) % self.joints()
     }
 
-    /// The section where two strips meet square to the run.
-    fn plain(&self, at: (Point3<f64>, Vector3<f64>)) -> Option<Joint> {
-        let center = self.center(at);
-        let arm = self.toward_wall(at.1);
-        let circle = Circle3::try_new(center, self.up, at.1, self.radius).ok()?;
+    /// The section of a ball that touches a wall the way `arm`.
+    fn plain(&self, (center, arm): (Point3<f64>, Vector3<f64>)) -> Option<Joint> {
+        let out = (arm - self.up * arm.dot(&self.up)).try_normalize(1.0e-9)?;
+        let circle = Circle3::try_new(center, self.up, out, self.radius).ok()?;
         Some(Joint {
             contacts: [center + self.up * self.radius, center + arm * self.radius],
-            section: (Curve3::Circle(circle), (0.0, FRAC_PI_2 - self.lean)),
+            section: (Curve3::Circle(circle), (0.0, self.up.angle(&arm))),
         })
     }
 
@@ -157,6 +217,15 @@ impl Chain {
     /// used up or a turn does not lie between two straight runs.
     fn lay(&self, t: &Tolerances) -> Option<(Vec<Laid>, Vec<Joint>)> {
         let n = self.pieces.len();
+        let slant = |k: usize| matches!(self.pieces[k].path, Path::Slant { .. });
+        if !self.closed && [0, n - 1].iter().any(|&k| slant(k) || self.pivots(k)) {
+            return None;
+        }
+        // Two such in a row would share their point on the floor.
+        if (0..n).any(|k| self.pivots(k) && (self.lost((k + 1) % n) || self.lost((k + n - 1) % n)))
+        {
+            return None;
+        }
         let mut joints: Vec<Option<Joint>> = (0..self.joints()).map(|_| None).collect();
         let mut patches: BTreeMap<usize, Laid> = BTreeMap::new();
         for k in (0..n).filter(|&k| self.swallowed(k)) {
@@ -177,11 +246,13 @@ impl Chain {
             }
             patches.insert(k, patch);
         }
-        for k in 0..n {
+        // A slant says where its neighbours end.
+        let (slants, rest): (Vec<usize>, Vec<usize>) = (0..n).partition(|&k| slant(k));
+        for k in slants.into_iter().chain(rest) {
             for last in [false, true] {
                 let joint = &mut joints[self.joint_of(k, last)];
                 if joint.is_none() {
-                    *joint = Some(self.plain(self.pieces[k].path.end(last))?);
+                    *joint = Some(self.plain(self.ball(k, last))?);
                 }
             }
         }
@@ -193,21 +264,63 @@ impl Chain {
                 continue;
             }
             let [from, to] = [false, true].map(|last| joints[self.joint_of(k, last)].contacts);
-            laid.push(self.strip(&self.pieces[k].path, from, to, t)?);
+            laid.push(if self.pivots(k) {
+                self.turned_ball(k)?
+            } else {
+                self.strip(&self.pieces[k], from, to, t)?
+            });
         }
         Some((laid, joints))
+    }
+
+    /// The part of the ball it leaves turning on one spot.
+    fn turned_ball(&self, k: usize) -> Option<Laid> {
+        let r = self.radius;
+        let (start, arm) = self.ball(k, false);
+        let (end, other) = self.ball(k, true);
+        let (Path::Round { about, sweep, .. } | Path::Slant { about, sweep, .. }) =
+            &self.pieces[k].path
+        else {
+            return None;
+        };
+        if *sweep > 3.0 {
+            return None;
+        }
+        let center = nalgebra::center(&start, &end);
+        // Seam and poles keep clear of the patch.
+        let middle = turned(arm, *about, 0.5 * sweep);
+        let z = self.up.cross(&middle).try_normalize(1.0e-9)?;
+        let x = -(self.up + middle).try_normalize(1.0e-9)?;
+        let ball = ocad_geom::Sphere::try_new(center, x, z.cross(&x), z, r).ok()?;
+        let lift = about * arm.dot(about);
+        let level = arm - lift;
+        let toward = level.try_normalize(1.0e-9)?;
+        let ring = Circle3::try_new(
+            center + lift * r,
+            toward,
+            about.cross(&toward),
+            level.norm() * r,
+        )
+        .ok()?;
+        ((turned(arm, *about, *sweep) - other).norm() < 1.0e-6).then_some(Laid {
+            surface: Surface::Sphere(ball),
+            sense: self.convex,
+            floor: None,
+            wall: (Curve3::Circle(ring), (0.0, *sweep)),
+        })
     }
 
     /// The strip along a piece the ball can follow.
     fn strip(
         &self,
-        path: &Path,
+        piece: &Piece,
         from: [Point3<f64>; 2],
         to: [Point3<f64>; 2],
         t: &Tolerances,
     ) -> Option<Laid> {
+        let Piece { path, lean, .. } = piece;
         // The middle of the sections, for the surface's seam to lie across.
-        let middle = |out: Vector3<f64>| (self.up + self.toward_wall(out)).normalize();
+        let middle = |out: Vector3<f64>| (self.up + self.toward_wall(out, *lean)).normalize();
         match path {
             Path::Straight { out, .. } => {
                 let along = self.along(path)?;
@@ -235,7 +348,7 @@ impl Chain {
                 side,
                 ..
             } => {
-                let run = self.run_radius(path)?;
+                let run = self.run_radius(piece)?;
                 let hub = center - self.up * self.radius;
                 let ring = |lift: f64, radius: f64| {
                     let y = about.cross(start);
@@ -251,16 +364,37 @@ impl Chain {
                     surface: Surface::Torus(tube),
                     sense: self.convex,
                     floor: Some(ring(r, run)?),
-                    wall: ring(r * self.lean.sin(), run + side * r * self.lean.cos())?,
+                    wall: ring(r * lean.sin(), run + side * r * lean.cos())?,
+                })
+            }
+            Path::Slant { .. } => {
+                let arc = |x: f64| {
+                    let (center, arm) = self.on_slant(path, x)?;
+                    let contacts = [self.up, arm].map(|way| center + way * self.radius);
+                    Some(Arc { center, contacts })
+                };
+                let strip = arcs_strip(self.radius, arc, t)?;
+                let [floor, wall] = strip.rails.clone();
+                Some(Laid {
+                    sense: self.faces_out(&strip.surface, arc(0.5)?.center)?,
+                    surface: strip.surface,
+                    floor: Some((floor, (0.0, 1.0))),
+                    wall: (wall, (0.0, 1.0)),
                 })
             }
         }
     }
 
+    /// The sense of a face on a strip, by the ball's centre half along it.
+    fn faces_out(&self, surface: &Surface, center: Point3<f64>) -> Option<bool> {
+        let (p, du, dv) = surface.point_and_derivatives(0.5, 0.5).ok()?;
+        Some(((p - center).dot(&du.cross(&dv)) > 0.0) == self.convex)
+    }
+
     fn along(&self, path: &Path) -> Option<Vector3<f64>> {
         match path {
             Path::Straight { from, to, .. } => (to - from).try_normalize(1.0e-12),
-            Path::Round { .. } => None,
+            Path::Round { .. } | Path::Slant { .. } => None,
         }
     }
 
@@ -276,9 +410,10 @@ impl Chain {
         let runs = [before, after].map(|k| &self.pieces[k].path);
         let ways = [self.along(runs[0])?, self.along(runs[1])?];
         let outs = [runs[0].end(true).1, runs[1].end(false).1];
+        let lean = self.pieces[k].lean;
         let starts = [
-            self.center(runs[0].end(true)),
-            self.center(runs[1].end(false)),
+            self.center(runs[0].end(true), lean),
+            self.center(runs[1].end(false), lean),
         ];
         // Where the runs' centres meet.
         let square = ways[0].cross(&ways[1]);
@@ -293,14 +428,14 @@ impl Chain {
         // How far short of the runs' radius the ball in the crease is: where
         // it touches the arc's own wall, and from there on to the floor. It
         // starts to change as that wall narrows, so the two meet smoothly.
-        let (sin, cos) = self.lean.sin_cos();
+        let (sin, cos) = lean.sin_cos();
         let first = (center - hub).dot(&out) * half / cos;
         if first <= 0.0 || first >= r {
             return None;
         }
         let rate = first * sin / cos;
         let short = |angle: f64| {
-            let gone = angle - self.lean;
+            let gone = angle - lean;
             // Neither the ball nor what it falls short by runs out.
             if rate > 0.0 {
                 let small = r - first;
@@ -312,7 +447,7 @@ impl Chain {
             }
         };
         let arc = |x: f64| {
-            let angle = FRAC_PI_2 + (self.lean - FRAC_PI_2) * x;
+            let angle = FRAC_PI_2 + (lean - FRAC_PI_2) * x;
             let (q, dq) = short(angle);
             let (sin, cos) = if x == 0.0 {
                 (1.0, 0.0)
@@ -339,59 +474,117 @@ impl Chain {
             section: (strip.rails[side].clone(), (0.0, 1.0)),
         };
         let joints = [joint(0), joint(1)];
-        let (p, du, dv) = strip.surface.point_and_derivatives(0.75, 0.5).ok()?;
-        let away = (p - arc(0.75)?.center).dot(&du.cross(&dv)) > 0.0;
         let patch = Laid {
+            sense: self.faces_out(&strip.surface, arc(0.5)?.center)?,
             surface: strip.surface,
-            sense: away == self.convex,
             floor: None,
             wall: (last, (0.0, 1.0)),
         };
         Some((patch, joints))
     }
 
+    /// The ball on a piece that has `q` in the plane of its section.
+    fn ball_beside(&self, piece: &Piece, q: Point3<f64>) -> Option<(Point3<f64>, Vector3<f64>)> {
+        let within = |level: Vector3<f64>, about: &Vector3<f64>, start: &Vector3<f64>, sweep| {
+            let level = level.try_normalize(1.0e-12)?;
+            let angle = about.cross(start).dot(&level).atan2(start.dot(&level));
+            (angle.rem_euclid(std::f64::consts::TAU) <= sweep).then_some(level)
+        };
+        let (at, out) = match &piece.path {
+            Path::Straight { from, to, out } => {
+                let along = (to - from).normalize();
+                let part = (q - from).dot(&along);
+                if part < 0.0 || part > (to - from).norm() {
+                    return None;
+                }
+                (from + along * part, *out)
+            }
+            Path::Round {
+                center,
+                radius,
+                about,
+                start,
+                sweep,
+                side,
+            } => {
+                let arm = q - center;
+                let level = within(arm - about * arm.dot(about), about, start, *sweep)?;
+                (center + level * *radius, level * *side)
+            }
+            Path::Slant {
+                about,
+                start,
+                sweep,
+                side,
+                ..
+            } => {
+                if self.run_radius(piece)?.abs() <= self.still {
+                    let (center, _) = self.on_slant(&piece.path, 0.0)?;
+                    let arm = q - center;
+                    let level = arm - self.up * (arm.dot(about) / self.up.dot(about));
+                    return Some((center, within(level, about, start, *sweep)? * *side));
+                }
+                // Square to the way of the centres is where one is nearest.
+                const PARTS: u32 = 32;
+                let far = |x: f64| {
+                    self.on_slant(&piece.path, x)
+                        .map_or(f64::INFINITY, |ball| (ball.0 - q).norm())
+                };
+                let near = (0..=PARTS)
+                    .map(|k| f64::from(k) / f64::from(PARTS))
+                    .min_by(|a, b| far(*a).total_cmp(&far(*b)))?;
+                let step = 1.0 / f64::from(PARTS);
+                let (mut low, mut high) = ((near - step).max(0.0), (near + step).min(1.0));
+                for _ in 0..60 {
+                    let third = (high - low) / 3.0;
+                    if far(low + third) < far(high - third) {
+                        high -= third;
+                    } else {
+                        low += third;
+                    }
+                }
+                let x = 0.5 * (low + high);
+                return if (1.0e-6..=1.0 - 1.0e-6).contains(&x) {
+                    self.on_slant(&piece.path, x)
+                } else {
+                    None
+                };
+            }
+        };
+        Some((
+            self.center((at, out), piece.lean),
+            self.toward_wall(out, piece.lean),
+        ))
+    }
+
     /// Whether `q` lies between the chain and the ball's way along it.
     fn takes(&self, q: Point3<f64>, slack: f64) -> bool {
         self.pieces.iter().any(|piece| {
-            let (out, center) = match &piece.path {
-                Path::Straight { from, to, out } => {
-                    let along = (to - from).normalize();
-                    let part = (q - from).dot(&along);
-                    if part < 0.0 || part > (to - from).norm() {
-                        return false;
-                    }
-                    (*out, self.center((from + along * part, *out)))
-                }
-                Path::Round {
-                    center,
-                    radius,
-                    about,
-                    start,
-                    sweep,
-                    side,
-                } => {
-                    let arm = q - center;
-                    let level = arm - about * arm.dot(about);
-                    let Some(level) = level.try_normalize(1.0e-12) else {
-                        return false;
-                    };
-                    let angle = about.cross(start).dot(&level).atan2(start.dot(&level));
-                    if angle.rem_euclid(std::f64::consts::TAU) > *sweep {
-                        return false;
-                    }
-                    let out = level * *side;
-                    (out, self.center((center + level * *radius, out)))
-                }
+            let Some((center, wall)) = self.ball_beside(piece, q) else {
+                return false;
             };
             let arm = q - center;
+            let lean = wall.dot(&self.up).asin();
+            let out = (wall - self.up * lean.sin()) / lean.cos();
             let angle = arm.dot(&self.up).atan2(arm.dot(&out));
-            let wall = arm.dot(&self.toward_wall(out));
-            angle > self.lean
+            angle > lean
                 && angle < FRAC_PI_2
                 && arm.norm() > self.radius + slack
-                && wall < self.radius - slack
+                && arm.dot(&wall) < self.radius - slack
                 && arm.dot(&self.up) < self.radius - slack
         })
+    }
+
+    /// Whether `q` on the floor lies under the strip of piece `k`.
+    fn covers(&self, k: usize, q: Point3<f64>, slack: f64) -> bool {
+        !self.lost(k)
+            && self
+                .ball_beside(&self.pieces[k], q)
+                .is_some_and(|(center, wall)| {
+                    let arm = q - center;
+                    let level = arm - self.up * arm.dot(&self.up);
+                    level.dot(&wall) > slack && arm.dot(&wall) < self.radius - slack
+                })
     }
 }
 
@@ -474,7 +667,7 @@ impl<'a> Reader<'a> {
         }
         let normal = self.outward(floor, self.end_of(&uses[at], false)?.0)?;
         let mut sign: Option<bool> = None;
-        let mut lean: Option<f64> = None;
+        let mut sides: Vec<[Vector3<f64>; 2]> = Vec::with_capacity(run.len());
         let mut pieces = Vec::with_capacity(run.len());
         for k in run {
             let use_ = &uses[k];
@@ -487,16 +680,16 @@ impl<'a> Reader<'a> {
                 return None;
             }
             sign = Some(convex);
+            sides.push([side, self.outward(wall, end)?]);
             let (up, side) = if convex {
                 (normal, side)
             } else {
                 (-normal, -side)
             };
-            let tilt = side.dot(&up).asin();
-            if lean.is_some_and(|lean| (lean - tilt).abs() > SMOOTH) || tilt.abs() > 1.2 {
+            let lean = side.dot(&up).asin();
+            if lean.abs() > 1.2 {
                 return None;
             }
-            let lean = *lean.get_or_insert(tilt);
             let out = (side - up * side.dot(&up)).normalize();
             let edge = self.body.edge(use_.edge).ok()?;
             let path = match (&edge.curve, &self.body.face(wall).ok()?.surface) {
@@ -511,7 +704,7 @@ impl<'a> Reader<'a> {
                 {
                     let arm = (start - circle.center()).normalize();
                     let about = arm.cross(&along).normalize();
-                    if about.cross(&up).norm() > SMOOTH || lean.abs() > FRAC_PI_2 {
+                    if about.cross(&up).norm() > SMOOTH {
                         return None;
                     }
                     Path::Round {
@@ -523,31 +716,70 @@ impl<'a> Reader<'a> {
                         side: arm.dot(&out).signum(),
                     }
                 }
+                (curve, Surface::Cylinder(wall)) => {
+                    let axis = wall.axis();
+                    if axis.dot(&up).abs() < 0.3 {
+                        return None;
+                    }
+                    let foot =
+                        wall.origin() + axis * ((start - wall.origin()).dot(&up) / axis.dot(&up));
+                    let level = |p: Point3<f64>| {
+                        let arm = p - foot;
+                        (arm - axis * arm.dot(&axis)).try_normalize(1.0e-12)
+                    };
+                    let arm = level(start)?;
+                    let about = axis * axis.cross(&arm).dot(&along).signum();
+                    let angle = |p: Point3<f64>| {
+                        let way = level(p)?;
+                        let angle = about.cross(&arm).dot(&way).atan2(arm.dot(&way));
+                        Some(angle.rem_euclid(std::f64::consts::TAU))
+                    };
+                    let middle = curve.point(0.5 * (edge.range.0 + edge.range.1)).ok()?;
+                    let sweep = angle(end)?;
+                    if angle(middle)? >= sweep || sweep > 3.0 {
+                        return None;
+                    }
+                    // Round the outside of the cylinder the strip lies within
+                    // the bend of the centres' ellipse: it must not fold.
+                    let tightest = (wall.radius() + radius) * axis.dot(&up).abs();
+                    if arm.dot(&side) < 0.0 && tightest <= radius {
+                        return None;
+                    }
+                    Path::Slant {
+                        foot,
+                        radius: wall.radius(),
+                        about,
+                        start: arm,
+                        sweep,
+                        side: arm.dot(&side).signum(),
+                    }
+                }
                 _ => return None,
             };
             pieces.push(Piece {
                 edge: use_.edge,
                 wall,
                 path,
+                lean,
                 ends: [tail(self.body, use_)?, head(self.body, use_)?],
             });
         }
+        // Along each joint the walls touch, so one ball serves both.
+        let n = pieces.len();
+        let touch = |k: usize| sides[k][1].angle(&sides[(k + 1) % n][0]) < SMOOTH;
+        if !(0..n - usize::from(!closed)).all(touch) {
+            return None;
+        }
         let convex = sign?;
-        let chain = Chain {
+        Some(Chain {
             floor,
             up: if convex { normal } else { -normal },
-            lean: lean?,
             radius,
             convex,
             pieces,
             closed,
-        };
-        // A ball exactly as wide as an arc has no way along it, nor a turn.
-        let level = |piece: &Piece| {
-            let run = chain.run_radius(&piece.path);
-            run.is_some_and(|run| run.abs() < tol)
-        };
-        (!chain.pieces.iter().any(level)).then_some(chain)
+            still: tol,
+        })
     }
 
     /// The point where a use ends or starts, and the way it runs there.
@@ -630,8 +862,8 @@ impl<'a> Reader<'a> {
 }
 
 /// Rounds `edges` where they run in chains round plane faces and at least one
-/// turns more tightly than the ball. `None` for any other request.
-pub(super) fn try_turning(
+/// passes from wall to wall. `None` for any other request.
+pub(super) fn try_chains(
     body: &Body,
     edges: &[EdgeId],
     radius: f64,
@@ -641,7 +873,7 @@ pub(super) fn try_turning(
         return Ok(None);
     };
     let tol = match_tol(t, 1.0);
-    let turns = |chain: &Chain| (0..chain.pieces.len()).any(|k| chain.swallowed(k));
+    let passes = |chain: &Chain| chain.pieces.len() > 1;
     let mut left: BTreeSet<EdgeId> = edges.iter().copied().collect();
     let mut chains: Vec<Chain> = Vec::new();
     while let Some(edge) = left.first().copied() {
@@ -650,7 +882,7 @@ pub(super) fn try_turning(
             .into_iter()
             .filter_map(|floor| reader.chain(floor, edge, radius, tol))
             .collect();
-        read.sort_by_key(|chain| !turns(chain));
+        read.sort_by_key(|chain| std::cmp::Reverse(chain.pieces.len()));
         if read.is_empty() {
             return Ok(None);
         }
@@ -658,7 +890,7 @@ pub(super) fn try_turning(
         left.retain(|&named| chain.pieces.iter().all(|piece| piece.edge != named));
         chains.push(chain);
     }
-    if !chains.iter().any(turns) {
+    if !chains.iter().any(passes) {
         return Ok(None);
     }
     let mut corners = BTreeSet::new();
@@ -696,11 +928,38 @@ pub(super) fn try_turning(
             cut,
         });
     }
+    if works
+        .iter()
+        .any(|work| works.iter().any(|by| overlap(work, by, tol)))
+    {
+        return Ok(None);
+    }
     let Some(result) = rebuilt(body, &works, t)? else {
         return Ok(None);
     };
     validate_result_like(&result, body, t)?;
     Ok(Some(result))
+}
+
+/// Whether a strip of `work` runs under one of `by` that is not its
+/// neighbour.
+fn overlap(work: &Work, by: &Work, slack: f64) -> bool {
+    let n = by.chain.pieces.len();
+    let apart = |k: usize, other: usize| {
+        !std::ptr::eq(work, by) || ![0, 1, n - 1].contains(&((other + n - k) % n))
+    };
+    work.chain.floor == by.chain.floor
+        && work.laid.iter().enumerate().any(|(k, laid)| {
+            let Some((curve, range)) = &laid.floor else {
+                return false;
+            };
+            (0..=8).any(|part| {
+                let s = range.0 + (range.1 - range.0) * f64::from(part) / 8.0;
+                curve.point(s).is_ok_and(|q| {
+                    (0..n).any(|other| apart(k, other) && by.chain.covers(other, q, slack))
+                })
+            })
+        })
 }
 
 struct Work {
@@ -914,8 +1173,8 @@ fn add_edges(builder: &mut BodyBuilder, work: &Work, t: &Tolerances) -> Result<A
     let chain = &work.chain;
     let mut vertices: Vec<[VertexId; 2]> = Vec::with_capacity(work.joints.len());
     for (index, joint) in work.joints.iter().enumerate() {
-        // Both creases of a turn start in one point of the floor.
-        let turn = |k: &usize| chain.swallowed(*k);
+        // Both sections of a turn start in one point of the floor.
+        let turn = |k: &usize| chain.lost(*k);
         let twin = (0..chain.pieces.len())
             .filter(turn)
             .map(|k| [false, true].map(|last| chain.joint_of(k, last)))
@@ -962,13 +1221,25 @@ fn add_faces(
     for (k, laid) in work.laid.iter().enumerate() {
         let [start, end] = [false, true].map(|last| chain.joint_of(k, last));
         let (floor, wall) = added.rails[k];
+        let use_ = |edge, sense| EdgeUse { edge, sense };
+        if chain.pivots(k) {
+            let uses = vec![
+                use_(added.sections[start], Sense::Forward),
+                use_(wall, Sense::Forward),
+                use_(added.sections[end], Sense::Reversed),
+            ];
+            let face = builder
+                .add_face(laid.surface.clone(), laid.sense, vec![Loop { uses }], t)
+                .map_err(map_build_error)?;
+            faces.push(face);
+            continue;
+        }
         let back = match floor {
             Some(edge) => edge,
             None => builder
                 .add_degenerated_edge(added.vertices[start][0], t)
                 .map_err(map_build_error)?,
         };
-        let use_ = |edge, sense| EdgeUse { edge, sense };
         let uses = vec![
             use_(added.sections[start], Sense::Forward),
             use_(wall, Sense::Forward),
