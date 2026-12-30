@@ -394,6 +394,48 @@ pub(super) fn cmd_fillet(adapter: &mut Adapter, request: &Value) -> Reply {
     })
 }
 
+pub(super) fn cmd_fillet_radii(adapter: &mut Adapter, request: &Value) -> Reply {
+    making(adapter, request, |adapter, request| {
+        let body = adapter.solid(request, "s")?;
+        let points = vec3_list(request, "edges")?;
+        let radii = request
+            .get("radii")
+            .and_then(Value::as_array)
+            .and_then(|list| list.iter().map(Value::as_f64).collect::<Option<Vec<_>>>())
+            .ok_or_else(|| Refusal::invalid("`radii` is not a list of numbers"))?;
+        if radii.len() != points.len() {
+            return Err(Refusal::invalid("each edge needs one radius"));
+        }
+        let mut edges = Vec::with_capacity(points.len());
+        for point in points {
+            edges.extend(named_edges(&body, &[point])?);
+        }
+        ocad_modeling::fillet_radii(&body, &edges, &radii, &adapter.tolerances)
+            .map_err(blend_refusal)
+    })
+}
+
+pub(super) fn cmd_fillet_faces(adapter: &mut Adapter, request: &Value) -> Reply {
+    making(adapter, request, |adapter, request| {
+        let body = adapter.solid(request, "s")?;
+        let a = named_face(&body, vec3_field(request, "face_a")?, &adapter.tolerances)?;
+        let b = named_face(&body, vec3_field(request, "face_b")?, &adapter.tolerances)?;
+        let radius = number_field(request, "radius")?;
+        ocad_modeling::fillet_faces(&body, a, b, radius, &adapter.tolerances).map_err(blend_refusal)
+    })
+}
+
+pub(super) fn cmd_full_round(adapter: &mut Adapter, request: &Value) -> Reply {
+    making(adapter, request, |adapter, request| {
+        let body = adapter.solid(request, "s")?;
+        let side_a = named_face(&body, vec3_field(request, "side_a")?, &adapter.tolerances)?;
+        let middle = named_face(&body, vec3_field(request, "middle")?, &adapter.tolerances)?;
+        let side_b = named_face(&body, vec3_field(request, "side_b")?, &adapter.tolerances)?;
+        ocad_modeling::full_round(&body, side_a, middle, side_b, &adapter.tolerances)
+            .map_err(blend_refusal)
+    })
+}
+
 pub(super) fn cmd_fillet_conic(adapter: &mut Adapter, request: &Value) -> Reply {
     making(adapter, request, |adapter, request| {
         let body = adapter.solid(request, "s")?;

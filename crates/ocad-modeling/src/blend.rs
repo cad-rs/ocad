@@ -49,6 +49,7 @@ use ocad_geom::{Circle3, Cone, Cylinder, Ellipse3, Line3, Plane, Sphere, Torus};
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, ShellId, SolidId, VertexId};
 
+mod faces;
 mod pipeline;
 mod tool;
 
@@ -1214,6 +1215,9 @@ fn normalized_planar_body(body: &Body, tol: f64) -> Option<Body> {
 }
 
 /// Builds a constant-radius fillet along `edges` (O-401, first slice).
+///
+/// Two edges either side of a face too narrow for the ball take one round
+/// over it, between the faces beyond.
 pub fn fillet(
     body: &Body,
     edges: &[EdgeId],
@@ -1225,6 +1229,17 @@ pub fn fillet(
             "the fillet radius must be finite and positive".to_string(),
         ));
     }
+    fillet_on_faces(body, edges, radius, tolerances)
+        .or_else(|error| faces::swallowing(body, edges, radius, tolerances).ok_or(error))
+}
+
+/// A fillet whose rounds all keep to the faces beside their edges.
+fn fillet_on_faces(
+    body: &Body,
+    edges: &[EdgeId],
+    radius: f64,
+    tolerances: &Tolerances,
+) -> Result<Body, BlendError> {
     crate::blend_fit::check_self_touching(body, edges, tolerances)?;
     crate::blend_fit::check_fillet_strips(body, edges, radius, tolerances)?;
     let normalized = normalized_trimmed_body(body);
@@ -1249,19 +1264,15 @@ pub fn fillet(
 
 /// Per-edge constant-radius fillets, with one radius per selected edge.
 ///
-/// API placeholder: the signature is frozen for the conformance adapter and
-/// the SolidCraft backend, and the call returns [`BlendError::Unsupported`]
-/// until unequal-radius corner blending is implemented.
+/// Where edges of unequal radii meet, the widest round runs through and the
+/// others pass smoothly from one radius to the other along it.
 pub fn fillet_radii(
     body: &Body,
     edges: &[EdgeId],
     radii: &[f64],
     tolerances: &Tolerances,
 ) -> Result<Body, BlendError> {
-    let _ = (body, edges, radii, tolerances);
-    Err(BlendError::Unsupported(
-        "per-edge fillet radii are not implemented".to_string(),
-    ))
+    faces::each(body, edges, radii, tolerances)
 }
 
 /// A fillet along one edge whose radius varies linearly from `r_from` at
@@ -1359,8 +1370,8 @@ pub fn fillet_setback_g2(
 
 /// A rolling-ball fillet between two faces that need not share an edge.
 ///
-/// API placeholder: returns [`BlendError::Unsupported`] until face-to-face
-/// rolling-ball blends are implemented.
+/// Between plane faces that meet, or that one narrower face keeps apart: the
+/// round takes that face's place.
 pub fn fillet_faces(
     body: &Body,
     face_a: FaceId,
@@ -1368,17 +1379,18 @@ pub fn fillet_faces(
     radius: f64,
     tolerances: &Tolerances,
 ) -> Result<Body, BlendError> {
-    let _ = (body, face_a, face_b, radius, tolerances);
-    Err(BlendError::Unsupported(
-        "face-to-face fillets are not implemented".to_string(),
-    ))
+    if face_a == face_b || !radius.is_finite() || radius <= 0.0 {
+        return Err(BlendError::InvalidInput(
+            "a round needs two faces and a positive radius".to_string(),
+        ));
+    }
+    faces::between(body, [face_a, face_b], radius, tolerances)
 }
 
 /// A full round that replaces `middle` and joins it smoothly to `side_a` and
 /// `side_b`.
 ///
-/// API placeholder: returns [`BlendError::Unsupported`] until full-round blends
-/// are implemented.
+/// The three are planes that run along one direction.
 pub fn full_round(
     body: &Body,
     side_a: FaceId,
@@ -1386,10 +1398,7 @@ pub fn full_round(
     side_b: FaceId,
     tolerances: &Tolerances,
 ) -> Result<Body, BlendError> {
-    let _ = (body, side_a, middle, side_b, tolerances);
-    Err(BlendError::Unsupported(
-        "full-round blends are not implemented".to_string(),
-    ))
+    faces::full(body, side_a, middle, side_b, tolerances)
 }
 
 /// Builds a chamfer along `edges` (O-402, first slice).

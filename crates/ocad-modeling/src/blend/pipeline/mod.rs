@@ -37,6 +37,7 @@ mod sections;
 mod setbacks;
 mod vertices;
 
+pub(super) use chains::try_sized;
 pub(super) use seams::reseamed;
 
 /// Blends `edges` through the stages, or `None` where one does not cover

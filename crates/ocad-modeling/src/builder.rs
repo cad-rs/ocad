@@ -216,12 +216,27 @@ pub fn boolean_with_builder(
         }
     }
     let (body, _stages) = Builder::new(&engine, op, *t).build_with_history_stage_by_stage()?;
-    Ok(crate::blend::reorder_reference_body(
-        &body,
-        &[a, b],
-        Some((0, FaceId(0))),
-        None,
-    ))
+    let body = crate::blend::reorder_reference_body(&body, &[a, b], Some((0, FaceId(0))), None);
+    Ok(without_bare_edges(body, t))
+}
+
+/// `body` rid of edges no face uses, such as a line two solids only touch
+/// along: they bound nothing of a solid.
+fn without_bare_edges(body: Body, t: &Tolerances) -> Body {
+    let topo = body.topo();
+    let faces = (0..topo.len_faces() as u32).filter_map(|face| topo.face_loops(FaceId(face)));
+    let used: std::collections::BTreeSet<_> = faces
+        .flatten()
+        .flat_map(|loop_| loop_.uses.iter().map(|use_| use_.edge))
+        .collect();
+    if topo.len_solids() == 0 || used.len() == topo.len_edges() {
+        return body;
+    }
+    match crate::solids::gathered(std::slice::from_ref(&body), t) {
+        Ok(kept) if kept.topo().len_faces() == topo.len_faces() => kept,
+        // Loose faces or edges held by no solid stay as they are.
+        _ => body,
+    }
 }
 
 /// The fast paths of a boolean of two solids, in the order they are tried

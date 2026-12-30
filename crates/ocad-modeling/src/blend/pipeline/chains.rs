@@ -12,6 +12,10 @@
 //! there, and the crease between them is rounded by the ball that touches the
 //! arc's own wall, shrinking to nothing on the floor where the runs' centres
 //! meet: what the same rounds leave when the narrow one is made last.
+//!
+//! Edges of the chain may ask for balls of their own. The ball then changes
+//! its size along an arc between them, evenly at both ends of it, and leaves
+//! the envelope of the balls on the way.
 
 use super::assemble::{close, head, tail};
 use super::sections::{Arc, Size, arcs_strip};
@@ -28,6 +32,30 @@ struct Piece {
     /// angle: all along a [`Path::Slant`] it changes, and this is its start's.
     lean: f64,
     ends: [VertexId; 2],
+    /// The ball's radius at its start and its end.
+    radii: [f64; 2],
+}
+
+impl Piece {
+    fn changes(&self) -> bool {
+        self.radii[0] != self.radii[1]
+    }
+
+    /// The ball's radius a part `x` of the way along, and how fast it changes.
+    fn radius_at(&self, x: f64) -> (f64, f64) {
+        let [from, to] = self.radii;
+        let grown = x * x * x * (10.0 - x * (15.0 - 6.0 * x));
+        let rate = 30.0 * x * x * (1.0 - x) * (1.0 - x);
+        (from + (to - from) * grown, (to - from) * rate)
+    }
+}
+
+/// A ball on the chain.
+struct Ball {
+    center: Point3<f64>,
+    /// The way from there to its contact with the wall.
+    wall: Vector3<f64>,
+    radius: f64,
 }
 
 /// The way an edge runs along the floor.
@@ -97,7 +125,6 @@ struct Chain {
     floor: FaceId,
     /// From the ball to the floor, square to it.
     up: Vector3<f64>,
-    radius: f64,
     convex: bool,
     pieces: Vec<Piece>,
     closed: bool,
@@ -125,9 +152,9 @@ struct Joint {
 }
 
 impl Chain {
-    /// How far the ball's centre stands in from an edge whose wall leans so.
-    fn inset(&self, lean: f64) -> f64 {
-        self.radius * (1.0 - lean.sin()) / lean.cos()
+    /// How far a ball's centre stands in from an edge whose wall leans so.
+    fn inset(lean: f64, radius: f64) -> f64 {
+        radius * (1.0 - lean.sin()) / lean.cos()
     }
 
     /// From the ball's centre to its contact with a wall.
@@ -135,17 +162,20 @@ impl Chain {
         out * lean.cos() + self.up * lean.sin()
     }
 
-    fn center(&self, at: (Point3<f64>, Vector3<f64>), lean: f64) -> Point3<f64> {
-        at.0 - at.1 * self.inset(lean) - self.up * self.radius
+    fn center(&self, at: (Point3<f64>, Vector3<f64>), lean: f64, radius: f64) -> Point3<f64> {
+        at.0 - at.1 * Self::inset(lean, radius) - self.up * radius
     }
 
-    /// The radius the ball's centre turns with along an arc.
+    /// The radius the ball's centre turns with along an arc, the least where
+    /// the ball changes.
     fn run_radius(&self, piece: &Piece) -> Option<f64> {
-        match &piece.path {
+        let with = |ball: f64| match &piece.path {
             Path::Straight { .. } => None,
-            Path::Round { radius, side, .. } => Some(radius - side * self.inset(piece.lean)),
-            Path::Slant { radius, side, .. } => Some(radius - side * self.radius),
-        }
+            Path::Round { radius, side, .. } => Some(radius - side * Self::inset(piece.lean, ball)),
+            Path::Slant { radius, side, .. } => Some(radius - side * ball),
+        };
+        let [from, to] = piece.radii;
+        Some(with(from)?.min(with(to)?))
     }
 
     /// The ball fills the arc and turns in it on one spot.
@@ -166,7 +196,7 @@ impl Chain {
 
     /// The ball a part `x` of the way round a slant: its centre, and the way
     /// from there to the wall.
-    fn on_slant(&self, path: &Path, x: f64) -> Option<(Point3<f64>, Vector3<f64>)> {
+    fn on_slant(&self, piece: &Piece, x: f64) -> Option<Ball> {
         let Path::Slant {
             foot,
             radius,
@@ -174,23 +204,33 @@ impl Chain {
             start,
             sweep,
             side,
-        } = path
+        } = &piece.path
         else {
             return None;
         };
+        let ball = piece.radii[0];
         let arm = turned(*start, *about, sweep * x);
-        let run = arm * (radius - side * self.radius);
-        let along = -(self.radius + run.dot(&self.up)) / about.dot(&self.up);
-        Some((foot + run + about * along, arm * *side))
+        let run = arm * (radius - side * ball);
+        let along = -(ball + run.dot(&self.up)) / about.dot(&self.up);
+        Some(Ball {
+            center: foot + run + about * along,
+            wall: arm * *side,
+            radius: ball,
+        })
     }
 
     /// The ball at the start or the end of a piece.
-    fn ball(&self, k: usize, last: bool) -> (Point3<f64>, Vector3<f64>) {
-        let Piece { path, lean, .. } = &self.pieces[k];
-        self.on_slant(path, f64::from(u8::from(last)))
+    fn ball(&self, k: usize, last: bool) -> Ball {
+        let piece = &self.pieces[k];
+        self.on_slant(piece, f64::from(u8::from(last)))
             .unwrap_or_else(|| {
-                let at = path.end(last);
-                (self.center(at, *lean), self.toward_wall(at.1, *lean))
+                let at = piece.path.end(last);
+                let radius = piece.radii[usize::from(last)];
+                Ball {
+                    center: self.center(at, piece.lean, radius),
+                    wall: self.toward_wall(at.1, piece.lean),
+                    radius,
+                }
             })
     }
 
@@ -203,12 +243,13 @@ impl Chain {
         (k + usize::from(last)) % self.joints()
     }
 
-    /// The section of a ball that touches a wall the way `arm`.
-    fn plain(&self, (center, arm): (Point3<f64>, Vector3<f64>)) -> Option<Joint> {
+    /// The section of a ball in the plane of its contacts.
+    fn plain(&self, ball: &Ball) -> Option<Joint> {
+        let (center, arm, radius) = (ball.center, ball.wall, ball.radius);
         let out = (arm - self.up * arm.dot(&self.up)).try_normalize(1.0e-9)?;
-        let circle = Circle3::try_new(center, self.up, out, self.radius).ok()?;
+        let circle = Circle3::try_new(center, self.up, out, radius).ok()?;
         Some(Joint {
-            contacts: [center + self.up * self.radius, center + arm * self.radius],
+            contacts: [center + self.up * radius, center + arm * radius],
             section: (Curve3::Circle(circle), (0.0, self.up.angle(&arm))),
         })
     }
@@ -218,6 +259,13 @@ impl Chain {
     fn lay(&self, t: &Tolerances) -> Option<(Vec<Laid>, Vec<Joint>)> {
         let n = self.pieces.len();
         let slant = |k: usize| matches!(self.pieces[k].path, Path::Slant { .. });
+        // Only an arc the ball runs along has room for it to change.
+        if (0..n).any(|k| {
+            let piece = &self.pieces[k];
+            piece.changes() && (self.lost(k) || !matches!(piece.path, Path::Round { .. }))
+        }) {
+            return None;
+        }
         if !self.closed && [0, n - 1].iter().any(|&k| slant(k) || self.pivots(k)) {
             return None;
         }
@@ -252,7 +300,7 @@ impl Chain {
             for last in [false, true] {
                 let joint = &mut joints[self.joint_of(k, last)];
                 if joint.is_none() {
-                    *joint = Some(self.plain(self.ball(k, last))?);
+                    *joint = Some(self.plain(&self.ball(k, last))?);
                 }
             }
         }
@@ -275,9 +323,17 @@ impl Chain {
 
     /// The part of the ball it leaves turning on one spot.
     fn turned_ball(&self, k: usize) -> Option<Laid> {
-        let r = self.radius;
-        let (start, arm) = self.ball(k, false);
-        let (end, other) = self.ball(k, true);
+        let r = self.pieces[k].radii[0];
+        let Ball {
+            center: start,
+            wall: arm,
+            ..
+        } = self.ball(k, false);
+        let Ball {
+            center: end,
+            wall: other,
+            ..
+        } = self.ball(k, true);
         let (Path::Round { about, sweep, .. } | Path::Slant { about, sweep, .. }) =
             &self.pieces[k].path
         else {
@@ -319,6 +375,7 @@ impl Chain {
         t: &Tolerances,
     ) -> Option<Laid> {
         let Piece { path, lean, .. } = piece;
+        let r = piece.radii[0];
         // The middle of the sections, for the surface's seam to lie across.
         let middle = |out: Vector3<f64>| (self.up + self.toward_wall(out, *lean)).normalize();
         match path {
@@ -330,15 +387,39 @@ impl Chain {
                     (length > 10.0 * t.linear).then_some((Curve3::Line(line), (0.0, length)))
                 };
                 let x = -middle(*out);
-                let origin = from[0] - self.up * self.radius;
-                let tube =
-                    Cylinder::try_new(origin, along, x, along.cross(&x), self.radius).ok()?;
+                let origin = from[0] - self.up * r;
+                let tube = Cylinder::try_new(origin, along, x, along.cross(&x), r).ok()?;
                 Some(Laid {
                     surface: Surface::Cylinder(tube),
                     sense: self.convex,
                     floor: Some(line(0)?),
                     wall: line(1)?,
                 })
+            }
+            Path::Round {
+                center,
+                radius,
+                about,
+                start,
+                sweep,
+                side,
+            } if piece.changes() => {
+                let part = Self::inset(*lean, 1.0);
+                let arc = |x: f64| {
+                    let (ball, rate) = piece.radius_at(x);
+                    let arm = turned(*start, *about, sweep * x);
+                    let run = radius - side * part * ball;
+                    let spot = center + arm * run - self.up * ball;
+                    let speed =
+                        about.cross(&arm) * (sweep * run) - (arm * (side * part) + self.up) * rate;
+                    // The ball touches the next one in a circle square to its
+                    // way.
+                    let center = spot - speed * (ball * rate / speed.norm_squared());
+                    let ways = [self.up, self.toward_wall(arm * *side, *lean)];
+                    let contacts = ways.map(|way| spot + way * ball);
+                    Some(Arc { center, contacts })
+                };
+                self.enveloped(arc, piece.radii[0].max(piece.radii[1]), t)
             }
             Path::Round {
                 center,
@@ -349,7 +430,7 @@ impl Chain {
                 ..
             } => {
                 let run = self.run_radius(piece)?;
-                let hub = center - self.up * self.radius;
+                let hub = center - self.up * r;
                 let ring = |lift: f64, radius: f64| {
                     let y = about.cross(start);
                     let circle = Circle3::try_new(hub + self.up * lift, *start, y, radius).ok()?;
@@ -357,9 +438,7 @@ impl Chain {
                 };
                 let x = -turned(*start, *about, 0.5 * sweep);
                 let tube =
-                    ocad_geom::Torus::try_new(hub, x, about.cross(&x), *about, run, self.radius)
-                        .ok()?;
-                let r = self.radius;
+                    ocad_geom::Torus::try_new(hub, x, about.cross(&x), *about, run, r).ok()?;
                 Some(Laid {
                     surface: Surface::Torus(tube),
                     sense: self.convex,
@@ -369,20 +448,30 @@ impl Chain {
             }
             Path::Slant { .. } => {
                 let arc = |x: f64| {
-                    let (center, arm) = self.on_slant(path, x)?;
-                    let contacts = [self.up, arm].map(|way| center + way * self.radius);
+                    let Ball { center, wall, .. } = self.on_slant(piece, x)?;
+                    let contacts = [self.up, wall].map(|way| center + way * r);
                     Some(Arc { center, contacts })
                 };
-                let strip = arcs_strip(self.radius, arc, t)?;
-                let [floor, wall] = strip.rails.clone();
-                Some(Laid {
-                    sense: self.faces_out(&strip.surface, arc(0.5)?.center)?,
-                    surface: strip.surface,
-                    floor: Some((floor, (0.0, 1.0))),
-                    wall: (wall, (0.0, 1.0)),
-                })
+                self.enveloped(arc, r, t)
             }
         }
+    }
+
+    /// The strip of the arcs, each from the floor to the wall.
+    fn enveloped(
+        &self,
+        arc: impl Fn(f64) -> Option<Arc>,
+        radius: f64,
+        t: &Tolerances,
+    ) -> Option<Laid> {
+        let strip = arcs_strip(radius, &arc, t)?;
+        let [floor, wall] = strip.rails.clone();
+        Some(Laid {
+            sense: self.faces_out(&strip.surface, arc(0.5)?.center)?,
+            surface: strip.surface,
+            floor: Some((floor, (0.0, 1.0))),
+            wall: (wall, (0.0, 1.0)),
+        })
     }
 
     /// The sense of a face on a strip, by the ball's centre half along it.
@@ -407,13 +496,21 @@ impl Chain {
         after: usize,
         t: &Tolerances,
     ) -> Option<(Laid, [Joint; 2])> {
+        // One ball for the crease and the runs beside it.
+        let r = self.pieces[k].radii[0];
+        if [before, k, after]
+            .iter()
+            .any(|&k| self.pieces[k].radii != [r; 2])
+        {
+            return None;
+        }
         let runs = [before, after].map(|k| &self.pieces[k].path);
         let ways = [self.along(runs[0])?, self.along(runs[1])?];
         let outs = [runs[0].end(true).1, runs[1].end(false).1];
         let lean = self.pieces[k].lean;
         let starts = [
-            self.center(runs[0].end(true), lean),
-            self.center(runs[1].end(false), lean),
+            self.center(runs[0].end(true), lean, r),
+            self.center(runs[1].end(false), lean, r),
         ];
         // Where the runs' centres meet.
         let square = ways[0].cross(&ways[1]);
@@ -424,7 +521,6 @@ impl Chain {
         let Path::Round { center, .. } = &self.pieces[k].path else {
             return None;
         };
-        let r = self.radius;
         // How far short of the runs' radius the ball in the crease is: where
         // it touches the arc's own wall, and from there on to the floor. It
         // starts to change as that wall narrows, so the two meet smoothly.
@@ -484,20 +580,21 @@ impl Chain {
     }
 
     /// The ball on a piece that has `q` in the plane of its section.
-    fn ball_beside(&self, piece: &Piece, q: Point3<f64>) -> Option<(Point3<f64>, Vector3<f64>)> {
+    fn ball_beside(&self, piece: &Piece, q: Point3<f64>) -> Option<Ball> {
         let within = |level: Vector3<f64>, about: &Vector3<f64>, start: &Vector3<f64>, sweep| {
             let level = level.try_normalize(1.0e-12)?;
             let angle = about.cross(start).dot(&level).atan2(start.dot(&level));
-            (angle.rem_euclid(std::f64::consts::TAU) <= sweep).then_some(level)
+            let angle = angle.rem_euclid(std::f64::consts::TAU);
+            (angle <= sweep).then_some((level, angle / sweep))
         };
-        let (at, out) = match &piece.path {
+        let (at, out, x) = match &piece.path {
             Path::Straight { from, to, out } => {
                 let along = (to - from).normalize();
                 let part = (q - from).dot(&along);
                 if part < 0.0 || part > (to - from).norm() {
                     return None;
                 }
-                (from + along * part, *out)
+                (from + along * part, *out, 0.0)
             }
             Path::Round {
                 center,
@@ -508,8 +605,8 @@ impl Chain {
                 side,
             } => {
                 let arm = q - center;
-                let level = within(arm - about * arm.dot(about), about, start, *sweep)?;
-                (center + level * *radius, level * *side)
+                let (level, x) = within(arm - about * arm.dot(about), about, start, *sweep)?;
+                (center + level * *radius, level * *side, x)
             }
             Path::Slant {
                 about,
@@ -519,16 +616,20 @@ impl Chain {
                 ..
             } => {
                 if self.run_radius(piece)?.abs() <= self.still {
-                    let (center, _) = self.on_slant(&piece.path, 0.0)?;
-                    let arm = q - center;
+                    let ball = self.on_slant(piece, 0.0)?;
+                    let arm = q - ball.center;
                     let level = arm - self.up * (arm.dot(about) / self.up.dot(about));
-                    return Some((center, within(level, about, start, *sweep)? * *side));
+                    let (level, _) = within(level, about, start, *sweep)?;
+                    return Some(Ball {
+                        wall: level * *side,
+                        ..ball
+                    });
                 }
                 // Square to the way of the centres is where one is nearest.
                 const PARTS: u32 = 32;
                 let far = |x: f64| {
-                    self.on_slant(&piece.path, x)
-                        .map_or(f64::INFINITY, |ball| (ball.0 - q).norm())
+                    self.on_slant(piece, x)
+                        .map_or(f64::INFINITY, |ball| (ball.center - q).norm())
                 };
                 let near = (0..=PARTS)
                     .map(|k| f64::from(k) / f64::from(PARTS))
@@ -545,22 +646,29 @@ impl Chain {
                 }
                 let x = 0.5 * (low + high);
                 return if (1.0e-6..=1.0 - 1.0e-6).contains(&x) {
-                    self.on_slant(&piece.path, x)
+                    self.on_slant(piece, x)
                 } else {
                     None
                 };
             }
         };
-        Some((
-            self.center((at, out), piece.lean),
-            self.toward_wall(out, piece.lean),
-        ))
+        let (radius, _) = piece.radius_at(x);
+        Some(Ball {
+            center: self.center((at, out), piece.lean, radius),
+            wall: self.toward_wall(out, piece.lean),
+            radius,
+        })
     }
 
     /// Whether `q` lies between the chain and the ball's way along it.
     fn takes(&self, q: Point3<f64>, slack: f64) -> bool {
         self.pieces.iter().any(|piece| {
-            let Some((center, wall)) = self.ball_beside(piece, q) else {
+            let Some(Ball {
+                center,
+                wall,
+                radius,
+            }) = self.ball_beside(piece, q)
+            else {
                 return false;
             };
             let arm = q - center;
@@ -569,22 +677,20 @@ impl Chain {
             let angle = arm.dot(&self.up).atan2(arm.dot(&out));
             angle > lean
                 && angle < FRAC_PI_2
-                && arm.norm() > self.radius + slack
-                && arm.dot(&wall) < self.radius - slack
-                && arm.dot(&self.up) < self.radius - slack
+                && arm.norm() > radius + slack
+                && arm.dot(&wall) < radius - slack
+                && arm.dot(&self.up) < radius - slack
         })
     }
 
     /// Whether `q` on the floor lies under the strip of piece `k`.
     fn covers(&self, k: usize, q: Point3<f64>, slack: f64) -> bool {
         !self.lost(k)
-            && self
-                .ball_beside(&self.pieces[k], q)
-                .is_some_and(|(center, wall)| {
-                    let arm = q - center;
-                    let level = arm - self.up * arm.dot(&self.up);
-                    level.dot(&wall) > slack && arm.dot(&wall) < self.radius - slack
-                })
+            && self.ball_beside(&self.pieces[k], q).is_some_and(|ball| {
+                let arm = q - ball.center;
+                let level = arm - self.up * arm.dot(&self.up);
+                level.dot(&ball.wall) > slack && arm.dot(&ball.wall) < ball.radius - slack
+            })
     }
 }
 
@@ -762,6 +868,7 @@ impl<'a> Reader<'a> {
                 path,
                 lean,
                 ends: [tail(self.body, use_)?, head(self.body, use_)?],
+                radii: [radius; 2],
             });
         }
         // Along each joint the walls touch, so one ball serves both.
@@ -774,7 +881,6 @@ impl<'a> Reader<'a> {
         Some(Chain {
             floor,
             up: if convex { normal } else { -normal },
-            radius,
             convex,
             pieces,
             closed,
@@ -861,6 +967,49 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Gives each piece of a chain the ball its edge asks for, and lets the ball
+/// change on an arc between two that differ. `None` where there is no arc
+/// between them.
+fn share_out(chain: &mut Chain, radii: &BTreeMap<EdgeId, f64>) -> Option<()> {
+    let n = chain.pieces.len();
+    let asked: Vec<(usize, f64)> = (chain.pieces.iter().enumerate())
+        .filter_map(|(k, piece)| Some((k, *radii.get(&piece.edge)?)))
+        .collect();
+    let (&(first, start), &(last, end)) = (asked.first()?, asked.last()?);
+    for &(k, radius) in &asked {
+        chain.pieces[k].radii = [radius; 2];
+    }
+    let mut stretches: Vec<_> = asked.windows(2).map(|pair| (pair[0], pair[1])).collect();
+    if chain.closed {
+        stretches.push(((last, end), (first + n, start)));
+    } else {
+        chain.pieces[..first]
+            .iter_mut()
+            .for_each(|piece| piece.radii = [start; 2]);
+        chain.pieces[last..]
+            .iter_mut()
+            .for_each(|piece| piece.radii = [end; 2]);
+    }
+    for ((from, before), (to, after)) in stretches {
+        let mut changed = before == after;
+        for k in (from + 1..to).map(|k| k % n) {
+            let piece = &mut chain.pieces[k];
+            piece.radii = if changed {
+                [after; 2]
+            } else if matches!(piece.path, Path::Round { .. }) {
+                changed = true;
+                [before, after]
+            } else {
+                [before; 2]
+            };
+        }
+        if !changed {
+            return None;
+        }
+    }
+    Some(())
+}
+
 /// Rounds `edges` where they run in chains round plane faces and at least one
 /// passes from wall to wall. `None` for any other request.
 pub(super) fn try_chains(
@@ -869,18 +1018,33 @@ pub(super) fn try_chains(
     radius: f64,
     t: &Tolerances,
 ) -> Result<Option<Body>, BlendError> {
+    try_sized(body, &edges.iter().map(|&edge| (edge, radius)).collect(), t)
+}
+
+/// [`try_chains`] with a radius for each edge; the ball changes its size on an
+/// arc between two edges that ask for different ones.
+pub(in crate::blend) fn try_sized(
+    body: &Body,
+    radii: &BTreeMap<EdgeId, f64>,
+    t: &Tolerances,
+) -> Result<Option<Body>, BlendError> {
     let Some(reader) = Reader::new(body) else {
         return Ok(None);
     };
     let tol = match_tol(t, 1.0);
     let passes = |chain: &Chain| chain.pieces.len() > 1;
-    let mut left: BTreeSet<EdgeId> = edges.iter().copied().collect();
+    let mut left: BTreeSet<EdgeId> = radii.keys().copied().collect();
     let mut chains: Vec<Chain> = Vec::new();
     while let Some(edge) = left.first().copied() {
         let faces = reader.faces.get(&edge).cloned().unwrap_or_default();
+        let radius = radii[&edge];
         let mut read: Vec<Chain> = faces
             .into_iter()
-            .filter_map(|floor| reader.chain(floor, edge, radius, tol))
+            .filter_map(|floor| {
+                let mut chain = reader.chain(floor, edge, radius, tol)?;
+                share_out(&mut chain, radii)?;
+                Some(chain)
+            })
             .collect();
         read.sort_by_key(|chain| std::cmp::Reverse(chain.pieces.len()));
         if read.is_empty() {

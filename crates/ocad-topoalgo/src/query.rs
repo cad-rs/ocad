@@ -148,6 +148,9 @@ const DISTANCE_SEEDS: usize = 12;
 /// Alternating projection steps of one seed.
 const DISTANCE_STEPS: usize = 200;
 
+/// Alternating steps between two tries at the pair's common normal.
+const DISTANCE_REFINES: usize = 10;
+
 /// The nearest sample pair of one face pair: its distance and the two
 /// sample points.
 type SamplePair = (f64, Point3<f64>, Point3<f64>);
@@ -161,7 +164,10 @@ type SamplePair = (f64, Point3<f64>, Point3<f64>);
 /// sample pair of every face pair seeds a search, nearest pairs first: the
 /// search alternates between the two faces' nearest points (each face's
 /// interior, edges and vertices), which never lets the distance grow, and
-/// the least converged distance answers.
+/// the least converged distance answers. Between two face interiors the
+/// alternation slows as they near touching, so the search also solves for
+/// the line normal to both; where that finds one body inside the other,
+/// deeper than any sample saw, the distance is zero.
 pub fn distance(a: &Body, b: &Body, tolerances: &Tolerances) -> Result<f64, QueryError> {
     if a.topo().len_solids() == 0 || b.topo().len_solids() == 0 {
         return Err(QueryError::InvalidInput {
@@ -173,14 +179,8 @@ pub fn distance(a: &Body, b: &Body, tolerances: &Tolerances) -> Result<f64, Quer
     for (points, holder) in [(&samples_a, b), (&samples_b, a)] {
         let mut cache = crate::classify::ClassifyCache::new();
         for (point, _) in points.iter() {
-            match crate::classify::classify_point_in_body(holder, *point, tolerances, &mut cache) {
-                Ok(crate::classify::PointClass::Outside) => {}
-                Ok(_) => return Ok(0.0),
-                Err(error) => {
-                    return Err(QueryError::UnsupportedGeometry {
-                        reason: format!("classify: {error}"),
-                    });
-                }
+            if holds_with(holder, *point, tolerances, &mut cache)? {
+                return Ok(0.0);
             }
         }
     }
@@ -201,12 +201,31 @@ pub fn distance(a: &Body, b: &Body, tolerances: &Tolerances) -> Result<f64, Quer
     let mut least = f64::INFINITY;
     for ((fa, fb), (start, mut p, _)) in seeds.into_iter().take(DISTANCE_SEEDS) {
         let mut d = start;
-        for _ in 0..DISTANCE_STEPS {
-            let q = crate::nearest::face_foot(b, FaceId(fb), p, tolerances)?.point;
-            p = crate::nearest::face_foot(a, FaceId(fa), q, tolerances)?.point;
+        for step in 1..=DISTANCE_STEPS {
+            let foot_b = crate::nearest::face_foot(b, FaceId(fb), p, tolerances)?;
+            let q = foot_b.point;
+            let foot_a = crate::nearest::face_foot(a, FaceId(fa), q, tolerances)?;
+            p = foot_a.point;
             let next = (p - q).norm();
             let settled = d - next <= 1.0e-14 * (1.0 + d);
             d = d.min(next);
+            if (settled || step % DISTANCE_REFINES == 0)
+                && let (Some(uv_a), Some(uv_b)) = (foot_a.uv, foot_b.uv)
+                && let Some((on_a, on_b)) = crate::nearest::common_normal(
+                    (a, FaceId(fa), uv_a),
+                    (b, FaceId(fb), uv_b),
+                    tolerances,
+                )?
+            {
+                if holds(b, on_a, tolerances)? || holds(a, on_b, tolerances)? {
+                    return Ok(0.0);
+                }
+                let there = (on_a - on_b).norm();
+                if there <= d {
+                    d = there;
+                    p = on_a;
+                }
+            }
             if settled {
                 break;
             }
@@ -218,6 +237,26 @@ pub fn distance(a: &Body, b: &Body, tolerances: &Tolerances) -> Result<f64, Quer
     } else {
         least
     })
+}
+
+/// Whether `body` holds `point`, its boundary included.
+fn holds(body: &Body, point: Point3<f64>, tolerances: &Tolerances) -> Result<bool, QueryError> {
+    let mut cache = crate::classify::ClassifyCache::new();
+    holds_with(body, point, tolerances, &mut cache)
+}
+
+/// [`holds`], keeping what it learns of the body for the next point.
+fn holds_with(
+    body: &Body,
+    point: Point3<f64>,
+    tolerances: &Tolerances,
+    cache: &mut crate::classify::ClassifyCache,
+) -> Result<bool, QueryError> {
+    crate::classify::classify_point_in_body(body, point, tolerances, cache)
+        .map(|class| class != crate::classify::PointClass::Outside)
+        .map_err(|error| QueryError::UnsupportedGeometry {
+            reason: format!("classify: {error}"),
+        })
 }
 
 /// The point of `body` nearest `point`, the interior included: `point`
@@ -476,8 +515,10 @@ fn shell_counts(body: &Body, shell: ShellId) -> Result<ShellCounts, QueryError> 
                 "a face without boundary loops has no Euler count",
             ));
         }
-        inner_loops += loops.len() as i64 - 1;
+        // Loops that touch in a vertex bound the face as one.
+        let mut bounds: Vec<BTreeSet<u32>> = Vec::with_capacity(loops.len());
         for loop_ in loops {
+            let mut bound = BTreeSet::new();
             for edge_use in &loop_.uses {
                 let edge = edge_use.edge;
                 for vertex in [topo.edge_start(edge), topo.edge_end(edge)]
@@ -485,6 +526,7 @@ fn shell_counts(body: &Body, shell: ShellId) -> Result<ShellCounts, QueryError> 
                     .flatten()
                 {
                     vertices.insert(vertex.0);
+                    bound.insert(vertex.0);
                 }
                 let collapsed = body
                     .edge(edge)
@@ -494,7 +536,14 @@ fn shell_counts(body: &Body, shell: ShellId) -> Result<ShellCounts, QueryError> 
                     *edge_uses.entry(edge.0).or_insert(0) += 1;
                 }
             }
+            let (touching, apart): (Vec<_>, Vec<_>) = bounds
+                .into_iter()
+                .partition(|other| !other.is_disjoint(&bound));
+            bound.extend(touching.into_iter().flatten());
+            bounds = apart;
+            bounds.push(bound);
         }
+        inner_loops += bounds.len() as i64 - 1;
     }
     if edge_uses.values().any(|&count| count != 2) {
         return Err(unsupported(
@@ -906,6 +955,35 @@ mod tests {
         );
         let d = distance(&prism, &rod, &t).map_err(|e| e.to_string())?;
         assert!((d - 4.0).abs() < 1e-9, "box to rod {d}");
+        Ok(())
+    }
+
+    #[test]
+    fn round_faces_near_touching_keep_their_closed_forms() -> Result<(), String> {
+        let t = Tolerances::spike();
+        let ball = ocad_build::prim::sphere_solid(5.0).map_err(|e| e.to_string())?;
+        let rod = ocad_build::prim::cylinder_solid(3.0, 40.0).map_err(|e| e.to_string())?;
+        // The rod's axis along x, its middle over the ball or the other rod.
+        let lying = |up: f64| {
+            let turn = Matrix3::new(0.0, 0.0, 1.0, 0.0, 1.0, 0.0, -1.0, 0.0, 0.0);
+            let by = ocad_math::Rigid3::new(turn, Vector3::new(-20.3, 0.7, up));
+            ocad_build::transformed_body(&rod, &by)
+        };
+        let upright = {
+            let turn = Matrix3::new(1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0);
+            let by = ocad_math::Rigid3::new(turn, Vector3::new(0.4, 20.0, 0.0));
+            ocad_build::transformed_body(&rod, &by)
+        };
+        for gap in [1.0, 1.0e-2, 1.0e-4, 0.0, -1.0e-4, -1.0e-2] {
+            let want = f64::max(gap, 0.0);
+            let off = ((8.0f64 + gap).powi(2) - 0.49).sqrt();
+            for (a, b) in [(&ball, &lying(off)), (&upright, &lying(6.0 + gap))] {
+                for (a, b) in [(a, b), (b, a)] {
+                    let d = distance(a, b, &t).map_err(|e| e.to_string())?;
+                    assert!((d - want).abs() < 1e-7, "{d} at a gap of {gap}");
+                }
+            }
+        }
         Ok(())
     }
 

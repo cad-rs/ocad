@@ -11,7 +11,7 @@
 //! over the face's parameter box, so every local minimum the grid separates
 //! is found, not only the carrier's global one.
 
-use nalgebra::{Matrix2, Point3, Vector3};
+use nalgebra::{Matrix2, Matrix4, Point3, Vector3, Vector4};
 use ocad_brep::{Body, Surface};
 use ocad_math::Tolerances;
 use ocad_topo::{FaceId, SolidId};
@@ -289,6 +289,102 @@ fn descend(
     let noise = FOOT_ROUNDING * (1.0 + p.coords.norm());
     let square = |d: Vector3<f64>| r.dot(&d).abs() <= (1.0e-9 * r.norm() + noise) * d.norm();
     (square(su) && square(sv)).then_some((u, v))
+}
+
+/// Newton steps of [`common_normal`].
+const NORMAL_STEPS: usize = 24;
+
+/// Singular values below this part of the largest are directions the two
+/// faces run along together, where any point is as good as the next.
+const RUNS_ALONG: f64 = 1.0e-7;
+
+/// A point on each of two faces.
+type Chord = (Point3<f64>, Point3<f64>);
+
+/// The points of two faces, near interior points of both, where one line is
+/// normal to the two: their least distance there, their touching point, or
+/// where one is deepest in the other. `None` when the search leaves either
+/// face or does not settle.
+///
+/// The four conditions are the chord square to one face and that face's
+/// tangents square to the other's normal. Unlike the squared distance they
+/// stay regular as the faces come to touch, where alternating between
+/// nearest points slows to a crawl.
+pub(crate) fn common_normal(
+    (a, face_a, uv_a): (&Body, FaceId, (f64, f64)),
+    (b, face_b, uv_b): (&Body, FaceId, (f64, f64)),
+    tolerances: &Tolerances,
+) -> Result<Option<Chord>, MomentError> {
+    let (surface_a, surface_b) = (surface_of(a, face_a)?, surface_of(b, face_b)?);
+    let (carrier_a, carrier_b) = (Carrier::new(&surface_a), Carrier::new(&surface_b));
+    let mut at = Vector4::new(uv_a.0, uv_a.1, uv_b.0, uv_b.1);
+    // The chord's part along the first face, and the tilt of the normals.
+    let residual = |x: &Vector4<f64>| -> Option<(Vector4<f64>, [f64; 4])> {
+        let (p, pu, pv) = carrier_a.partials(x[0], x[1]).ok()?;
+        let (q, qu, qv) = carrier_b.partials(x[2], x[3]).ok()?;
+        let normal = qu.cross(&qv).try_normalize(0.0)?;
+        let (along, across) = (pu.try_normalize(0.0)?, pv.try_normalize(0.0)?);
+        let chord = p - q;
+        Some((
+            Vector4::new(
+                chord.dot(&along),
+                chord.dot(&across),
+                normal.dot(&along),
+                normal.dot(&across),
+            ),
+            [pu.norm(), pv.norm(), qu.norm(), qv.norm()],
+        ))
+    };
+    let mut settled = false;
+    for _ in 0..NORMAL_STEPS {
+        let Some((value, speeds)) = residual(&at) else {
+            return Ok(None);
+        };
+        let mut slope = Matrix4::zeros();
+        for k in 0..4 {
+            let h = 1.0e-5 * (1.0 + at[k].abs());
+            let (mut up, mut down) = (at, at);
+            up[k] += h;
+            down[k] -= h;
+            let (Some((up, _)), Some((down, _))) = (residual(&up), residual(&down)) else {
+                return Ok(None);
+            };
+            // Columns per unit length, whatever the parameters measure.
+            slope.set_column(k, &((up - down) / (2.0 * h * speeds[k])));
+        }
+        let bend = slope.fixed_rows::<2>(2).amax();
+        let reach = if bend > 0.0 { 1.0 / bend } else { 0.0 };
+        let scaled = Vector4::new(value[0], value[1], value[2] * reach, value[3] * reach);
+        slope.fixed_rows_mut::<2>(2).scale_mut(reach);
+        let svd = slope.svd(true, true);
+        let cut = RUNS_ALONG * svd.singular_values.max();
+        let Ok(step) = svd.solve(&scaled, cut) else {
+            return Ok(None);
+        };
+        for k in 0..4 {
+            at[k] -= step[k] / speeds[k];
+        }
+        if !at.iter().all(|x| x.is_finite()) {
+            return Ok(None);
+        }
+        if step.norm() <= 1.0e-3 * tolerances.linear {
+            settled = true;
+            break;
+        }
+    }
+    if !settled {
+        return Ok(None);
+    }
+    for (body, face, u, v) in [(a, face_a, at[0], at[1]), (b, face_b, at[2], at[3])] {
+        let side = point_in_domain(body, face, u, v, tolerances)
+            .map_err(|_| MomentError::Unsupported("a foot cannot be placed in its face".into()))?;
+        if side == DomainSide::Outside {
+            return Ok(None);
+        }
+    }
+    let (p, _, _) = carrier_a.partials(at[0], at[1])?;
+    let (q, _, _) = carrier_b.partials(at[2], at[3])?;
+    Ok(Some((p, q)))
 }
 
 /// Second partials `(Suu, Suv, Svv)` by central differences of the exact

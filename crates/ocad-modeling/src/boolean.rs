@@ -5647,6 +5647,19 @@ fn face_uv_pieces_raw(
                             continue;
                         }
                         let mut delta = next_u - prev_u;
+                        // A pole is gone round once at most: the pieces up to
+                        // the next pole were unrolled a turn too far.
+                        let turns = ((delta.abs() - 1.0e-9) / period_u).floor();
+                        if turns >= 1.0 {
+                            let back = -turns * period_u * delta.signum();
+                            delta += back;
+                            let mut idx = next_idx;
+                            while !is_pole_degenerate(&loop_pieces[idx]) {
+                                loop_pieces[idx].uv.0.0 += back;
+                                loop_pieces[idx].uv.1.0 += back;
+                                idx = (idx + 1) % n;
+                            }
+                        }
                         if delta.abs() <= 1.0e-9 {
                             let stored: f64 = run
                                 .iter()

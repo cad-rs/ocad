@@ -105,7 +105,12 @@ fn copy(out: &mut BodyBuilder, body: &Body, solid: SolidId, t: &Tolerances) -> M
                 }
                 loops.push(Loop { uses: mapped });
             }
-            let face = out.add_face_unchecked(geometry.surface.clone(), geometry.sense, loops, t);
+            let held = Tolerances {
+                linear: geometry.tolerance,
+                angular: t.angular,
+            };
+            let face =
+                out.add_face_unchecked(geometry.surface.clone(), geometry.sense, loops, &held);
             out.set_face_window(face, geometry.window)
                 .and_then(|()| out.set_face_outer(face, geometry.outer.clone()))
                 .map_err(|_| broken())?;

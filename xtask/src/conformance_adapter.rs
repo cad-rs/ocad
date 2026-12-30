@@ -23,9 +23,10 @@ use serde_json::{Value, json};
 mod modeling;
 use modeling::{
     cmd_chamfer, cmd_chamfer_distances, cmd_chamfer_two, cmd_delete_faces, cmd_draft, cmd_extrude,
-    cmd_fillet, cmd_fillet_conic, cmd_fillet_g2, cmd_fillet_variable, cmd_loft, cmd_loft_through,
-    cmd_move_faces, cmd_offset, cmd_offset_faces, cmd_revolve, cmd_screw, cmd_shell, cmd_slab,
-    cmd_sweep, cmd_sweep_path, cmd_thicken,
+    cmd_fillet, cmd_fillet_conic, cmd_fillet_faces, cmd_fillet_g2, cmd_fillet_radii,
+    cmd_fillet_variable, cmd_full_round, cmd_loft, cmd_loft_through, cmd_move_faces, cmd_offset,
+    cmd_offset_faces, cmd_revolve, cmd_screw, cmd_shell, cmd_slab, cmd_sweep, cmd_sweep_path,
+    cmd_thicken,
 };
 
 /// The protocol version this adapter speaks: `hello` reports it.
@@ -127,9 +128,12 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "union_all",
     "difference_all",
     "fillet",
+    "fillet_radii",
     "fillet_variable",
     "fillet_conic",
     "fillet_g2",
+    "fillet_faces",
+    "full_round",
     "chamfer",
     "chamfer_two",
     "chamfer_distances",
@@ -1761,8 +1765,8 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "fillet_radii",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_fillet_radii,
     },
     Command {
         name: "fillet_variable",
@@ -1791,13 +1795,13 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "fillet_faces",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_fillet_faces,
     },
     Command {
         name: "full_round",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_full_round,
     },
     Command {
         name: "chamfer",
@@ -2480,9 +2484,12 @@ mod tests {
                 "union_all",
                 "difference_all",
                 "fillet",
+                "fillet_radii",
                 "fillet_variable",
                 "fillet_conic",
                 "fillet_g2",
+                "fillet_faces",
+                "full_round",
                 "chamfer",
                 "chamfer_two",
                 "chamfer_distances",
@@ -2563,7 +2570,7 @@ mod tests {
         for request in [
             json!({"cmd": "no_such_command"}),
             json!({}),
-            json!({"cmd": "fillet_radii", "s": 1, "edges": [], "radii": []}),
+            json!({"cmd": "fillet_setback_g2", "s": 1, "edges": [], "radius": 1.0}),
             json!({"cmd": "fillet_setback", "s": 1, "edges": [], "radius": 1.0}),
         ] {
             match call(&mut adapter, request) {
