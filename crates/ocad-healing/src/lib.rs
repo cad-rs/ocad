@@ -31,6 +31,7 @@ use ocad_geom::{BSplineCurve, Curve2};
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, ShellId, SolidId, VertexId};
 
+mod meet;
 mod recognize;
 mod same_domain;
 pub use same_domain::{SameDomainRepair, unify_planar_faces, unify_same_domain};
@@ -3261,7 +3262,9 @@ fn weld_vertices(
 
 /// Sews bodies together within the configured tolerance (H-02): welds
 /// vertices, merges coincident edges, rebuilds faces and connected shells
-/// and wraps closed shells into solids.
+/// and wraps closed shells into solids. Faces facing against their
+/// neighbours are turned, and the corners and edges of a solid of planes
+/// joined across gaps go where the planes meet.
 pub fn sew(bodies: &[&Body], options: &HealingOptions) -> Result<SewResult, HealError> {
     validate_options(options)?;
     if bodies.is_empty() {
@@ -3595,11 +3598,9 @@ pub fn sew(bodies: &[&Body], options: &HealingOptions) -> Result<SewResult, Heal
             .map(|(edge, _)| *edge)
             .collect();
         let closed = !component_edges.is_empty()
-            && component_edges.iter().all(|edge| {
-                edge_uses
-                    .get(edge)
-                    .is_some_and(|uses| uses.len() == 2 && uses[0].1 != uses[1].1)
-            });
+            && component_edges
+                .iter()
+                .all(|edge| edge_uses.get(edge).is_some_and(|uses| uses.len() == 2));
         if closed && out.add_solid(shell).is_some() {
             solids_created += 1;
         }
@@ -3608,18 +3609,43 @@ pub fn sew(bodies: &[&Body], options: &HealingOptions) -> Result<SewResult, Heal
     for body in bodies {
         defects.extend(analyze(body, options).defects);
     }
-    let residual = analyze(&out, options).defects;
+    let mut actions = vec![HealAction::Sewn {
+        merged_vertices,
+        merged_edges: merged_edge_count,
+        faces: new_faces.len(),
+        shells: shells_created,
+        solids: solids_created,
+        dropped_pcurves,
+        max_deviation,
+    }];
+    let mut residual = analyze(&out, options).defects;
+    let turned = |defect: &Defect| {
+        matches!(
+            defect,
+            Defect::UnmatchedEdgeOrientation { .. } | Defect::InvertedSolid { .. }
+        )
+    };
+    if solids_created > 0 && residual.iter().any(turned) {
+        let oriented = repair_orientation(&out, options)?;
+        actions.extend(oriented.report.actions);
+        out = oriented.body;
+        residual = oriented.report.residual;
+    }
+    // Once closed, what was joined across a gap goes where its faces meet.
+    if solids_created == shells_created
+        && let Some((met, max_move)) = meet::met(&out, t.linear, tolerance)
+    {
+        actions.push(HealAction::GapsClosed {
+            moved_vertices: met.topo().len_vertices(),
+            max_move,
+        });
+        max_deviation = max_deviation.max(max_move);
+        out = met;
+        residual = analyze(&out, options).defects;
+    }
     let report = HealingReport {
         defects,
-        actions: vec![HealAction::Sewn {
-            merged_vertices,
-            merged_edges: merged_edge_count,
-            faces: new_faces.len(),
-            shells: shells_created,
-            solids: solids_created,
-            dropped_pcurves,
-            max_deviation,
-        }],
+        actions,
         residual,
         max_deviation,
     };
@@ -4414,6 +4440,32 @@ mod tests {
         assert_eq!(sewn.body.topo().len_vertices(), 8);
         assert_eq!(sewn.body.topo().len_solids(), 1);
         assert!(sewn.report.max_deviation > 0.0);
+        let volume =
+            ocad_topoalgo::solid_volume(&sewn.body, SolidId(0), &Tolerances::spike()).unwrap();
+        assert!((volume - 4.0 * (2.0 + 1.0e-4)).abs() < 1e-9, "{volume}");
+        assert!(sewn.report.residual.is_empty(), "{:?}", sewn.report);
+    }
+
+    #[test]
+    fn sewing_turns_faces_that_face_inwards() {
+        let options = HealingOptions::new(Tolerances::spike());
+        for inwards in [vec![1], vec![0, 2, 5], (0..6).collect::<Vec<_>>()] {
+            let mut faces = cube_faces();
+            for &face in &inwards {
+                faces[face].reverse();
+            }
+            let bodies: Vec<Body> = faces
+                .into_iter()
+                .map(|corners| quad_sheet(corners, Vector3::zeros(), None))
+                .collect();
+            let refs: Vec<&Body> = bodies.iter().collect();
+            let sewn = sew(&refs, &options).unwrap();
+            assert_eq!(sewn.body.topo().len_solids(), 1);
+            let volume =
+                ocad_topoalgo::solid_volume(&sewn.body, SolidId(0), &Tolerances::spike()).unwrap();
+            assert!((volume - 8.0).abs() < 1e-9, "{inwards:?}: {volume}");
+            assert!(sewn.report.residual.is_empty(), "{:?}", sewn.report);
+        }
     }
 
     fn faces_shifted_top() -> [Point3<f64>; 4] {

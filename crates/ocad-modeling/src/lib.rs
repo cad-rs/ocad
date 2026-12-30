@@ -29,6 +29,7 @@ mod reshape;
 pub(crate) mod revolve;
 pub(crate) mod skin;
 pub mod slice;
+mod solids;
 pub mod trace;
 
 pub use blend::{
@@ -53,3 +54,4 @@ pub use operations::{
     extrude, height_field_block, loft, move_faces, revolve, screw, sweep,
 };
 pub use slice::{Keep, SliceError, SliceResult, SliceTool, slice};
+pub use solids::solids_of;

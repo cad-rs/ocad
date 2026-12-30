@@ -164,6 +164,7 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "display",
     "raycast",
     "transform",
+    "affine",
 ];
 
 /// Why a kernel declined a request.
@@ -1232,20 +1233,17 @@ fn faces_area(body: &Body, faces: &[FaceId], t: &Tolerances) -> Result<f64, Refu
     Ok(total)
 }
 
-/// The cut a plane makes through a solid, as faces of one body lying in the
+/// The cut a plane makes through one solid, as faces of one body lying in the
 /// plane: the cap of the planar slice that holds all of the plane the solid
 /// holds (on a ledge the wider side's cap carries the ledge, so the larger
 /// cap answers), or the solid's own faces in the plane when the plane does
-/// not divide it. `None` for a body with no solid.
-fn plane_cut(
+/// not divide it.
+fn solid_cut(
     body: &Body,
     origin: Point3<f64>,
     unit: Vector3<f64>,
     t: &Tolerances,
 ) -> Result<Option<(Body, Vec<FaceId>)>, Refusal> {
-    if body.topo().len_solids() == 0 {
-        return Ok(None);
-    }
     let tool = ocad_modeling::SliceTool::Plane {
         origin,
         normal: unit,
@@ -1273,6 +1271,22 @@ fn plane_cut(
     }
 }
 
+/// The cuts a plane makes through the solids of `body`, one by one.
+fn plane_cut(
+    body: &Body,
+    origin: Point3<f64>,
+    unit: Vector3<f64>,
+    t: &Tolerances,
+) -> Result<Vec<(Body, Vec<FaceId>)>, Refusal> {
+    let solids = ocad_modeling::solids_of(body, t)
+        .map_err(|error| Refusal::failed(format!("plane cut: {error}")))?;
+    let mut cuts = Vec::new();
+    for solid in &solids {
+        cuts.extend(solid_cut(solid, origin, unit, t)?);
+    }
+    Ok(cuts)
+}
+
 /// The origin, the unit normal and the body of a plane query.
 fn plane_query(
     adapter: &Adapter,
@@ -1293,12 +1307,13 @@ fn cmd_section_area(adapter: &mut Adapter, request: &Value) -> Reply {
         Err(error) => return Reply::err(error),
     };
     let t = adapter.tolerances;
-    match plane_cut(&body, origin, unit, &t) {
-        Ok(None) => Reply::Ok(json!(0.0)),
-        Ok(Some((piece, faces))) => match faces_area(&piece, &faces, &t) {
-            Ok(area) => Reply::Ok(json!(area)),
-            Err(error) => Reply::err(error),
-        },
+    let area = plane_cut(&body, origin, unit, &t).and_then(|cuts| {
+        cuts.iter()
+            .map(|(piece, faces)| faces_area(piece, faces, &t))
+            .sum::<Result<f64, Refusal>>()
+    });
+    match area {
+        Ok(area) => Reply::Ok(json!(area)),
         Err(error) => Reply::err(error),
     }
 }
@@ -1362,15 +1377,29 @@ fn cmd_section(adapter: &mut Adapter, request: &Value) -> Reply {
         Err(error) => return Reply::err(error),
     };
     let t = adapter.tolerances;
-    let (piece, faces) = match plane_cut(&body, origin, unit, &t) {
-        Ok(Some(cut)) => cut,
-        Ok(None) => return Reply::Ok(json!([])),
-        Err(error) => return Reply::err(error),
-    };
+    let outlines = plane_cut(&body, origin, unit, &t).and_then(|cuts| {
+        let mut outlines = Vec::new();
+        for (piece, faces) in &cuts {
+            outlines.extend(cut_outline(piece, faces, tolerance)?);
+        }
+        Ok(outlines)
+    });
+    match outlines {
+        Ok(outlines) => Reply::Ok(json!(outlines)),
+        Err(error) => Reply::err(error),
+    }
+}
+
+/// The boundary of a cut's `faces` in `piece`, edge by edge.
+fn cut_outline(
+    piece: &Body,
+    faces: &[FaceId],
+    tolerance: f64,
+) -> Result<Vec<Vec<[f64; 3]>>, Refusal> {
     // The cut's boundary: the edges its faces use once between them; an
     // edge two of its faces share lies inside the cut.
     let mut uses: BTreeMap<u32, u32> = BTreeMap::new();
-    for &face in &faces {
+    for &face in faces {
         for loop_ in piece.topo().face_loops(face).unwrap_or(&[]) {
             for use_ in &loop_.uses {
                 *uses.entry(use_.edge.0).or_insert(0) += 1;
@@ -1382,28 +1411,23 @@ fn cmd_section(adapter: &mut Adapter, request: &Value) -> Reply {
         if count != 1 {
             continue;
         }
-        let geometry = match piece.edge(EdgeId(edge)) {
-            Ok(geometry) => geometry,
-            Err(error) => return Reply::err(Refusal::failed(format!("section: {error}"))),
-        };
+        let geometry = piece
+            .edge(EdgeId(edge))
+            .map_err(|error| Refusal::failed(format!("section: {error}")))?;
         if geometry.degenerated {
             continue;
         }
         let closed = piece.topo().edge_start(EdgeId(edge)) == piece.topo().edge_end(EdgeId(edge));
-        match polyline(&geometry.curve, geometry.range, tolerance) {
-            Ok(mut points) => {
-                // A whole closed curve ends on its first point.
-                if let (true, Some(&first)) = (closed, points.first())
-                    && let Some(last) = points.last_mut()
-                {
-                    *last = first;
-                }
-                pieces.push(points);
-            }
-            Err(error) => return Reply::err(error),
+        let mut points = polyline(&geometry.curve, geometry.range, tolerance)?;
+        // A whole closed curve ends on its first point.
+        if let (true, Some(&first)) = (closed, points.first())
+            && let Some(last) = points.last_mut()
+        {
+            *last = first;
         }
+        pieces.push(points);
     }
-    Reply::Ok(json!(pieces))
+    Ok(pieces)
 }
 
 fn cmd_split(adapter: &mut Adapter, request: &Value) -> Reply {
@@ -1540,6 +1564,18 @@ fn cmd_transform(adapter: &mut Adapter, request: &Value) -> Reply {
     match ocad_build::affine::similarity_body(&body, &similarity, &adapter.tolerances) {
         Ok(moved) => Reply::ok(adapter.store(moved)),
         Err(error) => Reply::err(transform_refusal(error)),
+    }
+}
+
+fn cmd_affine(adapter: &mut Adapter, request: &Value) -> Reply {
+    let mapped = adapter.solid(request, "s").and_then(|body| {
+        let (linear, translation) = placement_field(request, "matrix")?;
+        ocad_build::affine_body(&body, &linear, &translation, &adapter.tolerances)
+            .map_err(transform_refusal)
+    });
+    match mapped {
+        Ok(body) => Reply::ok(adapter.store(body)),
+        Err(error) => Reply::err(error),
     }
 }
 
@@ -1935,8 +1971,8 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "affine",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_affine,
     },
 ];
 
@@ -2481,6 +2517,7 @@ mod tests {
                 "display",
                 "raycast",
                 "transform",
+                "affine",
             ]
         );
         for name in SUPPORTED_FUNCTIONS {

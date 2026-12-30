@@ -1103,6 +1103,20 @@ pub fn classify_point_in_body(
     })
 }
 
+/// Whether `face` alone bounds a volume: it has edges, and each that is not
+/// a pole is run along twice.
+fn closes_on_itself(body: &Body, face: FaceId) -> bool {
+    let mut runs = std::collections::BTreeMap::new();
+    for loop_ in body.topo().face_loops(face).unwrap_or(&[]) {
+        for use_ in &loop_.uses {
+            if body.edge(use_.edge).is_ok_and(|edge| !edge.degenerated) {
+                *runs.entry(use_.edge).or_insert(0) += 1;
+            }
+        }
+    }
+    !runs.is_empty() && runs.values().all(|&count| count == 2)
+}
+
 /// Side classification for a one-face open solid (the halfspace form): the
 /// face's supporting surface divides space and the effective outward normal
 /// selects the material side. Closed one-face primitives (spheres, tori) are
@@ -1214,7 +1228,8 @@ pub fn classify_point_cached(
                 geometry.surface,
                 ocad_brep::Surface::Sphere(_) | ocad_brep::Surface::Torus(_)
             )
-        });
+        })
+        && !closes_on_itself(body, faces[0].face);
     if single_open_face {
         return halfspace_side_class(body, faces[0], p, t);
     }

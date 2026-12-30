@@ -2123,6 +2123,9 @@ pub struct SweptFaceDomain {
     sense: bool,
     period_u: Option<f64>,
     period_v: Option<f64>,
+    /// Whether the face is a spline closed on itself whose own parameter
+    /// curves tell the sides of its seam apart.
+    told_seam: bool,
     chains: Vec<Vec<(f64, f64, bool)>>,
     chain_edges: Vec<Vec<usize>>,
     chain_tol: Vec<(f64, f64)>,
@@ -2668,6 +2671,7 @@ impl SweptFaceDomain {
             sense: geometry.sense,
             period_u,
             period_v,
+            told_seam: told_seam && matches!(geometry.surface, Surface::Spline(_)),
             chains,
             chain_edges,
             chain_tol,
@@ -2716,6 +2720,20 @@ impl SweptFaceDomain {
                     query_v = vmax - edge;
                 }
             }
+        }
+        if self.told_seam {
+            // A point of the seam lies on the outline of the parameters but
+            // inside the face.
+            let inset = |x: f64, lo: f64, hi: f64| {
+                let edge = 1.0e-9 * (hi - lo);
+                if (lo - edge..=hi + edge).contains(&x) {
+                    x.clamp(lo + edge, hi - edge)
+                } else {
+                    x
+                }
+            };
+            query_u = inset(query_u, umin, umax);
+            query_v = inset(query_v, vmin, vmax);
         }
         (query_u, query_v)
     }
@@ -2807,7 +2825,7 @@ impl SweptFaceDomain {
     /// of the boundary chain (the reference's boundary sampling points).
     /// A direction that grazes a boundary sample or curve is skipped.
     fn exact_ray_classify(&self, u: f64, v: f64) -> Option<bool> {
-        if self.period_u.is_some() || self.period_v.is_some() {
+        if self.period_u.is_some() || self.period_v.is_some() || self.told_seam {
             return None;
         }
         let mut directions: Vec<(f64, f64)> = vec![(1.0, 0.0), (0.0, 1.0)];

@@ -18,10 +18,9 @@ use ocad_topo::{EdgeId, FaceId, ShellId, SolidId, VertexId};
 use ocad_topoalgo::{DomainSide, body_bounds_tight, ray_face_hits, surface_to_uv};
 
 use crate::boolean::BoolOp;
-use crate::delete::{
-    Made, Room, height, on_face, run, samples_of, solids_of, unsupported, volume_of,
-};
+use crate::delete::{Made, Room, height, on_face, run, samples_of, unsupported, volume_of};
 use crate::operations::OperationError;
+use crate::solids::solids_of;
 
 fn invalid(reason: &str) -> OperationError {
     OperationError::InvalidInput {

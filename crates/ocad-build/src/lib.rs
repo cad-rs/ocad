@@ -21,6 +21,7 @@ pub mod edge_curve;
 pub mod nurbs;
 pub mod prim;
 mod scale;
+mod seam;
 
 pub use affine::{TransformError, affine_body, similarity_body};
 pub use edge_curve::{EdgeCurve, Ranged};

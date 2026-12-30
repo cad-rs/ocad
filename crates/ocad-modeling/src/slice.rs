@@ -114,6 +114,8 @@ enum ResolvedTool {
 }
 
 /// Slices a closed solid with a directed tool and returns the requested side(s).
+///
+/// A plane also slices a body of several solids, each by itself.
 pub fn slice(
     body: &Body,
     tool: SliceTool<'_>,
@@ -128,6 +130,9 @@ pub fn slice(
         return Err(SliceError::InvalidResult {
             reason: "invalid tolerances",
         });
+    }
+    if let (2.., SliceTool::Plane { origin, normal }) = (body.topo().len_solids(), &tool) {
+        return slice_each(body, *origin, *normal, keep, tolerances);
     }
     validate_input_solid(body, tolerances)?;
     let original_volume = total_solid_volume(body, tolerances)?;
@@ -160,6 +165,57 @@ pub fn slice(
         Keep::Both => (Some(front), Some(behind)),
     };
     Ok(SliceResult { front, behind })
+}
+
+/// Slices each solid of `body` by one plane; a solid the plane misses goes
+/// whole to its side.
+fn slice_each(
+    body: &Body,
+    origin: Point3<f64>,
+    normal: Vector3<f64>,
+    keep: Keep,
+    tolerances: &Tolerances,
+) -> Result<SliceResult, SliceError> {
+    let (mut front, mut behind) = (Vec::new(), Vec::new());
+    let mut divided = false;
+    let solids = crate::solids::solids_of(body, tolerances).map_err(|_| SliceError::NotSolid)?;
+    for solid in solids {
+        let tool = SliceTool::Plane { origin, normal };
+        match slice(&solid, tool, Keep::Both, tolerances) {
+            Ok(halves) => {
+                divided = true;
+                front.extend(halves.front);
+                behind.extend(halves.behind);
+            }
+            Err(SliceError::ToolDoesNotDivide) => {
+                let bounds = ocad_topoalgo::body_bounds(&solid).ok_or(SliceError::NotSolid)?;
+                let centre = nalgebra::center(&bounds.min, &bounds.max);
+                if (centre - origin).dot(&normal) > 0.0 {
+                    front.push(solid);
+                } else {
+                    behind.push(solid);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    if !divided && (front.is_empty() || behind.is_empty()) {
+        return Err(SliceError::ToolDoesNotDivide);
+    }
+    let gathered = |parts: Vec<Body>| {
+        if parts.is_empty() {
+            return Ok(None);
+        }
+        crate::solids::gathered(&parts, tolerances)
+            .map(Some)
+            .map_err(|_| SliceError::InvalidResult {
+                reason: "the halves of several solids cannot be put together",
+            })
+    };
+    Ok(SliceResult {
+        front: gathered(front)?.filter(|_| keep != Keep::Behind),
+        behind: gathered(behind)?.filter(|_| keep != Keep::Front),
+    })
 }
 
 fn validate_input_solid(body: &Body, _tolerances: &Tolerances) -> Result<(), SliceError> {

@@ -70,7 +70,23 @@ pub fn nurbs_convert_body(body: &Body, tolerances: &Tolerances) -> Result<Body, 
             linear: geometry.tolerance,
             ..*tolerances
         };
-        out.add_face(surface, geometry.sense, loops, &shape_tolerances)?;
+        let sense = geometry.sense != turns_over(&geometry.surface);
+        let own_range = |edge| body.edge(edge).ok().map(|geometry| geometry.range);
+        let told =
+            crate::seam::seam_pcurves(body, face, (&surface, sense), own_range).filter(|pcurves| {
+                let near = tolerances.linear.max(1.0e-7);
+                crate::seam::follow_their_edges(&out.body, &surface, pcurves, near)
+            });
+        let made = out.add_face(surface, sense, loops, &shape_tolerances)?;
+        for pcurve in told.into_iter().flatten() {
+            out.add_face_pcurve_with_sense(
+                made,
+                pcurve.edge,
+                pcurve.curve,
+                pcurve.range,
+                pcurve.sense,
+            )?;
+        }
     }
     for i in 0..topo.len_shells() {
         let shell = ocad_topo::ShellId(i as u32);
@@ -102,7 +118,7 @@ fn reject(e: ocad_geom::GeomError) -> BuildError {
 }
 
 /// One edge curve's spline form over the edge's own range.
-fn convert_edge_curve(curve: &Curve3, range: (f64, f64)) -> Result<Curve3, BuildError> {
+pub(crate) fn convert_edge_curve(curve: &Curve3, range: (f64, f64)) -> Result<Curve3, BuildError> {
     match curve {
         Curve3::Line(line) => {
             let spline: BSplineCurve =
@@ -126,10 +142,24 @@ fn convert_edge_curve(curve: &Curve3, range: (f64, f64)) -> Result<Curve3, Build
     }
 }
 
+/// Whether the normal turns over when `surface` is written by its parameters.
+/// An axial carrier's normal points away from its axis or centre whatever its
+/// frame; the parameters of a left-handed frame give the opposite one.
+pub(crate) fn turns_over(surface: &Surface) -> bool {
+    let left = |x: Vector3<f64>, y: Vector3<f64>, z: Vector3<f64>| x.cross(&y).dot(&z) < 0.0;
+    match surface {
+        Surface::Cylinder(s) => left(s.x_dir(), s.y_dir(), s.axis()),
+        Surface::Cone(s) => left(s.x_dir(), s.y_dir(), s.axis()),
+        Surface::Sphere(s) => left(s.x_dir(), s.y_dir(), s.z_dir()),
+        Surface::Torus(s) => left(s.x_dir(), s.y_dir(), s.z_dir()),
+        _ => false,
+    }
+}
+
 /// One face surface's spline form. Planar faces read their UV rectangle
 /// off the boundary; axial faces read their height window the same way;
 /// full quadrics convert over their natural domains.
-fn convert_face_surface(
+pub(crate) fn convert_face_surface(
     body: &Body,
     face: FaceId,
     surface: &Surface,
@@ -343,6 +373,17 @@ mod tests {
             // The analytic twin's ranges must survive: parameterization
             // preservation is what converted pave parameters ride on.
             assert_eq!(geometry.range, box_.edge(edge).unwrap().range);
+        }
+    }
+
+    #[test]
+    fn a_left_handed_wall_turns_its_face_over() {
+        // The cone narrowing upwards has its axis down on an upright frame.
+        for (r1, r2, turned) in [(2.0, 0.5, true), (0.5, 2.0, false)] {
+            let cone = prim::cone_solid(r1, r2, 3.0).unwrap();
+            let converted = nurbs_convert_body(&cone, &Tolerances::spike()).unwrap();
+            let sense = |body: &Body| body.face(ocad_topo::FaceId(0)).unwrap().sense;
+            assert_eq!(sense(&cone) != sense(&converted), turned);
         }
     }
 
