@@ -1434,6 +1434,10 @@ pub fn chamfer(
             face: None,
         })
         .collect();
+    let chain = riding::chained(body, &requests);
+    if chain.len() > requests.len() {
+        return chamfer_edges(body, &chain, tolerances);
+    }
     crate::blend_fit::check_self_touching(body, edges, tolerances)?;
     crate::blend_fit::check_chamfer_contacts(body, &requests, tolerances)?;
     let normalized = normalized_trimmed_body(body);
@@ -1476,6 +1480,9 @@ pub fn chamfer_edges(
     for request in requests {
         validate_chamfer_spec(request.spec)?;
     }
+    let chain = riding::chained(body, requests);
+    let runs_on = chain.len() > requests.len();
+    let requests = &chain[..];
     let named: Vec<EdgeId> = requests.iter().map(|request| request.edge).collect();
     crate::blend_fit::check_self_touching(body, &named, tolerances)?;
     crate::blend_fit::check_chamfer_contacts(body, requests, tolerances)?;
@@ -1484,6 +1491,15 @@ pub fn chamfer_edges(
     let planar_tol = 1.0e-6 * scale_of(base_target).max(1.0);
     let planarized = normalized_planar_body(base_target, planar_tol);
     let target = planarized.as_ref().unwrap_or(base_target);
+    let round = requests.iter().any(|request| {
+        body.edge(request.edge)
+            .is_ok_and(|edge| !matches!(blend_bare_curve(&edge.curve), Curve3::Line(_)))
+    });
+    if (runs_on || round || requests.len() > 1)
+        && let Some(result) = riding::try_chamfer(target, requests, tolerances)
+    {
+        return Ok(result);
+    }
     // Bare shells have no volume for the boolean cutter paths; the stripe
     // path rebuilds them by face splitting and declines outside its scope.
     if let Some(result) = crate::chamfer_stripe::try_stripe_chamfer(target, requests, tolerances)

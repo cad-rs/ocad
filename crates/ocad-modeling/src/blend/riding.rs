@@ -195,6 +195,20 @@ impl Piece {
         foot.map_or(ends, |foot| ends.min((point - foot).norm()))
     }
 
+    /// The point a straight `distance` from its start.
+    fn at_distance(&self, distance: f64) -> Option<Point2<f64>> {
+        if self.turning().is_none() {
+            return Some(self.start + self.way * distance);
+        }
+        let about = Trace::Circle {
+            center: self.start,
+            radius: distance,
+            inside: true,
+        };
+        let points = self.trace.crossings(&about).into_iter();
+        points.min_by(|a, b| self.place(*a).total_cmp(&self.place(*b)))
+    }
+
     /// The way it runs at `point`.
     fn heading(&self, point: Point2<f64>) -> Option<Vector2<f64>> {
         let Some((center, _, side)) = self.turning() else {
@@ -220,7 +234,9 @@ struct Roll {
     sides: [Vec<Piece>; 2],
     rests: [Rest; 2],
     corner: Point2<f64>,
-    center: Point2<f64>,
+    /// The ball's centre and radius, or none where a chamfer runs straight
+    /// from side to side.
+    ball: Option<(Point2<f64>, f64)>,
     faces: [FaceId; 2],
 }
 
@@ -451,7 +467,7 @@ fn roll(
         sides,
         rests,
         corner,
-        center,
+        ball: Some((center, radius)),
         faces,
     })
 }
@@ -480,11 +496,23 @@ pub(super) fn try_riding(
     {
         return None;
     }
+    made(body, &chain, &rolls, tol, t)
+}
+
+/// The solid with what each roll leaves cut from it, or joined to it.
+fn made(
+    body: &Body,
+    chain: &BTreeSet<EdgeId>,
+    rolls: &[(EdgeId, Roll)],
+    tol: f64,
+    t: &Tolerances,
+) -> Option<Body> {
+    let convex = rolls.first()?.1.convex;
     let before = crate::delete::volume_of(body, t).ok()?;
     let (mut result, mut most) = (body.clone(), 0.0);
     let op = if convex { BoolOp::Cut } else { BoolOp::Fuse };
-    for (edge, roll) in &rolls {
-        let (tool, volume) = swept(body, &chain, *edge, roll, radius, tol, t)?;
+    for (edge, roll) in rolls {
+        let (tool, volume) = swept(body, chain, *edge, roll, tol, t)?;
         most += volume;
         result = crate::builder::boolean_with_builder(op, &result, &tool, t).ok()?;
     }
@@ -500,6 +528,147 @@ pub(super) fn try_riding(
     }
     validate_result_like(&result, body, t).ok()?;
     Some(result)
+}
+
+/// The widest turn a chamfer's chain runs on through.
+const CHAIN_ANGLE: f64 = PI / 36.0;
+
+/// The requests, and one more for every edge the chamfer runs on along: at
+/// each end the next edge nearest in direction that turns the same way, its
+/// distances measured on the faces that carry on from the first edge's.
+pub(super) fn chained(body: &Body, requests: &[ChamferRequest]) -> Vec<ChamferRequest> {
+    let beside = faces::sides(body);
+    let mut all = requests.to_vec();
+    let mut k = 0;
+    while let Some(&request) = all.get(k) {
+        k += 1;
+        let sided = !matches!(request.spec, ChamferSpec::Symmetric(_));
+        if sided && request.face.is_none() {
+            continue;
+        }
+        for vertex in ends(body, request.edge).into_iter().flatten() {
+            let Some((edge, face)) = onward(body, &beside, &request, vertex) else {
+                continue;
+            };
+            if all.iter().all(|other| other.edge != edge) {
+                let face = if sided { face } else { None };
+                let spec = request.spec;
+                all.push(ChamferRequest { edge, spec, face });
+            }
+        }
+    }
+    all
+}
+
+/// The edge a chamfer runs on along past `vertex`, and its reference face.
+fn onward(
+    body: &Body,
+    beside: &BTreeMap<EdgeId, BTreeSet<FaceId>>,
+    request: &ChamferRequest,
+    vertex: VertexId,
+) -> Option<(EdgeId, Option<FaceId>)> {
+    let convex = faces::turns_out(body, request.edge, beside)?;
+    let way = -leaving(body, request.edge, vertex)?;
+    let mut best: Option<(f64, EdgeId)> = None;
+    for &other in beside.keys() {
+        if other == request.edge
+            || !ends(body, other).is_some_and(|ends| ends.contains(&vertex))
+            || faces::turns_out(body, other, beside) != Some(convex)
+        {
+            continue;
+        }
+        let turn = leaving(body, other, vertex)?.angle(&way);
+        if turn < CHAIN_ANGLE && best.is_none_or(|(least, _)| turn < least) {
+            best = Some((turn, other));
+        }
+    }
+    let edge = best?.1;
+    let point = body.point(vertex).ok()?;
+    let normal = |face| ocad_topoalgo::face_normal_at(body, face, point);
+    let face = request.face.and_then(|face| {
+        let from = normal(face)?;
+        let near = |&face: &FaceId| normal(face).map_or(PI, |n| n.angle(&from));
+        let pair = beside.get(&edge)?.iter().copied();
+        pair.min_by(|a, b| near(a).total_cmp(&near(b)))
+    });
+    Some((edge, face))
+}
+
+/// Chamfers a tangent chain of straight and round edges piece by piece;
+/// `None` where an edge or its faces are of another kind.
+pub(super) fn try_chamfer(
+    body: &Body,
+    requests: &[ChamferRequest],
+    t: &Tolerances,
+) -> Option<Body> {
+    if body.topo().len_solids() != 1 {
+        return None;
+    }
+    let tol = match_tol(t, scale_of(body));
+    let beside = faces::sides(body);
+    let named: Vec<EdgeId> = requests.iter().map(|request| request.edge).collect();
+    let chain = grown(body, &beside, &named)?;
+    if chain.len() != named.len() {
+        return None;
+    }
+    let rolls = requests
+        .iter()
+        .map(|request| Some((request.edge, bevel(body, &beside, request, tol)?)))
+        .collect::<Option<Vec<_>>>()?;
+    let convex = rolls.first()?.1.convex;
+    if rolls.iter().any(|(_, roll)| roll.convex != convex) {
+        return None;
+    }
+    made(body, &chain, &rolls, tol, t)
+}
+
+/// A chamfer's section, each contact its straight distance from the edge.
+fn bevel(
+    body: &Body,
+    beside: &BTreeMap<EdgeId, BTreeSet<FaceId>>,
+    request: &ChamferRequest,
+    tol: f64,
+) -> Option<Roll> {
+    let edge = request.edge;
+    let section = Section::of(body, edge, tol)?;
+    let faces: Vec<FaceId> = beside.get(&edge)?.iter().copied().collect();
+    let faces: [FaceId; 2] = faces.try_into().ok()?;
+    let distances = match request.spec {
+        ChamferSpec::Symmetric(d) => [d, d],
+        ChamferSpec::TwoDistances(a, b) if request.face == Some(faces[0]) => [a, b],
+        ChamferSpec::TwoDistances(a, b) if request.face == Some(faces[1]) => [b, a],
+        _ => return None,
+    };
+    let convex = faces::turns_out(body, edge, beside)?;
+    let side = |k: usize| {
+        let from = (edge, faces[k]);
+        let pieces = follow(body, beside, &section, from, convex, (distances[k], tol))?;
+        let first = pieces.first()?;
+        let mut point = first.at_distance(distances[k])?;
+        if matches!(section.run, Run::Turn { .. }) && point.x < 0.0 {
+            // As far as the axis, and no further.
+            if point.x < -tol {
+                return None;
+            }
+            point.x = 0.0;
+        }
+        let rest = Rest {
+            piece: 0,
+            point,
+            on_rim: false,
+        };
+        first.holds(point, tol).then_some((pieces, rest))
+    };
+    let ((first, a), (second, b)) = (side(0)?, side(1)?);
+    Some(Roll {
+        corner: first[0].start,
+        section,
+        convex,
+        sides: [first, second],
+        rests: [a, b],
+        ball: None,
+        faces,
+    })
 }
 
 /// The named edges and those that run on from them without a corner.
@@ -561,11 +730,10 @@ fn swept(
     chain: &BTreeSet<EdgeId>,
     edge: EdgeId,
     roll: &Roll,
-    radius: f64,
     tol: f64,
     t: &Tolerances,
 ) -> Option<(Body, f64)> {
-    let mut margin = 0.25 * radius;
+    let mut margin = f64::INFINITY;
     for (pieces, rest) in roll.sides.iter().zip(&roll.rests) {
         for (k, piece) in pieces[..=rest.piece].iter().enumerate() {
             let end = if k == rest.piece {
@@ -580,15 +748,7 @@ fn swept(
         }
     }
     let grown = [grown_side(roll, 0, margin)?, grown_side(roll, 1, margin)?];
-    let [first, second] = roll.rests.map(|rest| rest.point);
-    let start = angle_of(second - roll.center);
-    let mut sweep = wrapped(angle_of(first - roll.center) - start);
-    // The way round that passes the edge.
-    let middle = start + 0.5 * sweep - angle_of(roll.corner - roll.center);
-    if wrapped(middle).abs() > 0.5 * sweep.abs() + 1.0e-9 {
-        sweep -= TAU * sweep.signum();
-    }
-    let ball = arc(roll.center, radius, start, sweep)?;
+    let front = front(roll)?;
 
     let mut loop_ = Vec::new();
     loop_.extend(grown[0].iter().cloned());
@@ -601,7 +761,7 @@ fn swept(
             .map(reversed)
             .collect::<Option<Vec<_>>>()?,
     );
-    loop_.push(ball.0.clone());
+    loop_.push(front.clone());
 
     // The section's own outline, for what the sweep should change.
     let mut outline = Vec::new();
@@ -623,7 +783,7 @@ fn swept(
         .map(reversed)
         .collect::<Option<_>>()?;
     boundary.extend(outline[0].iter().cloned());
-    boundary.push(reversed(&ball.0)?);
+    boundary.push(reversed(&front)?);
     let (area, moment) = measure(&boundary)?;
 
     let [from, to] = ends(body, edge)?;
@@ -672,6 +832,22 @@ fn swept(
     }
 }
 
+/// The section of the new face, from the second side to the first.
+fn front(roll: &Roll) -> Option<Curve2> {
+    let [first, second] = roll.rests.map(|rest| rest.point);
+    let Some((center, radius)) = roll.ball else {
+        return Some(segment(second, first)?.0);
+    };
+    let start = angle_of(second - center);
+    let mut sweep = wrapped(angle_of(first - center) - start);
+    // The way round that passes the edge.
+    let middle = start + 0.5 * sweep - angle_of(roll.corner - center);
+    if wrapped(middle).abs() > 0.5 * sweep.abs() + 1.0e-9 {
+        sweep -= TAU * sweep.signum();
+    }
+    Some(arc(center, radius, start, sweep)?.0)
+}
+
 fn wrapped(angle: f64) -> f64 {
     angle - TAU * ((angle + PI) / TAU).floor()
 }
@@ -690,6 +866,10 @@ fn grown_side(roll: &Roll, k: usize, margin: f64) -> Option<Vec<Curve2>> {
     let away = |piece: &Piece, p: Point2<f64>| Some(piece.trace.outward(p)? * sign);
     let last = &pieces[rest.piece];
     let mut from = rest.point + away(last, rest.point)? * margin;
+    if matches!(roll.section.run, Run::Turn { .. }) && rest.point.x <= 0.0 {
+        // Leaves the axis at once: a part turn has no side along it.
+        from -= last.way * margin;
+    }
     if rest.on_rim {
         // Halfway between the two faces at the rim.
         let next = pieces.get(rest.piece + 1).map(|next| next.way)?;
