@@ -588,12 +588,20 @@ fn revolution_face_volume(
     for loop_ in loops {
         let mut cursor: Option<f64> = None;
         let mut loop_start: Option<f64> = None;
-        // The pole the loop starts at, and whether one just passed had an edge.
-        let mut from_pole: Option<(f64, bool)> = None;
-        let mut told = false;
+        // The pole the loop starts at, and the sense of the pole edge just passed.
+        let mut from_pole: Option<(f64, bool, Option<bool>)> = None;
+        let mut pole_edge: Option<bool> = None;
+        let only_poles = loop_
+            .uses
+            .iter()
+            .all(|use_| body.edge(use_.edge).is_ok_and(|edge| edge.degenerated));
         let mut integral = 0.0;
         for use_ in &loop_.uses {
             let edge = body.edge(use_.edge).map_err(|_| MeasureError::Missing)?;
+            if edge.degenerated && !only_poles {
+                pole_edge = Some(use_.sense.is_forward());
+                continue;
+            }
             if edge.degenerated {
                 let p = edge
                     .curve
@@ -609,14 +617,13 @@ fn revolution_face_volume(
                     loop_start = Some(anchor);
                 }
                 cursor = Some(anchor + jump);
-                told = true;
                 continue;
             }
             let forward = use_.sense.is_forward();
             let (pa, _) = crate::domain::traversal_endpoints(&edge.curve, edge.range, forward)
                 .map_err(domain_map)?;
             let (ura, _) = surface_to_uv(&parameterized, pa).map_err(domain_map)?;
-            let near_a = crate::domain::on_revolution_axis(&parameterized, pa);
+            let near_a = crate::domain::ends_at_pole(&parameterized, pa);
             let initial_u = match cursor {
                 Some(current) if near_a => current,
                 Some(current) => nearest(ura, current),
@@ -664,11 +671,10 @@ fn revolution_face_volume(
                 if cursor.is_none() {
                     previous_u = u;
                     loop_start = Some(u);
-                    from_pole = Some((v, near > v));
-                } else if told {
-                    previous_u = nearest(u, initial_u);
+                    from_pole = Some((v, near > v, pole_edge.take()));
                 } else {
-                    let turn = crate::domain::turn_at_pole(initial_u, u, near > v, sense);
+                    let edge = pole_edge.take();
+                    let turn = crate::domain::turn_at_pole(initial_u, u, near > v, sense, edge);
                     previous_u = initial_u + turn;
                 }
                 if cursor.is_some() {
@@ -699,7 +705,7 @@ fn revolution_face_volume(
             }
             let (_, pb) = crate::domain::traversal_endpoints(&edge.curve, edge.range, forward)
                 .map_err(domain_map)?;
-            let last_u = if crate::domain::on_revolution_axis(&parameterized, pb) {
+            let last_u = if crate::domain::ends_at_pole(&parameterized, pb) {
                 nodes
                     .last()
                     .and_then(|&(beside, _)| azimuth_at_axis(end, beside, -ahead))
@@ -708,12 +714,9 @@ fn revolution_face_volume(
             };
             previous_u = last_u.map_or(previous_u, |u| nearest(u, previous_u));
             cursor = Some(previous_u);
-            told = false;
         }
-        if let (Some((v, above)), Some(start), Some(end), false) =
-            (from_pole, loop_start, cursor, told)
-        {
-            let turn = crate::domain::turn_at_pole(end, start, above, sense);
+        if let (Some((v, above, edge)), Some(start), Some(end)) = (from_pole, loop_start, cursor) {
+            let turn = crate::domain::turn_at_pole(end, start, above, sense, pole_edge.or(edge));
             integral += antiderivative(v)? * turn;
             cursor = Some(end + turn);
         }

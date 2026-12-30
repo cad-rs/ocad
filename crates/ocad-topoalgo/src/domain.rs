@@ -2403,6 +2403,29 @@ impl SweptFaceDomain {
         if !Self::carries(&surface, body, face) {
             return Err(DomainError::Unsupported);
         }
+        Self::outlined(body, face)
+    }
+
+    /// The longitudes a turned face lies between where its outline
+    /// passes a pole: beside the meridians alone, those of the two sides of
+    /// them cannot be told apart.
+    pub(crate) fn longitudes_past_a_pole(body: &Body, face: FaceId) -> Option<(f64, f64)> {
+        let surface = &body.face(face).ok()?.surface;
+        if !matches!(surface, Surface::Revolution(_)) {
+            return None;
+        }
+        let outline = Self::outlined(body, face).ok()?;
+        let passes = outline.chains.iter().flatten().any(|sample| sample.2);
+        let (lo, hi) = outline.u_bounds;
+        let tau = std::f64::consts::TAU;
+        let turns = (lo / tau + 1.0e-9).floor() * tau;
+        let within = hi - lo < tau - 1.0e-6;
+        (passes && lo.is_finite() && within).then_some((lo - turns, hi - turns))
+    }
+
+    fn outlined(body: &Body, face: FaceId) -> Result<Self, DomainError> {
+        let geometry = body.face(face).map_err(|_| DomainError::Missing)?;
+        let surface = geometry.surface.clone();
         // The periodic axes: a revolution turns the full u circle, an
         // extrusion is u-periodic exactly when its basis curve is closed
         // (the rim-circle wall), and a torus is periodic in both angles.
@@ -2641,6 +2664,19 @@ impl SweptFaceDomain {
                         let back = matches!(surface, Surface::Revolution(_) | Surface::Cone(_))
                             && arrived_by == Some(false);
                         turns += if back { -1.0 } else { 1.0 };
+                    }
+                    // Between two meridians of a turned face the side the face
+                    // lies on tells the way round the pole.
+                    let turned = matches!(surface, Surface::Revolution(_));
+                    let apart = (frac - frac.round()).abs() > 1.0e-6;
+                    if turned
+                        && last.2
+                        && apart
+                        && let Some(inside) = branched.iter().find(|s| !s.2)
+                    {
+                        let above = inside.1 > last.1;
+                        let turn = turn_at_pole(last.0, first_pu, above, geometry.sense, None);
+                        turns = ((last.0 + turn - first_pu) / p).round();
                     }
                     let shift = turns * p;
                     if shift.abs() > 1.0e-9 {
@@ -4028,21 +4064,33 @@ pub fn on_revolution_axis(surface: &Surface, p: Point3<f64>) -> bool {
     revolution_axis_radius(surface, p).is_some_and(|rho| rho <= 1.0e-10 * (1.0 + p.coords.norm()))
 }
 
+/// Whether an edge that ends at `p` ends at a pole: a fitted curve's end is off
+/// the axis by its fit, and its own longitude means nothing there.
+pub(crate) fn ends_at_pole(surface: &Surface, p: Point3<f64>) -> bool {
+    revolution_axis_radius(surface, p).is_some_and(|rho| rho <= 1.0e-7)
+}
+
 /// How far the longitude turns at a pole where an outline comes in at `from`
 /// and leaves at `to`. The face lies on the outline's left, so the way round
 /// follows from whether it lies `above` the pole in `v`; the nearer way would
-/// be a guess at half a turn and wrong beyond it.
-pub(crate) fn turn_at_pole(from: f64, to: f64, above: bool, sense: bool) -> f64 {
+/// be a guess at half a turn and wrong beyond it. Where both ends are one
+/// longitude, a pole edge's sense in `edge` tells a whole turn from none.
+pub(crate) fn turn_at_pole(
+    from: f64,
+    to: f64,
+    above: bool,
+    sense: bool,
+    edge: Option<bool>,
+) -> f64 {
     let tau = std::f64::consts::TAU;
     let way = if above == sense { 1.0 } else { -1.0 };
     let turn = ((to - from) * way).rem_euclid(tau);
-    if turn < 1.0e-6 {
-        turn * way
-    } else if tau - turn < 1.0e-6 {
-        (turn - tau) * way
-    } else {
-        turn * way
+    if turn > 1.0e-6 && tau - turn > 1.0e-6 {
+        return turn * way;
     }
+    let slip = if turn > 1.0 { turn - tau } else { turn };
+    let whole = edge.map_or(0.0, |forward| if forward { tau } else { -tau });
+    slip * way + whole
 }
 
 /// A single pole parameter of `surface`, when exactly one end of the
@@ -4249,13 +4297,18 @@ pub fn swept_loop_density_integral(
     let mut by_parts = 0.0;
     let mut cursor: Option<f64> = None;
     let mut loop_start: Option<f64> = None;
-    // The pole a loop starts at, and whether one just passed had an edge.
-    let mut from_pole: Option<(f64, bool)> = None;
-    let mut told = false;
+    // The pole a loop starts at, and the sense of the pole edge just passed.
+    let mut from_pole: Option<(f64, bool, Option<bool>)> = None;
+    let mut pole_edge: Option<bool> = None;
+    let only_poles = uses
+        .iter()
+        .all(|use_| body.edge(use_.edge).is_ok_and(|edge| edge.degenerated));
     for use_ in uses {
         let edge_geometry = body.edge(use_.edge).map_err(|_| DomainError::Missing)?;
         if edge_geometry.degenerated {
-            if revolution {
+            if revolution && !only_poles {
+                pole_edge = Some(use_.sense.is_forward());
+            } else if revolution {
                 // A pole edge is a collapsed latitude arc: in UV it spans
                 // the face's angular reach at the pole's v, signed by its
                 // traversal (a partial revolution must not take a full turn).
@@ -4274,7 +4327,6 @@ pub fn swept_loop_density_integral(
                     loop_start = Some(anchor);
                 }
                 cursor = Some(anchor + jump);
-                told = true;
             }
             continue;
         }
@@ -4282,8 +4334,8 @@ pub fn swept_loop_density_integral(
         let (pa, pb) = traversal_endpoints(&edge_geometry.curve, edge_geometry.range, forward)?;
         let (ura, va) = surface_to_uv(&surface, pa)?;
         let (urb, vb) = surface_to_uv(&surface, pb)?;
-        let near_a = revolution && on_revolution_axis(&surface, pa);
-        let near_b = revolution && on_revolution_axis(&surface, pb);
+        let near_a = revolution && ends_at_pole(&surface, pa);
+        let near_b = revolution && ends_at_pole(&surface, pb);
         // The unwrapped u pair: a circle's advance follows its parameter
         // span signed by the winding around the carrier axis (the
         // cylinder walk's rule); other pieces take the nearest branches.
@@ -4398,17 +4450,14 @@ pub fn swept_loop_density_integral(
                         // point, whose own azimuth is undefined; the branch
                         // jump to the curve's interior angle is part of the
                         // boundary integral.
-                        if revolution && near_a && !told {
-                            if cursor.is_some() {
-                                let turn = turn_at_pole(ua, raw_u, v > va, geometry.sense);
-                                acc += table.at(va) * turn;
-                                turned = turn - (u - ua);
-                            } else {
-                                loop_start = Some(u);
-                                from_pole = Some((va, v > va));
-                            }
-                        } else if revolution && near_a && cursor.is_some() {
-                            acc += table.at(va) * (u - ua);
+                        if revolution && near_a && cursor.is_some() {
+                            let edge = pole_edge.take();
+                            let turn = turn_at_pole(ua, raw_u, v > va, geometry.sense, edge);
+                            acc += table.at(va) * turn;
+                            turned = turn - (u - ua);
+                        } else if revolution && near_a {
+                            loop_start = Some(u);
+                            from_pole = Some((va, v > va, pole_edge.take()));
                         }
                     }
                     let u = u + std::mem::take(&mut turned);
@@ -4449,12 +4498,10 @@ pub fn swept_loop_density_integral(
             }
         };
         cursor = Some(cursor_end);
-        told = false;
         integral += contribution;
     }
-    if let (Some((v, above)), Some(start), Some(end), false) = (from_pole, loop_start, cursor, told)
-    {
-        let turn = turn_at_pole(end, start, above, geometry.sense);
+    if let (Some((v, above, edge)), Some(start), Some(end)) = (from_pole, loop_start, cursor) {
+        let turn = turn_at_pole(end, start, above, geometry.sense, pole_edge.or(edge));
         integral += table.at(v) * turn;
         cursor = Some(end + turn);
     }

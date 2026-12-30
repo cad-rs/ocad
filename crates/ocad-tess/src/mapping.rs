@@ -165,6 +165,8 @@ impl<'a> SurfaceEval<'a> {
                 return (d - along * s.axis()).norm() <= 1e-9 * (1.0 + along.abs());
             }
             Surface::Sphere(s) => (s.center(), s.z_dir(), 1.0 + s.radius()),
+            // Fitted meridians end beside the axis, by their fit.
+            Surface::Revolution(s) => (s.origin, s.dir, 100.0),
             _ => return false,
         };
         let d = pos - origin;

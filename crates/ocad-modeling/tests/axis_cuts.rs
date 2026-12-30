@@ -98,6 +98,31 @@ fn a_half_cut_through_its_axis_again_leaves_a_wedge() {
     }
 }
 
+/// The half's quarter faces lie at any turn of the longitude, one of them past
+/// the whole turn.
+#[test]
+fn a_half_lemon_at_any_turn_is_cut_by_slanting_planes() {
+    let lemon = lemon();
+    let all = volume(&lemon);
+    for degrees in [0.0_f64, 35.0, 90.0, 180.0, 270.0] {
+        let turn = Rotation3::from_axis_angle(&Vector3::z_axis(), degrees.to_radians());
+        let tool = ocad_build::transformed_body(
+            &half_space(),
+            &Rigid3::new(turn.into_inner(), Vector3::zeros()),
+        );
+        let half = boolean(BoolOp::Common, &lemon, &tool, &TOL).unwrap();
+        for normal in [[-0.406, 0.0179, -0.9136], [1.0, 0.3, 1.0]] {
+            let tool = SliceTool::Plane {
+                origin: Point3::origin(),
+                normal: turn * Vector3::from(normal),
+            };
+            let cut = slice(&half, tool, Keep::Both, &TOL).unwrap();
+            let sum = volume(cut.front.as_ref().unwrap()) + volume(cut.behind.as_ref().unwrap());
+            close(sum, all / 2.0);
+        }
+    }
+}
+
 #[test]
 fn half_a_torus_is_cut_by_slanting_planes() {
     for (major, minor, normal) in [

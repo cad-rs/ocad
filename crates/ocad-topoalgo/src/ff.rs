@@ -81,6 +81,7 @@ impl Domain {
                     | ocad_brep::Surface::Cone(_)
                     | ocad_brep::Surface::Sphere(_)
                     | ocad_brep::Surface::Torus(_)
+                    | ocad_brep::Surface::Revolution(_)
             )
         {
             u = wrap(u, self.u0, self.u1);
@@ -579,7 +580,11 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
                 }
                 us.sort_by(f64::total_cmp);
                 us.dedup_by(|a, b| (*a - *b).abs() <= 1.0e-12);
-                if us.len() == 1 {
+                if let Some((from, to)) =
+                    crate::domain::SweptFaceDomain::longitudes_past_a_pole(body, fid)
+                {
+                    (from, to, vmin, vmax)
+                } else if us.len() == 1 {
                     (us[0], us[0], vmin, vmax)
                 } else {
                     let mut best_gap = -1.0;

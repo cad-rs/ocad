@@ -7215,13 +7215,15 @@ fn normalize_face_cycles(cycles: &mut Vec<Cycle>, t: &Tolerances) {
 
 /// The longitudes `joints` of a pole's cuts, each moved by whole periods into
 /// the stretch of `delta` from `from`; `None` unless they follow each other
-/// along it.
+/// along it, apart from its ends and one another.
 fn pole_places(joints: &[f64], from: f64, delta: f64, period: f64) -> Option<Vec<f64>> {
+    /// Below this a stretch of the pole is no width at all, radians.
+    const SLACK: f64 = 1.0e-6;
     let mut reached = 0.0;
     let mut places = Vec::with_capacity(joints.len());
     for joint in joints {
         let along = ((joint - from) * delta.signum()).rem_euclid(period);
-        if along <= reached || along >= delta.abs() {
+        if along <= reached + SLACK || along >= delta.abs() - SLACK {
             return None;
         }
         reached = along;
