@@ -2394,6 +2394,9 @@ pub(crate) fn run_ff(engine: &mut SplitEngine) {
             (height_of(&d1), height_of(&d2)),
         );
         let mut source_curves: Vec<ocad_geomalgo::SectionCurve> = Vec::new();
+        // A pair known to touch without crossing has no section: solving it
+        // again finds loops in the rounding.
+        let only_touches = matches!(result, Ok(ocad_geomalgo::SurfacePairResult::Tangent(_)));
         match result {
             Ok(ocad_geomalgo::SurfacePairResult::Curves(cs)) => source_curves = cs,
             Ok(ocad_geomalgo::SurfacePairResult::Mixed { curves, .. }) => source_curves = curves,
@@ -2407,7 +2410,8 @@ pub(crate) fn run_ff(engine: &mut SplitEngine) {
         let mut marched = source_curves
             .iter()
             .any(|sc| matches!(sc, ocad_geomalgo::SectionCurve::Spline(_)));
-        if (marched || source_curves.is_empty())
+        if !only_touches
+            && (marched || source_curves.is_empty())
             && let Some(exact) = crate::ruled::round_sphere_curves(&a1, &a2, &tols)
                 .or_else(|| crate::ruled::round_sphere_curves(&a2, &a1, &tols))
         {

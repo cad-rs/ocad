@@ -468,6 +468,7 @@ dependencies = [
  "ocad-kernel",
  "ocad-math",
  "ocad-step",
+ "ocad-tess",
  "ocad-topo",
  "ocad-topoalgo",
  "thiserror",

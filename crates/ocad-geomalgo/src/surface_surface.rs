@@ -963,12 +963,11 @@ fn cone_sphere_coaxial(c: &Cone, sp: &Sphere, t: &Tolerances) -> SurfacePairResu
             .map(SectionCurve::Circle)
     };
     let axis = c.axis();
-    let parallel = sp.z_dir().cross(&axis).norm() >= t.angular;
     // The sphere center must sit on the cone's axis line.
     let rel = sp.center() - c.apex();
     let along = rel.dot(&axis);
     let off = rel - axis * along;
-    if parallel || off.norm() > t.linear {
+    if off.norm() > t.linear {
         return march_pair(
             &AnalyticSurface::Cone(c.clone()),
             &AnalyticSurface::Sphere(sp.clone()),
@@ -984,7 +983,7 @@ fn cone_sphere_coaxial(c: &Cone, sp: &Sphere, t: &Tolerances) -> SurfacePairResu
     let c0 = along * along - sp.radius() * sp.radius();
     let disc = b * b - 4.0 * a * c0;
     // A sphere inscribed in the cone: rounding alone parts its double root.
-    let touches = disc.abs() <= 1.0e-14 * b * b;
+    let touches = disc.abs() <= 1.0e-13 * b * b;
     if (disc < 0.0 && !touches) || a <= 1.0e-30 {
         return SurfacePairResult::Empty;
     }
@@ -2303,8 +2302,11 @@ fn sphere_cylinder(
     let delta = s.center() - cy.origin();
     let h_c = delta.dot(&a);
     let (r_s, r_c) = (s.radius(), cy.radius());
+    if r_s < r_c - t.linear {
+        return Ok(SurfacePairResult::Empty);
+    }
     let discriminant = r_s * r_s - r_c * r_c;
-    if discriminant <= t.linear * t.linear {
+    if discriminant <= (1.0e-13 * r_c * r_c).max(t.linear * t.linear) {
         // Wall tangency: the equator circle of the sphere rides the
         // cylinder.
         let (x_dir, y_dir) = in_plane_frame(a);

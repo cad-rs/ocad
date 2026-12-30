@@ -952,11 +952,36 @@ pub(crate) fn walk_face_loops(
             }
         }
         if has_edge && !nodes.is_empty() {
+            close_past_apex(&mut nodes, &eval, u_period);
             snap_repeated_uv(&mut nodes);
             loops.push(nodes);
         }
     }
     Ok((loops, poles))
+}
+
+/// Turns the rest of a loop back that goes down a seam to an apex and up its
+/// other side: taken the wrong way round, the turn at the apex adds to the one
+/// along the rim, and the loop ends two periods from where it began.
+fn close_past_apex(nodes: &mut [FaceNode], eval: &SurfaceEval<'_>, u_period: Option<f64>) {
+    let (Some(period), [first, .., last]) = (u_period, &*nodes) else {
+        return;
+    };
+    let turns = ((last.uv.x - first.uv.x) / period).round();
+    if turns.abs() != 2.0 || first.gid != last.gid {
+        return;
+    }
+    let turned = (1..nodes.len()).find(|&i| {
+        let step = (nodes[i].uv.x - nodes[i - 1].uv.x) / period;
+        (step - 0.5 * turns).abs() <= 1.0e-6
+            && nodes[i].gid == nodes[i - 1].gid
+            && eval.at_angular_pole(nodes[i].pos)
+    });
+    if let Some(at) = turned {
+        for node in &mut nodes[at..] {
+            node.uv.x -= turns * period;
+        }
+    }
 }
 
 /// Snaps the parameter-plane images of a loop's same-vertex nodes that agree

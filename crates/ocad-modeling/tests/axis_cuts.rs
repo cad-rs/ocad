@@ -168,3 +168,42 @@ fn a_half_lemon_keeps_its_volume_through_a_step_file() {
     assert_eq!(bodies.len(), 1);
     close(volume(&bodies[0]), volume(&half));
 }
+
+/// The tip of a cone standing on its base, inside a coaxial rod: its face runs
+/// down the seam to the apex and back.
+#[test]
+fn a_cone_tip_cut_by_a_rod_has_a_closed_mesh() {
+    let (bottom, height, radius) = (2.0, 6.0, 0.9);
+    for radius in [radius, 1.5 * radius] {
+        let cone = prim::cone_solid(bottom, 0.0, height).unwrap();
+        let rod = prim::cylinder_solid(radius, height).unwrap();
+        let common = boolean(BoolOp::Common, &cone, &rod, &TOL).unwrap();
+        let tip = height * radius / bottom;
+        let want = std::f64::consts::PI * radius * radius * (height - tip + tip / 3.0);
+        close(volume(&common), want);
+        let params = ocad_tess::TessellationParams::new(0.002, 0.1);
+        let mesh = ocad_tess::tessellate_body(&common, &params).unwrap();
+        assert!(mesh.errors.is_empty(), "{:?}", mesh.errors);
+        let mut sides = std::collections::BTreeMap::new();
+        let mut six_volumes = 0.0;
+        let flips = ocad_tess::outward_face_flips(&mesh);
+        let wound = mesh.faces.iter().zip(flips).flat_map(|(face, flip)| {
+            mesh.triangles[face.start..face.start + face.count]
+                .iter()
+                .map(move |&[a, b, c]| if flip { [a, c, b] } else { [a, b, c] })
+        });
+        for triangle in wound {
+            let [a, b, c] = triangle.map(|v| Vector3::from(mesh.vertices[v as usize]));
+            six_volumes += a.dot(&b.cross(&c));
+            for (from, to) in [(0, 1), (1, 2), (2, 0)] {
+                *sides.entry((triangle[from], triangle[to])).or_insert(0_i32) += 1;
+            }
+        }
+        let closed = sides
+            .iter()
+            .all(|(&(a, b), &n)| sides.get(&(b, a)) == Some(&n));
+        assert!(closed);
+        let off = (six_volumes / 6.0 - want).abs();
+        assert!(off <= 0.01 * want, "{} {want}", six_volumes / 6.0);
+    }
+}

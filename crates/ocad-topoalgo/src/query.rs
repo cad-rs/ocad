@@ -205,6 +205,12 @@ pub fn distance(a: &Body, b: &Body, tolerances: &Tolerances) -> Result<f64, Quer
     let mut least = f64::INFINITY;
     for ((fa, fb), (start, mut p, _)) in seeds.into_iter().take(DISTANCE_SEEDS) {
         let mut d = start;
+        if let Some((there, on_a)) = across_a_ball((a, FaceId(fa)), (b, FaceId(fb)), tolerances)?
+            && there < d
+        {
+            d = there;
+            p = on_a;
+        }
         for step in 1..=DISTANCE_STEPS {
             let foot_b = crate::nearest::face_foot(b, FaceId(fb), p, tolerances)?;
             let q = foot_b.point;
@@ -241,6 +247,36 @@ pub fn distance(a: &Body, b: &Body, tolerances: &Tolerances) -> Result<f64, Quer
     } else {
         least
     })
+}
+
+/// The gap between two faces along the line from a ball's centre to the other
+/// face, and its end on the first face. The nearest pair lies on such a line
+/// where the ball face reaches it; the alternation creeps there when the gap
+/// is small against the ball.
+fn across_a_ball(
+    (a, fa): (&Body, FaceId),
+    (b, fb): (&Body, FaceId),
+    tolerances: &Tolerances,
+) -> Result<Option<(f64, Point3<f64>)>, QueryError> {
+    let center = |body: &Body, face: FaceId| match body.face(face).map(|g| &g.surface) {
+        Ok(ocad_brep::Surface::Sphere(sphere)) => Some(sphere.center()),
+        _ => None,
+    };
+    let mut best: Option<(f64, Point3<f64>)> = None;
+    if let Some(c) = center(b, fb) {
+        let p = crate::nearest::face_foot(a, fa, c, tolerances)?.point;
+        let q = crate::nearest::face_foot(b, fb, p, tolerances)?.point;
+        best = Some(((p - q).norm(), p));
+    }
+    if let Some(c) = center(a, fa) {
+        let q = crate::nearest::face_foot(b, fb, c, tolerances)?.point;
+        let p = crate::nearest::face_foot(a, fa, q, tolerances)?.point;
+        let there = (p - q).norm();
+        if best.is_none_or(|(least, _)| there < least) {
+            best = Some((there, p));
+        }
+    }
+    Ok(best)
 }
 
 /// Whether `body` holds `point`, its boundary included. `cache` keeps what is
