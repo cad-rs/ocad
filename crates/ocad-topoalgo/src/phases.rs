@@ -110,11 +110,8 @@ fn project_on_curve(curve: &Curve3, range: (f64, f64), p: Point3<f64>) -> Option
             }
             let angle = (w.dot(&circle.y_dir())).atan2(w.dot(&circle.x_dir()));
             let mut best: Option<(f64, f64)> = None;
-            for shift in [-std::f64::consts::TAU, 0.0, std::f64::consts::TAU] {
-                let cand = angle + shift;
-                if cand < range.0 || cand > range.1 {
-                    continue;
-                }
+            for turn in crate::ledger::turns_into(angle, range) {
+                let cand = angle + turn;
                 let q = circle.point(cand);
                 let dist = pdist(q, p);
                 if best.is_none_or(|(_, d0)| dist < d0) {
@@ -189,14 +186,9 @@ fn capped_window(dt: f64, curve: &Curve3, tol: f64) -> f64 {
 /// turns; `None` when the angle misses the arc.
 fn angle_into_range(angle: f64, range: (f64, f64)) -> Option<f64> {
     const RANGE_EPS: f64 = 1.0e-9;
-    let tau = std::f64::consts::TAU;
-    for shift in [-tau, 0.0, tau] {
-        let t = angle + shift;
-        if t >= range.0 - RANGE_EPS && t <= range.1 + RANGE_EPS {
-            return Some(t.clamp(range.0, range.1));
-        }
-    }
-    None
+    crate::ledger::turns_into(angle, (range.0 - RANGE_EPS, range.1 + RANGE_EPS))
+        .next()
+        .map(|turn| (angle + turn).clamp(range.0, range.1))
 }
 
 // ---------------------------------------------------------------------------
@@ -2210,9 +2202,8 @@ fn coincident_circle_parts(
     } else {
         (phi - r2.1, phi - r2.0)
     };
-    let tau = std::f64::consts::TAU;
     let mut out = Vec::new();
-    for shift in [-tau, 0.0, tau] {
+    for shift in crate::ledger::turns_into(w2_a, (r1.0 - (w2_b - w2_a), r1.1)) {
         let (a2, b2) = (w2_a + shift, w2_b + shift);
         let lo = r1.0.max(a2);
         let hi = r1.1.min(b2);

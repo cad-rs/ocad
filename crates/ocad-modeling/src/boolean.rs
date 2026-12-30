@@ -5732,7 +5732,21 @@ fn face_uv_pieces_raw(
                     continue;
                 }
                 match pcurve_uv_piece(split, index, side, face, true, None) {
-                    Some(up) => sections.push(up),
+                    Some(mut up) => {
+                        // A fit's end tangent is carried off where the curve
+                        // turns sharply beside a pole; the section's own is
+                        // exact.
+                        let fitted = split
+                            .pcurves
+                            .get(&(index, side, face))
+                            .is_some_and(|pc| matches!(pc.curve, Curve2::Spline(_)));
+                        if fitted {
+                            let (from, to) = piece.range;
+                            up.dir = uv_tangent(&surface, &up.curve, from).unwrap_or(up.dir);
+                            up.dir_to = uv_tangent(&surface, &up.curve, to).unwrap_or(up.dir_to);
+                        }
+                        sections.push(up);
+                    }
                     None => {
                         ok = false;
                         break;
@@ -6305,6 +6319,22 @@ fn wrap_half_period(du: f64, period: f64) -> f64 {
         du += period;
     }
     du
+}
+
+/// The unit direction in which a curve on `surface` runs through its
+/// parameters at `at`. `None` where the surface's map drops rank.
+fn uv_tangent(surface: &Surface, curve: &Curve3, at: f64) -> Option<(f64, f64)> {
+    let (u, v) = ocad_topoalgo::surface_to_uv(surface, curve.point(at).ok()?).ok()?;
+    let (du, dv) = surface.derivatives(u, v).ok()?;
+    let along = curve.derivative(at).ok()?;
+    let (a, b, c) = (du.dot(&du), du.dot(&dv), dv.dot(&dv));
+    let (p, q) = (du.dot(&along), dv.dot(&along));
+    let det = a * c - b * b;
+    if det <= 1.0e-18 * a.max(c).powi(2) {
+        return None;
+    }
+    let way = nalgebra::Vector2::new(p * c - q * b, q * a - p * b).try_normalize(0.0)?;
+    Some((way.x, way.y))
 }
 
 /// The unit uv tangent leaving a piece's traversal start: the uv chord of
@@ -7613,7 +7643,7 @@ fn group_cycles(
         let sample = left_of_cycle(&cycles[hole], pieces, surface, t)?;
         let mut best: Option<(usize, f64)> = None;
         for (group_index, &outer) in outers.iter().enumerate() {
-            if mirror_cycles(&cycles[hole], &cycles[outer]) {
+            if share_piece(&cycles[hole], &cycles[outer]) {
                 continue;
             }
             // Two circles nest by their exact radial relation: a witness
@@ -7664,17 +7694,11 @@ fn group_cycles(
     Ok(groups)
 }
 
-/// Whether two cycles traverse the same piece multiset in opposite
-/// directions — the walk's two orientations of one boundary.
-fn mirror_cycles(a: &Cycle, b: &Cycle) -> bool {
-    if a.uses.len() != b.uses.len() {
-        return false;
-    }
-    let mut flipped: Vec<(usize, bool)> = a.uses.iter().map(|&(p, f)| (p, !f)).collect();
-    flipped.sort_unstable();
-    let mut other = b.uses.clone();
-    other.sort_unstable();
-    flipped == other
+/// Whether two cycles walk a piece in common. The face on the other side of
+/// one of a hole's pieces cannot be the face that holds the hole.
+fn share_piece(a: &Cycle, b: &Cycle) -> bool {
+    let walked: BTreeSet<usize> = a.uses.iter().map(|&(piece, _)| piece).collect();
+    b.uses.iter().any(|(piece, _)| walked.contains(piece))
 }
 
 /// A witness point inside the face area one cycle bounds: just left of the

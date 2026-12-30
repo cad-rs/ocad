@@ -1413,15 +1413,11 @@ fn face_loop_forward(body: &Body, def: &FaceDef) -> bool {
     let mut best_forward = def.sense;
     for lp in &def.loops {
         let mut chain: Vec<(f64, f64)> = Vec::new();
+        let mut apex = None;
         for &(edge, dir) in lp {
-            let mut anchor = chain.last().copied().unwrap_or((0.0, 0.0));
-            // An edge collapsed at an apex runs back over the turns made
-            // since the loop's start.
-            if period > 0.0
-                && let (Some(first), true) =
-                    (chain.first(), body.edge(edge).is_ok_and(|e| e.degenerated))
-            {
-                anchor.0 -= ((anchor.0 - first.0) / period).round() * period;
+            let anchor = chain.last().copied().unwrap_or((0.0, 0.0));
+            if period > 0.0 && !chain.is_empty() && body.edge(edge).is_ok_and(|e| e.degenerated) {
+                apex = Some(chain.len());
                 chain.push(anchor);
             }
             if let Some(mut pts) = edge_uv_polyline(body, &def.surface, edge, dir, anchor) {
@@ -1433,6 +1429,14 @@ fn face_loop_forward(body: &Body, def: &FaceDef) -> bool {
         }
         if chain.len() < 3 {
             continue;
+        }
+        // An edge collapsed at an apex runs over the turns the rest of the
+        // loop makes, before it or after.
+        if let Some(apex) = apex {
+            let turns = ((chain[chain.len() - 1].0 - chain[0].0) / period).round();
+            for point in &mut chain[apex..] {
+                point.0 -= turns * period;
+            }
         }
         let mut twice = 0.0f64;
         for pair in chain.windows(2) {

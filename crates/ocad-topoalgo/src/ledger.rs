@@ -2204,6 +2204,17 @@ pub(crate) fn curve_extent_box(curve: &Curve3, range: (f64, f64)) -> Result<Boun
 
 const SAMPLE_STEPS: usize = 32;
 
+/// The whole turns that bring `angle` into `range`, lowest first. An arc may
+/// begin a turn or more away from an angle's principal value.
+pub(crate) fn turns_into(angle: f64, range: (f64, f64)) -> impl Iterator<Item = f64> {
+    const TURN: f64 = std::f64::consts::TAU;
+    let first = ((range.0 - angle) / TURN).floor() as i64;
+    let last = ((range.1 - angle) / TURN).ceil() as i64;
+    (first..=last)
+        .map(|k| k as f64 * TURN)
+        .filter(move |turn| (range.0..=range.1).contains(&(angle + turn)))
+}
+
 /// The parameters inside `range` where a circular arc reaches the world
 /// coordinate extremes: per world axis, the angles where the in-plane
 /// projection of the axis peaks (each tested across the wrap).
@@ -2226,12 +2237,7 @@ fn arc_extreme_parameters(curve: &Curve3, range: (f64, f64)) -> Vec<f64> {
         let base = ya.atan2(xa);
         for k in 0..2u32 {
             let t = base + k as f64 * std::f64::consts::PI;
-            for offset in [0.0, std::f64::consts::TAU, -std::f64::consts::TAU] {
-                let cand = t + offset;
-                if cand >= range.0 && cand <= range.1 {
-                    out.push(cand);
-                }
-            }
+            out.extend(turns_into(t, range).map(|turn| t + turn));
         }
     }
     out.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
