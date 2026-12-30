@@ -572,6 +572,45 @@ pub(super) fn cmd_offset_faces(adapter: &mut Adapter, request: &Value) -> Reply 
     })
 }
 
+pub(super) fn cmd_delete_faces(adapter: &mut Adapter, request: &Value) -> Reply {
+    making(adapter, request, |adapter, request| {
+        let body = adapter.solid(request, "s")?;
+        let faces = named_faces(&body, &vec3_list(request, "faces")?, &adapter.tolerances)?;
+        ocad_modeling::delete_faces(&body, &faces, &adapter.tolerances).map_err(operation_refusal)
+    })
+}
+
+pub(super) fn cmd_move_faces(adapter: &mut Adapter, request: &Value) -> Reply {
+    making(adapter, request, |adapter, request| {
+        let body = adapter.solid(request, "s")?;
+        let faces = named_faces(&body, &vec3_list(request, "faces")?, &adapter.tolerances)?;
+        let (rotation, translation) = placement_field(request, "matrix")?;
+        let stretch = (rotation.transpose() * rotation - Matrix3::identity()).norm();
+        if stretch > SIMILARITY_TOLERANCE || rotation.determinant() < 0.0 {
+            return Err(Refusal::invalid("`matrix` does not turn and shift only"));
+        }
+        let by = Rigid3::new(rotation, translation);
+        ocad_modeling::move_faces(&body, &faces, &by, &adapter.tolerances)
+            .map_err(operation_refusal)
+    })
+}
+
+pub(super) fn cmd_draft(adapter: &mut Adapter, request: &Value) -> Reply {
+    making(adapter, request, |adapter, request| {
+        let body = adapter.solid(request, "s")?;
+        let faces = named_faces(&body, &vec3_list(request, "faces")?, &adapter.tolerances)?;
+        ocad_modeling::draft(
+            &body,
+            &faces,
+            Point3::from(vec3_field(request, "origin")?),
+            Vector3::from(vec3_field(request, "pull")?),
+            number_field(request, "angle")?,
+            &adapter.tolerances,
+        )
+        .map_err(operation_refusal)
+    })
+}
+
 pub(super) fn cmd_thicken(adapter: &mut Adapter, request: &Value) -> Reply {
     making(adapter, request, |adapter, request| {
         let body = adapter.solid(request, "s")?;

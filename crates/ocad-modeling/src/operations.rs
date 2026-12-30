@@ -208,11 +208,12 @@ pub fn height_field_block(
     crate::skin::height_field_block(base, size, knots, heights, tolerances)
 }
 
-/// Drafts `faces` about the neutral plane through `neutral_origin` with
-/// normal `pull` by `angle` radians (O-505).
+/// Turns each of the planar `faces` by `angle` radians about the line where
+/// it meets the neutral plane, through `neutral_origin` with normal `pull`,
+/// so that the part narrows along `pull` (O-505).
 ///
-/// API placeholder: returns [`OperationError::NotImplemented`] until the
-/// draft implementation lands.
+/// The faces round them are extended or trimmed to meet them. Where the
+/// tilted faces meet before the part ends, the part closes there.
 pub fn draft(
     body: &Body,
     faces: &[FaceId],
@@ -221,40 +222,34 @@ pub fn draft(
     angle: f64,
     tolerances: &Tolerances,
 ) -> Result<Body, OperationError> {
-    let _ = (body, faces, neutral_origin, pull, angle, tolerances);
-    Err(OperationError::NotImplemented { operation: "draft" })
+    crate::reshape::draft(body, faces, neutral_origin, pull, angle, tolerances)
 }
 
-/// Moves `faces` rigidly by `transform` and rebuilds their neighbouring
-/// geometry (O-603).
+/// Moves `faces` rigidly by `transform` and extends or trims the faces
+/// round them to meet them (O-603).
 ///
-/// API placeholder: returns [`OperationError::NotImplemented`] until face
-/// movement and neighbour rebuilding land.
+/// The topology is kept: a move that closes a face on the way, takes a hole
+/// off its face or runs one face into another is refused.
 pub fn move_faces(
     body: &Body,
     faces: &[FaceId],
     transform: &Rigid3,
     tolerances: &Tolerances,
 ) -> Result<Body, OperationError> {
-    let _ = (body, faces, transform, tolerances);
-    Err(OperationError::NotImplemented {
-        operation: "move_faces",
-    })
+    crate::reshape::move_faces(body, faces, transform, tolerances)
 }
 
-/// Deletes `faces` and repairs the surrounding shell (O-604).
+/// Takes `faces` out of a solid and closes the gap by running the faces
+/// round them on along their own surfaces until they meet (O-604).
 ///
-/// API placeholder: returns [`OperationError::NotImplemented`] until face
-/// deletion and repair land.
+/// The faces beside the deleted ones are planes, cylinders, cones, spheres
+/// or tori. Refused where they do not close the gap by themselves.
 pub fn delete_faces(
     body: &Body,
     faces: &[FaceId],
     tolerances: &Tolerances,
 ) -> Result<Body, OperationError> {
-    let _ = (body, faces, tolerances);
-    Err(OperationError::NotImplemented {
-        operation: "delete_faces",
-    })
+    crate::delete::delete_faces(body, faces, tolerances)
 }
 
 #[cfg(test)]
@@ -323,24 +318,20 @@ mod tests {
     }
 
     #[test]
-    fn edit_stubs_return_not_implemented() -> Result<(), String> {
+    fn edits_of_no_faces_are_invalid() -> Result<(), String> {
         let body = sample_box()?;
         let tolerances = Tolerances::spike();
         assert!(matches!(
             draft(&body, &[], Point3::origin(), Vector3::z(), 0.1, &tolerances),
-            Err(OperationError::NotImplemented { operation: "draft" })
+            Err(OperationError::InvalidInput { .. })
         ));
         assert!(matches!(
             move_faces(&body, &[], &Rigid3::identity(), &tolerances),
-            Err(OperationError::NotImplemented {
-                operation: "move_faces"
-            })
+            Err(OperationError::InvalidInput { .. })
         ));
         assert!(matches!(
             delete_faces(&body, &[], &tolerances),
-            Err(OperationError::NotImplemented {
-                operation: "delete_faces"
-            })
+            Err(OperationError::InvalidInput { .. })
         ));
         Ok(())
     }

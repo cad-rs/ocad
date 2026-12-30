@@ -22,9 +22,10 @@ use serde_json::{Value, json};
 
 mod modeling;
 use modeling::{
-    cmd_chamfer, cmd_chamfer_distances, cmd_chamfer_two, cmd_extrude, cmd_fillet, cmd_fillet_conic,
-    cmd_fillet_g2, cmd_fillet_variable, cmd_loft, cmd_loft_through, cmd_offset, cmd_offset_faces,
-    cmd_revolve, cmd_screw, cmd_shell, cmd_slab, cmd_sweep, cmd_sweep_path, cmd_thicken,
+    cmd_chamfer, cmd_chamfer_distances, cmd_chamfer_two, cmd_delete_faces, cmd_draft, cmd_extrude,
+    cmd_fillet, cmd_fillet_conic, cmd_fillet_g2, cmd_fillet_variable, cmd_loft, cmd_loft_through,
+    cmd_move_faces, cmd_offset, cmd_offset_faces, cmd_revolve, cmd_screw, cmd_shell, cmd_slab,
+    cmd_sweep, cmd_sweep_path, cmd_thicken,
 };
 
 /// The protocol version this adapter speaks: `hello` reports it.
@@ -134,8 +135,11 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "chamfer_distances",
     "offset",
     "offset_faces",
+    "delete_faces",
+    "move_faces",
     "thicken",
     "shell",
+    "draft",
     "write_step",
     "sew",
     "read_step",
@@ -1786,13 +1790,13 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "delete_faces",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_delete_faces,
     },
     Command {
         name: "move_faces",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_move_faces,
     },
     Command {
         name: "thicken",
@@ -1806,8 +1810,8 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "draft",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_draft,
     },
     Command {
         name: "write_step",
@@ -2448,8 +2452,11 @@ mod tests {
                 "chamfer_distances",
                 "offset",
                 "offset_faces",
+                "delete_faces",
+                "move_faces",
                 "thicken",
                 "shell",
+                "draft",
                 "write_step",
                 "sew",
                 "read_step",

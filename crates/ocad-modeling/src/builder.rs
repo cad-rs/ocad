@@ -3396,8 +3396,9 @@ fn same_domain_by_parameters(a: &Surface, b: &Surface, tolerance: f64) -> Option
         (Surface::Cone(ca), Surface::Cone(cb)) => {
             (ca.apex() - cb.apex()).norm() <= tol
                 && ca.axis().cross(&cb.axis()).norm() <= 1.0e-7
-                && ca.axis().dot(&cb.axis()) > 0.0
-                && (ca.semi_angle() - cb.semi_angle()).abs() <= 1.0e-9
+                // Turning the axis over with the angle's sign gives the same
+                // cone.
+                && (ca.semi_angle().abs() - cb.semi_angle().abs()).abs() <= 1.0e-9
         }
         (Surface::Torus(ta), Surface::Torus(tb)) => {
             (ta.center() - tb.center()).norm() <= tol

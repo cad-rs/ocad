@@ -323,20 +323,8 @@ pub(crate) fn boundary_samples(
     for face in solid_faces(body)? {
         let surface = surface_of(body, face)?;
         let carrier = Carrier::new(&surface);
-        if let Some((u0, u1, v0, v1)) = face_parameter_box(body, face, &carrier)? {
-            for i in 0..per_side {
-                let u = u0 + (u1 - u0) * (i as f64 + 0.5) / per_side as f64;
-                for j in 0..per_side {
-                    let v = v0 + (v1 - v0) * (j as f64 + 0.5) / per_side as f64;
-                    let side = point_in_domain(body, face, u, v, tolerances).map_err(|_| {
-                        MomentError::Unsupported("a sample cannot be placed in its face".into())
-                    })?;
-                    if side == DomainSide::Inside {
-                        samples.push((carrier.partials(u, v)?.0, face));
-                    }
-                }
-            }
-        }
+        let inner = inner_samples(body, face, &carrier, per_side, tolerances)?;
+        samples.extend(inner.into_iter().map(|p| (p, face)));
         for loop_ in topo.face_loops(face).ok_or(MomentError::Missing)? {
             for use_ in &loop_.uses {
                 let edge = body.edge(use_.edge).map_err(|_| MomentError::Missing)?;
@@ -351,6 +339,45 @@ pub(crate) fn boundary_samples(
                     let t = a + (b - a) * k as f64 / per_side as f64;
                     samples.push((edge.curve.point(t).map_err(|_| MomentError::Missing)?, face));
                 }
+            }
+        }
+    }
+    Ok(samples)
+}
+
+/// Points strictly inside `face`: those of a `per_side` by `per_side` grid
+/// over its parameter box that fall in it. Empty for a face the grid misses.
+pub fn face_samples(
+    body: &Body,
+    face: FaceId,
+    per_side: usize,
+    tolerances: &Tolerances,
+) -> Result<Vec<Point3<f64>>, crate::QueryError> {
+    let surface = surface_of(body, face)?;
+    let carrier = Carrier::new(&surface);
+    Ok(inner_samples(body, face, &carrier, per_side, tolerances)?)
+}
+
+fn inner_samples(
+    body: &Body,
+    face: FaceId,
+    carrier: &Carrier,
+    per_side: usize,
+    tolerances: &Tolerances,
+) -> Result<Vec<Point3<f64>>, MomentError> {
+    let mut samples = Vec::new();
+    let Some((u0, u1, v0, v1)) = face_parameter_box(body, face, carrier)? else {
+        return Ok(samples);
+    };
+    for i in 0..per_side {
+        let u = u0 + (u1 - u0) * (i as f64 + 0.5) / per_side as f64;
+        for j in 0..per_side {
+            let v = v0 + (v1 - v0) * (j as f64 + 0.5) / per_side as f64;
+            let side = point_in_domain(body, face, u, v, tolerances).map_err(|_| {
+                MomentError::Unsupported("a sample cannot be placed in its face".into())
+            })?;
+            if side == DomainSide::Inside {
+                samples.push(carrier.partials(u, v)?.0);
             }
         }
     }

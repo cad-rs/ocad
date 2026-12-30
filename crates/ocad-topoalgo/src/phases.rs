@@ -2240,11 +2240,11 @@ fn coincident_circle_parts(
 // Edge/face
 // ---------------------------------------------------------------------------
 
-/// Whether a parameter window sits inside a zone within the deciding
-/// tolerance (the reference's IsInRange containment arm).
+/// Whether a parameter window reaches a zone within the deciding tolerance.
+/// A window may hold the whole zone: near a tangency the curve stays by the
+/// face well past the edge's end.
 fn is_in_range(zone: (f64, f64), window: (f64, f64), tol: f64) -> bool {
-    let (lo, hi) = (zone.0 - tol, zone.1 + tol);
-    (window.0 >= lo && window.0 <= hi) || (window.1 >= lo && window.1 <= hi)
+    window.0 <= zone.1 + tol && window.1 >= zone.0 - tol
 }
 
 /// Vertex/face forced pass (the reference's ForceInterfVF): a projection

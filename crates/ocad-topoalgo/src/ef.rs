@@ -1584,7 +1584,20 @@ fn circle_plane_roots(circle: &Circle3, range: (f64, f64), plane: &Plane, tol: f
     }
     let clamped = rhs.clamp(-1.0, 1.0);
     let phi = ocad_math::deterministic::atan2(b, a);
-    let delta = ocad_math::deterministic::acos(clamped);
+    // At a tangency rounding alone would open the one meeting into two, as
+    // far apart as the root of the rounding.
+    let rounding = 8.0
+        * f64::EPSILON
+        * (circle.center().coords.norm() + plane.origin().coords.norm() + circle.radius());
+    let delta = if (1.0 - clamped.abs()) * amp <= rounding {
+        if clamped > 0.0 {
+            0.0
+        } else {
+            std::f64::consts::PI
+        }
+    } else {
+        ocad_math::deterministic::acos(clamped)
+    };
     let tau = std::f64::consts::TAU;
     let span = range.1 - range.0;
     let mut roots = Vec::new();
