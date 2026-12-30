@@ -1595,12 +1595,26 @@ fn sphere_direction_and_derivative(
 /// rule; the node list carries the traversal sign (reversed ranges have
 /// negative weights).
 fn edge_quadrature(curve: &Curve3, start: f64, end: f64) -> Vec<(f64, f64)> {
-    let sign = if end >= start { 1.0 } else { -1.0 };
-    let (lo, hi) = if end >= start {
-        (start, end)
-    } else {
-        (end, start)
+    let order = match curve {
+        Curve3::Spline(_) => 16,
+        _ => 32,
     };
+    let xs = ocad_math::gauss_points::gauss_points(order);
+    let ws = ocad_math::gauss_points::gauss_weights(order);
+    let mut nodes = Vec::new();
+    for pair in edge_breaks(curve, start, end).windows(2) {
+        let (mid, half) = (0.5 * (pair[0] + pair[1]), 0.5 * (pair[1] - pair[0]));
+        for (&x, &w) in xs.iter().zip(&ws) {
+            nodes.push((mid + half * x, half * w));
+        }
+    }
+    nodes
+}
+
+/// The ends of an edge's smooth panels in traversal order: a spline edge
+/// breaks at its interior knots. Empty for an edge of no length.
+fn edge_breaks(curve: &Curve3, start: f64, end: f64) -> Vec<f64> {
+    let (lo, hi) = (start.min(end), start.max(end));
     if !(lo.is_finite() && hi.is_finite() && hi > lo) {
         return Vec::new();
     }
@@ -1617,25 +1631,10 @@ fn edge_quadrature(curve: &Curve3, start: f64, end: f64) -> Vec<(f64, f64)> {
         breaks.extend(interior);
     }
     breaks.push(hi);
-    let order = match curve {
-        Curve3::Spline(_) => 16,
-        _ => 32,
-    };
-    let xs = ocad_math::gauss_points::gauss_points(order);
-    let ws = ocad_math::gauss_points::gauss_weights(order);
-    let mut nodes = Vec::new();
-    for pair in breaks.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        if b <= a {
-            continue;
-        }
-        let mid = 0.5 * (a + b);
-        let half = 0.5 * (b - a) * sign;
-        for (&x, &w) in xs.iter().zip(&ws) {
-            nodes.push((mid + half * x, half * w));
-        }
+    if end < start {
+        breaks.reverse();
     }
-    nodes
+    breaks
 }
 
 /// Knot spans of a long spline edge one Gauss panel covers.
@@ -1688,6 +1687,48 @@ pub(crate) fn boundary_edge_quadrature(curve: &Curve3, start: f64, end: f64) -> 
         }
     }
     edge_quadrature(curve, start, end)
+}
+
+/// The most times one panel of [`halved_until_settled`] is halved.
+const HALVINGS: usize = 20;
+
+/// `f` integrated from `a` to `b` by one Gauss rule.
+fn gauss_panel(
+    f: &impl Fn(f64) -> Result<f64, MeasureError>,
+    a: f64,
+    b: f64,
+) -> Result<f64, MeasureError> {
+    const ORDER: usize = 16;
+    let (mid, half) = (0.5 * (a + b), 0.5 * (b - a));
+    let xs = ocad_math::gauss_points::gauss_points(ORDER);
+    let ws = ocad_math::gauss_points::gauss_weights(ORDER);
+    let mut sum = 0.0;
+    for (&x, &w) in xs.iter().zip(&ws) {
+        sum += w * f(mid + half * x)?;
+    }
+    Ok(half * sum)
+}
+
+/// `f` integrated over `range`, whose one-panel value is `whole`, halving
+/// each panel until its halves agree with it. The solid-angle field peaks
+/// where a boundary passes the reference direction's antipode, which a fixed
+/// rule does not notice.
+fn halved_until_settled(
+    f: &impl Fn(f64) -> Result<f64, MeasureError>,
+    range: (f64, f64),
+    whole: f64,
+    tolerance: f64,
+    halvings: usize,
+) -> Result<f64, MeasureError> {
+    let mid = 0.5 * (range.0 + range.1);
+    let (left, right) = (gauss_panel(f, range.0, mid)?, gauss_panel(f, mid, range.1)?);
+    if halvings == 0 || (left + right - whole).abs() <= tolerance.max(1.0e-14 * whole.abs()) {
+        return Ok(left + right);
+    }
+    Ok(
+        halved_until_settled(f, (range.0, mid), left, tolerance, halvings - 1)?
+            + halved_until_settled(f, (mid, range.1), right, tolerance, halvings - 1)?,
+    )
 }
 
 /// Area of one spherical face by the solid-angle line integral
@@ -1772,20 +1813,31 @@ fn sphere_face_area(
             best_a = a;
         }
     }
+    let sphere_area = 4.0 * std::f64::consts::PI * radius * radius;
     let mut total: f64 = 0.0;
     for &(curve, start, end) in &edges {
-        for (t, weight) in edge_quadrature(curve, start, end) {
+        let density = |t: f64| -> Result<f64, MeasureError> {
             let p = curve.point(t).map_err(|_| MeasureError::Missing)?;
             let dp = curve.derivative(t).map_err(|_| MeasureError::Missing)?;
             let (q, dq) = sphere_direction_and_derivative(local(p), &dp);
-            let numerator = q.cross(&dq).dot(&best_a) * radius * radius;
             let denom = 1.0 + q.dot(&best_a);
-            if denom.abs() > 1.0e-12 {
-                total += weight * numerator / denom;
-            }
+            Ok(if denom.abs() > 1.0e-12 {
+                q.cross(&dq).dot(&best_a) * radius * radius / denom
+            } else {
+                0.0
+            })
+        };
+        for pair in edge_breaks(curve, start, end).windows(2) {
+            let whole = gauss_panel(&density, pair[0], pair[1])?;
+            total += halved_until_settled(
+                &density,
+                (pair[0], pair[1]),
+                whole,
+                1.0e-14 * sphere_area,
+                HALVINGS,
+            )?;
         }
     }
-    let sphere_area = 4.0 * std::f64::consts::PI * radius * radius;
     let area = (orientation * total).rem_euclid(sphere_area);
     if area.abs() <= 1.0e-9 * sphere_area && total.abs() <= 1.0e-9 * sphere_area {
         Ok(sphere_area)

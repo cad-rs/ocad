@@ -1,5 +1,5 @@
-//! Cuts that once came back uncut: a section was dropped or a face put on
-//! the wrong side, and the operands were taken for apart.
+//! Cuts that were once refused: a section was dropped or a face put on the
+//! wrong side, or the halves did not weigh what the whole did.
 #![allow(clippy::unwrap_used, clippy::excessive_precision)]
 
 use nalgebra::{Matrix3, Point3, Vector3};
@@ -248,5 +248,56 @@ fn a_ball_whose_section_passes_a_pole_is_cut() {
     assert!(
         (parts[0] + parts[1] - whole).abs() < 1.0e-6 * whole,
         "{parts:?} of {whole}"
+    );
+}
+
+/// A rim passes near the antipode of the direction its area is measured from.
+#[test]
+fn the_halves_of_a_rounded_post_weigh_what_it_does() {
+    let (a, b) = (
+        placed(
+            &cylinder_solid(2.8808545289713137, 4.14465268204127).unwrap(),
+            [
+                0.6476922493971585,
+                0.12319993949497293,
+                0.7518753387226397,
+                0.6271683694446424,
+                0.4741235706022612,
+                -0.617953619754356,
+                -0.4326136688073986,
+                0.8717962002141313,
+                0.22981905676685022,
+            ],
+            [0.8315474554623279, -1.7717279189090287, -0.7990733738369722],
+        ),
+        placed(
+            &sphere_solid(3.102278474570908).unwrap(),
+            [
+                0.7924264163145954,
+                -0.608538599025695,
+                -0.04172706822497859,
+                0.6086346844868499,
+                0.7843227508266419,
+                0.12000684720182472,
+                -0.04030130973554289,
+                -0.1204931368650263,
+                0.9918957648876348,
+            ],
+            [
+                0.04423700324001409,
+                0.04007739580226245,
+                -0.05711370033113054,
+            ],
+        ),
+    );
+    let body = boolean_with_builder(BoolOp::Common, &a, &b, &T).unwrap();
+    halves_make_the_whole(
+        &body,
+        [-0.9690212741830956, 0.09972896563520596, 0.5114296600919557],
+        [
+            -0.8807434239180132,
+            0.09064365561158641,
+            0.46483841162552725,
+        ],
     );
 }
