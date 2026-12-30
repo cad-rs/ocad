@@ -25,6 +25,7 @@ pub mod operations;
 pub mod pcurve;
 pub mod port;
 pub(crate) mod revolve;
+pub(crate) mod skin;
 pub mod slice;
 pub mod trace;
 
@@ -47,6 +48,6 @@ pub use offset::{
 };
 pub use operations::{
     ExtrudeOptions, LoftOptions, OperationError, Profile, SweepOptions, delete_faces, draft,
-    extrude, loft, move_faces, revolve, screw, sweep,
+    extrude, height_field_block, loft, move_faces, revolve, screw, sweep,
 };
 pub use slice::{Keep, SliceError, SliceResult, SliceTool, slice};

@@ -1,0 +1,64 @@
+# 容差与精度失败用例登记册
+
+> 已确认 (2026-12-30): 容差与精度问题不逐个打补丁. 先在这里登记失败用例, 攒够后作为整体设计一套完整的容差策略 (路线图 G5, 需求 TL-01..TL-06), 再用全部用例一起验收. 例外: 不报错却给出错误结果的 (丢交线, 内外判反, 体积明显错), 是正确性问题, 照常及时修.
+
+登记时写: 从哪里看到, 偏差多大, 怎样重现. 用例编号是 brep-conformance (快照 `0c56dd4`, 种子 1) 的编号, 用 `--family <测试>` 重跑.
+
+## 内核自己的探针
+
+| 现象 | 偏差 | 重现 |
+|---|---|---|
+| 圆锥与圆锥的拟合截线偏离圆锥面, 超过该边自己的容差 (9.2e-7) | 1.4e-6 | `tech-selection.md` §211.7 |
+| 高度场板的并集, 样条面的边界偏离曲面 | 1e-9..1.3e-6 | `constructions/height-field-slab` 的 6 例, 如 `slabs-4d2fbdf067f6d133` |
+
+## 套件基线 (2026-12-30, run m)
+
+由失败说明自动归类, 未逐例追查; 其中可能混有正确性问题, 定策略时要逐例核对.
+
+### 几何间隙 (1e-3 以下): 139 例
+
+| 测试 | 例数 | 例子 |
+|---|---|---|
+| `fillets/slight-chain-kinks` | 26 | `fillet-slight-kinks-between-arcs-3318106cb1cc9eb3` |
+| `booleans/touching/boxes-face-to-face` | 19 | `boxes-touching-61cd48a80cf4bb8d` |
+| `booleans/tolerance/box-faces-a-hair-apart` | 11 | `near-coincident-boxes-c9bc03df1c67d591` |
+| `constructions/revolve` | 9 | `revolutions-23efd5ac5d5be804` |
+| `booleans/sequences/long-chains` | 7 | `long-chains-295b28f3805e2148` |
+| `constructions/spline-prism` | 5 | `spline-prisms-5047af56fefb81d4` |
+| `booleans/sequences/stacked-boxes` | 5 | `stacked-boxes-bb91c2ec45b5746c` |
+| `constructions/extrude` | 5 | `extrusions-269ce632e00e1093` |
+| `booleans/spheroids` | 5 | `spheroids-bd46f6929f7eb475` |
+| `fillets/rim-round-ending-at-a-cusp` | 4 | `fillet-rim-round-ending-at-a-cusp-39dffe61f58e6e24` |
+| `booleans/tolerance/key-in-its-own-pocket` | 4 | `key-in-pocket-c07da60a10d4f2fd` |
+| `fillets/crowned-bar-on-a-hub` | 4 | `fillet-crowned-bar-on-a-hub-in-one-call-60b4ea9105e03a42` |
+| `booleans/scale/far-from-origin-equal-cylinders` | 3 | `far-from-origin-048d41af103041a7` |
+| `modify/sew-faces-into-a-solid` | 3 | `sewing-2cdefd653e3fd581` |
+| `constructions/profile-drawn-from-another-start` | 3 | `restarted-extrusions-4ea5bb9d60ffd7f0` |
+| `constructions/curved-profile-touching-itself` | 3 | `touching-curved-profiles-98780536be1b246c` |
+| `booleans/degenerate/torus-cut-parallel-to-its-axis` | 3 | `torus-parallel-cuts-bfff70ec9c2ea71e` |
+| `booleans/degenerate/equal-cylinders-just-missing` | 2 | `near-steinmetz-4a7ea13e804291b0` |
+| `booleans/sequences/random-chains` | 2 | `random-chains-dc399fa347e09e0b` |
+| `fillets/onto-an-earlier-round/turned` | 2 | `fillet-onto-an-earlier-round-turned-744d1975cdb8d1a0` |
+| `fillets/posts-on-a-ball` | 2 | `fillet-post-feet-on-a-ball-da011545dbcf22a0` |
+| `booleans/tolerance/hole-a-hair-from-breaking-through` | 2 | `hole-near-breaking-3c63eeb5f2709316` |
+| `booleans/tolerance/box-a-hair-past-a-cylinder-top` | 2 | `box-past-cylinder-top-521c1b623f76aa8a` |
+| `booleans/touching/spheres-at-a-point` | 1 | `spheres-touching-2c3479c6d6e4b73e` |
+| `booleans/scale/microns-to-metres-boxes` | 1 | `scaled-52aed5ca72d16baa` |
+| `booleans/scale/microns-to-metres-crossing-cylinders` | 1 | `scaled-9df256fb9e462450` |
+| `booleans/touching/along-a-line` | 1 | `line-contact-73d19256ec9497dd` |
+| `booleans/tolerance/shaft-a-hair-off-its-bore-axis` | 1 | `shaft-off-bore-f6d2a4afa8d713bb` |
+| `fillets/two-calls-at-a-sharp-corner` | 1 | `fillet-two-calls-at-a-sharp-corner-f34fe0051e24c276` |
+| `chamfers/beside-a-fillet-at-a-sharp-corner` | 1 | `chamfer-beside-a-fillet-at-a-sharp-corner-506520c8ac0dee54` |
+| `fillets/onto-an-earlier-round/prism` | 1 | `fillet-eaves-under-a-rolled-rim-02d78bcf6cb9fb30` |
+
+### 差一丝的姿态: 63 例
+
+| 测试 | 例数 | 例子 |
+|---|---|---|
+| `booleans/tolerance/box-faces-a-hair-apart` | 26 | `near-coincident-boxes-4a58fb171a3314f4` |
+| `booleans/tolerance/crossing-cylinders-overlapping-by-a-hair` | 18 | `crossing-near-tangent-78d4b017c24779ba` |
+| `booleans/tolerance/parallel-cylinders-overlapping-by-a-hair` | 12 | `parallel-cylinders-2716a81f38a4cc1c` |
+| `booleans/tolerance/hole-a-hair-from-breaking-through` | 3 | `hole-near-breaking-85236478c7468f59` |
+| `booleans/tolerance/crossing-rods-whose-radii-differ-by-a-hair` | 2 | `rods-a-hair-apart-57237c9b0d11bb42` |
+| `booleans/tolerance/sphere-shaved-by-a-hair` | 1 | `sphere-shaved-ff1a1e07e664a2a6` |
+| `booleans/tolerance/shaft-a-hair-off-its-bore-axis` | 1 | `shaft-off-bore-559caea5666131f3` |

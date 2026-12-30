@@ -3,9 +3,9 @@
 //!
 //! These signatures are the kernel-side API for the conformance adapter,
 //! the shared benchmark runner and the SolidCraft backend adapter. The
-//! geometry implementations land in slices: [`extrude`] builds straight and
-//! arc profiles; every other call returns [`OperationError::NotImplemented`]
-//! with the operation name, never a panic or a silently unchanged body.
+//! geometry implementations land in slices; a call whose slice has not landed
+//! returns [`OperationError::NotImplemented`] with the operation name, never a
+//! panic or a silently unchanged body.
 
 use nalgebra::{Point3, Vector3};
 use ocad_brep::{Body, Curve3};
@@ -119,25 +119,43 @@ pub fn revolve(
     crate::revolve::revolve_profile(profile, axis_origin, axis_dir, angle, tolerances)
 }
 
-/// Sweeps a planar profile along a path of curve segments.
+/// Sweeps a planar profile along a path, its plane kept square to the path.
 ///
-/// API placeholder: returns [`OperationError::NotImplemented`] until the
-/// path-sweep implementation lands.
+/// The path is a run of trimmed lines and circle arcs, or one spline. Along a
+/// spline the profile's axes never turn about the path (the
+/// rotation-minimizing frame) but for `options.twist`, which is spread evenly
+/// over the path's length, right-handed about its direction; the walls are
+/// splines within a hundredth of the linear tolerance of the true ones.
+///
+/// The path sets out from the profile plane's origin along its normal, either
+/// way, and runs on without corners. The profile must stay clear of every
+/// bend's axis or centre of curvature; whether a path brings the solid back
+/// into itself is not checked. Any other path curve, and a twist along lines
+/// and arcs, return [`OperationError::UnsupportedGeometry`].
 pub fn sweep(
     profile: &Profile,
     path: &[Curve3],
     options: &SweepOptions,
     tolerances: &Tolerances,
 ) -> Result<Body, OperationError> {
-    let _ = (profile, path, options, tolerances);
-    Err(OperationError::NotImplemented { operation: "sweep" })
+    if let [Curve3::Spline(curve)] = path {
+        return crate::skin::sweep_along(profile, curve, options.twist, tolerances);
+    }
+    if options.twist != 0.0 {
+        return Err(OperationError::UnsupportedGeometry {
+            reason: "a twisted sweep is not built yet".to_string(),
+        });
+    }
+    crate::skin::sweep_profile(profile, path, tolerances)
 }
 
-/// Screws a planar profile along an axis with `rise` per turn over `angle`
-/// radians.
+/// Turns a planar profile about an axis through `angle` radians while it rises
+/// `rise` a radian along the axis, as a thread is cut.
 ///
-/// API placeholder: returns [`OperationError::NotImplemented`] until the
-/// helical-sweep implementation lands.
+/// The profile lies in a plane through the axis, its `u` direction square to
+/// the axis and outward, and stays clear of the axis. Over a whole turn or
+/// more the turns must not run into each other. The walls are splines within a
+/// hundredth of the linear tolerance of the true helicoids.
 pub fn screw(
     profile: &Profile,
     axis_origin: Point3<f64>,
@@ -146,8 +164,7 @@ pub fn screw(
     angle: f64,
     tolerances: &Tolerances,
 ) -> Result<Body, OperationError> {
-    let _ = (profile, axis_origin, axis_dir, rise, angle, tolerances);
-    Err(OperationError::NotImplemented { operation: "screw" })
+    crate::skin::screw_profile(profile, axis_origin, axis_dir, rise, angle, tolerances)
 }
 
 /// Lofts a sequence of planar profiles into one solid.
@@ -155,15 +172,40 @@ pub fn screw(
 /// The profile planes carry the sections' positions and orientations; the
 /// order of `sections` is the loft order.
 ///
-/// API placeholder: returns [`OperationError::NotImplemented`] until the loft
-/// implementation lands.
+/// Ruled sides run between consecutive sections, segment to segment: planes,
+/// cylinders and cones where they are that, ruled splines elsewhere. The
+/// sections' loops must have as many segments each.
+///
+/// Smooth sides pass through every section without a crease along it. A
+/// section counts as the region it bounds, wherever its loops start and
+/// however their curves are cut; holes pair by where they lie. Sections that
+/// are all one profile give its extrusion. Loops must have as many corners
+/// each, and none may be one closed spline.
 pub fn loft(
     sections: &[Profile],
     options: &LoftOptions,
     tolerances: &Tolerances,
 ) -> Result<Body, OperationError> {
-    let _ = (sections, options, tolerances);
-    Err(OperationError::NotImplemented { operation: "loft" })
+    if options.ruled {
+        return crate::skin::ruled_loft(sections, tolerances);
+    }
+    crate::skin::smooth_loft(sections, tolerances)
+}
+
+/// The block standing on `base`'s plane, on the rectangle of the given `size`
+/// from its origin, up to a height field along its normal.
+///
+/// The field is a bicubic B-spline over the unit square with `knots` clamped
+/// at 0 and 1 and the positive coefficients `heights[i][j]`, the rectangle's
+/// coordinates running evenly with its parameters.
+pub fn height_field_block(
+    base: &Plane,
+    size: [f64; 2],
+    knots: [&[f64]; 2],
+    heights: &[Vec<f64>],
+    tolerances: &Tolerances,
+) -> Result<Body, OperationError> {
+    crate::skin::height_field_block(base, size, knots, heights, tolerances)
 }
 
 /// Drafts `faces` about the neutral plane through `neutral_origin` with
@@ -260,7 +302,7 @@ mod tests {
         ));
         assert!(matches!(
             sweep(&profile, &[], &SweepOptions::default(), &tolerances),
-            Err(OperationError::NotImplemented { operation: "sweep" })
+            Err(OperationError::InvalidInput { .. })
         ));
         assert!(matches!(
             screw(
@@ -271,11 +313,11 @@ mod tests {
                 std::f64::consts::TAU,
                 &tolerances
             ),
-            Err(OperationError::NotImplemented { operation: "screw" })
+            Err(OperationError::InvalidInput { .. })
         ));
         assert!(matches!(
             loft(&[profile], &LoftOptions::default(), &tolerances),
-            Err(OperationError::NotImplemented { operation: "loft" })
+            Err(OperationError::InvalidInput { .. })
         ));
         Ok(())
     }

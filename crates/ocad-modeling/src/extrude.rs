@@ -35,7 +35,7 @@ use ocad_topo::{EdgeId, EdgeUse, FaceUse, Loop, Sense, VertexId};
 use crate::operations::{ExtrudeOptions, OperationError, Profile};
 
 pub(crate) mod region;
-mod spline;
+pub(crate) mod spline;
 
 const TAU: f64 = std::f64::consts::TAU;
 
@@ -102,7 +102,7 @@ impl Piece {
     }
 
     /// The piece's share of the loop's signed area, `∫ x dy − y dx / 2`.
-    fn area(&self) -> f64 {
+    pub(crate) fn area(&self) -> f64 {
         match *self {
             Piece::Line { a, b } => 0.5 * (a.x * b.y - b.x * a.y),
             Piece::Arc {
@@ -272,6 +272,7 @@ pub(crate) fn extent(loops: &[Vec<Piece>]) -> f64 {
 }
 
 /// The extrusion frame: profile origin, in-plane axes, and normal.
+#[derive(Clone, Copy)]
 pub(crate) struct Frame {
     pub(crate) origin: Point3<f64>,
     pub(crate) x: Vector3<f64>,

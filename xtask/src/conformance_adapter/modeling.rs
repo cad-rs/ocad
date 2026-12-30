@@ -9,6 +9,7 @@
 use super::*;
 
 use nalgebra::{Point2, Vector4};
+use ocad_brep::Curve3;
 use ocad_geom::{BSplineCurve, Circle2, Curve2, Line2, Plane, TrimmedCurve2};
 use ocad_modeling::{
     BlendError, ChamferRequest, ChamferSpec, ExtrudeOptions, OffsetError, OffsetJoin,
@@ -337,6 +338,22 @@ pub(super) fn cmd_revolve(adapter: &mut Adapter, request: &Value) -> Reply {
     })
 }
 
+pub(super) fn cmd_screw(adapter: &mut Adapter, request: &Value) -> Reply {
+    making(adapter, request, |adapter, request| {
+        let frame = parse_frame(request)?;
+        let rise = number_field(request, "rise")?;
+        let angle = number_field(request, "angle")?;
+        let profile = profile_on(request, &frame, frame.z)?;
+        // A mirrored frame turns the other way about its z, and so rises the
+        // other way along the right-handed axis.
+        let axis = frame.x.cross(&frame.y);
+        let rise = rise * axis.dot(&frame.z).signum();
+        let hub = Point3::from(frame.origin);
+        ocad_modeling::screw(&profile, hub, axis, rise, angle, &adapter.tolerances)
+            .map_err(operation_refusal)
+    })
+}
+
 pub(super) fn cmd_extrude(adapter: &mut Adapter, request: &Value) -> Reply {
     making(adapter, request, |adapter, request| {
         let frame = parse_frame(request)?;
@@ -586,6 +603,179 @@ pub(super) fn cmd_shell(adapter: &mut Adapter, request: &Value) -> Reply {
         let options = ShellOptions::default();
         ocad_modeling::shell(&body, &open, thickness, &options, &adapter.tolerances)
             .map_err(offset_refusal)
+    })
+}
+
+/// The wire profile under `key`, drawn on the frame's xy plane at `lift`.
+fn section_at(value: Option<&Value>, frame: &Frame, lift: f64) -> Result<Profile, Refusal> {
+    let mut raised = frame.clone();
+    raised.origin += frame.z * lift;
+    profile_field(&json!({ "profile": value }), &raised)
+}
+
+pub(super) fn cmd_loft(adapter: &mut Adapter, request: &Value) -> Reply {
+    making(adapter, request, |adapter, request| {
+        let frame = parse_frame(request)?;
+        let positive = |key: &str| {
+            number_field(request, key).and_then(|n| match n > 0.0 && n.is_finite() {
+                true => Ok(n),
+                false => Err(Refusal::invalid(format!("loft requires a positive {key}"))),
+            })
+        };
+        positive("scale")?;
+        let height = positive("height")?;
+        let sections = [
+            section_at(request.get("profile"), &frame, 0.0)?,
+            section_at(request.get("top"), &frame, height)?,
+        ];
+        if sections[0].loops.len() != 1 {
+            return Err(Refusal::invalid("loft takes a profile of one loop"));
+        }
+        let options = ocad_modeling::LoftOptions { ruled: true };
+        ocad_modeling::loft(&sections, &options, &adapter.tolerances).map_err(operation_refusal)
+    })
+}
+
+pub(super) fn cmd_loft_through(adapter: &mut Adapter, request: &Value) -> Reply {
+    making(adapter, request, |adapter, request| {
+        let frame = parse_frame(request)?;
+        let heights = numbers(request.get("heights"), "heights")?;
+        let profiles = request
+            .get("profiles")
+            .and_then(Value::as_array)
+            .filter(|profiles| profiles.len() == heights.len())
+            .ok_or_else(|| Refusal::invalid("loft_through takes a profile for each height"))?;
+        if !heights.windows(2).all(|h| h[0] < h[1]) {
+            return Err(Refusal::invalid("loft_through takes rising heights"));
+        }
+        let sections = (profiles.iter().zip(&heights))
+            .map(|(profile, &height)| section_at(Some(profile), &frame, height))
+            .collect::<Result<Vec<_>, _>>()?;
+        let options = ocad_modeling::LoftOptions { ruled: false };
+        ocad_modeling::loft(&sections, &options, &adapter.tolerances).map_err(operation_refusal)
+    })
+}
+
+/// The path's lines and arcs, each arc bending toward the frame's x at it.
+fn path_curves(request: &Value, frame: &Frame) -> Result<Vec<Curve3>, Refusal> {
+    let segments = request
+        .get("path")
+        .and_then(Value::as_array)
+        .ok_or_else(|| Refusal::invalid("`path` is not a list of segments"))?;
+    let (mut at, mut x, mut z) = (Point3::from(frame.origin), frame.x, frame.z);
+    let mut curves = Vec::with_capacity(segments.len());
+    let bad = || Refusal::invalid("a path segment's sizes must be positive");
+    for segment in segments {
+        let (basis, reach) = if let Some(length) = segment.get("line") {
+            let length = length.as_f64().filter(|l| *l > 0.0).ok_or_else(bad)?;
+            let line = ocad_geom::Line3::try_new(at, z).map_err(|_| bad())?;
+            at += z * length;
+            (Curve3::Line(line), length)
+        } else {
+            let arc = segment
+                .get("arc")
+                .ok_or_else(|| Refusal::invalid("a path segment is a `line` or an `arc`"))?;
+            let size = |key: &str| {
+                let n = arc.get(key).and_then(Value::as_f64);
+                n.filter(|n| *n > 0.0).ok_or_else(bad)
+            };
+            let (radius, angle) = (size("radius")?, size("angle")?);
+            let hub = at + x * radius;
+            let circle = ocad_geom::Circle3::try_new(hub, -x, z, radius).map_err(|_| bad())?;
+            let (sin, cos) = angle.sin_cos();
+            at = hub + (z * sin - x * cos) * radius;
+            (x, z) = (x * cos - z * sin, z * cos + x * sin);
+            (Curve3::Circle(circle), angle)
+        };
+        curves.push(Curve3::Trimmed(Box::new(ocad_brep::TrimmedCurve3 {
+            basis,
+            u1: 0.0,
+            u2: reach,
+            sense: true,
+        })));
+    }
+    Ok(curves)
+}
+
+pub(super) fn cmd_sweep(adapter: &mut Adapter, request: &Value) -> Reply {
+    making(adapter, request, |adapter, request| {
+        let frame = parse_frame(request)?;
+        let profile = profile_field(request, &frame)?;
+        let path = path_curves(request, &frame)?;
+        let options = ocad_modeling::SweepOptions::default();
+        ocad_modeling::sweep(&profile, &path, &options, &adapter.tolerances)
+            .map_err(operation_refusal)
+    })
+}
+
+pub(super) fn cmd_sweep_path(adapter: &mut Adapter, request: &Value) -> Reply {
+    making(adapter, request, |adapter, request| {
+        let frame = parse_frame(request)?;
+        let profile = profile_field(request, &frame)?;
+        let path = request
+            .get("path")
+            .ok_or_else(|| Refusal::invalid("sweep_path takes a `path`"))?;
+        let degree = number_field(path, "degree")? as usize;
+        let knots = numbers(path.get("knots"), "knots")?;
+        let poles = path
+            .get("ctrl")
+            .and_then(Value::as_array)
+            .ok_or_else(|| Refusal::invalid("the path has no control points"))?
+            .iter()
+            .map(|point| match numbers(Some(point), "ctrl")?[..] {
+                [x, y, z] => {
+                    let p = Point3::from(frame.origin) + frame.x * x + frame.y * y + frame.z * z;
+                    Ok(p.coords.push(1.0))
+                }
+                _ => Err(Refusal::invalid("a control point is not three numbers")),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let curve = ocad_geom::BSplineCurve::try_new(degree, knots, poles)
+            .map_err(|_| Refusal::invalid("the path makes no spline"))?;
+        // From x toward y is left-handed about a mirrored frame's z.
+        let twist = number_field(request, "twist")?;
+        let options = ocad_modeling::SweepOptions {
+            twist: twist * frame.x.cross(&frame.y).dot(&frame.z).signum(),
+        };
+        let path = [Curve3::Spline(curve)];
+        ocad_modeling::sweep(&profile, &path, &options, &adapter.tolerances)
+            .map_err(operation_refusal)
+    })
+}
+
+/// A list of numbers under `key`.
+fn numbers(value: Option<&Value>, key: &str) -> Result<Vec<f64>, Refusal> {
+    let list = value.and_then(Value::as_array);
+    list.and_then(|list| list.iter().map(Value::as_f64).collect())
+        .ok_or_else(|| Refusal::invalid(format!("`{key}` is not a list of numbers")))
+}
+
+pub(super) fn cmd_slab(adapter: &mut Adapter, request: &Value) -> Reply {
+    making(adapter, request, |adapter, request| {
+        let frame = parse_frame(request)?;
+        let size = numbers(request.get("size"), "size")?;
+        let [a, b] = size[..] else {
+            return Err(Refusal::invalid("`size` is not two lengths"));
+        };
+        let knots_u = numbers(request.get("knots_u"), "knots_u")?;
+        let knots_v = numbers(request.get("knots_v"), "knots_v")?;
+        let heights = request
+            .get("heights")
+            .and_then(Value::as_array)
+            .ok_or_else(|| Refusal::invalid("`heights` is not a grid"))?
+            .iter()
+            .map(|row| numbers(Some(row), "heights"))
+            .collect::<Result<Vec<_>, _>>()?;
+        let base = Plane::try_new(Point3::from(frame.origin), frame.x, frame.y)
+            .map_err(|_| Refusal::invalid("the frame's axes span no plane"))?;
+        ocad_modeling::height_field_block(
+            &base,
+            [a, b],
+            [&knots_u, &knots_v],
+            &heights,
+            &adapter.tolerances,
+        )
+        .map_err(operation_refusal)
     })
 }
 

@@ -23,8 +23,8 @@ use serde_json::{Value, json};
 mod modeling;
 use modeling::{
     cmd_chamfer, cmd_chamfer_distances, cmd_chamfer_two, cmd_extrude, cmd_fillet, cmd_fillet_conic,
-    cmd_fillet_g2, cmd_fillet_variable, cmd_offset, cmd_offset_faces, cmd_revolve, cmd_shell,
-    cmd_thicken,
+    cmd_fillet_g2, cmd_fillet_variable, cmd_loft, cmd_loft_through, cmd_offset, cmd_offset_faces,
+    cmd_revolve, cmd_screw, cmd_shell, cmd_slab, cmd_sweep, cmd_sweep_path, cmd_thicken,
 };
 
 /// The protocol version this adapter speaks: `hello` reports it.
@@ -114,6 +114,12 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "cone",
     "extrude",
     "revolve",
+    "screw",
+    "loft",
+    "loft_through",
+    "sweep",
+    "sweep_path",
+    "slab",
     "union",
     "intersection",
     "difference",
@@ -1655,33 +1661,33 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "screw",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_screw,
     },
     Command {
         name: "loft",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_loft,
     },
     Command {
         name: "loft_through",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_loft_through,
     },
     Command {
         name: "sweep",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_sweep,
     },
     Command {
         name: "sweep_path",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_sweep_path,
     },
     Command {
         name: "slab",
-        offered: false,
-        handler: not_implemented,
+        offered: true,
+        handler: cmd_slab,
     },
     Command {
         name: "union",
@@ -2422,6 +2428,12 @@ mod tests {
                 "cone",
                 "extrude",
                 "revolve",
+                "screw",
+                "loft",
+                "loft_through",
+                "sweep",
+                "sweep_path",
+                "slab",
                 "union",
                 "intersection",
                 "difference",

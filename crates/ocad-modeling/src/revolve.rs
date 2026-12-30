@@ -55,7 +55,7 @@ fn built(error: ocad_build::BuildError) -> OperationError {
 }
 
 /// The least distance from the axis a piece reaches (negative across it).
-fn least_radius(piece: &Piece) -> f64 {
+pub(crate) fn least_radius(piece: &Piece) -> f64 {
     match *piece {
         Piece::Line { a, b } => a.x.min(b.x),
         Piece::Arc {

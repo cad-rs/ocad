@@ -16,7 +16,7 @@ fn breaks(curve: &BSplineCurve) -> Vec<f64> {
 }
 
 /// The curve with its controls moved by `f` in the profile plane.
-pub(super) fn mapped(
+pub(crate) fn mapped(
     curve: &BSplineCurve,
     f: impl Fn(&Vector4<f64>) -> Vector4<f64>,
 ) -> BSplineCurve {
@@ -179,7 +179,7 @@ pub(super) fn joined(mut pieces: Vec<Piece>) -> Vec<Piece> {
 
 /// Two splines of one degree as one curve, its parameter as fast on both
 /// sides of where they meet, or `None` where they turn there.
-fn run_on(first: &Piece, second: &Piece) -> Option<BSplineCurve> {
+pub(crate) fn run_on(first: &Piece, second: &Piece) -> Option<BSplineCurve> {
     let (Piece::Spline(first), Piece::Spline(second)) = (first, second) else {
         return None;
     };

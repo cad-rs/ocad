@@ -22,6 +22,7 @@ thiserror.workspace = true
 # Kernel-to-kernel dev dependency for the real-file probes only (chapter 6,
 # rule 4 covers library code; probe tests read files via an env-var path).
 ocad-step = { path = "../ocad-step" }
+ocad-healing = { path = "../ocad-healing" }
 
 [lints]
 workspace = true

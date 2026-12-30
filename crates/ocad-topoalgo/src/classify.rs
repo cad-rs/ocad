@@ -701,6 +701,15 @@ fn spline_ray_hits(
             }
         }
     }
+    // Whether the surface leans to one side of the ray all over a cell, as far
+    // as its corners tell: only then can the ray cross it just once.
+    let leans = |[a, b]: [(f64, f64); 2], at: (f64, f64)| -> bool {
+        let lean = |uv| eval(uv).map(|(_, su, sv)| su.cross(&sv).dot(&direction) > 0.0);
+        let here = lean(at);
+        [a, (b.0, a.1), b, (a.0, b.1)]
+            .into_iter()
+            .all(|corner| lean(corner) == here)
+    };
     while let Some(([a, b], shadows, depth)) = cells.pop() {
         let middle = (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1));
         let slack_u = (b.0 - a.0) * 1.0e-6;
@@ -711,9 +720,11 @@ fn spline_ray_hits(
                 && uv.1 >= a.1 - slack_v
                 && uv.1 <= b.1 + slack_v
         });
-        let Some(uv) = own else {
+        let twice = own.is_some_and(|uv| depth < RAY_CELL_DEPTH && !leans([a, b], uv));
+        let Some(uv) = own.filter(|_| !twice) else {
             // From the middle of a cell the ray all but skims, Newton can
-            // leave it with the crossing still inside: look closer.
+            // leave it with the crossing still inside, or find one of two:
+            // look closer.
             if depth < RAY_CELL_DEPTH {
                 let at = |u: f64, v: f64| spline.point(u, v).ok().map(q2);
                 let (u, v) = middle;
