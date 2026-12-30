@@ -5568,30 +5568,44 @@ fn face_uv_pieces_raw(
                 break;
             }
             if period_u > 0.0 && loop_pieces.len() > 1 {
-                let mut winding = 0.0;
-                for piece in &loop_pieces {
-                    let degenerate = piece.ends.0 == piece.ends.1
-                        && (piece.range.1 - piece.range.0).abs() <= 1.0e-14;
-                    if !degenerate {
-                        winding += piece.uv.1.0 - piece.uv.0.0;
-                    }
-                }
-                for piece in &mut loop_pieces {
-                    let degenerate = piece.ends.0 == piece.ends.1
-                        && (piece.range.1 - piece.range.0).abs() <= 1.0e-14;
-                    if !degenerate {
-                        continue;
-                    }
-                    let delta = piece.uv.1.0 - piece.uv.0.0;
-                    if delta.abs() <= 1.0e-14 {
-                        continue;
-                    }
+                let is_pole_degenerate = |p: &UvPiece| -> bool {
+                    p.piece
+                        .checked_sub(split.sections.len())
+                        .is_some_and(|i| own.edge(split.edges[i].edge).is_ok_and(|g| g.degenerated))
+                };
+                // The runs of pole pieces, from each one's first.
+                let n = loop_pieces.len();
+                let on_pole: Vec<bool> = loop_pieces.iter().map(is_pole_degenerate).collect();
+                let pole_runs: Vec<Vec<usize>> = (0..n)
+                    .filter(|&i| on_pole[i] && !on_pole[(i + n - 1) % n])
+                    .map(|i| {
+                        (i..i + n)
+                            .map(|k| k % n)
+                            .take_while(|&k| on_pole[k])
+                            .collect()
+                    })
+                    .collect();
+                // The loop closes: what it winds round the axis elsewhere,
+                // it unwinds at its poles.
+                let turned = |pieces: &[UvPiece], of: &[usize]| -> f64 {
+                    of.iter()
+                        .map(|&k| pieces[k].uv.1.0 - pieces[k].uv.0.0)
+                        .sum()
+                };
+                let elsewhere: Vec<usize> = (0..n).filter(|&k| !on_pole[k]).collect();
+                let mut winding = turned(&loop_pieces, &elsewhere);
+                for run in &pole_runs {
+                    let mut delta = turned(&loop_pieces, run);
                     if (winding - delta).abs() < (winding + delta).abs() - 1.0e-12 {
-                        reverse_uv_piece(piece);
-                        winding -= delta;
-                    } else {
-                        winding += delta;
+                        for &k in run {
+                            reverse_uv_piece(&mut loop_pieces[k]);
+                        }
+                        for (k, &from) in run.iter().enumerate().take(run.len() / 2) {
+                            loop_pieces.swap(from, run[run.len() - 1 - k]);
+                        }
+                        delta = -delta;
                     }
+                    winding += delta;
                 }
                 for i in 1..loop_pieces.len() {
                     let prev_u = loop_pieces[i - 1].uv.1.0;
@@ -5607,79 +5621,51 @@ fn face_uv_pieces_raw(
                 // periodic surface's pole have ambiguous longitude; place
                 // each run of them to connect the adjacent seam copies so
                 // the face loop closes in UV.
-                let is_pole_degenerate = |p: &UvPiece| -> bool {
-                    if p.piece < split.sections.len() {
-                        return false;
+                for run in &pole_runs {
+                    let prev_u = loop_pieces[(run[0] + n - 1) % n].uv.1.0;
+                    let next_idx = (run[0] + run.len()) % n;
+                    let next_u = loop_pieces[next_idx].uv.0.0;
+                    let widths: Vec<f64> = run
+                        .iter()
+                        .map(|&i| (loop_pieces[i].uv.1.0 - loop_pieces[i].uv.0.0).abs())
+                        .collect();
+                    let total_width: f64 = widths.iter().sum();
+                    if total_width <= 1.0e-12 {
+                        continue;
                     }
-                    let ep = &split.edges[p.piece - split.sections.len()];
-                    own.edge(ep.edge).is_ok_and(|g| g.degenerated)
-                };
-                let n = loop_pieces.len();
-                if n > 1 && loop_pieces.iter().any(is_pole_degenerate) {
-                    let mut starts = Vec::new();
-                    for i in 0..n {
-                        if is_pole_degenerate(&loop_pieces[i])
-                            && !is_pole_degenerate(&loop_pieces[(i + n - 1) % n])
-                        {
-                            starts.push(i);
-                        }
-                    }
-                    for start in starts {
-                        let prev_idx = (start + n - 1) % n;
-                        let prev_u = loop_pieces[prev_idx].uv.1.0;
-                        let mut run = Vec::new();
-                        let mut idx = start;
-                        while is_pole_degenerate(&loop_pieces[idx]) && run.len() < n {
-                            run.push(idx);
+                    let mut delta = next_u - prev_u;
+                    // A pole is gone round once at most: the pieces up to
+                    // the next pole were unrolled a turn too far.
+                    let turns = ((delta.abs() - 1.0e-9) / period_u).floor();
+                    if turns >= 1.0 {
+                        let back = -turns * period_u * delta.signum();
+                        delta += back;
+                        let mut idx = next_idx;
+                        while !on_pole[idx] {
+                            loop_pieces[idx].uv.0.0 += back;
+                            loop_pieces[idx].uv.1.0 += back;
                             idx = (idx + 1) % n;
                         }
-                        if run.len() >= n {
-                            continue;
-                        }
-                        let next_idx = idx;
-                        let next_u = loop_pieces[next_idx].uv.0.0;
-                        let widths: Vec<f64> = run
+                    }
+                    if delta.abs() <= 1.0e-9 {
+                        let stored: f64 = run
                             .iter()
-                            .map(|&i| (loop_pieces[i].uv.1.0 - loop_pieces[i].uv.0.0).abs())
-                            .collect();
-                        let total_width: f64 = widths.iter().sum();
-                        if total_width <= 1.0e-12 {
-                            continue;
-                        }
-                        let mut delta = next_u - prev_u;
-                        // A pole is gone round once at most: the pieces up to
-                        // the next pole were unrolled a turn too far.
-                        let turns = ((delta.abs() - 1.0e-9) / period_u).floor();
-                        if turns >= 1.0 {
-                            let back = -turns * period_u * delta.signum();
-                            delta += back;
-                            let mut idx = next_idx;
-                            while !is_pole_degenerate(&loop_pieces[idx]) {
-                                loop_pieces[idx].uv.0.0 += back;
-                                loop_pieces[idx].uv.1.0 += back;
-                                idx = (idx + 1) % n;
-                            }
-                        }
-                        if delta.abs() <= 1.0e-9 {
-                            let stored: f64 = run
-                                .iter()
-                                .map(|&i| loop_pieces[i].uv.1.0 - loop_pieces[i].uv.0.0)
-                                .sum();
-                            delta = stored;
-                        }
-                        let mut cumulative = 0.0;
-                        for (k, &pi) in run.iter().enumerate() {
-                            let w = widths[k];
-                            let u0 = prev_u + delta * (cumulative / total_width);
-                            cumulative += w;
-                            let u1 = prev_u + delta * (cumulative / total_width);
-                            loop_pieces[pi].uv.0.0 = u0;
-                            loop_pieces[pi].uv.1.0 = u1;
-                            let straight =
-                                uv_dir_straight(loop_pieces[pi].uv.0, loop_pieces[pi].uv.1, t);
-                            loop_pieces[pi].dir = straight;
-                            loop_pieces[pi].dir_to = straight;
-                        }
+                            .map(|&i| loop_pieces[i].uv.1.0 - loop_pieces[i].uv.0.0)
+                            .sum();
+                        delta = stored;
+                    }
+                    let mut cumulative = 0.0;
+                    for (k, &pi) in run.iter().enumerate() {
+                        let w = widths[k];
+                        let u0 = prev_u + delta * (cumulative / total_width);
+                        cumulative += w;
+                        let u1 = prev_u + delta * (cumulative / total_width);
+                        loop_pieces[pi].uv.0.0 = u0;
+                        loop_pieces[pi].uv.1.0 = u1;
+                        let straight =
+                            uv_dir_straight(loop_pieces[pi].uv.0, loop_pieces[pi].uv.1, t);
+                        loop_pieces[pi].dir = straight;
+                        loop_pieces[pi].dir_to = straight;
                     }
                 }
                 let min_u = loop_pieces
@@ -7211,11 +7197,15 @@ fn normalize_face_cycles(cycles: &mut Vec<Cycle>, t: &Tolerances) {
     }
 }
 
-/// Whether a surface point sits at a spherical pole where the longitude
-/// parameter is degenerate.
-fn on_sphere_pole(surface: &Surface, p: Point3<f64>) -> bool {
-    let Surface::Sphere(s) = surface else {
-        return false;
+/// Whether a surface point sits at a sphere's pole or a cone's apex, where
+/// there is no longitude to read.
+fn on_pole(surface: &Surface, p: Point3<f64>) -> bool {
+    let s = match surface {
+        Surface::Sphere(s) => s,
+        Surface::Cone(s) => {
+            return (p - s.apex()).norm() <= 1.0e-10 * (1.0 + p.coords.norm());
+        }
+        _ => return false,
     };
     let d = p - s.center();
     let polar = d.dot(&s.z_dir()).abs();
@@ -7259,7 +7249,7 @@ fn piece_uv_samples(uv_piece: &UvPiece, surface: &Surface, refine: usize) -> Vec
         let Some(p) = uv_piece.curve.point(param).ok() else {
             return vec![a, b];
         };
-        if on_sphere_pole(surface, p) {
+        if on_pole(surface, p) {
             let uv = if k == 0 {
                 raw_a
             } else if k == samples {
@@ -10667,7 +10657,9 @@ mod table_split {
                 };
                 let span = hi - lo;
                 let mut cuts: Vec<(f64, usize)> = Vec::new();
-                if span > 1.0e-12 {
+                // A pole's edge is one point: its curve only holds the place.
+                let is_pole = table.row(old_orig[index]).flag.is_some();
+                if span > 1.0e-12 && !is_pole {
                     // As where the builder splits its used pieces: a box
                     // round the piece rules out the far points first.
                     let reach = super::curve_span_box(&piece.curve, lo, hi);

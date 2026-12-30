@@ -733,7 +733,8 @@ struct FaceImage {
     sense: bool,
     loops: Vec<Loop>,
     internal_loops: Vec<Loop>,
-    edge_set: Vec<EdgeId>,
+    /// The edges that bound the image: a seam, walked both ways, is none.
+    boundary: Vec<EdgeId>,
     sample: Point3<f64>,
     tolerance: f64,
     max_edge_tolerance: f64,
@@ -2471,8 +2472,13 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
         // original extrusion carrier for DRAW-level fidelity).
         let effective_sense = crate::boolean::effective_face_sense(body, region.face);
         let (surface, sense) = canonical_face_surface(&geometry.surface, effective_sense);
-        let edge_set: Vec<EdgeId> = edges_used.into_iter().collect();
-        let max_edge_tolerance = edge_set
+        let mut boundary: BTreeSet<EdgeId> = BTreeSet::new();
+        for use_ in loops.iter().flat_map(|lp: &Loop| &lp.uses) {
+            if !degenerate_edges.contains(&use_.edge) && !boundary.remove(&use_.edge) {
+                boundary.insert(use_.edge);
+            }
+        }
+        let max_edge_tolerance = edges_used
             .iter()
             .filter_map(|edge| edge_defs.get(edge).map(|def| def.tolerance))
             .fold(t.linear, f64::max);
@@ -2482,21 +2488,21 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
             sense,
             loops,
             internal_loops,
-            edge_set,
+            boundary: boundary.into_iter().collect(),
             sample,
             tolerance: geometry.tolerance.max(t.linear),
             max_edge_tolerance,
         });
     }
 
-    // Same-domain face welding by edge set, across the two source solids.
+    // Same-domain face welding by boundary, across the two source solids.
     let mut reps: Vec<usize> = Vec::new();
     let mut rep_of_image: Vec<Option<(usize, bool)>> = vec![None; images.len()];
-    let mut by_edge_set: BTreeMap<Vec<EdgeId>, Vec<usize>> = BTreeMap::new();
+    let mut by_boundary: BTreeMap<Vec<EdgeId>, Vec<usize>> = BTreeMap::new();
     for (i, img) in images.iter().enumerate() {
-        by_edge_set.entry(img.edge_set.clone()).or_default().push(i);
+        by_boundary.entry(img.boundary.clone()).or_default().push(i);
     }
-    for (_, group) in by_edge_set {
+    for (_, group) in by_boundary {
         let mut local_reps: Vec<usize> = Vec::new();
         for &i in &group {
             // A same-side image cannot weld with an earlier same-side one,
@@ -2530,7 +2536,16 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
             continue;
         };
         let entry = rep_internal.entry(rep).or_default();
+        // One side's interior edge may be the other's seam.
+        let taken: BTreeSet<EdgeId> = images[rep]
+            .loops
+            .iter()
+            .flat_map(|lp| lp.uses.iter().map(|use_| use_.edge))
+            .collect();
         for loop_ in &img.internal_loops {
+            if loop_.uses.iter().any(|use_| taken.contains(&use_.edge)) {
+                continue;
+            }
             let mapped = if flip {
                 Loop {
                     uses: loop_
@@ -3348,7 +3363,30 @@ fn same_domain_pair(a: &FaceImage, b: &FaceImage, t: &Tolerances) -> bool {
     let tol_a = a.tolerance.max(edge_max);
     let tol_b = b.tolerance.max(edge_max);
     let tolerance = tol_a + tol_b + t.linear.max(1.0e-7);
-    same_domain_carrier(&a.surface, &b.surface, a.sample, tolerance)
+    if !same_domain_carrier(&a.surface, &b.surface, a.sample, tolerance) {
+        return false;
+    }
+    // One ring bounds two parts of a closed carrier, and only of such a one.
+    // Walked the same way under the same normal, it bounds the same part.
+    if !matches!(a.surface, Surface::Sphere(_) | Surface::Torus(_)) {
+        return true;
+    }
+    match (boundary_differs(a, b), normals_agree(a, b)) {
+        (Some(differs), Some(agree)) => differs != agree,
+        _ => true,
+    }
+}
+
+/// Whether the outward normals of two images on one carrier agree.
+fn normals_agree(a: &FaceImage, b: &FaceImage) -> Option<bool> {
+    let normal = |img: &FaceImage| -> Option<Vector3<f64>> {
+        let (u, v) = surface_to_uv(&img.surface, a.sample).ok()?;
+        let (du, dv) = img.surface.derivatives(u, v).ok()?;
+        let normal = du.cross(&dv);
+        Some(if img.sense { normal } else { -normal })
+    };
+    let along = normal(a)?.dot(&normal(b)?);
+    (along != 0.0).then_some(along > 0.0)
 }
 
 /// Whether two carriers define the same geometric surface for the
@@ -3430,23 +3468,23 @@ fn same_domain_by_parameters(a: &Surface, b: &Surface, tolerance: f64) -> Option
 /// Whether two same-domain face images traverse their shared edge in
 /// opposite directions (their outward orientations differ).
 fn face_orientation_differs(a: &FaceImage, b: &FaceImage) -> bool {
-    let Some(edge) = a.edge_set.first() else {
-        return false;
+    boundary_differs(a, b)
+        .or_else(|| normals_agree(a, b).map(|agree| !agree))
+        .unwrap_or(false)
+}
+
+/// Whether two images of one boundary walk it opposite ways; `None` for
+/// images that cover a closed carrier whole.
+fn boundary_differs(a: &FaceImage, b: &FaceImage) -> Option<bool> {
+    let edge = a.boundary.first()?;
+    let way = |img: &FaceImage| {
+        img.loops
+            .iter()
+            .flat_map(|lp| &lp.uses)
+            .find(|use_| use_.edge == *edge)
+            .map(|use_| use_.sense.is_forward())
     };
-    let dir_of = |img: &FaceImage| -> Option<bool> {
-        for lp in &img.loops {
-            for use_ in &lp.uses {
-                if use_.edge == *edge {
-                    return Some(use_.sense.is_forward());
-                }
-            }
-        }
-        None
-    };
-    match (dir_of(a), dir_of(b)) {
-        (Some(da), Some(db)) => da != db,
-        _ => false,
-    }
+    Some(way(a)? != way(b)?)
 }
 
 /// Computes the face's outward normal and the in-face direction leaving

@@ -113,11 +113,7 @@ fn on_pole(surface: &Surface, p: Point3<f64>) -> bool {
             let d = p - s.center();
             d.dot(&s.x_dir()).hypot(d.dot(&s.y_dir())) <= 1.0e-12 * s.radius()
         }
-        Surface::Cone(s) => {
-            let d = p - s.apex();
-            let axial = d.dot(&s.axis());
-            axial.abs() > 0.0 && (d - axial * s.axis()).norm() <= 1.0e-12 * axial.abs()
-        }
+        Surface::Cone(s) => (p - s.apex()).norm() <= 1.0e-10 * (1.0 + p.coords.norm()),
         Surface::Revolution(s) => {
             let d = p - s.origin;
             let axial = d.dot(&s.dir);
@@ -309,7 +305,15 @@ fn closed_form_image(surface: &Surface, curve: &Curve3, range: (f64, f64)) -> Op
             )
         }
         (Surface::Cone(co), Curve3::Line(l)) => {
-            let (u0, v0) = point_to_uv(surface, l.origin())?;
+            // The longitude is read off the apex, where there is none.
+            let off = |t: f64| (l.point(t) - co.apex()).norm();
+            let far = if off(range.0) > off(range.1) {
+                range.0
+            } else {
+                range.1
+            };
+            let (u0, _) = point_to_uv(surface, l.point(far))?;
+            let v0 = (l.origin() - co.apex()).dot(&co.axis());
             let (x, y, _) = revolution_frame(surface)?;
             let radial =
                 ocad_math::deterministic::cos(u0) * x + ocad_math::deterministic::sin(u0) * y;

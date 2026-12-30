@@ -1254,6 +1254,16 @@ fn boundary_cuts(
         }
     }
     cuts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    // A ruling turns half round the cone at its apex: it breaks there, and
+    // not at the face's widened border just past it.
+    for at in domains
+        .iter()
+        .filter_map(|dom| apex_on(curve, dom, merge_tol))
+    {
+        cuts.retain(|cut| (cut - at).abs() > 100.0 * merge_tol);
+        cuts.push(at);
+        cuts.sort_by(f64::total_cmp);
+    }
     let mut out: Vec<f64> = Vec::new();
     let kept_points: Vec<Option<Point3<f64>>> = Vec::new();
     let mut kept_points = kept_points;
@@ -1280,6 +1290,16 @@ fn boundary_cuts(
         }
     }
     out
+}
+
+/// Where a line runs through the apex of a cone's wall.
+fn apex_on(curve: &FfCurve, dom: &Domain, reach: f64) -> Option<f64> {
+    let (FfCurve::Line(line), ocad_brep::Surface::Cone(cone)) = (curve, &dom.surface) else {
+        return None;
+    };
+    let way = line.derivative();
+    let at = (cone.apex() - line.origin()).dot(&way) / way.norm_squared();
+    ((line.point(at) - cone.apex()).norm() <= reach).then_some(at)
 }
 
 /// Splits one curve into its pieces inside both domains; answers the
@@ -1824,7 +1844,7 @@ fn spline_section_curves(
     let source_curves: Vec<ocad_geomalgo::SectionCurve> = match result {
         Ok(ocad_geomalgo::SurfacePairResult::Curves(cs)) => cs,
         Ok(ocad_geomalgo::SurfacePairResult::Mixed { curves, .. }) => curves,
-        Ok(ocad_geomalgo::SurfacePairResult::Tangent(cs)) => cs,
+        // Faces that touch along a curve keep to their own sides of it.
         _ => Vec::new(),
     };
     let world = pair_world_box(engine, f1, f2);
@@ -2368,7 +2388,6 @@ pub(crate) fn run_ff(engine: &mut SplitEngine) {
         match result {
             Ok(ocad_geomalgo::SurfacePairResult::Curves(cs)) => source_curves = cs,
             Ok(ocad_geomalgo::SurfacePairResult::Mixed { curves, .. }) => source_curves = curves,
-            Ok(ocad_geomalgo::SurfacePairResult::Tangent(cs)) => source_curves = cs,
             Ok(ocad_geomalgo::SurfacePairResult::Same) => {
                 contact.tangent = true;
             }

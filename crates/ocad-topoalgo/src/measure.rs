@@ -109,35 +109,7 @@ pub fn face_volume(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, 
         return Ok(cyl.radius() * cyl.radius() * uv_area / 3.0);
     }
     match surface {
-        Surface::Cone(s) => {
-            // An ordinary rectangular pole-to-rim wall integrates in closed
-            // form; a face trimmed by a curve (for example a blend end arc)
-            // falls back to the boundary integral of the same antiderivative.
-            let (v0, v1) = match cone_v_bounds(body, use_.face, s) {
-                Ok(bounds) => bounds,
-                Err(MeasureError::Unsupported) => {
-                    return cone_loop_volume(body, use_.face, s);
-                }
-                Err(error) => return Err(error),
-            };
-            let (u0, u1) = match cone_u_bounds(body, use_.face, s) {
-                Ok(bounds) => bounds,
-                Err(MeasureError::Unsupported) => {
-                    return cone_loop_volume(body, use_.face, s);
-                }
-                Err(error) => return Err(error),
-            };
-            let k = s.semi_angle().tan();
-            let apex = s.apex().coords;
-            let radial_u = apex.dot(&s.x_dir()) * (u1.sin() - u0.sin())
-                - apex.dot(&s.y_dir()) * (u1.cos() - u0.cos());
-            let axis_anchor = apex.dot(&s.axis());
-            let sense = if geometry.sense { 1.0 } else { -1.0 };
-            Ok(
-                sense * k * (v1 * v1 - v0 * v0) / 2.0 * (radial_u - k * axis_anchor * (u1 - u0))
-                    / 3.0,
-            )
-        }
+        Surface::Cone(s) => cone_loop_volume(body, use_.face, s),
         Surface::Sphere(s) => {
             // Divergence integral over a spherical patch: p = C + R q with
             // outward normal n_out = sense q, so
@@ -1313,108 +1285,6 @@ fn cylinder_boundary_integrals(
         }
     }
     Ok((uv_area, vector_area))
-}
-
-/// The unwrapped u window of a cone-of-revolution lateral face: the same
-/// cursor walk `loop_uv_signed_area` runs (latitude arcs advance u by their
-/// winding-signed span, rulings hold the cursor), collecting min/max.
-fn cone_u_bounds(
-    body: &Body,
-    face: ocad_topo::FaceId,
-    cone: &ocad_geom::Cone,
-) -> Result<(f64, f64), MeasureError> {
-    let loops = body.topo().face_loops(face).ok_or(MeasureError::Missing)?;
-    let surface = Surface::Cone(cone.clone());
-    let mut lo = f64::INFINITY;
-    let mut hi = f64::NEG_INFINITY;
-    let mut cursor: Option<f64> = None;
-    let mut arc_base: Option<f64> = None;
-    for uses in loops {
-        for use_ in &uses.uses {
-            let geometry = body.edge(use_.edge).map_err(|_| MeasureError::Missing)?;
-            let (start, end) = match use_.sense.is_forward() {
-                true => (geometry.range.0, geometry.range.1),
-                false => (geometry.range.1, geometry.range.0),
-            };
-            let end_u = match &geometry.curve {
-                Curve3::Circle(c) => {
-                    // u advance follows the arc's parametrized direction,
-                    // signed by the winding around the cone axis.
-                    let winding = c.normal().dot(&cone.axis()).signum();
-                    let base = match cursor {
-                        Some(value) => value,
-                        None => {
-                            let p = c.point(start);
-                            surface_to_uv(&surface, p).map_err(domain_map)?.0
-                        }
-                    };
-                    arc_base = Some(base);
-                    Some(base + winding * (end - start))
-                }
-                // A ruling holds the cursor; the previous arc's base was
-                // already folded when that arc was processed (refolding is
-                // idempotent).
-                Curve3::Line(_) => cursor,
-                _ => return Err(MeasureError::Unsupported),
-            };
-            if let Some(value) = end_u {
-                // The arc spans [base, value]; both ends bound the window
-                // (the first arc's base opens it).
-                if let Some(base) = arc_base {
-                    lo = lo.min(base);
-                    hi = hi.max(base);
-                }
-                lo = lo.min(value);
-                hi = hi.max(value);
-                cursor = Some(value);
-            }
-        }
-    }
-    if !lo.is_finite() {
-        return Err(MeasureError::Missing);
-    }
-    Ok((lo, hi))
-}
-
-/// The axial (v) window of a cone-of-revolution lateral face: every
-/// boundary endpoint sits at v = (p - apex) . axis.
-fn cone_v_bounds(
-    body: &Body,
-    face: ocad_topo::FaceId,
-    cone: &ocad_geom::Cone,
-) -> Result<(f64, f64), MeasureError> {
-    let loops = body.topo().face_loops(face).ok_or(MeasureError::Missing)?;
-    let mut lo = f64::INFINITY;
-    let mut hi = f64::NEG_INFINITY;
-    for uses in loops {
-        for use_ in &uses.uses {
-            let geometry = body.edge(use_.edge).map_err(|_| MeasureError::Missing)?;
-            // A degenerated edge carries no own curve: its pole vertex is
-            // the geometry (the apex rim of an apex-form cone).
-            let points: Vec<_> = if geometry.degenerated {
-                let vertex = body
-                    .topo()
-                    .edge_start(use_.edge)
-                    .ok_or(MeasureError::Missing)?;
-                vec![body.point(vertex).map_err(|_| MeasureError::Missing)?]
-            } else {
-                [geometry.range.0, geometry.range.1]
-                    .iter()
-                    .map(|&param| geometry.curve.point(param))
-                    .collect::<Result<_, _>>()
-                    .map_err(|_| MeasureError::Missing)?
-            };
-            for p in points {
-                let v = (p - cone.apex()).dot(&cone.axis());
-                lo = lo.min(v);
-                hi = hi.max(v);
-            }
-        }
-    }
-    if !lo.is_finite() {
-        return Err(MeasureError::Missing);
-    }
-    Ok((lo, hi))
 }
 
 /// Exact signed volume of the solid bounded by one shell. Positive iff the

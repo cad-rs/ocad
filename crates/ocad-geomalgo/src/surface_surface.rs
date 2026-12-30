@@ -732,6 +732,7 @@ fn plane_cone(p: &Plane, c: &Cone, tol: &Tolerances) -> SurfacePairResult {
         }
         return match lines.len() {
             0 => SurfacePairResult::Empty,
+            1 => SurfacePairResult::Tangent(lines),
             _ => SurfacePairResult::Curves(lines),
         };
     }
@@ -868,6 +869,53 @@ fn plane_cone(p: &Plane, c: &Cone, tol: &Tolerances) -> SurfacePairResult {
     SurfacePairResult::Empty
 }
 
+/// The rulings two cones of one apex share: a unit direction at each cone's
+/// own angle to its axis lies on both, and the two angles place it in the
+/// axes' plane up to its height out of that plane. The far nappe counts, so
+/// the second angle is taken from either end of its axis.
+fn cones_from_one_apex(c1: &Cone, c2: &Cone, t: &Tolerances) -> SurfacePairResult {
+    let (a1, a2) = (c1.axis(), c2.axis());
+    let across = a1.cross(&a2);
+    let sine_sq = across.norm_squared();
+    let along = a1.dot(&a2);
+    let cosine = |cone: &Cone| ocad_math::deterministic::cos(cone.semi_angle()).abs();
+    let (near, far) = (cosine(c1), cosine(c2));
+    if sine_sq.sqrt() <= t.angular {
+        return if (near - far).abs() <= t.angular {
+            SurfacePairResult::Same
+        } else {
+            SurfacePairResult::Empty
+        };
+    }
+    let (mut crossing, mut touching) = (Vec::new(), Vec::new());
+    for far in [far, -far] {
+        let flat = (a1 * (near - along * far) + a2 * (far - along * near)) / sine_sq;
+        let rest = 1.0 - flat.norm_squared();
+        let touches = rest.abs() <= 1.0e-12;
+        if rest < 0.0 && !touches {
+            continue;
+        }
+        let out = across * (rest.max(0.0) / sine_sq).sqrt();
+        let (list, ways) = if touches {
+            (&mut touching, vec![flat])
+        } else {
+            (&mut crossing, vec![flat + out, flat - out])
+        };
+        list.extend(
+            ways.into_iter()
+                .filter_map(|way| Line3::try_new(c1.apex(), way).ok())
+                .map(SectionCurve::Line),
+        );
+    }
+    if !crossing.is_empty() {
+        SurfacePairResult::Curves(crossing)
+    } else if !touching.is_empty() {
+        SurfacePairResult::Tangent(touching)
+    } else {
+        SurfacePairResult::Empty
+    }
+}
+
 /// The coaxial cone-sphere section: with the sphere's center on the cone's
 /// axis, the sphere equation pulls to one quadratic in the axial parameter.
 /// Each root is a circle at that height, and a root at the apex (the
@@ -877,6 +925,9 @@ fn plane_cone(p: &Plane, c: &Cone, tol: &Tolerances) -> SurfacePairResult {
 /// gives a plane through the axis midpoint, and the plane-cone section is
 /// the exact conic of the pair (the coaxial case's circle included).
 fn cone_cone(c1: &Cone, c2: &Cone, t: &Tolerances) -> Option<SurfacePairResult> {
+    if (c2.apex() - c1.apex()).norm() <= t.linear {
+        return Some(cones_from_one_apex(c1, c2, t));
+    }
     let a1 = c1.axis();
     let a2 = c2.axis();
     if a1.cross(&a2).norm() > t.angular {
@@ -886,9 +937,6 @@ fn cone_cone(c1: &Cone, c2: &Cone, t: &Tolerances) -> Option<SurfacePairResult> 
         return None;
     }
     let d = c2.apex() - c1.apex();
-    if d.norm() <= t.linear {
-        return Some(SurfacePairResult::Same);
-    }
     let dp = d.dot(&a1);
     let dperp = d - a1 * dp;
     let c = ocad_math::deterministic::cos(c1.semi_angle());
@@ -908,6 +956,12 @@ fn cone_cone(c1: &Cone, c2: &Cone, t: &Tolerances) -> Option<SurfacePairResult> 
 }
 
 fn cone_sphere_coaxial(c: &Cone, sp: &Sphere, t: &Tolerances) -> SurfacePairResult {
+    let circle_on_cone = |c: &Cone, v: f64| {
+        let radius = (v * c.semi_angle().tan()).abs();
+        ocad_geom::Circle3::try_new(c.apex() + c.axis() * v, c.x_dir(), c.y_dir(), radius)
+            .ok()
+            .map(SectionCurve::Circle)
+    };
     let axis = c.axis();
     let parallel = sp.z_dir().cross(&axis).norm() >= t.angular;
     // The sphere center must sit on the cone's axis line.
@@ -929,10 +983,15 @@ fn cone_sphere_coaxial(c: &Cone, sp: &Sphere, t: &Tolerances) -> SurfacePairResu
     let b = -2.0 * along;
     let c0 = along * along - sp.radius() * sp.radius();
     let disc = b * b - 4.0 * a * c0;
-    if disc < 0.0 || a <= 1.0e-30 {
+    // A sphere inscribed in the cone: rounding alone parts its double root.
+    let touches = disc.abs() <= 1.0e-14 * b * b;
+    if (disc < 0.0 && !touches) || a <= 1.0e-30 {
         return SurfacePairResult::Empty;
     }
-    let root = disc.sqrt();
+    if touches && let Some(circle) = circle_on_cone(c, -b / (2.0 * a)) {
+        return SurfacePairResult::Tangent(vec![circle]);
+    }
+    let root = disc.max(0.0).sqrt();
     let v1 = (-b + root) / (2.0 * a);
     let v2 = (-b - root) / (2.0 * a);
     let mut curves = Vec::new();
@@ -943,10 +1002,8 @@ fn cone_sphere_coaxial(c: &Cone, sp: &Sphere, t: &Tolerances) -> SurfacePairResu
             // A zero-radius root is the apex itself, a contact point when
             // the sphere passes through it (the quadratic guarantees it).
             points.push(c.apex());
-        } else if let Ok(circle) =
-            ocad_geom::Circle3::try_new(c.apex() + axis * v, c.x_dir(), c.y_dir(), radius.abs())
-        {
-            curves.push(SectionCurve::Circle(circle));
+        } else {
+            curves.extend(circle_on_cone(c, v));
         }
     }
     match (curves.len(), points.len()) {
@@ -4961,7 +5018,7 @@ mod bug29673_probe {
             &Tolerances::spike(),
         )
         .unwrap();
-        let SurfacePairResult::Curves(curves) = r else {
+        let SurfacePairResult::Tangent(curves) = r else {
             panic!("expected the tangency generatrix, got {r:?}");
         };
         assert_eq!(curves.len(), 1, "one generatrix, tangent to the plane");
