@@ -1452,6 +1452,54 @@ fn compare_expect(
     }
 }
 
+/// Differences from the reference that stand: these cylinder and sphere pairs
+/// are cut along their exact section, where the reference fits a looser one
+/// (docs/tech-selection.md 213.6). Each difference of a case must begin with
+/// one of its entries, and each entry must still occur.
+const STOCK_DIVERGENCES: &[(&str, &[&str])] = &[
+    (
+        "P009",
+        &[
+            "nIC: ours 5 vs ref 6",
+            "vertex 5.tol: ours 0.0000001",
+            "vertex 7.tol: ours 0.0000001",
+        ],
+    ),
+    (
+        "P016",
+        &[
+            "nIC: ours 4 vs ref 5",
+            "vertex 5.tol: ours 0.0000001",
+            "vertex 7.tol: ours 0.0000001",
+        ],
+    ),
+    (
+        "P025",
+        &[
+            "nIC: ours 5 vs ref 6",
+            "vertex 4.tol: ours 0.0000001",
+            "vertex 6.tol: ours 0.0000001",
+        ],
+    ),
+];
+
+/// The differences of a case that its registered divergences do not explain.
+fn unexplained(id: &str, found: &[String]) -> Vec<String> {
+    let known = STOCK_DIVERGENCES
+        .iter()
+        .find(|(case, _)| *case == id)
+        .map_or(&[][..], |(_, known)| *known);
+    let strays = found
+        .iter()
+        .filter(|diff| !known.iter().any(|entry| diff.starts_with(entry)))
+        .cloned();
+    let gone = known
+        .iter()
+        .filter(|entry| !found.iter().any(|diff| diff.starts_with(**entry)))
+        .map(|entry| format!("registered divergence no longer occurs: {entry}"));
+    strays.chain(gone).collect()
+}
+
 #[test]
 #[ignore = "slow: reference stage diff over 77 cases; run with cargo xtask ci --full"]
 fn staged_cases_match_the_reference_at_covered_stages() {
@@ -1508,9 +1556,16 @@ fn staged_cases_match_the_reference_at_covered_stages() {
             };
             compare_expect(phase.stage_label(), &engine, summary, se, &mut case_diffs);
         }
+        let registered = !case_diffs.is_empty();
+        let case_diffs = unexplained(pat.id, &case_diffs);
         if case_diffs.is_empty() {
             aligned += 1;
-            println!("{:6} ALIGNED at covered stages", pat.id);
+            let how = if registered {
+                "ALIGNED but for registered divergences"
+            } else {
+                "ALIGNED"
+            };
+            println!("{:6} {how} at covered stages", pat.id);
         } else {
             println!("{:6} DIFF {}", pat.id, case_diffs.join("; "));
             diffs.push(format!("{}: {}", pat.id, case_diffs.join("; ")));

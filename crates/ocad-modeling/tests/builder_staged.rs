@@ -1283,6 +1283,33 @@ fn operation_of(key: &str) -> Option<BoolOp> {
         .find_map(|&(name, op)| (name == key).then_some(op))
 }
 
+/// Differences from the reference that stand: these cylinder and sphere pairs
+/// are cut along their exact section, where the reference fits a looser one
+/// (docs/tech-selection.md 213.6). Each difference of a case must hold
+/// one of its entries, and each entry must still occur.
+const STOCK_DIVERGENCES: &[(&str, &[&str])] = &[
+    ("P009", &["DS IC: ours 5 vs ref 6"]),
+    ("P016", &["DS IC: ours 4 vs ref 5"]),
+    ("P025", &["DS IC: ours 5 vs ref 6"]),
+];
+
+/// The differences of a case that its registered divergences do not explain.
+fn unexplained(id: &str, found: &[String]) -> Vec<String> {
+    let known = STOCK_DIVERGENCES
+        .iter()
+        .find(|(case, _)| *case == id)
+        .map_or(&[][..], |(_, known)| *known);
+    let strays = found
+        .iter()
+        .filter(|diff| !known.iter().any(|entry| diff.contains(entry)))
+        .cloned();
+    let gone = known
+        .iter()
+        .filter(|entry| !found.iter().any(|diff| diff.contains(**entry)))
+        .map(|entry| format!("registered divergence no longer occurs: {entry}"));
+    strays.chain(gone).collect()
+}
+
 #[test]
 #[ignore = "slow: reference stage diff over every collected case; run with cargo xtask ci --full"]
 fn collected_cases_match_the_reference_at_covered_builder_stages() {
@@ -1404,9 +1431,16 @@ fn collected_cases_match_the_reference_at_covered_builder_stages() {
                 }
             }
         }
+        let registered = !case_diffs.is_empty();
+        let case_diffs = unexplained(pat.id, &case_diffs);
         if case_diffs.is_empty() {
             aligned += 1;
-            println!("{:6} ALIGNED at covered builder stages", pat.id);
+            let how = if registered {
+                "ALIGNED but for registered divergences"
+            } else {
+                "ALIGNED"
+            };
+            println!("{:6} {how} at covered builder stages", pat.id);
         } else {
             println!("{:6} DIFF {}", pat.id, case_diffs.join("; "));
             diffs.push(format!("{}: {}", pat.id, case_diffs.join("; ")));
