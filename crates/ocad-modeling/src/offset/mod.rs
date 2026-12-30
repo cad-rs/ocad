@@ -393,7 +393,16 @@ pub fn offset_per_face(
     options: &OffsetOptions,
     tolerances: &Tolerances,
 ) -> Result<Body, OffsetError> {
-    offset_per_face_with_records(body, displacements, options, tolerances).map(|(body, _)| body)
+    let made = offset_per_face_with_records(body, displacements, options, tolerances);
+    // One face that runs into others changes which faces there are.
+    let moved: Vec<_> = displacements.iter().filter(|(_, d)| **d != 0.0).collect();
+    if let (Err(OffsetError::WallsTouch { .. }), [(face, distance)], OffsetJoin::Sharp) =
+        (&made, moved.as_slice(), options.join)
+        && let Some(pushed) = crate::push::pushed(body, **face, **distance, tolerances)
+    {
+        return Ok(pushed);
+    }
+    made.map(|(body, _)| body)
 }
 
 /// Per-face offset with the source-face and generated-entity records of the

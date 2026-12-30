@@ -7,6 +7,7 @@ license.workspace = true
 description = "High-level modeling: booleans, fillets and chamfers, offsets, sweeps and lofts, local operations."
 
 [dependencies]
+ocad-healing = { path = "../ocad-healing" }
 ocad-brep = { path = "../ocad-brep" }
 ocad-build = { path = "../ocad-build" }
 ocad-topo = { path = "../ocad-topo" }
@@ -22,7 +23,6 @@ thiserror.workspace = true
 # Kernel-to-kernel dev dependency for the real-file probes only (chapter 6,
 # rule 4 covers library code; probe tests read files via an env-var path).
 ocad-step = { path = "../ocad-step" }
-ocad-healing = { path = "../ocad-healing" }
 
 [lints]
 workspace = true

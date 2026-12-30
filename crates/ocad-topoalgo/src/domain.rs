@@ -1936,6 +1936,74 @@ fn full_torus_wire_rule(body: &Body, face: FaceId) -> bool {
     counts.len() == 2 && counts.values().all(|&c| c == 2)
 }
 
+/// Whether an edge `face` runs along both ways ends where its spline,
+/// closed along `u`, draws together to a point.
+fn seam_reaches_a_pole(body: &Body, face: FaceId, surface: &Surface) -> bool {
+    let Surface::Spline(spline) = surface else {
+        return false;
+    };
+    let ((u0, u1), (v0, v1)) = spline.domain();
+    let point = |along: f64, v: f64| spline.point(u0 + (u1 - u0) * along, v).ok();
+    let one =
+        |ps: [Option<Point3<f64>>; 2]| matches!(ps, [Some(p), Some(q)] if (p - q).norm() <= 1.0e-6);
+    let middle = 0.5 * (v0 + v1);
+    if !one([point(0.0, middle), point(1.0, middle)]) {
+        return false;
+    }
+    let poles: Vec<_> = [v0, v1]
+        .into_iter()
+        .filter(|&v| one([point(0.0, v), point(0.3, v)]) && one([point(0.0, v), point(0.6, v)]))
+        .filter_map(|v| point(0.0, v))
+        .collect();
+    let topo = body.topo();
+    topo.face_loops(face).unwrap_or(&[]).iter().any(|loop_| {
+        loop_.uses.iter().enumerate().any(|(k, use_)| {
+            let twice = loop_.uses[..k].iter().any(|other| other.edge == use_.edge);
+            let ends = [topo.edge_start(use_.edge), topo.edge_end(use_.edge)];
+            twice
+                && ends.into_iter().flatten().any(|end| {
+                    body.point(end)
+                        .is_ok_and(|p| poles.iter().any(|pole| (pole - p).norm() <= 1.0e-6))
+                })
+        })
+    })
+}
+
+/// Puts the samples of one run along the seam at the ends of `range` on the
+/// side the run bounds.
+///
+/// A loop keeps the face to its left as the face's normal sees it, so the far
+/// side is walked with `v` growing.
+fn walk_seam_side(range: (f64, f64), sense: bool, chain: &mut [(f64, f64, bool)]) {
+    let near = 1.0e-6 * (range.1 - range.0);
+    // The run's own ends may be poles, where `u` is anything.
+    let inner = chain.get(1..chain.len().saturating_sub(1)).unwrap_or(&[]);
+    let on_seam =
+        |s: &(f64, f64, bool)| (s.0 - range.0).abs() <= near || (s.0 - range.1).abs() <= near;
+    if inner.is_empty() || !inner.iter().all(on_seam) {
+        return;
+    }
+    let grows = chain[chain.len() - 1].1 > chain[0].1;
+    let side = if grows == sense { range.1 } else { range.0 };
+    chain.iter_mut().for_each(|s| s.0 = side);
+}
+
+/// Moves the ends of a run that sets out from the seam, or comes to it, to
+/// the side the rest of the run is on.
+fn keep_ends_beside(range: (f64, f64), chain: &mut [(f64, f64, bool)]) {
+    let width = range.1 - range.0;
+    let n = chain.len();
+    if n < 3 {
+        return;
+    }
+    for (end, beside) in [(0, 1), (n - 1, n - 2)] {
+        let apart = chain[beside].0 - chain[end].0;
+        if apart.abs() > 0.5 * width {
+            chain[end].0 = if apart > 0.0 { range.1 } else { range.0 };
+        }
+    }
+}
+
 /// Per-body cache of the swept faces' query-independent domain tables.
 #[derive(Default)]
 pub struct FaceDomainCache {
@@ -2123,8 +2191,8 @@ pub struct SweptFaceDomain {
     sense: bool,
     period_u: Option<f64>,
     period_v: Option<f64>,
-    /// Whether the face is a spline closed on itself whose own parameter
-    /// curves tell the sides of its seam apart.
+    /// Whether the face is a spline closed on itself with the sides of its
+    /// seam told apart, by its own parameter curves or the way its loop runs.
     told_seam: bool,
     chains: Vec<Vec<(f64, f64, bool)>>,
     chain_edges: Vec<Vec<usize>>,
@@ -2351,7 +2419,11 @@ impl SweptFaceDomain {
                 })
             })
         });
+        // Between poles there is no rim to carry the unrolling from one side of
+        // the seam to the other.
+        let sided = !told_seam && seam_reaches_a_pole(body, face, &surface);
         let (period_u, period_v) = match &surface {
+            Surface::Spline(_) if sided => (None, None),
             Surface::Spline(s) if !told_seam => (s.u_period(), s.v_period()),
             Surface::Revolution(s) => {
                 (Some(std::f64::consts::TAU), closed_carrier_period(&s.basis))
@@ -2484,6 +2556,14 @@ impl SweptFaceDomain {
                         _ => false,
                     };
                     use_chain.push((pu, pv, pole));
+                }
+                if sided && let Surface::Spline(spline) = &surface {
+                    let (range, _) = spline.domain();
+                    if is_seam_cut {
+                        walk_seam_side(range, geometry.sense, &mut use_chain);
+                    } else {
+                        keep_ends_beside(range, &mut use_chain);
+                    }
                 }
                 // Within-use branch: unfold the raw samples
                 // sample-to-sample onto one whole-period branch (a
@@ -2671,7 +2751,7 @@ impl SweptFaceDomain {
             sense: geometry.sense,
             period_u,
             period_v,
-            told_seam: told_seam && matches!(geometry.surface, Surface::Spline(_)),
+            told_seam: sided || told_seam && matches!(geometry.surface, Surface::Spline(_)),
             chains,
             chain_edges,
             chain_tol,

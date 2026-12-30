@@ -771,10 +771,38 @@ fn pcurve_edge_deviation(
     worst
 }
 
+/// The solids each vertex of `body` belongs to.
+fn solids_at_vertices(body: &Body) -> Vec<BTreeSet<SolidId>> {
+    let topo = body.topo();
+    let mut at = vec![BTreeSet::new(); topo.len_vertices()];
+    for solid in (0..topo.len_solids() as u32).map(SolidId) {
+        for face in body.solid_all_faces(solid).unwrap_or_default() {
+            for use_ in topo
+                .face_loops(face.face)
+                .unwrap_or(&[])
+                .iter()
+                .flat_map(|l| &l.uses)
+            {
+                let ends = [topo.edge_start(use_.edge), topo.edge_end(use_.edge)];
+                for vertex in ends.into_iter().flatten() {
+                    at[vertex.0 as usize].insert(solid);
+                }
+            }
+        }
+    }
+    at
+}
+
+/// Distinct vertices at one place. Solids that share neither merely touch
+/// there, which is no defect of either.
 fn coincident_vertices(body: &Body, tolerance: f64) -> Vec<Defect> {
     if !(tolerance.is_finite() && tolerance > 0.0) {
         return Vec::new();
     }
+    let solids = solids_at_vertices(body);
+    let touching = |a: usize, b: usize| {
+        !solids[a].is_empty() && !solids[b].is_empty() && solids[a].is_disjoint(&solids[b])
+    };
     let mut zero_edge_pairs: BTreeSet<(u32, u32)> = BTreeSet::new();
     for index in 0..body.topo().len_edges() {
         let edge = EdgeId(index as u32);
@@ -818,7 +846,10 @@ fn coincident_vertices(body: &Body, tolerance: f64) -> Vec<Defect> {
                             } else {
                                 (index as u32, other as u32)
                             };
-                            if distance <= tolerance && !zero_edge_pairs.contains(&pair) {
+                            if distance <= tolerance
+                                && !zero_edge_pairs.contains(&pair)
+                                && !touching(other, index)
+                            {
                                 defects.push(Defect::CoincidentVertices {
                                     first: VertexId(other as u32),
                                     second: VertexId(index as u32),
@@ -4444,6 +4475,77 @@ mod tests {
             ocad_topoalgo::solid_volume(&sewn.body, SolidId(0), &Tolerances::spike()).unwrap();
         assert!((volume - 4.0 * (2.0 + 1.0e-4)).abs() < 1e-9, "{volume}");
         assert!(sewn.report.residual.is_empty(), "{:?}", sewn.report);
+    }
+
+    #[test]
+    fn solids_touching_at_corners_are_sound_and_a_split_corner_is_not() {
+        let options = HealingOptions::new(Tolerances::spike());
+        let cube = |x: f64| -> Vec<[f64; 3]> {
+            (0..8)
+                .map(|k| {
+                    [
+                        x + f64::from(k & 1),
+                        f64::from(k >> 1 & 1),
+                        f64::from(k >> 2),
+                    ]
+                })
+                .collect()
+        };
+        let faces = |base: usize| -> Vec<Vec<usize>> {
+            [
+                [0, 2, 3, 1],
+                [4, 5, 7, 6],
+                [0, 1, 5, 4],
+                [2, 6, 7, 3],
+                [0, 4, 6, 2],
+                [1, 3, 7, 5],
+            ]
+            .iter()
+            .map(|face| face.iter().map(|k| k + base).collect())
+            .collect()
+        };
+        let corners = [cube(0.0), cube(1.0)].concat();
+        let both = polyhedron(&corners, &[faces(0), faces(8)].concat());
+        let split = |body: &Body| coincident_vertices(body, options.tolerances.linear).len();
+        // One solid holding both boxes, then each a solid of its own.
+        assert_eq!(split(&both), 4);
+        let mut apart = both.clone();
+        let shells = [0, 6].map(|first| {
+            let uses = (first..first + 6)
+                .map(|face| FaceUse {
+                    face: FaceId(face),
+                    sense: Sense::Forward,
+                })
+                .collect();
+            apart.add_shell(uses, options.tolerances.linear)
+        });
+        let mut two = Body::new();
+        for vertex in 0..16 {
+            two.add_vertex(apart.point(VertexId(vertex)).unwrap());
+        }
+        for edge in (0..apart.topo().len_edges() as u32).map(EdgeId) {
+            let g = apart.edge(edge).unwrap().clone();
+            let ends = (apart.topo().edge_start(edge), apart.topo().edge_end(edge));
+            two.add_edge(
+                ends.0.unwrap(),
+                ends.1.unwrap(),
+                g.curve,
+                g.range,
+                g.tolerance,
+            )
+            .unwrap();
+        }
+        for face in (0..12).map(FaceId) {
+            let g = apart.face(face).unwrap().clone();
+            let loops = apart.topo().face_loops(face).unwrap().to_vec();
+            two.add_face(loops, g.surface, g.sense, g.tolerance);
+        }
+        for shell in shells {
+            let uses = apart.topo().shell_faces(shell).unwrap().to_vec();
+            let shell = two.add_shell(uses, options.tolerances.linear);
+            two.add_solid(shell).unwrap();
+        }
+        assert_eq!(split(&two), 0);
     }
 
     #[test]

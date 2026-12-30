@@ -105,11 +105,16 @@ fn closed_splines_hold_the_points_of_what_they_were() {
             scope.spawn(move || {
                 let bent = affine_body(&body, &map, &Vector3::zeros(), &T).unwrap();
                 let converted = nurbs_convert_body(&body, &T).unwrap();
+                // As a file may hold it: no curves to tell a seam's sides.
+                let mut bare = converted.clone();
+                for face in 0..bare.topo().len_faces() as u32 {
+                    bare.set_face_pcurves(FaceId(face), Vec::new()).unwrap();
+                }
                 for k in 0..125 {
                     let at = |step: u32| f64::from(k / step % 5) - 2.0;
                     let p = Point3::new(1.83 * at(1) + 0.07, 1.79 * at(5) + 0.11, 0.97 * at(25));
                     let want = classify_point(&body, SolidId(0), p, &T).unwrap();
-                    for (made, map) in [(&bent, map), (&converted, still)] {
+                    for (made, map) in [(&bent, map), (&converted, still), (&bare, still)] {
                         let q = Point3::from(map * p.coords);
                         assert_eq!(classify_point(made, SolidId(0), q, &T), Ok(want), "{p}");
                     }
