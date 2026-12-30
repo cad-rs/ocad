@@ -51,6 +51,7 @@ use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, ShellId, SolidId,
 
 mod faces;
 mod pipeline;
+mod riding;
 mod setback;
 mod smooth_corner;
 mod tool;
@@ -1231,8 +1232,14 @@ pub fn fillet(
             "the fillet radius must be finite and positive".to_string(),
         ));
     }
-    fillet_on_faces(body, edges, radius, tolerances)
-        .or_else(|error| faces::swallowing(body, edges, radius, tolerances).ok_or(error))
+    if let Some(ridden) = riding::try_riding(body, edges, radius, tolerances) {
+        return Ok(ridden);
+    }
+    fillet_on_faces(body, edges, radius, tolerances).or_else(|error| {
+        faces::swallowing(body, edges, radius, tolerances)
+            .or_else(|| faces::over_rounds(body, edges, radius, tolerances))
+            .ok_or(error)
+    })
 }
 
 /// A fillet whose rounds all keep to the faces beside their edges.

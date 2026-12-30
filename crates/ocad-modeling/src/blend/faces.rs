@@ -2,9 +2,10 @@
 //! the rolling-ball fillet and of face deletion.
 
 use super::*;
+use crate::BoolOp;
 
 /// The faces beside each edge, each face once.
-fn sides(body: &Body) -> BTreeMap<EdgeId, BTreeSet<FaceId>> {
+pub(super) fn sides(body: &Body) -> BTreeMap<EdgeId, BTreeSet<FaceId>> {
     blend_edge_face_map(body)
         .into_iter()
         .map(|(edge, faces)| (edge, faces.into_iter().collect()))
@@ -138,6 +139,140 @@ pub(super) fn swallowing(
         return None;
     }
     between(body, pair, radius, t).ok()
+}
+
+/// Rounds `edges` where the ball reaches past a face beside them, over the
+/// smooth edge to a round made earlier that turns the same way: the two are
+/// trimmed against each other along a crease, as if both had been cut from
+/// the sharp solid.
+pub(super) fn over_rounds(
+    body: &Body,
+    edges: &[EdgeId],
+    radius: f64,
+    t: &Tolerances,
+) -> Option<Body> {
+    let beside = sides(body);
+    let convex = turns_out(body, *edges.first()?, &beside)?;
+    let mut faces: BTreeSet<FaceId> = BTreeSet::new();
+    for edge in edges {
+        if turns_out(body, *edge, &beside)? != convex {
+            return None;
+        }
+        faces.extend(beside.get(edge)?);
+    }
+    for &face in &faces {
+        let alike: BTreeSet<FaceId> = beside
+            .iter()
+            .filter(|(_, pair)| pair.contains(&face) && pair.len() == 2)
+            .filter(|(edge, _)| smooth_at(body, **edge, &beside).is_some())
+            .filter_map(|(_, pair)| pair.iter().copied().find(|&other| other != face))
+            .filter(|other| !faces.contains(other))
+            .filter(|&other| bulges(body, other) == Some(convex))
+            .collect();
+        if !alike.is_empty()
+            && let Some(made) = trimmed(body, edges, &alike, radius, convex, t)
+        {
+            return Some(made);
+        }
+    }
+    None
+}
+
+/// The round cut from the solid without the earlier `rounds`, and both
+/// brought together.
+fn trimmed(
+    body: &Body,
+    edges: &[EdgeId],
+    rounds: &BTreeSet<FaceId>,
+    radius: f64,
+    convex: bool,
+    t: &Tolerances,
+) -> Option<Body> {
+    let rounds = Vec::from_iter(rounds.iter().copied());
+    let sharp = joined(&crate::delete::delete_faces(body, &rounds, t).ok()?, t)?;
+    let named = edges
+        .iter()
+        .map(|&edge| found_at(&sharp, middle_of(body, edge).ok()?, t))
+        .collect::<Option<Vec<_>>>()?;
+    let round = fillet_on_faces(&sharp, &named, radius, t).ok()?;
+    let op = if convex { BoolOp::Common } else { BoolOp::Fuse };
+    joined(&crate::delete::run(op, body, &round, t).ok()?, t)
+}
+
+/// The solid with the pieces of each plane made one face again.
+fn joined(body: &Body, t: &Tolerances) -> Option<Body> {
+    let options = ocad_healing::HealingOptions::new(*t);
+    ocad_healing::unify_planar_faces(body, &options)
+        .ok()
+        .map(|unified| unified.body)
+}
+
+/// A face and its outward normal somewhere.
+type Facing = (FaceId, Vector3<f64>);
+
+/// The outward normals of an edge's two faces halfway along it.
+fn normals_beside(
+    body: &Body,
+    edge: EdgeId,
+    beside: &BTreeMap<EdgeId, BTreeSet<FaceId>>,
+) -> Option<(Point3<f64>, [Facing; 2])> {
+    let middle = middle_of(body, edge).ok()?;
+    let normals = beside.get(&edge)?.iter().map(|&face| {
+        let normal = ocad_topoalgo::face_normal_at(body, face, middle)?;
+        Some((face, normal.try_normalize(1.0e-12)?))
+    });
+    let normals: Vec<_> = normals.collect::<Option<_>>()?;
+    Some((middle, normals.try_into().ok()?))
+}
+
+/// Something where an edge's faces run on into each other.
+fn smooth_at(body: &Body, edge: EdgeId, beside: &BTreeMap<EdgeId, BTreeSet<FaceId>>) -> Option<()> {
+    let (_, [(_, a), (_, b)]) = normals_beside(body, edge, beside)?;
+    (a.angle(&b) < 1.0e-6).then_some(())
+}
+
+/// Whether the solid turns outward over an edge. `None` where it is smooth.
+pub(super) fn turns_out(
+    body: &Body,
+    edge: EdgeId,
+    beside: &BTreeMap<EdgeId, BTreeSet<FaceId>>,
+) -> Option<bool> {
+    let (_, [(face, a), (_, b)]) = normals_beside(body, edge, beside)?;
+    let range = body.edge(edge).ok()?.range;
+    let into = into_face(body, face, edge, 0.5 * (range.0 + range.1))?;
+    let rise = into.dot(&b);
+    (a.angle(&b) > 1.0e-6).then_some(rise < 0.0)
+}
+
+/// The way into `face` square to its edge, at the edge's parameter `t`.
+pub(super) fn into_face(body: &Body, face: FaceId, edge: EdgeId, t: f64) -> Option<Vector3<f64>> {
+    let curve = &body.edge(edge).ok()?.curve;
+    let normal = ocad_topoalgo::face_normal_at(body, face, curve.point(t).ok()?)?;
+    let along = curve.derivative(t).ok()?;
+    let mut uses = body.topo().face_loops(face)?.iter().flat_map(|l| &l.uses);
+    let sense = uses.find(|use_| use_.edge == edge)?.sense;
+    let along = if sense.is_forward() { along } else { -along };
+    normal.cross(&along).try_normalize(1.0e-12)
+}
+
+/// Whether a round's face bulges out of the solid, or `None` where it is none.
+fn bulges(body: &Body, face: FaceId) -> Option<bool> {
+    let geometry = body.face(face).ok()?;
+    let edge = body.topo().face_loops(face)?.first()?.uses.first()?.edge;
+    let point = middle_of(body, edge).ok()?;
+    let hub = match &geometry.surface {
+        Surface::Cylinder(wall) => {
+            wall.origin() + wall.axis() * (point - wall.origin()).dot(&wall.axis())
+        }
+        Surface::Torus(ring) => {
+            let arm = point - ring.center();
+            let arm = arm - ring.z_dir() * arm.dot(&ring.z_dir());
+            ring.center() + arm.try_normalize(1.0e-12)? * ring.major_radius()
+        }
+        _ => return None,
+    };
+    let normal = ocad_topoalgo::face_normal_at(body, face, point)?;
+    Some(normal.dot(&(point - hub)) > 0.0)
 }
 
 /// Rounds a plane face away: the ball touching it and the plane faces either

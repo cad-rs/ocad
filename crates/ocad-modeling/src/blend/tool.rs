@@ -35,7 +35,7 @@ use ocad_geom::{Circle2, Curve2, Line2, TrimmedCurve2};
 /// A face's trace in the plane square to the edge, in that plane's
 /// coordinates with the edge's point at the origin.
 #[derive(Debug, Clone, Copy)]
-enum Trace {
+pub(super) enum Trace {
     /// A plane's trace: the line `normal · x = offset`, `normal` the face's
     /// outward normal.
     Line { normal: Vector2<f64>, offset: f64 },
@@ -50,7 +50,7 @@ enum Trace {
 
 impl Trace {
     /// The outward normal at (or nearest to) `x`.
-    fn outward(&self, x: Point2<f64>) -> Option<Vector2<f64>> {
+    pub(super) fn outward(&self, x: Point2<f64>) -> Option<Vector2<f64>> {
         match *self {
             Trace::Line { normal, .. } => Some(normal),
             Trace::Circle { center, inside, .. } => {
@@ -61,7 +61,7 @@ impl Trace {
     }
 
     /// The trace moved `by` along its outward normal.
-    fn offset(&self, by: f64) -> Option<Trace> {
+    pub(super) fn offset(&self, by: f64) -> Option<Trace> {
         match *self {
             Trace::Line { normal, offset } => Some(Trace::Line {
                 normal,
@@ -83,7 +83,7 @@ impl Trace {
     }
 
     /// The nearest point of the trace to `x`.
-    fn foot(&self, x: Point2<f64>) -> Option<Point2<f64>> {
+    pub(super) fn foot(&self, x: Point2<f64>) -> Option<Point2<f64>> {
         match *self {
             Trace::Line { normal, offset } => Some(x - normal * (normal.dot(&x.coords) - offset)),
             Trace::Circle { center, radius, .. } => {
@@ -94,7 +94,7 @@ impl Trace {
     }
 
     /// Where the trace crosses `other`.
-    fn crossings(&self, other: &Trace) -> Vec<Point2<f64>> {
+    pub(super) fn crossings(&self, other: &Trace) -> Vec<Point2<f64>> {
         match (*self, *other) {
             (
                 Trace::Line {
@@ -176,7 +176,7 @@ impl Trace {
 
     /// The trace's piece from `from` to `to`, the short way round a circle,
     /// as a profile segment and its contribution to the enclosed area.
-    fn piece(&self, from: Point2<f64>, to: Point2<f64>) -> Option<(Curve2, f64)> {
+    pub(super) fn piece(&self, from: Point2<f64>, to: Point2<f64>) -> Option<(Curve2, f64)> {
         match *self {
             Trace::Line { .. } => segment(from, to),
             Trace::Circle { center, radius, .. } => {
@@ -194,12 +194,12 @@ impl Trace {
     }
 }
 
-fn angle_of(v: Vector2<f64>) -> f64 {
+pub(super) fn angle_of(v: Vector2<f64>) -> f64 {
     v.y.atan2(v.x)
 }
 
 /// A straight profile segment and its area term (Green's theorem).
-fn segment(a: Point2<f64>, b: Point2<f64>) -> Option<(Curve2, f64)> {
+pub(super) fn segment(a: Point2<f64>, b: Point2<f64>) -> Option<(Curve2, f64)> {
     let line = Line2::try_new(a, b - a).ok()?;
     let curve = Curve2::Trimmed(Box::new(TrimmedCurve2 {
         basis: Curve2::Line(line),
@@ -212,7 +212,12 @@ fn segment(a: Point2<f64>, b: Point2<f64>) -> Option<(Curve2, f64)> {
 
 /// The arc about `center` from angle `start`, turning `sweep`, and its
 /// area term.
-fn arc(center: Point2<f64>, radius: f64, start: f64, sweep: f64) -> Option<(Curve2, f64)> {
+pub(super) fn arc(
+    center: Point2<f64>,
+    radius: f64,
+    start: f64,
+    sweep: f64,
+) -> Option<(Curve2, f64)> {
     if sweep.abs() <= 1.0e-12 {
         return None;
     }
@@ -343,7 +348,7 @@ pub(super) fn try_blend_by_tool(
 /// round meets a face tangentially along its contact line, and the vertex
 /// where that line crosses a cap is a tangential crossing, placed to
 /// within the square root of rounding.
-fn settle_tolerances(body: &mut Body, t: &Tolerances) -> bool {
+pub(super) fn settle_tolerances(body: &mut Body, t: &Tolerances) -> bool {
     let ceiling = 100.0 * t.linear.max(1.0e-12);
     for edge in (0..body.topo().len_edges() as u32).map(EdgeId) {
         let Ok(geometry) = body.edge(edge) else {
@@ -597,7 +602,7 @@ fn edge_tool(
 }
 
 /// A unit vector square to `dir`.
-fn any_perpendicular(dir: Vector3<f64>) -> Option<Vector3<f64>> {
+pub(super) fn any_perpendicular(dir: Vector3<f64>) -> Option<Vector3<f64>> {
     let seed = if dir.x.abs() <= dir.y.abs() && dir.x.abs() <= dir.z.abs() {
         Vector3::x()
     } else if dir.y.abs() <= dir.z.abs() {
@@ -690,7 +695,7 @@ fn face_trace(
 /// beyond a convex blend, material beyond a concave one. `None` where the
 /// end is outside this slice.
 #[allow(clippy::too_many_arguments)]
-fn end_is_clear(
+pub(super) fn end_is_clear(
     body: &Body,
     edge_faces: &BTreeMap<EdgeId, Vec<FaceId>>,
     vertex: VertexId,
