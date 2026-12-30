@@ -5642,9 +5642,15 @@ fn face_uv_pieces_raw(
                         delta += back;
                         let mut idx = next_idx;
                         while !on_pole[idx] {
+                            let end = loop_pieces[idx].uv.1.0;
                             loop_pieces[idx].uv.0.0 += back;
                             loop_pieces[idx].uv.1.0 += back;
                             idx = (idx + 1) % n;
+                            // Unrolling began at the first piece: it stays
+                            // where the last one does not reach it.
+                            if idx == 0 && (loop_pieces[0].uv.0.0 - end).abs() > 0.5 * period_u {
+                                break;
+                            }
                         }
                     }
                     if delta.abs() <= 1.0e-9 {
@@ -5654,12 +5660,22 @@ fn face_uv_pieces_raw(
                             .sum();
                         delta = stored;
                     }
+                    // The pieces part where a cut comes to the pole, at its
+                    // longitude; where that is not known, by their widths.
+                    let joints: Vec<f64> = run[..run.len() - 1]
+                        .iter()
+                        .map(|&i| loop_pieces[i].uv.1.0)
+                        .collect();
+                    let places = pole_places(&joints, prev_u, delta, period_u);
                     let mut cumulative = 0.0;
                     for (k, &pi) in run.iter().enumerate() {
-                        let w = widths[k];
-                        let u0 = prev_u + delta * (cumulative / total_width);
-                        cumulative += w;
-                        let u1 = prev_u + delta * (cumulative / total_width);
+                        let shared = |k: usize, reached: f64| match &places {
+                            Some(places) if k > 0 && k < run.len() => places[k - 1],
+                            _ => prev_u + delta * (reached / total_width),
+                        };
+                        let u0 = shared(k, cumulative);
+                        cumulative += widths[k];
+                        let u1 = shared(k + 1, cumulative);
                         loop_pieces[pi].uv.0.0 = u0;
                         loop_pieces[pi].uv.1.0 = u1;
                         let straight =
@@ -7195,6 +7211,23 @@ fn normalize_face_cycles(cycles: &mut Vec<Cycle>, t: &Tolerances) {
     if cycles.iter().all(|c| c.area < 0.0) {
         flip_cycles(cycles);
     }
+}
+
+/// The longitudes `joints` of a pole's cuts, each moved by whole periods into
+/// the stretch of `delta` from `from`; `None` unless they follow each other
+/// along it.
+fn pole_places(joints: &[f64], from: f64, delta: f64, period: f64) -> Option<Vec<f64>> {
+    let mut reached = 0.0;
+    let mut places = Vec::with_capacity(joints.len());
+    for joint in joints {
+        let along = ((joint - from) * delta.signum()).rem_euclid(period);
+        if along <= reached || along >= delta.abs() {
+            return None;
+        }
+        reached = along;
+        places.push(from + along * delta.signum());
+    }
+    Some(places)
 }
 
 /// Whether a surface point sits at a sphere's pole or a cone's apex, where

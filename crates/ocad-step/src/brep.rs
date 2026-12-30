@@ -595,6 +595,75 @@ fn join_spindle_poles(
     *outer = vec![true];
 }
 
+/// Joins the poles of a turned face or a cone, written as loops of one vertex
+/// each, into the loops that pass them. The face lies on its loop's left, so
+/// the way round a pole follows from the side its edges come to it from.
+fn join_passed_poles(
+    body: &Body,
+    surface: &Surface,
+    sense: bool,
+    loops: &mut Vec<Loop>,
+    outer: &mut Vec<bool>,
+) {
+    if !matches!(surface, Surface::Revolution(_) | Surface::Cone(_)) {
+        return;
+    }
+    let ends = |use_: &EdgeUse| {
+        let topo = body.topo();
+        let (start, end) = (topo.edge_start(use_.edge)?, topo.edge_end(use_.edge)?);
+        Some(if use_.sense.is_forward() {
+            (start, end)
+        } else {
+            (end, start)
+        })
+    };
+    let rises_to_its_end = |use_: &EdgeUse| {
+        let geometry = body.edge(use_.edge).ok()?;
+        let (from, to) = if use_.sense.is_forward() {
+            geometry.range
+        } else {
+            (geometry.range.1, geometry.range.0)
+        };
+        let height = |back: f64| {
+            let point = geometry.curve.point(to - back * (to - from)).ok()?;
+            Some(ocad_topoalgo::surface_to_uv(surface, point).ok()?.1)
+        };
+        Some(height(0.01)? > height(0.02)?)
+    };
+    let is_pole = |use_: &EdgeUse| body.edge(use_.edge).is_ok_and(|g| g.degenerated);
+    let mut index = 0;
+    while index < loops.len() {
+        let pole = match loops[index].uses[..] {
+            [use_] if is_pole(&use_) => ends(&use_).map(|(vertex, _)| (vertex, use_.edge)),
+            _ => None,
+        };
+        let place = pole.and_then(|(vertex, edge)| {
+            loops.iter().enumerate().find_map(|(l, loop_)| {
+                let n = loop_.uses.len();
+                let k = (0..n).find(|&k| {
+                    let (before, after) = (&loop_.uses[k], &loop_.uses[(k + 1) % n]);
+                    n > 1
+                        && !is_pole(before)
+                        && !is_pole(after)
+                        && ends(before).is_some_and(|(_, end)| end == vertex)
+                        && ends(after).is_some_and(|(start, _)| start == vertex)
+                })?;
+                let sense = Sense::from_bool(rises_to_its_end(&loop_.uses[k])? != sense);
+                Some((l, k, EdgeUse { edge, sense }))
+            })
+        });
+        let Some((l, k, use_)) = place else {
+            index += 1;
+            continue;
+        };
+        loops[l].uses.insert(k + 1, use_);
+        loops.remove(index);
+        if index < outer.len() {
+            outer.remove(index);
+        }
+    }
+}
+
 /// Adds a non-degenerate edge, using strict validation for exact endpoints
 /// and the unchecked append (with the measured tolerance) for an endpoint
 /// gap: the tolerance carries the gap. `precision` is the tolerance floor
@@ -2299,6 +2368,13 @@ fn build_face_groups_body_with_source(
                 reason: format!("face {}: {e}", face.id),
             })?;
         join_spindle_poles(
+            &built,
+            &built_geometry.surface,
+            built_geometry.sense,
+            &mut loops,
+            &mut outer_flags,
+        );
+        join_passed_poles(
             &built,
             &built_geometry.surface,
             built_geometry.sense,

@@ -352,12 +352,16 @@ fn extrusion_face_volume(
                 let b = su.dot(&sv);
                 let c = sv.norm_squared();
                 let det = a * c - b * b;
-                if det <= 1.0e-28 * (a * c).max(1.0) {
-                    return Err(MeasureError::Unsupported);
-                }
                 let rhs_u = su.dot(&dp);
                 let rhs_v = sv.dot(&dp);
-                let dv_dt = (a * rhs_v - b * rhs_u) / det;
+                // Where the profile touches the axis, an edge moves in `v` alone.
+                let dv_dt = if a <= 1.0e-20 * c {
+                    rhs_v / c
+                } else if det <= 1.0e-28 * (a * c).max(1.0) {
+                    return Err(MeasureError::Unsupported);
+                } else {
+                    (a * rhs_v - b * rhs_u) / det
+                };
                 integral += weight * potential(u)? * dv_dt;
             }
             let _ = urb;
@@ -476,12 +480,16 @@ fn revolution_face_volume_closed_profile(
                 let b = su.dot(&sv);
                 let c = sv.norm_squared();
                 let det = a * c - b * b;
-                if det <= 1.0e-28 * (a * c).max(1.0) {
-                    return Err(MeasureError::Unsupported);
-                }
                 let rhs_u = su.dot(&dp);
                 let rhs_v = sv.dot(&dp);
-                let dv_dt = (a * rhs_v - b * rhs_u) / det;
+                // Where the profile touches the axis, an edge moves in `v` alone.
+                let dv_dt = if a <= 1.0e-20 * c {
+                    rhs_v / c
+                } else if det <= 1.0e-28 * (a * c).max(1.0) {
+                    return Err(MeasureError::Unsupported);
+                } else {
+                    (a * rhs_v - b * rhs_u) / det
+                };
                 let f = potential(u, v)?;
                 integral += weight * f * dv_dt;
             }
@@ -575,10 +583,14 @@ fn revolution_face_volume(
         return Ok(sense * tau * antiderivative(v1)? / 3.0);
     }
     let pole_v = crate::domain::revolution_pole_parameter(&parameterized);
+    let sense = body.face(face).map_err(|_| MeasureError::Missing)?.sense;
     let mut profile_integral = 0.0;
     for loop_ in loops {
         let mut cursor: Option<f64> = None;
         let mut loop_start: Option<f64> = None;
+        // The pole the loop starts at, and whether one just passed had an edge.
+        let mut from_pole: Option<(f64, bool)> = None;
+        let mut told = false;
         let mut integral = 0.0;
         for use_ in &loop_.uses {
             let edge = body.edge(use_.edge).map_err(|_| MeasureError::Missing)?;
@@ -597,6 +609,7 @@ fn revolution_face_volume(
                     loop_start = Some(anchor);
                 }
                 cursor = Some(anchor + jump);
+                told = true;
                 continue;
             }
             let forward = use_.sense.is_forward();
@@ -643,8 +656,24 @@ fn revolution_face_volume(
             {
                 let point = edge.curve.point(start).map_err(|_| MeasureError::Missing)?;
                 let (_, v) = surface_to_uv(&parameterized, point).map_err(domain_map)?;
-                previous_u = nearest(u, initial_u);
-                integral += antiderivative(v)? * (previous_u - initial_u);
+                let inside = edge
+                    .curve
+                    .point(beside)
+                    .map_err(|_| MeasureError::Missing)?;
+                let (_, near) = surface_to_uv(&parameterized, inside).map_err(domain_map)?;
+                if cursor.is_none() {
+                    previous_u = u;
+                    loop_start = Some(u);
+                    from_pole = Some((v, near > v));
+                } else if told {
+                    previous_u = nearest(u, initial_u);
+                } else {
+                    let turn = crate::domain::turn_at_pole(initial_u, u, near > v, sense);
+                    previous_u = initial_u + turn;
+                }
+                if cursor.is_some() {
+                    integral += antiderivative(v)? * (previous_u - initial_u);
+                }
             }
             let mut last: Option<(f64, f64)> = None;
             for &(t, weight) in &nodes {
@@ -679,6 +708,14 @@ fn revolution_face_volume(
             };
             previous_u = last_u.map_or(previous_u, |u| nearest(u, previous_u));
             cursor = Some(previous_u);
+            told = false;
+        }
+        if let (Some((v, above)), Some(start), Some(end), false) =
+            (from_pole, loop_start, cursor, told)
+        {
+            let turn = crate::domain::turn_at_pole(end, start, above, sense);
+            integral += antiderivative(v)? * turn;
+            cursor = Some(end + turn);
         }
         let mut j = -integral;
         if let (Some(start), Some(end)) = (loop_start, cursor) {

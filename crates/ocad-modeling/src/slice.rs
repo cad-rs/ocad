@@ -155,6 +155,10 @@ pub fn slice(
     let volume_tolerance =
         (tolerances.linear * scale * scale * 16.0).max(original_volume.abs() * 1.0e-9);
     if (sum - original_volume).abs() > volume_tolerance {
+        crate::trace!(
+            "slice",
+            "halves {front_volume} and {behind_volume} of {original_volume}"
+        );
         return Err(SliceError::InvalidResult {
             reason: "slice halves do not conserve the input volume",
         });
@@ -1661,6 +1665,7 @@ fn append_face_samples(
 }
 
 fn map_boolean_error(error: BoolError) -> SliceError {
+    crate::trace!("slice", "{error}");
     match error {
         BoolError::Missing => SliceError::MissingGeometry {
             entity: EntityRef::Solid(SolidId(0)),

@@ -86,15 +86,56 @@ pub(crate) fn least_radius(piece: &Piece) -> f64 {
     }
 }
 
-/// Whether a curved piece touches the axis along its own direction. The body
-/// is pinched to a point there, and by part of a turn its two ends meet in it.
-fn grazes_axis(piece: &Piece, tol: f64) -> bool {
-    if matches!(piece, Piece::Line { .. }) || least_radius(piece) > tol {
-        return false;
+/// The piece, or its two halves where an arc touches the axis on its way: the
+/// solid is pinched to a point there.
+fn parted_at_axis(piece: Piece, tol: f64) -> Vec<Piece> {
+    let Piece::Arc {
+        center,
+        radius,
+        start,
+        sweep,
+    } = piece
+    else {
+        return vec![piece];
+    };
+    let turn = ((std::f64::consts::PI - start) * sweep.signum()).rem_euclid(TAU);
+    let ends = tol / radius;
+    if (center.x - radius).abs() > tol || turn <= ends || turn >= sweep.abs() - ends {
+        return vec![piece];
     }
-    let ends = [(piece.start(), 0.0), (piece.end(), 1.0)];
-    let mut touching = ends.iter().filter(|(p, _)| p.x <= tol).peekable();
-    touching.peek().is_none() || touching.any(|&(_, s)| piece.tangent_at(s).x.abs() <= 1.0e-6)
+    let first = turn * sweep.signum();
+    let half = |start: f64, sweep: f64| Piece::Arc {
+        center,
+        radius,
+        start,
+        sweep,
+    };
+    vec![half(start, first), half(start + first, sweep - first)]
+}
+
+/// An arc whose circle crosses the axis turns into part of a spindle torus,
+/// which the measures and the Booleans do not take: such an arc is turned as
+/// the spline it is exactly.
+fn off_spindle(piece: Piece, tol: f64) -> Result<Piece, OperationError> {
+    let Piece::Arc {
+        center,
+        radius,
+        start,
+        sweep,
+    } = piece
+    else {
+        return Ok(piece);
+    };
+    if center.x.abs() <= tol || center.x >= radius * (1.0 - 1.0e-9) {
+        return Ok(piece);
+    }
+    let failed = |_| invalid("a profile arc makes no spline");
+    let hub = Point3::new(center.x, center.y, 0.0);
+    let y = Vector3::y() * sweep.signum();
+    let circle = Circle3::try_new(hub, Vector3::x(), y, radius).map_err(failed)?;
+    let from = start * sweep.signum();
+    let arc = ocad_geom::convert_curve::circle_arc_to_bspline(&circle, from, from + sweep.abs());
+    Ok(Piece::Spline(arc.map_err(failed)?))
 }
 
 /// Revolves `profile` by `angle` about the axis through `axis_origin`
@@ -164,11 +205,22 @@ pub(crate) fn revolve_profile_with(
     if loops.iter().flatten().any(|p| least_radius(p) < -tol) {
         return Err(invalid("the profile crosses the axis"));
     }
-    if !full && loops.iter().flatten().any(|p| grazes_axis(p, tol)) {
-        return Err(unsupported(
-            "revolve by part of a turn where a curve runs tangent to the axis",
-        ));
+    let mut parted = Vec::with_capacity(loops.len());
+    for pieces in loops {
+        let mut run = Vec::with_capacity(pieces.len());
+        for piece in pieces {
+            let whole = full.then(|| piece.clone());
+            for piece in whole.map_or_else(|| parted_at_axis(piece, tol), |p| vec![p]) {
+                run.push(if spindle_bands {
+                    piece
+                } else {
+                    off_spindle(piece, tol)?
+                });
+            }
+        }
+        parted.push(run);
     }
+    let loops = parted;
 
     let origin = plane.origin();
     let side = a.cross(&e);
@@ -357,13 +409,6 @@ pub(crate) fn revolve_profile_with(
                         Sphere::try_new(hub, e, side, a, radius)
                             .map_err(|_| invalid("a profile arc makes no sphere"))?,
                     )
-                } else if center.x < radius * (1.0 - 1.0e-9) && !spindle_bands {
-                    // The arc's circle crosses the axis: its turn is a
-                    // spindle torus, which the kernel's measures and
-                    // booleans do not take yet.
-                    return Err(unsupported(
-                        "an arc whose circle crosses the axis turns into a spindle torus",
-                    ));
                 } else {
                     Surface::Torus(
                         Torus::try_new(hub, e, side, a, center.x, radius)
@@ -383,18 +428,24 @@ pub(crate) fn revolve_profile_with(
         let c1 = corner(&mut b, p1);
         let rim0 = rim(&mut b, p0, c0)?;
         let rim1 = rim(&mut b, p1, c1)?;
-        // The carrier at the segment's middle: its sense against the
-        // outward normal, and which end lies lower in its `v`.
+        // The carrier along the segment: its sense against the outward
+        // normal, and which end lies lower in its `v`. On the axis, where a
+        // circle's middle may touch it, the carrier has no normal.
         let geometry = b
             .peek()
             .edge(first.0)
             .map_err(|_| invalid("a seam has no geometry"))?;
         let (lo, hi) = geometry.range;
-        let mid = 0.5 * (lo + hi);
-        let point = geometry
-            .curve
-            .point(mid)
-            .map_err(|_| invalid("a seam cannot be evaluated"))?;
+        let at = |part: f64| {
+            let t = lo + (hi - lo) * part;
+            let point = geometry.curve.point(t);
+            let point = point.map_err(|_| invalid("a seam cannot be evaluated"))?;
+            Ok::<_, OperationError>((t, point))
+        };
+        let (mut mid, mut point) = at(0.5)?;
+        if (point - axis_origin).cross(&a).norm() <= tol {
+            (mid, point) = at(0.25)?;
+        }
         let mut travel = geometry
             .curve
             .derivative(mid)
@@ -688,39 +739,33 @@ mod tests {
         close(area, PI / 2.0 * (4.5 + 7.5) + 2.0 * 6.0);
     }
 
-    /// An arc whose circle crosses the axis, though the arc stays on this
-    /// side of it, would turn into a spindle torus: unsupported, not
-    /// invalid.
+    /// Arcs of circles that cross the axis, themselves on one side of it:
+    /// `V = 2π∫x dA` of the smaller piece (a lemon) and the larger (an apple).
     #[test]
-    fn arcs_whose_circles_cross_the_axis_are_unsupported() {
-        let c = 3.0f64.sqrt();
-        let half = PI / 6.0;
-        let lens = xz(vec![vec![
-            arc([-c, 0.0], 2.0, -half, 2.0 * half),
-            line([0.0, 1.0], [0.0, -1.0]),
-        ]]);
-        assert!(matches!(
-            revolve(
-                &lens,
-                Point3::origin(),
-                Vector3::z(),
-                TAU,
-                &Tolerances::spike()
-            ),
-            Err(OperationError::UnsupportedGeometry { .. })
-        ));
+    fn arcs_whose_circles_cross_the_axis_turn_into_lemons_and_apples() {
+        let (r, a, h) = (5.0_f64, 3.0_f64, 4.0_f64);
+        let half = (a / r).acos();
+        let round = 2.0 * PI * (r * r * h - h.powi(3) / 3.0);
+        for (centre, half, volume) in [
+            (-a, half, round - 2.0 * PI * a * r * r * half),
+            (a, PI - half, round + 2.0 * PI * a * r * r * (PI - half)),
+        ] {
+            let profile = vec![vec![
+                arc([centre, 0.0], r, -half, 2.0 * half),
+                line([0.0, h], [0.0, -h]),
+            ]];
+            close(measures(&turned_by(profile, TAU)).0, volume);
+        }
     }
 
-    /// A circle that touches the axis: a whole turn is a horn torus, part of
-    /// one is pinched where its two ends meet.
+    /// Part of a turn of a circle that touches the axis, its two ends meeting
+    /// at the point of touch.
     #[test]
-    fn part_of_a_turn_of_a_curve_tangent_to_the_axis_is_unsupported() {
-        let circle = xz(vec![vec![arc([1.5, 0.0], 1.5, 0.0, TAU)]]);
-        let t = Tolerances::spike();
-        assert!(matches!(
-            revolve(&circle, Point3::origin(), Vector3::z(), 1.5, &t),
-            Err(OperationError::UnsupportedGeometry { .. })
-        ));
+    fn part_of_a_turn_of_a_circle_tangent_to_the_axis_has_its_volume() {
+        let part = turned_by(vec![vec![arc([1.5, 0.0], 1.5, 0.0, TAU)]], 1.5);
+        let (volume, area) = measures(&part);
+        close(volume, 1.5 * 1.5 * PI * 2.25);
+        close(area, 1.5 * 1.5 * TAU * 1.5 + 2.0 * PI * 2.25);
     }
 
     #[test]
@@ -814,6 +859,17 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A whole circle that touches the axis halfway round.
+    #[test]
+    fn a_horn_torus_has_its_material_inside() {
+        let t = Tolerances::spike();
+        let profile = xz(vec![vec![arc([2.0, 0.0], 2.0, 0.0, TAU)]]);
+        let horn = revolve(&profile, Point3::origin(), Vector3::z(), TAU, &t).unwrap();
+        let (volume, area) = measures(&horn);
+        close(volume, 2.0 * PI * PI * 8.0);
+        close(area, 4.0 * PI * PI * 4.0);
     }
 
     /// A quarter turn of a closed spline: the wall meets itself along the

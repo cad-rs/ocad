@@ -1418,6 +1418,10 @@ fn clip_curve(
                 split.push((a, b));
             }
         }
+        // A cut found at the seam may miss the domain by a rounding step.
+        for piece in &mut split {
+            *piece = (piece.0.max(t0), piece.1.min(t1));
+        }
         return split;
     }
     pieces

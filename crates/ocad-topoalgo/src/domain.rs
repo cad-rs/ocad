@@ -3515,7 +3515,14 @@ pub fn count_ray_crossing(
                     return Ok(0);
                 }
                 let (_, vc) = surface_to_uv(surface, c.point(0.5 * (range.0 + range.1)))?;
-                if vc > v + t.linear && spans_longitude(arc_extent(surface, c, range), u, t) {
+                // The ray on a cone runs away from its apex, where a wall ends
+                // with no edge to cross.
+                let away = if matches!(surface, Surface::Cone(_)) && v < 0.0 {
+                    v - vc
+                } else {
+                    vc - v
+                };
+                if away > t.linear && spans_longitude(arc_extent(surface, c, range), u, t) {
                     Ok(1)
                 } else {
                     Ok(0)
@@ -4021,6 +4028,23 @@ pub fn on_revolution_axis(surface: &Surface, p: Point3<f64>) -> bool {
     revolution_axis_radius(surface, p).is_some_and(|rho| rho <= 1.0e-10 * (1.0 + p.coords.norm()))
 }
 
+/// How far the longitude turns at a pole where an outline comes in at `from`
+/// and leaves at `to`. The face lies on the outline's left, so the way round
+/// follows from whether it lies `above` the pole in `v`; the nearer way would
+/// be a guess at half a turn and wrong beyond it.
+pub(crate) fn turn_at_pole(from: f64, to: f64, above: bool, sense: bool) -> f64 {
+    let tau = std::f64::consts::TAU;
+    let way = if above == sense { 1.0 } else { -1.0 };
+    let turn = ((to - from) * way).rem_euclid(tau);
+    if turn < 1.0e-6 {
+        turn * way
+    } else if tau - turn < 1.0e-6 {
+        (turn - tau) * way
+    } else {
+        turn * way
+    }
+}
+
 /// A single pole parameter of `surface`, when exactly one end of the
 /// revolution basis touches the axis.
 pub(crate) fn revolution_pole_parameter(surface: &Surface) -> Option<f64> {
@@ -4094,10 +4118,10 @@ pub(crate) fn face_u_span(body: &Body, face: FaceId) -> Result<f64, DomainError>
             }
             let forward = use_.sense.is_forward();
             let (t0, t1) = edge.range;
-            let (start, end) = if forward { (t0, t1) } else { (t1, t0) };
+            let walk = if forward { (t0, t1) } else { (t1, t0) };
             const STEPS: usize = 64;
             for index in 0..=STEPS {
-                let t = start + (end - start) * index as f64 / STEPS as f64;
+                let t = crate::projection::parameter_at(walk, index, STEPS);
                 let point = edge.curve.point(t).map_err(|_| DomainError::Missing)?;
                 if on_revolution_axis(&surface, point) {
                     continue;
@@ -4225,6 +4249,9 @@ pub fn swept_loop_density_integral(
     let mut by_parts = 0.0;
     let mut cursor: Option<f64> = None;
     let mut loop_start: Option<f64> = None;
+    // The pole a loop starts at, and whether one just passed had an edge.
+    let mut from_pole: Option<(f64, bool)> = None;
+    let mut told = false;
     for use_ in uses {
         let edge_geometry = body.edge(use_.edge).map_err(|_| DomainError::Missing)?;
         if edge_geometry.degenerated {
@@ -4247,6 +4274,7 @@ pub fn swept_loop_density_integral(
                     loop_start = Some(anchor);
                 }
                 cursor = Some(anchor + jump);
+                told = true;
             }
             continue;
         }
@@ -4348,6 +4376,7 @@ pub fn swept_loop_density_integral(
                 let mut acc = 0.0;
                 let mut prev_u = ua;
                 let mut first_off_axis = true;
+                let mut turned = 0.0;
                 for (tt, weight) in nodes {
                     let Ok(p) = edge_geometry.curve.point(tt) else {
                         continue;
@@ -4369,10 +4398,20 @@ pub fn swept_loop_density_integral(
                         // point, whose own azimuth is undefined; the branch
                         // jump to the curve's interior angle is part of the
                         // boundary integral.
-                        if revolution && near_a && cursor.is_some() {
+                        if revolution && near_a && !told {
+                            if cursor.is_some() {
+                                let turn = turn_at_pole(ua, raw_u, v > va, geometry.sense);
+                                acc += table.at(va) * turn;
+                                turned = turn - (u - ua);
+                            } else {
+                                loop_start = Some(u);
+                                from_pole = Some((va, v > va));
+                            }
+                        } else if revolution && near_a && cursor.is_some() {
                             acc += table.at(va) * (u - ua);
                         }
                     }
+                    let u = u + std::mem::take(&mut turned);
                     let (_, su, sv) = surface
                         .point_and_derivatives(raw_u, v)
                         .map_err(|_| DomainError::Missing)?;
@@ -4410,7 +4449,14 @@ pub fn swept_loop_density_integral(
             }
         };
         cursor = Some(cursor_end);
+        told = false;
         integral += contribution;
+    }
+    if let (Some((v, above)), Some(start), Some(end), false) = (from_pole, loop_start, cursor, told)
+    {
+        let turn = turn_at_pole(end, start, above, geometry.sense);
+        integral += table.at(v) * turn;
+        cursor = Some(end + turn);
     }
     if revolution {
         if let (Some(start), Some(end)) = (loop_start, cursor) {
