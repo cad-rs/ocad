@@ -255,9 +255,7 @@ pub fn delete_faces(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blend::{fillet_setback, fillet_setback_g2};
     use ocad_geom::Line2;
-    use ocad_topo::EdgeId;
 
     fn sample_profile() -> Result<Profile, String> {
         let plane = Plane::try_new(Point3::origin(), Vector3::x(), Vector3::y())
@@ -332,22 +330,6 @@ mod tests {
         assert!(matches!(
             delete_faces(&body, &[], &tolerances),
             Err(OperationError::InvalidInput { .. })
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn blend_variant_stubs_return_unsupported() -> Result<(), String> {
-        let body = sample_box()?;
-        let tolerances = Tolerances::spike();
-        let edge = EdgeId(0);
-        assert!(matches!(
-            fillet_setback(&body, &[edge], 1.0, 2.0, &tolerances),
-            Err(crate::blend::BlendError::Unsupported(_))
-        ));
-        assert!(matches!(
-            fillet_setback_g2(&body, &[edge], 1.0, 2.0, &tolerances),
-            Err(crate::blend::BlendError::Unsupported(_))
         ));
         Ok(())
     }

@@ -176,10 +176,14 @@ pub fn distance(a: &Body, b: &Body, tolerances: &Tolerances) -> Result<f64, Quer
     }
     let samples_a = crate::nearest::boundary_samples(a, DISTANCE_SAMPLES, tolerances)?;
     let samples_b = crate::nearest::boundary_samples(b, DISTANCE_SAMPLES, tolerances)?;
-    for (points, holder) in [(&samples_a, b), (&samples_b, a)] {
-        let mut cache = crate::classify::ClassifyCache::new();
+    let mut caches = [(); 2].map(|()| crate::classify::ClassifyCache::new());
+    let [cache_a, cache_b] = &mut caches;
+    for (points, holder, cache) in [
+        (&samples_a, b, &mut *cache_b),
+        (&samples_b, a, &mut *cache_a),
+    ] {
         for (point, _) in points.iter() {
-            if holds_with(holder, *point, tolerances, &mut cache)? {
+            if holds(holder, *point, tolerances, cache)? {
                 return Ok(0.0);
             }
         }
@@ -217,7 +221,7 @@ pub fn distance(a: &Body, b: &Body, tolerances: &Tolerances) -> Result<f64, Quer
                     tolerances,
                 )?
             {
-                if holds(b, on_a, tolerances)? || holds(a, on_b, tolerances)? {
+                if holds(b, on_a, tolerances, cache_b)? || holds(a, on_b, tolerances, cache_a)? {
                     return Ok(0.0);
                 }
                 let there = (on_a - on_b).norm();
@@ -239,14 +243,9 @@ pub fn distance(a: &Body, b: &Body, tolerances: &Tolerances) -> Result<f64, Quer
     })
 }
 
-/// Whether `body` holds `point`, its boundary included.
-fn holds(body: &Body, point: Point3<f64>, tolerances: &Tolerances) -> Result<bool, QueryError> {
-    let mut cache = crate::classify::ClassifyCache::new();
-    holds_with(body, point, tolerances, &mut cache)
-}
-
-/// [`holds`], keeping what it learns of the body for the next point.
-fn holds_with(
+/// Whether `body` holds `point`, its boundary included. `cache` keeps what is
+/// learnt of the body for the next point.
+fn holds(
     body: &Body,
     point: Point3<f64>,
     tolerances: &Tolerances,

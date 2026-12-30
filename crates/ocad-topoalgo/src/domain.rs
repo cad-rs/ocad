@@ -3366,6 +3366,20 @@ impl SweptFaceDomain {
     }
 }
 
+/// Whether an arc about the axis, from `start` on over `sweep`, holds the
+/// longitude `u`. Its end toward smaller longitudes counts and the other does
+/// not, whichever way the arc runs: a ray through the vertex two arcs of one
+/// rim share crosses the rim once.
+fn spans_longitude((start, sweep): (f64, f64), u: f64, t: &Tolerances) -> bool {
+    let tau = std::f64::consts::TAU;
+    let span = sweep.abs();
+    let mut along = (u - start.min(start + sweep)).rem_euclid(tau);
+    if tau - along <= t.angular {
+        along = 0.0;
+    }
+    span >= tau - t.angular || span - along > t.angular
+}
+
 /// Counts the crossings of the domain ray (horizontal +u on planes,
 /// vertical +v on cylinder walls) with one edge's uv image. All membership
 /// tests run against the piece's own uv endpoints — computed here from the
@@ -3457,28 +3471,11 @@ pub fn count_ray_crossing(
             }
         }
         Surface::Cylinder(s) => {
-            let _tau = std::f64::consts::TAU;
             // Vertical (+v) ray.
             if let Curve3::Circle(c) = curve {
                 // Iso-v latitude arc: uv image is a horizontal segment.
                 let (_, vc) = surface_to_uv(surface, c.center())?;
-                let du_a = angle_diff(u, a.0).abs();
-                let du_b = angle_diff(u, b.0).abs();
-                if du_a <= t.angular || du_b <= t.angular {
-                    return Ok(0); // grazing an endpoint
-                }
-                // u inside the arc's angular extent: the extent follows the
-                // parametrized sweep (winding-signed), never the raw
-                // endpoint min/max — that picks the complementary arc for
-                // ranges wrapping the u seam.
-                let (start_u, sweep) = arc_wall_extent(s, c, range);
-                let rel = (u - start_u).rem_euclid(_tau);
-                let inside_span = if sweep >= 0.0 {
-                    rel <= sweep + t.angular
-                } else {
-                    rel >= _tau + sweep - t.angular
-                };
-                if vc > v + t.linear && inside_span {
+                if vc > v + t.linear && spans_longitude(arc_wall_extent(s, c, range), u, t) {
                     Ok(1)
                 } else {
                     Ok(0)
@@ -3518,20 +3515,7 @@ pub fn count_ray_crossing(
                     return Ok(0);
                 }
                 let (_, vc) = surface_to_uv(surface, c.point(0.5 * (range.0 + range.1)))?;
-                let (start_u, sweep) = arc_extent(surface, c, range);
-                let tau = std::f64::consts::TAU;
-                let span = sweep.abs();
-                let mut along = if sweep >= 0.0 {
-                    (u - start_u).rem_euclid(tau)
-                } else {
-                    (start_u - u).rem_euclid(tau)
-                };
-                if along <= t.angular || tau - along <= t.angular {
-                    along = 0.0;
-                }
-                let inside_span =
-                    span >= tau - t.angular || (along < span && span - along > t.angular);
-                if vc > v + t.linear && inside_span {
+                if vc > v + t.linear && spans_longitude(arc_extent(surface, c, range), u, t) {
                     Ok(1)
                 } else {
                     Ok(0)
@@ -5954,52 +5938,33 @@ mod tests {
         assert_eq!(count, 1);
     }
 
-    /// A rim ray through the shared vertex of two arcs counts once, and a
-    /// start-endpoint rounding residual on a negative sweep stays inside.
+    /// A ray through the vertex two arcs of a rim share counts once, on
+    /// either side of rounding and whichever way each arc runs.
     #[test]
-    fn cone_latitude_arc_shared_vertex_counts_once() {
+    fn a_shared_rim_vertex_counts_once() {
+        use std::f64::consts::{FRAC_PI_2, PI};
         let cone = test_cone();
-        let surface = Surface::Cone(cone.clone());
-        let v_rim = 10.0;
-        let radius = v_rim * cone.semi_angle().tan();
-        let center = cone.apex() + cone.axis() * v_rim;
-        let circle = Circle3::try_new(center, Vector3::x(), Vector3::y(), radius).unwrap();
-        let first = Curve3::Circle(circle.clone());
-        let second = Curve3::Circle(circle);
-        let query_u = std::f64::consts::FRAC_PI_2 + 1.0e-14;
-        let t = tols();
-        let a = count_ray_crossing(
-            &surface,
-            &first,
-            (0.0, std::f64::consts::FRAC_PI_2),
-            query_u,
-            5.0,
-            &t,
-        )
-        .unwrap();
-        let b = count_ray_crossing(
-            &surface,
-            &second,
-            (std::f64::consts::FRAC_PI_2, std::f64::consts::PI),
-            query_u,
-            5.0,
-            &t,
-        )
-        .unwrap();
-        assert_eq!(a + b, 1, "a={a} b={b}");
-
-        let reversed = Circle3::try_new(center, Vector3::y(), Vector3::x(), radius).unwrap();
-        let reversed_curve = Curve3::Circle(reversed);
-        let neg = count_ray_crossing(
-            &surface,
-            &reversed_curve,
-            (0.0, std::f64::consts::FRAC_PI_2),
-            query_u,
-            5.0,
-            &t,
-        )
-        .unwrap();
-        assert_eq!(neg, 1);
+        let radius = 10.0 * cone.semi_angle().tan();
+        let center = cone.apex() + cone.axis() * 10.0;
+        let wall = Cylinder::try_new(cone.apex(), cone.axis(), cone.x_dir(), cone.y_dir(), radius);
+        let ahead = Circle3::try_new(center, cone.x_dir(), cone.y_dir(), radius).unwrap();
+        let back = Circle3::try_new(center, cone.y_dir(), cone.x_dir(), radius).unwrap();
+        // The quarter up to the vertex and the one past it, each both ways.
+        let before = [(&ahead, (0.0, FRAC_PI_2)), (&back, (0.0, FRAC_PI_2))];
+        let after = [(&ahead, (FRAC_PI_2, PI)), (&back, (-FRAC_PI_2, 0.0))];
+        for surface in [Surface::Cone(cone), Surface::Cylinder(wall.unwrap())] {
+            for u in [FRAC_PI_2 - 1.0e-14, FRAC_PI_2, FRAC_PI_2 + 1.0e-14] {
+                let count = |(circle, range): (&Circle3, (f64, f64))| {
+                    let curve = Curve3::Circle(circle.clone());
+                    count_ray_crossing(&surface, &curve, range, u, 5.0, &tols()).unwrap()
+                };
+                for first in before {
+                    for second in after {
+                        assert_eq!(count(first) + count(second), 1, "{surface:?} at {u}");
+                    }
+                }
+            }
+        }
     }
 
     /// An offset-over-extrusion carrier (spline basis, unbounded ruling

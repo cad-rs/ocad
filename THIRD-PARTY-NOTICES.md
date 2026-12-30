@@ -9,7 +9,9 @@ names its source in its header.
   `701a81715b666a9ba2c40cef1ce7b8176f749517`
 - Licence: MIT OR Apache-2.0, used under MIT
 - Adapted: `src/edit/delete.rs` (closing the gap that deleted faces leave) in
-  `crates/ocad-modeling/src/delete.rs`
+  `crates/ocad-modeling/src/delete.rs`; `src/blend/shaped/corner.rs` and the
+  section weights of `src/blend/shaped.rs` (the curvature-continuous set-back
+  corner) in `crates/ocad-modeling/src/blend/smooth_corner.rs`
 
 ```text
 MIT License

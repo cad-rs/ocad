@@ -24,9 +24,9 @@ mod modeling;
 use modeling::{
     cmd_chamfer, cmd_chamfer_distances, cmd_chamfer_two, cmd_delete_faces, cmd_draft, cmd_extrude,
     cmd_fillet, cmd_fillet_conic, cmd_fillet_faces, cmd_fillet_g2, cmd_fillet_radii,
-    cmd_fillet_variable, cmd_full_round, cmd_loft, cmd_loft_through, cmd_move_faces, cmd_offset,
-    cmd_offset_faces, cmd_revolve, cmd_screw, cmd_shell, cmd_slab, cmd_sweep, cmd_sweep_path,
-    cmd_thicken,
+    cmd_fillet_setback, cmd_fillet_setback_g2, cmd_fillet_variable, cmd_full_round, cmd_loft,
+    cmd_loft_through, cmd_move_faces, cmd_offset, cmd_offset_faces, cmd_revolve, cmd_screw,
+    cmd_shell, cmd_slab, cmd_sweep, cmd_sweep_path, cmd_thicken,
 };
 
 /// The protocol version this adapter speaks: `hello` reports it.
@@ -132,6 +132,8 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "fillet_variable",
     "fillet_conic",
     "fillet_g2",
+    "fillet_setback",
+    "fillet_setback_g2",
     "fillet_faces",
     "full_round",
     "chamfer",
@@ -419,16 +421,8 @@ impl Adapter {
 pub struct Command {
     /// Protocol command name.
     pub name: &'static str,
-    /// Whether this adapter offers the command.
-    pub offered: bool,
     /// Handler invoked for the command.
     pub handler: fn(&mut Adapter, &Value) -> Reply,
-}
-
-fn not_implemented(_adapter: &mut Adapter, _request: &Value) -> Reply {
-    Reply::err(Refusal::unsupported(
-        "this function is not supported by the adapter",
-    ))
 }
 
 fn cmd_box(adapter: &mut Adapter, request: &Value) -> Reply {
@@ -1670,312 +1664,250 @@ fn cmd_hello(adapter: &mut Adapter, _request: &Value) -> Reply {
 pub static COMMANDS: &[Command] = &[
     Command {
         name: "box",
-        offered: true,
         handler: cmd_box,
     },
     Command {
         name: "cylinder",
-        offered: true,
         handler: cmd_cylinder,
     },
     Command {
         name: "sphere",
-        offered: true,
         handler: cmd_sphere,
     },
     Command {
         name: "torus",
-        offered: true,
         handler: cmd_torus,
     },
     Command {
         name: "cone",
-        offered: true,
         handler: cmd_cone,
     },
     Command {
         name: "extrude",
-        offered: true,
         handler: cmd_extrude,
     },
     Command {
         name: "revolve",
-        offered: true,
         handler: cmd_revolve,
     },
     Command {
         name: "screw",
-        offered: true,
         handler: cmd_screw,
     },
     Command {
         name: "loft",
-        offered: true,
         handler: cmd_loft,
     },
     Command {
         name: "loft_through",
-        offered: true,
         handler: cmd_loft_through,
     },
     Command {
         name: "sweep",
-        offered: true,
         handler: cmd_sweep,
     },
     Command {
         name: "sweep_path",
-        offered: true,
         handler: cmd_sweep_path,
     },
     Command {
         name: "slab",
-        offered: true,
         handler: cmd_slab,
     },
     Command {
         name: "union",
-        offered: true,
         handler: cmd_union,
     },
     Command {
         name: "intersection",
-        offered: true,
         handler: cmd_intersection,
     },
     Command {
         name: "difference",
-        offered: true,
         handler: cmd_difference,
     },
     Command {
         name: "union_all",
-        offered: true,
         handler: cmd_union_all,
     },
     Command {
         name: "difference_all",
-        offered: true,
         handler: cmd_difference_all,
     },
     Command {
         name: "fillet",
-        offered: true,
         handler: cmd_fillet,
     },
     Command {
         name: "fillet_radii",
-        offered: true,
         handler: cmd_fillet_radii,
     },
     Command {
         name: "fillet_variable",
-        offered: true,
         handler: cmd_fillet_variable,
     },
     Command {
         name: "fillet_conic",
-        offered: true,
         handler: cmd_fillet_conic,
     },
     Command {
         name: "fillet_g2",
-        offered: true,
         handler: cmd_fillet_g2,
     },
     Command {
         name: "fillet_setback",
-        offered: false,
-        handler: not_implemented,
+        handler: cmd_fillet_setback,
     },
     Command {
         name: "fillet_setback_g2",
-        offered: false,
-        handler: not_implemented,
+        handler: cmd_fillet_setback_g2,
     },
     Command {
         name: "fillet_faces",
-        offered: true,
         handler: cmd_fillet_faces,
     },
     Command {
         name: "full_round",
-        offered: true,
         handler: cmd_full_round,
     },
     Command {
         name: "chamfer",
-        offered: true,
         handler: cmd_chamfer,
     },
     Command {
         name: "chamfer_two",
-        offered: true,
         handler: cmd_chamfer_two,
     },
     Command {
         name: "chamfer_distances",
-        offered: true,
         handler: cmd_chamfer_distances,
     },
     Command {
         name: "offset",
-        offered: true,
         handler: cmd_offset,
     },
     Command {
         name: "offset_faces",
-        offered: true,
         handler: cmd_offset_faces,
     },
     Command {
         name: "delete_faces",
-        offered: true,
         handler: cmd_delete_faces,
     },
     Command {
         name: "move_faces",
-        offered: true,
         handler: cmd_move_faces,
     },
     Command {
         name: "thicken",
-        offered: true,
         handler: cmd_thicken,
     },
     Command {
         name: "shell",
-        offered: true,
         handler: cmd_shell,
     },
     Command {
         name: "draft",
-        offered: true,
         handler: cmd_draft,
     },
     Command {
         name: "write_step",
-        offered: true,
         handler: cmd_write_step,
     },
     Command {
         name: "sew",
-        offered: true,
         handler: cmd_sew,
     },
     Command {
         name: "read_step",
-        offered: true,
         handler: cmd_read_step,
     },
     Command {
         name: "volume",
-        offered: true,
         handler: cmd_volume,
     },
     Command {
         name: "area",
-        offered: true,
         handler: cmd_area,
     },
     Command {
         name: "classify",
-        offered: true,
         handler: cmd_classify,
     },
     Command {
         name: "closest",
-        offered: true,
         handler: cmd_closest,
     },
     Command {
         name: "normal",
-        offered: true,
         handler: cmd_normal,
     },
     Command {
         name: "curvature",
-        offered: true,
         handler: cmd_curvature,
     },
     Command {
         name: "check",
-        offered: true,
         handler: cmd_check,
     },
     Command {
         name: "centroid",
-        offered: true,
         handler: cmd_centroid,
     },
     Command {
         name: "inertia",
-        offered: true,
         handler: cmd_inertia,
     },
     Command {
         name: "distance",
-        offered: true,
         handler: cmd_distance,
     },
     Command {
         name: "interference",
-        offered: true,
         handler: cmd_interference,
     },
     Command {
         name: "betti",
-        offered: true,
         handler: cmd_betti,
     },
     Command {
         name: "section_area",
-        offered: true,
         handler: cmd_section_area,
     },
     Command {
         name: "section",
-        offered: true,
         handler: cmd_section,
     },
     Command {
         name: "project",
-        offered: true,
         handler: cmd_project,
     },
     Command {
         name: "bounding_box",
-        offered: true,
         handler: cmd_bounding_box,
     },
     Command {
         name: "split",
-        offered: true,
         handler: cmd_split,
     },
     Command {
         name: "mesh",
-        offered: true,
         handler: cmd_mesh,
     },
     Command {
         name: "display",
-        offered: true,
         handler: cmd_display,
     },
     Command {
         name: "raycast",
-        offered: true,
         handler: cmd_raycast,
     },
     Command {
         name: "transform",
-        offered: true,
         handler: cmd_transform,
     },
     Command {
         name: "affine",
-        offered: true,
         handler: cmd_affine,
     },
 ];
@@ -1991,10 +1923,7 @@ pub fn dispatch(adapter: &mut Adapter, request: &Value) -> Reply {
         _ => {}
     }
     match COMMANDS.iter().find(|entry| entry.name == command) {
-        Some(entry) if entry.offered => (entry.handler)(adapter, request),
-        Some(_) => Reply::err(Refusal::unsupported(format!(
-            "`{command}` is not supported by the adapter"
-        ))),
+        Some(entry) => (entry.handler)(adapter, request),
         None => Reply::err(Refusal::unsupported(format!("unknown command `{command}`"))),
     }
 }
@@ -2488,6 +2417,8 @@ mod tests {
                 "fillet_variable",
                 "fillet_conic",
                 "fillet_g2",
+                "fillet_setback",
+                "fillet_setback_g2",
                 "fillet_faces",
                 "full_round",
                 "chamfer",
@@ -2532,11 +2463,6 @@ mod tests {
                 FUNCTIONS.contains(name),
                 "{name} not in the protocol surface"
             );
-            let entry = COMMANDS
-                .iter()
-                .find(|entry| entry.name == *name)
-                .expect("supported function has a command entry");
-            assert!(entry.offered, "{name} entry must be offered");
         }
         assert_eq!(
             COMMANDS.len(),
@@ -2565,14 +2491,9 @@ mod tests {
     }
 
     #[test]
-    fn unknown_and_unimplemented_commands_refuse_as_unsupported() {
+    fn unknown_commands_refuse_as_unsupported() {
         let mut adapter = Adapter::new();
-        for request in [
-            json!({"cmd": "no_such_command"}),
-            json!({}),
-            json!({"cmd": "fillet_setback_g2", "s": 1, "edges": [], "radius": 1.0}),
-            json!({"cmd": "fillet_setback", "s": 1, "edges": [], "radius": 1.0}),
-        ] {
+        for request in [json!({"cmd": "no_such_command"}), json!({})] {
             match call(&mut adapter, request) {
                 Reply::Err(refusal) => assert_eq!(refusal.kind, RefusalKind::Unsupported),
                 other => panic!("expected unsupported, got {other:?}"),

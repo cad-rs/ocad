@@ -51,6 +51,8 @@ use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, ShellId, SolidId,
 
 mod faces;
 mod pipeline;
+mod setback;
+mod smooth_corner;
 mod tool;
 
 /// Blend operation failures.
@@ -1336,8 +1338,8 @@ pub fn fillet_g2(
 /// A fillet that stops `setback` short of a three-edge corner and closes the
 /// corner with one smooth patch.
 ///
-/// API placeholder: returns [`BlendError::Unsupported`] until set-back corner
-/// patches are implemented.
+/// Corners of three square planes of a convex solid are closed; where no
+/// three of the edges meet this is [`fillet`].
 pub fn fillet_setback(
     body: &Body,
     edges: &[EdgeId],
@@ -1345,16 +1347,11 @@ pub fn fillet_setback(
     setback: f64,
     tolerances: &Tolerances,
 ) -> Result<Body, BlendError> {
-    let _ = (body, edges, radius, setback, tolerances);
-    Err(BlendError::Unsupported(
-        "set-back corner fillets are not implemented".to_string(),
-    ))
+    setback::round(body, edges, radius, setback, tolerances)
 }
 
-/// The curvature-continuous variant of [`fillet_setback`].
-///
-/// API placeholder: returns [`BlendError::Unsupported`] until curvature-continuous
-/// set-back corners are implemented.
+/// The curvature-continuous variant of [`fillet_setback`]: each round is the
+/// section of [`fillet_g2`] that takes off what a ball of `radius` would.
 pub fn fillet_setback_g2(
     body: &Body,
     edges: &[EdgeId],
@@ -1362,10 +1359,7 @@ pub fn fillet_setback_g2(
     setback: f64,
     tolerances: &Tolerances,
 ) -> Result<Body, BlendError> {
-    let _ = (body, edges, radius, setback, tolerances);
-    Err(BlendError::Unsupported(
-        "curvature-continuous set-back corner fillets are not implemented".to_string(),
-    ))
+    smooth_corner::round(body, edges, radius, setback, tolerances)
 }
 
 /// A rolling-ball fillet between two faces that need not share an edge.

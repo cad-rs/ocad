@@ -458,6 +458,28 @@ pub(super) fn cmd_fillet_g2(adapter: &mut Adapter, request: &Value) -> Reply {
     })
 }
 
+pub(super) fn cmd_fillet_setback(adapter: &mut Adapter, request: &Value) -> Reply {
+    making(adapter, request, |adapter, request| {
+        let body = adapter.solid(request, "s")?;
+        let radius = number_field(request, "radius")?;
+        let setback = number_field(request, "setback")?;
+        let edges = named_edges(&body, &vec3_list(request, "edges")?)?;
+        ocad_modeling::fillet_setback(&body, &edges, radius, setback, &adapter.tolerances)
+            .map_err(blend_refusal)
+    })
+}
+
+pub(super) fn cmd_fillet_setback_g2(adapter: &mut Adapter, request: &Value) -> Reply {
+    making(adapter, request, |adapter, request| {
+        let body = adapter.solid(request, "s")?;
+        let radius = number_field(request, "radius")?;
+        let setback = number_field(request, "setback")?;
+        let edges = named_edges(&body, &vec3_list(request, "edges")?)?;
+        ocad_modeling::fillet_setback_g2(&body, &edges, radius, setback, &adapter.tolerances)
+            .map_err(blend_refusal)
+    })
+}
+
 pub(super) fn cmd_fillet_variable(adapter: &mut Adapter, request: &Value) -> Reply {
     making(adapter, request, |adapter, request| {
         if let Some(law) = request.get("law").filter(|law| !law.is_null())
