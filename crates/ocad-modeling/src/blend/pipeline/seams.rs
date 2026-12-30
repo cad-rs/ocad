@@ -5,7 +5,7 @@ use super::assemble::{close, head, tail};
 use super::*;
 
 /// A solid with seams moved, and where the edges of the first one went.
-type Moved = (Body, BTreeMap<EdgeId, EdgeId>);
+pub(super) type Moved = (Body, BTreeMap<EdgeId, EdgeId>);
 
 /// The solid with the broken seams beside `edges` made whole somewhere else,
 /// and where its edges went. `None` where there is none, or it cannot move.
@@ -29,10 +29,13 @@ pub(in crate::blend) fn reseamed(
         if !beside {
             continue;
         }
-        let Some(turn) = Turn::of(now, face, t) else {
+        let (next, map) = if let Some(turn) = Turn::of(now, face, t) {
+            turn.made(now, t)?
+        } else if let Some(ball) = balls::Ball::of(now, face, t) {
+            ball.made(now, t)?
+        } else {
             continue;
         };
-        let (next, map) = turn.made(now, t)?;
         let map = match &moved {
             Some((_, first)) => first
                 .iter()
@@ -43,6 +46,26 @@ pub(in crate::blend) fn reseamed(
         moved = Some((next, map));
     }
     Ok(moved)
+}
+
+/// The closed rings the uses make up. `None` where they branch or stay open.
+pub(super) fn rings(body: &Body, mut left: Vec<EdgeUse>) -> Option<Vec<Vec<EdgeUse>>> {
+    let mut rings = Vec::new();
+    while let Some(first) = left.pop() {
+        let (start, mut at) = (tail(body, &first)?, head(body, &first)?);
+        let mut uses = vec![first];
+        while at != start {
+            let mut next = (0..left.len()).filter(|&k| tail(body, &left[k]) == Some(at));
+            let (Some(k), None) = (next.next(), next.next()) else {
+                return None;
+            };
+            let use_ = left.remove(k);
+            at = head(body, &use_)?;
+            uses.push(use_);
+        }
+        rings.push(uses);
+    }
+    Some(rings)
 }
 
 /// A wall between two whole circles about its axis, and the turn that takes
@@ -81,26 +104,12 @@ impl Turn {
         }
 
         // The loops the seam does not join up.
-        let mut left: Vec<EdgeUse> = loops
+        let left = loops
             .iter()
             .flat_map(|loop_| loop_.uses.iter().copied())
             .filter(|use_| !seams.contains(&use_.edge))
             .collect();
-        let mut rings = Vec::new();
-        while let Some(first) = left.pop() {
-            let (start, mut at) = (tail(body, &first)?, head(body, &first)?);
-            let mut uses = vec![first];
-            while at != start {
-                let mut next = (0..left.len()).filter(|&k| tail(body, &left[k]) == Some(at));
-                let (Some(k), None) = (next.next(), next.next()) else {
-                    return None;
-                };
-                let use_ = left.remove(k);
-                at = head(body, &use_)?;
-                uses.push(use_);
-            }
-            rings.push(uses);
-        }
+        let rings = rings(body, left)?;
 
         let whole = |uses: &[EdgeUse]| {
             let &[EdgeUse { edge, .. }] = uses else {

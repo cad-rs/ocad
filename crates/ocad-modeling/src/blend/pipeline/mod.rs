@@ -29,6 +29,7 @@ use super::*;
 use ocad_kernel::fast_path::{self, PathId};
 
 mod assemble;
+mod balls;
 mod bites;
 mod chains;
 mod classify;
@@ -100,6 +101,16 @@ pub(super) fn conic(
     rho: f64,
     t: &Tolerances,
 ) -> Result<Option<Body>, BlendError> {
+    if let Some((body, map)) = reseamed(body, edges, t)? {
+        let edges: BTreeSet<_> = edges.iter().filter_map(|edge| map.get(edge)).collect();
+        return conic(
+            &body,
+            &Vec::from_iter(edges.into_iter().copied()),
+            setback,
+            rho,
+            t,
+        );
+    }
     let Some(rims) = classify::rims(body, edges, t)?.filter(|rims| stand_apart(rims)) else {
         return Ok(None);
     };

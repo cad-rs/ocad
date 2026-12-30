@@ -2214,7 +2214,9 @@ fn blend_dispatch_with_plan(
 ) -> Result<Body, BlendError> {
     if let Some((body, map)) = pipeline::reseamed(body, edges, t)? {
         let to = |edge: &EdgeId| map.get(edge).copied().ok_or(BlendError::Missing);
-        let edges = edges.iter().map(to).collect::<Result<Vec<_>, _>>()?;
+        // Edges a seam parted may be one now.
+        let edges = edges.iter().map(to).collect::<Result<BTreeSet<_>, _>>()?;
+        let edges = Vec::from_iter(edges);
         let plan = plan
             .map(|plan| {
                 let entries = plan
@@ -2233,7 +2235,11 @@ fn blend_dispatch_with_plan(
     let result = blend_dispatch_by_shape(body, edges, spec, plan, t);
     // They read only the faces' surfaces, not what else lies on them.
     let overrun = result.is_ok() && pipeline::crossed(body, edges, spec, t);
-    if (overrun || matches!(result, Err(BlendError::Unsupported(_))))
+    let declined = matches!(
+        result,
+        Err(BlendError::Unsupported(_) | BlendError::Missing | BlendError::Degenerate(_))
+    );
+    if (overrun || declined)
         && let Ok(Some(open)) = pipeline::try_open(body, edges, spec, plan, t)
     {
         return Ok(open);
@@ -28107,6 +28113,11 @@ fn try_blend_open_curved_edge(
             .surface
             .clone(),
     ];
+    // The strip along a ball may cover its pole or seam: the staged pipeline
+    // reads neither.
+    if surfaces.iter().any(|s| matches!(s, Surface::Sphere(_))) {
+        return Ok(None);
+    }
     let mid_point = geometry
         .curve
         .point(0.5 * (t_start + t_end))

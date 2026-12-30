@@ -1,0 +1,312 @@
+//! Before the stages: a ball whose seam or pole stands where a blend may
+//! run gets its poles and seam turned to the side away from its loops.
+
+use super::assemble::{close, head, tail};
+use super::seams::{Moved, rings};
+use super::*;
+
+/// The cosine of the widest angle from the middle of a ball's loops at which
+/// they still stand clear of the seam behind them and of the poles.
+const CLEAR: f64 = 0.26;
+
+/// A ball with loops on one side only, and the frame that puts its seam on
+/// the other.
+pub(super) struct Ball {
+    face: FaceId,
+    sphere: ocad_geom::Sphere,
+    /// Whether the loops run round the holes as the surface's normal has it.
+    forward: bool,
+    rings: Vec<Vec<EdgeUse>>,
+    /// The seam and the poles' edges.
+    old: BTreeSet<EdgeId>,
+    joints: Vec<Joint>,
+}
+
+/// Two pieces of one circle that only the old seam kept apart.
+struct Joint {
+    kept: EdgeId,
+    gone: EdgeId,
+    range: (f64, f64),
+    ends: [VertexId; 2],
+}
+
+impl Ball {
+    pub(super) fn of(body: &Body, face: FaceId, t: &Tolerances) -> Option<Ball> {
+        let topo = body.topo();
+        let Surface::Sphere(sphere) = &body.face(face).ok()?.surface else {
+            return None;
+        };
+        let uses = || {
+            topo.face_loops(face)
+                .into_iter()
+                .flatten()
+                .flat_map(|l| &l.uses)
+        };
+        let mut old = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        for use_ in uses() {
+            if !seen.insert(use_.edge) || body.edge(use_.edge).ok()?.degenerated {
+                old.insert(use_.edge);
+            }
+        }
+        let left = uses().filter(|use_| !old.contains(&use_.edge)).copied();
+        let rings = rings(body, left.collect())?;
+        // A whole circle has constructions of its own, made for its axis.
+        if !rings.iter().any(|ring| ring.len() > 1) {
+            return None;
+        }
+
+        let center = sphere.center();
+        let mut paths = Vec::with_capacity(rings.len());
+        for ring in &rings {
+            let mut path = Vec::new();
+            for use_ in ring {
+                let mut points = setbacks::edge_points(body, use_.edge).ok()?;
+                let from = body.point(tail(body, use_)?).ok()?;
+                let (first, last) = (points.first()?, points.last()?);
+                if (first - from).norm() > (last - from).norm() {
+                    points.reverse();
+                }
+                path.extend(points.into_iter().map(|p| (p - center) / sphere.radius()));
+            }
+            paths.push(path);
+        }
+        let all = || paths.iter().flatten();
+        let middle: Vector3<f64> = all().sum::<Vector3<f64>>().try_normalize(1.0e-6)?;
+        let clear = |from: Vector3<f64>| all().all(|p| p.dot(&from) > CLEAR);
+        if clear(-sphere.x_dir()) || !clear(middle) {
+            return None;
+        }
+        let circulation = |path: &Vec<Vector3<f64>>| -> f64 {
+            let next = path.iter().cycle().skip(1);
+            path.iter()
+                .zip(next)
+                .map(|(p, q)| p.cross(q).dot(&middle))
+                .sum()
+        };
+        let forward = circulation(&paths[0]) < 0.0;
+        if paths
+            .iter()
+            .any(|path| (circulation(path) < 0.0) != forward)
+        {
+            return None;
+        }
+        let up = [Vector3::x(), Vector3::y(), Vector3::z()]
+            .into_iter()
+            .min_by(|a, b| a.dot(&middle).abs().total_cmp(&b.dot(&middle).abs()))?;
+        let up = (up - middle * up.dot(&middle)).try_normalize(1.0e-6)?;
+        let sphere =
+            ocad_geom::Sphere::try_new(center, -middle, up.cross(&-middle), up, sphere.radius())
+                .ok()?;
+        let joints = joints(body, &rings, &old, t)?;
+        Some(Ball {
+            face,
+            sphere,
+            forward,
+            rings,
+            old,
+            joints,
+        })
+    }
+
+    pub(super) fn made(&self, body: &Body, t: &Tolerances) -> Result<Moved, BlendError> {
+        let topo = body.topo();
+        let gone: BTreeMap<EdgeId, EdgeId> = self.joints.iter().map(|j| (j.gone, j.kept)).collect();
+        let mut builder = BodyBuilder::new();
+        let mut held = BTreeSet::new();
+        for edge in (0..topo.len_edges() as u32).map(EdgeId) {
+            if self.old.contains(&edge) || gone.contains_key(&edge) {
+                continue;
+            }
+            match self.joints.iter().find(|j| j.kept == edge) {
+                Some(joint) => held.extend(joint.ends),
+                None => held.extend(topo.edge_start(edge).into_iter().chain(topo.edge_end(edge))),
+            }
+        }
+        let mut vertices = BTreeMap::new();
+        for vertex in held {
+            let point = body.point(vertex).map_err(|_| BlendError::Missing)?;
+            let tolerance = body.vertex_tolerance(vertex).unwrap_or(t.linear);
+            vertices.insert(vertex, builder.add_vertex_with_tolerance(point, tolerance));
+        }
+        let mut map = BTreeMap::new();
+        for edge in (0..topo.len_edges() as u32).map(EdgeId) {
+            if self.old.contains(&edge) || gone.contains_key(&edge) {
+                continue;
+            }
+            let geometry = body.edge(edge).map_err(|_| BlendError::Missing)?;
+            let (range, ends) = match self.joints.iter().find(|j| j.kept == edge) {
+                Some(joint) => (joint.range, joint.ends),
+                None => {
+                    let start = topo.edge_start(edge).ok_or(BlendError::Missing)?;
+                    let end = topo.edge_end(edge).ok_or(BlendError::Missing)?;
+                    (geometry.range, [start, end])
+                }
+            };
+            let [start, end] = ends.map(|vertex| vertices[&vertex]);
+            let added = if geometry.degenerated {
+                builder.add_degenerated_edge(start, t)
+            } else {
+                let curve = geometry.curve.clone();
+                builder.add_edge_unchecked(curve, range, start, end, geometry.tolerance)
+            };
+            map.insert(edge, added.map_err(map_build_error)?);
+        }
+        let skin = self.skin(&mut builder, t)?;
+
+        let renamed = |uses: &[EdgeUse]| -> Result<Loop, BlendError> {
+            let uses = uses.iter().filter(|use_| !gone.contains_key(&use_.edge));
+            let uses = uses.map(|use_| {
+                let edge = *map.get(&use_.edge).ok_or(BlendError::Missing)?;
+                Ok(EdgeUse { edge, ..*use_ })
+            });
+            Ok(Loop {
+                uses: uses.collect::<Result<_, BlendError>>()?,
+            })
+        };
+        let mut faces = Vec::with_capacity(topo.len_faces());
+        for face in (0..topo.len_faces() as u32).map(FaceId) {
+            let geometry = body.face(face).map_err(|_| BlendError::Missing)?;
+            if face == self.face {
+                let holes = self.rings.iter().map(|ring| renamed(ring));
+                let loops = std::iter::once(Ok(skin.clone())).chain(holes);
+                let loops = loops.collect::<Result<Vec<_>, _>>()?;
+                let surface = Surface::Sphere(self.sphere.clone());
+                let added = builder.add_face(surface, geometry.sense, loops, t);
+                faces.push(added.map_err(map_build_error)?);
+                continue;
+            }
+            let loops = topo.face_loops(face).ok_or(BlendError::Missing)?;
+            let loops = loops.iter().map(|loop_| renamed(&loop_.uses));
+            let loops = loops.collect::<Result<Vec<_>, _>>()?;
+            let added = builder
+                .add_face(geometry.surface.clone(), geometry.sense, loops, t)
+                .map_err(map_build_error)?;
+            builder
+                .set_face_window(added, geometry.window)
+                .map_err(map_build_error)?;
+            builder
+                .set_face_outer(added, geometry.outer.clone())
+                .map_err(map_build_error)?;
+            let whole = |edge: EdgeId| self.joints.iter().all(|j| j.kept != edge && j.gone != edge);
+            for pcurve in geometry.pcurves.iter().filter(|p| whole(p.edge)) {
+                let edge = *map.get(&pcurve.edge).ok_or(BlendError::Missing)?;
+                let (curve, range) = (pcurve.curve.clone(), pcurve.range);
+                builder
+                    .add_face_pcurve_with_sense(added, edge, curve, range, pcurve.sense)
+                    .map_err(map_build_error)?;
+            }
+            faces.push(added);
+        }
+        close(&mut builder, body, &faces, &[], t)?;
+        let mut result = builder.build();
+        for (index, &face) in faces.iter().enumerate() {
+            let old = body
+                .face(FaceId(index as u32))
+                .map_err(|_| BlendError::Missing)?;
+            let _ = result.set_face_tolerance(face, old.tolerance);
+        }
+        for (&from, to) in &gone {
+            map.insert(from, map[to]);
+        }
+        Ok((result, map))
+    }
+
+    /// The loop round the whole ball, out along the seam and back.
+    fn skin(&self, builder: &mut BodyBuilder, t: &Tolerances) -> Result<Loop, BlendError> {
+        use std::f64::consts::PI;
+        let (center, radius) = (self.sphere.center(), self.sphere.radius());
+        let up = self.sphere.z_dir();
+        let north = builder.add_vertex(center + up * radius);
+        let south = builder.add_vertex(center - up * radius);
+        let meridian = Circle3::try_new(center, self.sphere.x_dir(), up, radius)
+            .map_err(|_| BlendError::Degenerate("a ball without a seam".to_string()))?;
+        let top = builder
+            .add_degenerated_edge(north, t)
+            .map_err(map_build_error)?;
+        let seam = builder
+            .add_edge(
+                Curve3::Circle(meridian),
+                (1.5 * PI, 2.5 * PI),
+                south,
+                north,
+                t,
+            )
+            .map_err(map_build_error)?;
+        let bottom = builder
+            .add_degenerated_edge(south, t)
+            .map_err(map_build_error)?;
+        let way = |edge, sense| EdgeUse { edge, sense };
+        let mut uses = vec![
+            way(top, Sense::Reversed),
+            way(seam, Sense::Reversed),
+            way(bottom, Sense::Forward),
+            way(seam, Sense::Forward),
+        ];
+        if !self.forward {
+            uses.reverse();
+            for use_ in &mut uses {
+                use_.sense = use_.sense.flipped();
+            }
+        }
+        Ok(Loop { uses })
+    }
+}
+
+/// The places where the old seam alone parts a circle in two. `None` where
+/// its end cannot be taken away.
+fn joints(
+    body: &Body,
+    rings: &[Vec<EdgeUse>],
+    old: &BTreeSet<EdgeId>,
+    t: &Tolerances,
+) -> Option<Vec<Joint>> {
+    let topo = body.topo();
+    let mut joints: Vec<Joint> = Vec::new();
+    for ring in rings {
+        for (k, use_) in ring.iter().enumerate() {
+            let next = ring[(k + 1) % ring.len()];
+            let at = head(body, use_)?;
+            let around = topo.vertex_edges(at)?;
+            let others = around.iter().filter(|edge| !old.contains(edge)).count();
+            if others != 2 || others == around.len() || ring.len() < 3 {
+                continue;
+            }
+            let (a, b) = (body.edge(use_.edge).ok()?, body.edge(next.edge).ok()?);
+            let (Curve3::Circle(one), Curve3::Circle(two)) = (&a.curve, &b.curve) else {
+                continue;
+            };
+            let near = 10.0 * match_tol(t, scale_of(body));
+            if (one.center() - two.center()).norm() > near
+                || (one.radius() - two.radius()).abs() > near
+                || one.normal().cross(&two.normal()).norm() > 1.0e-7
+            {
+                continue;
+            }
+            let taken = |edge| joints.iter().any(|j| j.kept == edge || j.gone == edge);
+            if taken(use_.edge) || taken(next.edge) {
+                return None;
+            }
+            let more = (b.range.1 - b.range.0).abs();
+            let far = head(body, &next)?;
+            let (range, ends) = if use_.sense.is_forward() {
+                (
+                    (a.range.0, a.range.1 + more),
+                    [topo.edge_start(use_.edge)?, far],
+                )
+            } else {
+                (
+                    (a.range.0 - more, a.range.1),
+                    [far, topo.edge_end(use_.edge)?],
+                )
+            };
+            joints.push(Joint {
+                kept: use_.edge,
+                gone: next.edge,
+                range,
+                ends,
+            });
+        }
+    }
+    Some(joints)
+}
