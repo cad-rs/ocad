@@ -1317,7 +1317,22 @@ fn rebase_sphere_frames(a: &Body, b: &Body, t: &Tolerances) -> Option<(Body, Bod
     }
 }
 
+/// What an operation gives when an operand is empty, such as the common part
+/// of two solids apart; `None` when neither is.
+pub(crate) fn with_an_empty_operand(op: BoolOp, a: &Body, b: &Body) -> Option<Body> {
+    let empty = |body: &Body| body.topo().len_faces() == 0;
+    match (op, empty(a), empty(b)) {
+        (_, false, false) => None,
+        (BoolOp::Fuse, true, _) => Some(b.clone()),
+        (BoolOp::Fuse | BoolOp::Cut, false, true) => Some(a.clone()),
+        _ => Some(Body::new()),
+    }
+}
+
 pub fn boolean(op: BoolOp, a: &Body, b: &Body, t: &Tolerances) -> Result<Body, BoolError> {
+    if let Some(body) = with_an_empty_operand(op, a, b) {
+        return Ok(body);
+    }
     if let Some(body) = crate::lower_dim::boolean(op, a, b, t)? {
         return Ok(body);
     }

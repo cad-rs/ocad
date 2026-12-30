@@ -181,6 +181,9 @@ pub fn boolean_with_builder(
     b: &Body,
     t: &Tolerances,
 ) -> Result<Body, BoolError> {
+    if let Some(body) = crate::boolean::with_an_empty_operand(op, a, b) {
+        return Ok(body);
+    }
     if a.topo().len_solids() == 0 || b.topo().len_solids() == 0 {
         let body = crate::boolean::boolean(op, a, b, t)?;
         let shell_inputs = (a.topo().len_solids() == 0 && a.topo().len_shells() > 0)
@@ -783,6 +786,8 @@ struct CellData {
     key: Vec<FaceId>,
     faces: Vec<(FaceId, bool)>,
     voids: Vec<Vec<(FaceId, bool)>>,
+    /// The faces of each of `voids`, in order.
+    void_keys: BTreeSet<Vec<u32>>,
     sides: BTreeSet<Side>,
 }
 
@@ -2878,6 +2883,7 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
                     key,
                     faces: pos.faces.clone(),
                     voids: Vec::new(),
+                    void_keys: BTreeSet::new(),
                     sides: BTreeSet::new(),
                 });
             entry.sides.insert(side);
@@ -2898,6 +2904,10 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
             if let Some(i) = best {
                 let pos = &positives[i];
                 if let Some(entry) = cells_map.get_mut(&pos.key) {
+                    // Both operands find the cavity of the cell they share.
+                    if !entry.void_keys.insert(neg.key.clone()) {
+                        continue;
+                    }
                     entry.voids.push(neg.faces.clone());
                     for &(face, _) in &neg.faces {
                         if !entry.key.contains(&face) {
