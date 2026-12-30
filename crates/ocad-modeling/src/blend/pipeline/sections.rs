@@ -409,6 +409,72 @@ pub(super) fn run_past_ends(rim: &mut Rim, size: Size) -> Option<()> {
     Some(())
 }
 
+/// The contacts at `x` of a ball grown from nothing to its full size there:
+/// `Some(None)` where the faces come to leave it no room on the way, and
+/// `None` where that cannot be told.
+pub(super) fn widened(rim: &Rim, size: Size, x: f64) -> Option<Option<[(f64, f64); 2]>> {
+    let Size::Ball(full) = size.here(rim, x)? else {
+        return None;
+    };
+    const LEAST: f64 = 1.0e-7;
+    let (mut share, mut stride) = (0.02, 0.05);
+    let first = Size::Ball(share * full);
+    let mut uv = solve(rim, first, 0.0, x, opening(rim, first, x)?)?.uv;
+    while share < 1.0 {
+        let next = (share + stride).min(1.0);
+        let seen = solve(rim, Size::Ball(next * full), 0.0, x, uv).filter(|station| {
+            // A long way for a short step is another root.
+            [0, 1].into_iter().all(|side| {
+                let was = rim.sides[side].partials(uv[side]).map(|(p, _, _)| p);
+                was.is_some_and(|was| {
+                    let moved = (station.contacts[side] - was).norm();
+                    moved <= 40.0 * (next - share).sqrt() * full
+                })
+            })
+        });
+        match seen {
+            Some(station) => {
+                (share, uv) = (next, station.uv);
+                stride = (2.0 * stride).min(0.05);
+            }
+            None if stride < LEAST => return Some(None),
+            None => stride *= 0.25,
+        }
+    }
+    Some(Some(uv))
+}
+
+/// Whether the ball, run on past an end of a rim that is part of a circle,
+/// comes round again without ever standing clear of the face there.
+pub(super) fn never_ends(rim: &Rim, size: Size) -> bool {
+    const PLACES: usize = 48;
+    let (Some(ends), Size::Ball(radius)) = (&rim.ends, size) else {
+        return false;
+    };
+    let Some(turn) = rim.round() else {
+        return false;
+    };
+    let Some(first) = opening(rim, size, 0.5) else {
+        return false;
+    };
+    ends.iter().filter_map(|end| end.wall.as_ref()).any(|wall| {
+        let mut seed = first;
+        (0..=PLACES).all(|k| {
+            let x = 0.5 + turn * k as f64 / PLACES as f64;
+            let Some(station) = solve(rim, size, 0.0, x, seed) else {
+                return false;
+            };
+            seed = station.uv;
+            across(&station, size, 2).is_some_and(|rows| {
+                [0.0, 0.25, 0.5, 0.75, 1.0].iter().any(|&v| {
+                    wall.beyond(section_point(&rows, v))
+                        .is_some_and(|d| d <= 1.0e-6 * radius)
+                })
+            })
+        })
+    })
+}
+
 /// Seed parameters at a place: each contact of the wedge the two tangent
 /// planes make there.
 fn opening(rim: &Rim, size: Size, start: f64) -> Option<[(f64, f64); 2]> {

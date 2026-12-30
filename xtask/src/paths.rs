@@ -460,6 +460,12 @@ const CORPUS: &[Case] = &[
         truth: Some(torus_truth),
     },
     Case {
+        name: "octahedron-all-edges",
+        quick: true,
+        run: octahedron_all_edges,
+        truth: Some(octahedron_truth),
+    },
+    Case {
         name: "box-fillet-edges",
         quick: true,
         run: box_fillet_edges,
@@ -926,6 +932,50 @@ fn torus_classify(t: &Tolerances) -> Result<Answer, String> {
         }
     }
     Ok(Answer::Classes(classes))
+}
+
+/// How far the octahedron's corners stand out, and its ball.
+const OCTAHEDRON: [f64; 2] = [10.0, 1.5];
+
+/// Four edges meet at every corner.
+fn octahedron_all_edges(t: &Tolerances) -> Result<Answer, String> {
+    let [out, radius] = OCTAHEDRON;
+    let half = block([-100.0, -100.0, -200.0], [200.0, 200.0, 200.0])?;
+    let mut body: Option<Body> = None;
+    for k in 0..8 {
+        let sign = |bit: u32| if k & bit == 0 { 1.0 } else { -1.0 };
+        let normal = Vector3::new(sign(1), sign(2), sign(4)).normalize();
+        let turn = nalgebra::Rotation3::rotation_between(&Vector3::z(), &normal)
+            .ok_or("no turn to the face")?;
+        let motion = ocad_math::Rigid3::new(turn.into_inner(), normal * out / 3.0_f64.sqrt());
+        let half = ocad_build::transformed_body(&half, &motion);
+        body = Some(match body {
+            None => half,
+            Some(body) => built(ocad_modeling::boolean_with_builder(
+                BoolOp::Common,
+                &body,
+                &half,
+                t,
+            ))?,
+        });
+    }
+    let body = body.ok_or("no faces")?;
+    let every: Vec<_> = (0..body.topo().len_edges() as u32).map(EdgeId).collect();
+    built(ocad_modeling::fillet(&body, &every, radius, t)).map(Answer::Body)
+}
+
+/// Steiner's formula over the octahedron the ball's centre reaches.
+fn octahedron_truth() -> Truth {
+    let [out, r] = OCTAHEDRON;
+    let a = out - r * 3.0_f64.sqrt();
+    let edge = a * 2.0_f64.sqrt();
+    let turn = PI - (-1.0_f64 / 3.0).acos();
+    let area = 2.0 * 3.0_f64.sqrt() * edge * edge;
+    let bend = 6.0 * edge * turn;
+    Truth::Measures {
+        volume: 4.0 / 3.0 * a.powi(3) + area * r + bend * r * r + 4.0 / 3.0 * PI * r.powi(3),
+        area: Some(area + 2.0 * bend * r + 4.0 * PI * r * r),
+    }
 }
 
 fn box_fillet_edges(t: &Tolerances) -> Result<Answer, String> {

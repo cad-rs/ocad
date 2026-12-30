@@ -37,6 +37,7 @@ mod classify;
 mod seams;
 mod sections;
 mod setbacks;
+mod unfit;
 mod vertices;
 
 pub(super) use chains::try_sized;
@@ -175,7 +176,34 @@ pub(super) fn tapered(
             "a closed edge has no end for the radius to change from".to_string(),
         ));
     };
-    build(body, rims, &[size], t)
+    let built = build(body, rims, &[size], t)?;
+    if built.is_none() && unfit::no_ball_fits(body, &[edge], size, t) {
+        return Err(too_wide());
+    }
+    Ok(built)
+}
+
+fn too_wide() -> BlendError {
+    BlendError::InvalidInput("a ball of that radius does not fit between the faces".to_string())
+}
+
+/// The error for a round no stage and no older construction covers: that no
+/// ball fits, where that is why.
+pub(super) fn declined(
+    body: &Body,
+    edges: &[EdgeId],
+    spec: BlendSpec,
+    error: BlendError,
+    t: &Tolerances,
+) -> BlendError {
+    match spec {
+        BlendSpec::Fillet { radius }
+            if unfit::no_ball_fits(body, edges, sections::Size::Ball(radius), t) =>
+        {
+            too_wide()
+        }
+        _ => error,
+    }
 }
 
 /// Blends `edges` through the stages where the older constructions cannot:

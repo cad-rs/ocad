@@ -46,10 +46,12 @@ use nalgebra::{Point3, Vector3};
 use ocad_brep::{Body, Curve3, Surface};
 use ocad_build::BodyBuilder;
 use ocad_geom::{Circle3, Cone, Cylinder, Ellipse3, Line3, Plane, Sphere, Torus};
+use ocad_kernel::fast_path::{self, PathId};
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, ShellId, SolidId, VertexId};
 
 mod faces;
+mod opened;
 mod pipeline;
 mod riding;
 mod setback;
@@ -2262,12 +2264,23 @@ fn blend_dispatch_with_plan(
         result,
         Err(BlendError::Unsupported(_) | BlendError::Missing | BlendError::Degenerate(_))
     );
+    if declined
+        && let BlendSpec::Fillet { radius } = spec
+        && let Some(rounded) = fast_path::attempt(PathId::RoundedPolyhedron, || {
+            opened::rounded(body, edges, radius, t).ok().flatten()
+        })
+    {
+        return Ok(rounded);
+    }
     if (overrun || declined)
         && let Ok(Some(open)) = pipeline::try_open(body, edges, spec, plan, t)
     {
         return Ok(open);
     }
-    result
+    result.map_err(|error| match error {
+        BlendError::Unsupported(_) => pipeline::declined(body, edges, spec, error, t),
+        error => error,
+    })
 }
 
 /// Whether the edge's two faces have one outward normal at an end of it, so
@@ -2440,7 +2453,13 @@ fn blend_planar_or_edge_cut(
             if let Ok(Some(result)) = try_blend_planar_edge_cut(body, edges, spec, t) {
                 return Ok(result);
             }
-            if let Ok(Some(result)) = try_blend_planar_chamfer_plan(body, edges, spec, plan, t) {
+            // The planar chamfer's cutter stops square at the edge's ends.
+            if ends_square(body, edges) {
+                if let Ok(Some(result)) = try_blend_planar_chamfer_plan(body, edges, spec, plan, t)
+                {
+                    return Ok(result);
+                }
+            } else if let Ok(Some(result)) = pipeline::try_open(body, edges, spec, plan, t) {
                 return Ok(result);
             }
             if matches!(error, BlendError::Unsupported(_))
@@ -2451,6 +2470,38 @@ fn blend_planar_or_edge_cut(
             Err(error)
         }
     }
+}
+
+/// Whether every face across an end of these straight edges is a plane square
+/// to its edge.
+fn ends_square(body: &Body, edges: &[EdgeId]) -> bool {
+    let edge_faces = blend_edge_face_map(body);
+    edges.iter().all(|&edge| {
+        let sides = edge_faces.get(&edge).map_or(&[][..], Vec::as_slice);
+        let ends = [body.topo().edge_start(edge), body.topo().edge_end(edge)];
+        let [Some(a), Some(b)] = ends.map(|vertex| body.point(vertex?).ok()) else {
+            return false;
+        };
+        let Some(along) = (b - a).try_normalize(1.0e-12) else {
+            return false;
+        };
+        let square = |face: &FaceId| match body.face(*face).map(|geometry| &geometry.surface) {
+            Ok(Surface::Plane(plane)) => plane
+                .normal()
+                .try_normalize(1.0e-12)
+                .is_some_and(|normal| normal.cross(&along).norm() <= 1.0e-6),
+            _ => false,
+        };
+        edge_faces
+            .iter()
+            .filter(|&(&other, _)| {
+                ends.contains(&body.topo().edge_start(other))
+                    || ends.contains(&body.topo().edge_end(other))
+            })
+            .flat_map(|(_, faces)| faces)
+            .filter(|face| !sides.contains(face))
+            .all(square)
+    })
 }
 
 #[derive(Debug, Clone)]

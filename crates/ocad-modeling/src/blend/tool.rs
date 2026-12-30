@@ -271,7 +271,8 @@ pub(super) fn try_blend_by_tool(
             .into_iter()
             .flatten()
         {
-            if !ends.insert(vertex) {
+            let shared = !ends.insert(vertex);
+            if shared && !turns_over(body, edge, vertex, match_tol(t, scale_of(body))) {
                 crate::trace!("blend-tool", "named edges share a vertex");
                 return Ok(None);
             }
@@ -578,10 +579,15 @@ fn edge_tool(
     };
     let loop_ = tool_section().ok_or("no tool section")?;
     // The ends: past a clear end, on the end face otherwise.
-    let start_clear = end_is_clear(body, edge_faces, start, &faces, -dir, convex, tol, t)
-        .ok_or("an end face that is not a plane square to the edge")?;
-    let end_clear = end_is_clear(body, edge_faces, end, &faces, dir, convex, tol, t)
-        .ok_or("an end face that is not a plane square to the edge")?;
+    let clear = |vertex, out| {
+        if turns_over(body, edge, vertex, tol) {
+            return Ok(false);
+        }
+        end_is_clear(body, edge_faces, vertex, &faces, out, convex, tol, t)
+            .ok_or("an end face that is not a plane square to the edge")
+    };
+    let start_clear = clear(start, -dir)?;
+    let end_clear = clear(end, dir)?;
     let before = if start_clear { margin } else { 0.0 };
     let after = if end_clear { margin } else { 0.0 };
     let plane = Plane::try_new(p0 - dir * before, ex, ey).map_err(|_| "no section plane")?;
@@ -689,6 +695,34 @@ fn face_trace(
     }
 }
 
+/// Whether the line of a straight edge runs on past `vertex` as an edge of the
+/// other convexity. A round stops square there: beyond, its ball would have to
+/// be on the other side of the faces.
+fn turns_over(body: &Body, edge: EdgeId, vertex: VertexId, tol: f64) -> bool {
+    let topo = body.topo();
+    let out = |edge: EdgeId| -> Option<Vector3<f64>> {
+        let (start, end) = (topo.edge_start(edge)?, topo.edge_end(edge)?);
+        let far = if start == vertex {
+            end
+        } else if end == vertex {
+            start
+        } else {
+            return None;
+        };
+        let straight = matches!(body.edge(edge).ok()?.curve, Curve3::Line(_));
+        let along = body.point(far).ok()? - body.point(vertex).ok()?;
+        along.try_normalize(tol).filter(|_| straight)
+    };
+    let (Some(along), Some(convex)) = (out(edge), edge_convexity(body, edge, tol)) else {
+        return false;
+    };
+    (0..topo.len_edges() as u32).map(EdgeId).any(|other| {
+        other != edge
+            && out(other).is_some_and(|other| (other + along).norm() <= 1.0e-6)
+            && edge_convexity(body, other, tol).is_some_and(|other| other != convex)
+    })
+}
+
 /// Whether the tool may run past `vertex`, the end of the edge that `out`
 /// leaves through: every other face there must be a plane square to the
 /// edge through the vertex, and what lies beyond decides — clear space
@@ -773,6 +807,36 @@ mod tests {
 
     fn placed(body: &Body, rotation: nalgebra::Matrix3<f64>, at: [f64; 3]) -> Body {
         ocad_build::transformed_body(body, &ocad_math::Rigid3::new(rotation, Vector3::from(at)))
+    }
+
+    /// A boss overhanging a block: each line where they meet turns from
+    /// concave to convex, and the rounds stop square there on either side.
+    #[test]
+    fn rounds_stop_where_their_edge_turns_from_convex_to_concave() {
+        let block = ocad_build::prim::box_solid([-10.0, -10.0, 0.0], 20.0, 20.0, 10.0).unwrap();
+        let boss = ocad_build::prim::box_solid([5.0, -5.0, 10.0], 10.0, 10.0, 5.0).unwrap();
+        let base = boolean_with_builder(BoolOp::Fuse, &block, &boss, &t()).unwrap();
+        let spandrel = 1.0 - PI / 4.0;
+        for (points, sign) in [
+            (
+                vec![
+                    [12.0, 5.0, 10.0],
+                    [12.0, -5.0, 10.0],
+                    [10.0, 7.0, 10.0],
+                    [10.0, -7.0, 10.0],
+                ],
+                -1.0,
+            ),
+            (
+                vec![[7.0, 5.0, 10.0], [7.0, -5.0, 10.0], [10.0, 1.0, 10.0]],
+                1.0,
+            ),
+        ] {
+            let edges: Vec<_> = points.into_iter().map(|p| edge_at(&base, p)).collect();
+            let round = crate::fillet(&base, &edges, 1.0, &t()).unwrap();
+            let want = 4500.0 + sign * 20.0 * spandrel;
+            assert!((volume(&round) - want).abs() < 1.0e-6, "{}", volume(&round));
+        }
     }
 
     /// Two upright edges of a box whose third upright edge is already

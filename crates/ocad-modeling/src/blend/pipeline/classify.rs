@@ -334,6 +334,18 @@ impl Rim {
         Some([normal(&self.sides[0])?, normal(&self.sides[1])?])
     }
 
+    /// How many times its own length the whole circle is that an open rim of
+    /// one arc is part of.
+    pub fn round(&self) -> Option<f64> {
+        let ([piece], Some(_)) = (&self.pieces[..], &self.ends) else {
+            return None;
+        };
+        let Curve3::Circle(circle) = &piece.curve else {
+            return None;
+        };
+        Some(std::f64::consts::TAU * circle.radius() / self.length)
+    }
+
     /// Whether the rim is a circle and both faces are turned about its axis.
     /// Its strip is then a torus, a cone, a cylinder or a plane, exactly.
     pub fn is_turned(&self, tol: f64) -> bool {

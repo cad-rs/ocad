@@ -1536,8 +1536,70 @@ fn intersect_curves(
                 general_curve_common_parts(c1, r1, tol1, c2, r2, tol2)
             }
         }
-        _ => Vec::new(),
+        _ => intersect_any_curves(c1, r1, tol1, c2, r2, tol2),
     }
+}
+
+/// Common parts of a pair of curves no closed form covers: one shared stretch
+/// when they run together, else their crossings.
+fn intersect_any_curves(
+    c1: &Curve3,
+    r1: (f64, f64),
+    tol1: f64,
+    c2: &Curve3,
+    r2: (f64, f64),
+    tol2: f64,
+) -> Vec<CommonPrt> {
+    let tol = tol1 + tol2;
+    let middle = |r: (f64, f64)| 0.5 * (r.0 + r.1);
+    if run_together(c1, r1, c2, r2, tol) {
+        return vec![CommonPrt {
+            kind: PrtKind::Ride,
+            r1,
+            r2,
+            t1: middle(r1),
+            t2: middle(r2),
+            mix_line_range: None,
+        }];
+    }
+    ocad_geom::project::curves_crossings(c1, r1, c2, r2, tol)
+        .into_iter()
+        .map(|(t1, t2)| {
+            let angle = match (c1.derivative(t1), c2.derivative(t2)) {
+                (Ok(d1), Ok(d2)) if d1.norm() > 1.0e-300 && d2.norm() > 1.0e-300 => d1.angle(&d2),
+                _ => 0.0,
+            };
+            let dt1 = capped_window(compute_int_range(tol1, tol2, angle), c1, tol);
+            let dt2 = capped_window(compute_int_range(tol2, tol1, angle), c2, tol);
+            CommonPrt {
+                kind: PrtKind::Point,
+                r1: (t1 - dt1, t1 + dt1),
+                r2: (t2 - dt2, t2 + dt2),
+                t1,
+                t2,
+                mix_line_range: None,
+            }
+        })
+        .collect()
+}
+
+/// Whether two curves share a stretch: a few places in a row along one of
+/// them lie on the other.
+fn run_together(c1: &Curve3, r1: (f64, f64), c2: &Curve3, r2: (f64, f64), tol: f64) -> bool {
+    const PLACES: usize = 16;
+    const IN_A_ROW: usize = 3;
+    let along = |a: &Curve3, ra: (f64, f64), b: &Curve3, rb: (f64, f64)| {
+        let mut row = 0;
+        (1..PLACES).any(|k| {
+            let t = ra.0 + (ra.1 - ra.0) * k as f64 / PLACES as f64;
+            let on = a.point(t).is_ok_and(|p| {
+                ocad_geom::project::curve_closest_point(b, rb, p).is_ok_and(|(_, d)| d <= tol)
+            });
+            row = if on { row + 1 } else { 0 };
+            row >= IN_A_ROW
+        })
+    };
+    along(c1, r1, c2, r2) || along(c2, r2, c1, r1)
 }
 
 /// Swaps the two role slots of every part (input roles reversed).
@@ -1567,11 +1629,25 @@ fn intersect_spline_spline(
         (Some(l1), Some(l2)) => intersect_line_line(&l1, r1, tol1, &l2, r2, tol2),
         (Some(l), None) => match b.degree() {
             2 => intersect_spline_rational_line(b, r2, tol2, &l, r1, tol1),
-            _ => Vec::new(),
+            _ => intersect_any_curves(
+                &Curve3::Line(l),
+                r1,
+                tol1,
+                &Curve3::Spline(b.clone()),
+                r2,
+                tol2,
+            ),
         },
         (None, Some(l)) => match a.degree() {
             2 => intersect_spline_rational_line(a, r1, tol1, &l, r2, tol2),
-            _ => Vec::new(),
+            _ => intersect_any_curves(
+                &Curve3::Spline(a.clone()),
+                r1,
+                tol1,
+                &Curve3::Line(l),
+                r2,
+                tol2,
+            ),
         },
         (None, None) => {
             let tol = tol1 + tol2;
@@ -1635,7 +1711,14 @@ fn intersect_line_spline(
             line_tol,
         ));
     }
-    Vec::new()
+    intersect_any_curves(
+        &Curve3::Line(line.clone()),
+        line_range,
+        line_tol,
+        &Curve3::Spline(spline.clone()),
+        spline_range,
+        spline_tol,
+    )
 }
 
 /// Rational-spline × line crossings: the line arm from the spline side,
