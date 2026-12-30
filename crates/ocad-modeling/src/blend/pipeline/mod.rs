@@ -9,7 +9,8 @@
 //! 3. [`setbacks`]: each face shrinks to its rails; the rails must stay on
 //!    it, clear of its other edges and of each other. A feature a rail runs
 //!    through is ridden, or cut out of the strip ([`bites`]).
-//! 4. [`vertices`]: every end closed — by the one face across it. Strips that
+//! 4. [`vertices`]: every end closed — by the one face across it, or on the
+//!    point where the edge's own faces come to touch. Strips that
 //!    meet at a corner are not built: stage 1 declines them.
 //! 5. [`assemble`]: the result built once, from the shrunk faces and the
 //!    strips.
@@ -206,7 +207,8 @@ fn stand_apart(rims: &[classify::Rim]) -> bool {
     let corners: BTreeSet<VertexId> = ends().map(|end| end.vertex).collect();
     corners.len() == ends().count()
         && !ends()
-            .flat_map(|end| end.edges)
+            .filter_map(|end| end.wall.as_ref())
+            .flat_map(|wall| wall.edges)
             .any(|edge| rims.iter().any(|rim| rim.has(edge)))
         && !rims.iter().any(classify::Rim::runs_on)
 }

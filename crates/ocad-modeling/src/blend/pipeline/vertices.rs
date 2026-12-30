@@ -1,9 +1,10 @@
 //! Stage 4: the strips' ends.
 //!
 //! An open strip runs on past the face across its end; where the two meet is
-//! the new edge there, from one rail to the other.
+//! the new edge there, from one rail to the other. Where the edge's own faces
+//! come to touch, the strip closes on that point by itself.
 
-use super::classify::{End, Rim};
+use super::classify::{End, Rim, Wall};
 use super::sections::Strip;
 use super::*;
 use nalgebra::Vector4;
@@ -11,8 +12,9 @@ use ocad_geom::BSplineCurve;
 
 /// The edge an end face cuts across a strip.
 pub(super) struct Cut {
-    /// From the first side's rail to the second's, over `[0, 1]`.
-    pub curve: Curve3,
+    /// From the first side's rail to the second's, over `[0, 1]`; nothing
+    /// where the strip closes on a point.
+    pub curve: Option<Curve3>,
     /// Where along the strip it leaves each rail.
     pub rails: [f64; 2],
 }
@@ -43,9 +45,16 @@ pub(super) fn cuts(
 }
 
 fn cut(strip: &Strip, end: &End, last: bool, t: &Tolerances) -> Result<Option<Cut>, BlendError> {
+    let Some(wall) = &end.wall else {
+        let rails = [if last { 1.0 } else { 0.0 }; 2];
+        return Ok(Some(Cut { curve: None, rails }));
+    };
     let spread = spread(strip, if last { 1.0 } else { 0.0 });
-    let cut = through(|s| crossing(strip, end, last, spread(s)), t)?;
-    Ok(cut.map(|(curve, rails)| Cut { curve, rails }))
+    let cut = through(|s| crossing(strip, wall, last, spread(s)), t)?;
+    Ok(cut.map(|(curve, rails)| Cut {
+        curve: Some(curve),
+        rails,
+    }))
 }
 
 /// A curve over `[0, 1]` through the points `find` gives there, each with a
@@ -129,7 +138,7 @@ pub(super) fn spread(strip: &Strip, x: f64) -> impl Fn(f64) -> f64 + use<> {
 
 /// Where the strip's line at `v` goes through the end face, the first time
 /// coming in from outside it.
-fn crossing(strip: &Strip, end: &End, last: bool, v: f64) -> Option<(f64, Point3<f64>)> {
+fn crossing(strip: &Strip, end: &Wall, last: bool, v: f64) -> Option<(f64, Point3<f64>)> {
     let at = |x: f64| {
         let p = strip.surface.point(x, v).ok()?;
         Some((end.beyond(p)?, p))

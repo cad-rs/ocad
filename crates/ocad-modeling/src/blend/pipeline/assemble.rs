@@ -97,6 +97,10 @@ pub(super) fn assemble(
     t: &Tolerances,
 ) -> Result<Option<Body>, BlendError> {
     let mut builder = BodyBuilder::new();
+    let stays = |vertex: &VertexId| {
+        let mut ends = rims.iter().flat_map(|rim| rim.ends.iter().flatten());
+        ends.any(|end| end.vertex == *vertex && end.wall.is_none())
+    };
     let gone: BTreeSet<VertexId> = rims
         .iter()
         .flat_map(|rim| &rim.pieces)
@@ -107,6 +111,7 @@ pub(super) fn assemble(
             ]
         })
         .flatten()
+        .filter(|vertex| !stays(vertex))
         .chain(
             bites
                 .iter()
@@ -132,7 +137,13 @@ pub(super) fn assemble(
         .zip(cuts)
         .zip(bites.iter().zip(sizes))
     {
-        let Some(lay) = lay(&mut builder, rim, (strip, size), cuts, bites, t)? else {
+        let tips = [0, 1].map(|which| {
+            let end = &rim.ends.as_ref()?[which];
+            let wall = end.wall.as_ref();
+            wall.is_none().then(|| vertices[&end.vertex])
+        });
+        let ends = (&cuts[..], tips);
+        let Some(lay) = lay(&mut builder, rim, (strip, size), ends, bites, t)? else {
             return Ok(None);
         };
         laid.push(lay);
@@ -449,7 +460,8 @@ fn spoke_end(
 ) -> Option<(VertexId, Point3<f64>)> {
     for (k, end) in rim.ends.iter().flatten().enumerate() {
         if end.vertex == vertex
-            && let Some(side) = end.edges.iter().position(|&e| e == edge)
+            && let Some(wall) = &end.wall
+            && let Some(side) = wall.edges.iter().position(|&e| e == edge)
         {
             let rail = &laid.rails[side];
             let stop = rail.stops[rail.end(k)];
@@ -510,7 +522,10 @@ impl Shrunk<'_> {
                 for (rim, laid) in rims.iter().zip(self.laid) {
                     let ends = rim.ends.iter().flatten().enumerate();
                     for (which, end) in ends {
-                        if end.face != face || end.vertex != corner {
+                        let Some(wall) = end.wall.as_ref().filter(|wall| wall.face == face) else {
+                            continue;
+                        };
+                        if end.vertex != corner {
                             continue;
                         }
                         let Across::Ends(across) = &laid.across else {
@@ -522,7 +537,7 @@ impl Shrunk<'_> {
                         });
                         out.push((
                             Step::Edge(across[which], corners),
-                            Sense::from_bool(end.edges[0] == turned[k].edge),
+                            Sense::from_bool(wall.edges[0] == turned[k].edge),
                         ));
                     }
                 }
@@ -534,7 +549,8 @@ impl Shrunk<'_> {
                 end += 1;
             }
             let side = usize::from(rims[r].sides[1].face == face);
-            let sense = turned[k].sense;
+            // Its pieces may run either way along their own curves.
+            let sense = rims[r].sides[side].sense;
             let rail = &self.laid[r].rails[side];
             let run = if first.is_none() {
                 rail.run(0, 0)
@@ -664,7 +680,7 @@ fn lay(
     builder: &mut BodyBuilder,
     rim: &Rim,
     (strip, size): (&Strip, Size),
-    cuts: &[Cut],
+    (cuts, tips): (&[Cut], [Option<VertexId>; 2]),
     bites: &[Bite],
     t: &Tolerances,
 ) -> Result<Option<Laid>, BlendError> {
@@ -690,15 +706,18 @@ fn lay(
         places.sort_by(f64::total_cmp);
         places.dedup();
         let mut stops = Vec::with_capacity(places.len());
-        for x in places {
+        let last = places.len() - 1;
+        for (k, x) in places.into_iter().enumerate() {
             let point = strip.rails[side]
                 .point(x)
                 .map_err(|_| BlendError::Missing)?;
-            stops.push((
-                x,
-                builder.add_vertex_with_tolerance(point, tolerance),
-                point,
-            ));
+            let tip = match k {
+                0 => tips[0],
+                k if k == last => tips[1],
+                _ => None,
+            };
+            let vertex = tip.unwrap_or_else(|| builder.add_vertex_with_tolerance(point, tolerance));
+            stops.push((x, vertex, point));
         }
         let mut edges = Vec::with_capacity(stops.len());
         for (k, stop) in stops.iter().enumerate() {
@@ -754,9 +773,13 @@ fn lay(
     if let [start, end] = cuts {
         let mut across = |k: usize, cut: &Cut| {
             let [from, to] = [0, 1].map(|side: usize| rails[side].stops[rails[side].end(k)].1);
-            builder
-                .add_edge_unchecked(cut.curve.clone(), (0.0, 1.0), from, to, tolerance)
-                .map_err(map_build_error)
+            match &cut.curve {
+                Some(curve) => {
+                    builder.add_edge_unchecked(curve.clone(), (0.0, 1.0), from, to, tolerance)
+                }
+                None => builder.add_degenerated_edge(from, t),
+            }
+            .map_err(map_build_error)
         };
         let across = Across::Ends([across(0, start)?, across(1, end)?]);
         return Ok(Some(Laid {
@@ -1008,6 +1031,7 @@ fn band(
     let rails =
         [0, 1].map(|side: usize| rail_uses(laid, runs[side], rim.sides[side].sense.flipped()));
     let uses = band_loop(rim, rails, [start.edge, end.edge]);
+    let (end_edge, end_stops) = (end.edge, end.stops);
     let station = &strip.stations[strip.stations.len() / 2];
     let (_, du, dv) = strip
         .surface
@@ -1035,6 +1059,16 @@ fn band(
             if let &Stretch::Edge(edge, range) = stretch {
                 line(edge, [0.0, v], [1.0, 0.0], range, None)?;
             }
+        }
+    }
+    for (which, end) in rim.ends.iter().flatten().enumerate() {
+        let (edge, stop) = (
+            [start.edge, end_edge][which],
+            [start.stops, end_stops][which],
+        );
+        let tip = stop[0] == laid.rails[0].end(which);
+        if end.wall.is_none() && tip {
+            line(edge, [which as f64, 0.0], [0.0, 1.0], (0.0, 1.0), None)?;
         }
     }
     // The first rail, run forward, comes to the seam from its far end.

@@ -12,6 +12,7 @@ use super::classify::{Rim, Spoke};
 use super::*;
 use nalgebra::{Matrix4, Vector4};
 use ocad_geom::{BSplineCurve, BSplineSurface};
+use std::collections::VecDeque;
 
 /// What is asked for along one edge.
 #[derive(Debug, Clone, Copy)]
@@ -250,8 +251,81 @@ pub(super) fn strip(rim: &Rim, size: Size, t: &Tolerances) -> Result<Option<Stri
     Ok(Some(strip))
 }
 
+/// Stations along a rim that dies out at an end, from its middle outward:
+/// the closer its faces come to touch, the less Newton can do without a seed.
+fn march_to_ends(rim: &Rim, size: Size) -> Option<Vec<Station>> {
+    let x = |k: usize| k as f64 / COARSE as f64;
+    let dies = rim.dies();
+    let middle = COARSE / 2;
+    let first = solve(rim, size, 0.0, x(middle), opening(rim, size, x(middle))?)?;
+    let mut stations = VecDeque::from([first]);
+    for back in [true, false] {
+        for step in 1..=middle {
+            let k = if back { middle - step } else { middle + step };
+            let place = |n: usize| {
+                if back {
+                    stations.get(n)
+                } else {
+                    stations
+                        .len()
+                        .checked_sub(n + 1)
+                        .and_then(|n| stations.get(n))
+                }
+            };
+            let last = place(0)?;
+            let seed = place(1).map_or(last.uv, |before| between(before, last, x(k)));
+            let station = if step == middle && dies[usize::from(!back)] {
+                closed(rim, size, x(k), seed)?
+            } else {
+                solve(rim, size, 0.0, x(k), seed)
+                    .or_else(|| solve(rim, size, 0.0, x(k), last.uv))?
+            };
+            if back {
+                stations.push_front(station);
+            } else {
+                stations.push_back(station);
+            }
+        }
+    }
+    Some(stations.into())
+}
+
+/// The section where the rim's faces touch: a point.
+fn closed(rim: &Rim, size: Size, x: f64, near: [(f64, f64); 2]) -> Option<Station> {
+    let Size::Ball(radius) = size.here(rim, x)? else {
+        return None;
+    };
+    let (point, _) = rim.at(x)?;
+    let [a, b] = rim.normals_at(point)?;
+    let out = (a + b).try_normalize(1.0e-9)?;
+    let reach = if rim.convex { -radius } else { radius };
+    let uv = |side: usize| {
+        let surface = &rim.sides[side].surface;
+        let (u, v) = ocad_topoalgo::surface_to_uv(surface, point).ok()?;
+        let (pu, pv) = ocad_topoalgo::projection::surface_periods(surface);
+        let unrolled = |x: f64, period: f64, near: f64| {
+            if period > 0.0 {
+                x + ((near - x) / period).round() * period
+            } else {
+                x
+            }
+        };
+        Some((unrolled(u, pu, near[side].0), unrolled(v, pv, near[side].1)))
+    };
+    Some(Station {
+        x,
+        edge_point: point,
+        uv: [uv(0)?, uv(1)?],
+        contacts: [point; 2],
+        center: point + out * reach,
+    })
+}
+
 /// Stations once round the rim from `start`, the last on the first.
 fn march(rim: &Rim, size: Size, start: f64) -> Result<Option<Vec<Station>>, BlendError> {
+    if rim.dies().contains(&true) {
+        return Ok(march_to_ends(rim, size));
+    }
     let Some(first) = opening(rim, size, start).and_then(|seed| solve(rim, size, start, 0.0, seed))
     else {
         return Err(BlendError::Degenerate(
@@ -308,6 +382,9 @@ pub(super) fn run_past_ends(rim: &mut Rim, size: Size) -> Option<()> {
     let stride = (0.25 * reach / rim.length()).min(0.05);
     let mut span = [0.0, 1.0];
     for (k, end) in ends.iter().enumerate() {
+        let Some(end) = &end.wall else {
+            continue;
+        };
         let out = if k == 0 { -stride } else { stride };
         let mut seed = opening(rim, size, span[k])?;
         let mut clear = false;

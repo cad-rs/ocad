@@ -18,11 +18,19 @@ pub(super) struct Rim {
     length: f64,
 }
 
-/// Where an open rim stops: one face across it, meeting each of its own two
-/// faces in one edge.
+/// Where an open rim stops.
 #[derive(Clone)]
 pub(super) struct End {
     pub vertex: VertexId,
+    /// What cuts a strip off there; nothing where the rim's own faces come to
+    /// touch, and the ball between them closes on the vertex.
+    pub wall: Option<Wall>,
+}
+
+/// One face across a rim's end, meeting each of the rim's two faces in one
+/// edge.
+#[derive(Clone)]
+pub(super) struct Wall {
     pub face: FaceId,
     surface: Surface,
     /// The sign of `du × dv` toward where the rim would run on: out of the
@@ -32,7 +40,7 @@ pub(super) struct End {
     pub edges: [EdgeId; 2],
 }
 
-impl End {
+impl Wall {
     /// How far a point stands past the end face.
     pub fn beyond(&self, p: Point3<f64>) -> Option<f64> {
         beyond(&self.surface, self.past, p)
@@ -251,9 +259,12 @@ impl Rim {
             } else {
                 self.pieces.first()
             };
+            let Some(wall) = &end.wall else {
+                return false;
+            };
             let across = piece.and_then(|piece| piece.at(at)).and_then(|(p, along)| {
-                let (u, v) = ocad_topoalgo::surface_to_uv(&end.surface, p).ok()?;
-                let (_, du, dv) = surface_partials_extended(&end.surface, u, v).ok()?;
+                let (u, v) = ocad_topoalgo::surface_to_uv(&wall.surface, p).ok()?;
+                let (_, du, dv) = surface_partials_extended(&wall.surface, u, v).ok()?;
                 Some(du.cross(&dv).try_normalize(1.0e-12)?.dot(&along).abs())
             });
             across.is_none_or(|across| across < ACROSS)
@@ -267,8 +278,23 @@ impl Rim {
 
     /// Whether the edge is one an end face meets the rim's faces in.
     pub fn ends_on(&self, edge: EdgeId) -> bool {
-        let ends = self.ends.iter().flatten();
-        ends.flat_map(|end| end.edges).any(|e| e == edge)
+        self.walls().flat_map(|wall| wall.edges).any(|e| e == edge)
+    }
+
+    /// The faces across an open rim's ends.
+    pub fn walls(&self) -> impl Iterator<Item = &Wall> {
+        self.ends
+            .iter()
+            .flatten()
+            .filter_map(|end| end.wall.as_ref())
+    }
+
+    /// Whether the rim's faces come to touch at its start and at its end.
+    pub fn dies(&self) -> [bool; 2] {
+        let dies = |end: &End| end.wall.is_none();
+        self.ends
+            .as_ref()
+            .map_or([false; 2], |[a, b]| [dies(a), dies(b)])
     }
 
     /// The rim's point and unit tangent at `x`, by length: in turns from its
@@ -302,7 +328,7 @@ impl Rim {
     }
 
     /// The faces' outward normals where they meet at `point`.
-    fn normals_at(&self, point: Point3<f64>) -> Option<[Vector3<f64>; 2]> {
+    pub fn normals_at(&self, point: Point3<f64>) -> Option<[Vector3<f64>; 2]> {
         let normal =
             |side: &Side| side.normal(ocad_topoalgo::surface_to_uv(&side.surface, point).ok()?);
         Some([normal(&self.sides[0])?, normal(&self.sides[1])?])
@@ -413,6 +439,12 @@ fn end_at(
     uses: &BTreeMap<EdgeId, Vec<Use>>,
     around: &BTreeMap<VertexId, BTreeSet<EdgeId>>,
 ) -> Result<Option<End>, BlendError> {
+    let point = body.point(vertex).map_err(|_| BlendError::Missing)?;
+    let [a, b] =
+        pair.map(|face| ocad_topoalgo::face_normal_at(body, face, point)?.try_normalize(1.0e-12));
+    if a.zip(b).is_some_and(|(a, b)| a.angle(&b) < 1.0e-6) {
+        return Ok(Some(End { vertex, wall: None }));
+    }
     let others: Vec<EdgeId> = around
         .get(&vertex)
         .ok_or(BlendError::Missing)?
@@ -445,13 +477,13 @@ fn end_at(
         return Ok(None);
     }
     let geometry = body.face(face).map_err(|_| BlendError::Missing)?;
-    Ok(Some(End {
-        vertex,
+    let wall = Some(Wall {
         face,
         surface: geometry.surface.clone(),
         past: 1.0,
         edges: [a, b],
-    }))
+    });
+    Ok(Some(End { vertex, wall }))
 }
 
 fn rim_from(
@@ -623,6 +655,9 @@ fn rim_from(
             .map(|(point, tangent)| (point, tangent * (ahead * 1.0e-4 * length)))
     });
     for (end, way) in rim.ends.iter_mut().flatten().zip(ways) {
+        let Some(end) = &mut end.wall else {
+            continue;
+        };
         let rise = way.and_then(|(point, step)| {
             let rise = end.beyond(point + step)? - end.beyond(point)?;
             Some(rise / step.norm()).filter(|rise| rise.abs() > 1.0e-3)
@@ -655,7 +690,7 @@ fn run_on(curve: &Curve3) -> Curve3 {
 fn convexity(rim: &Rim, t: &Tolerances) -> Option<bool> {
     const SAMPLES: usize = 24;
     let mut convex = None;
-    for k in 0..SAMPLES {
+    for k in usize::from(rim.dies()[0])..SAMPLES {
         let (point, tangent) = rim.at(k as f64 / SAMPLES as f64)?;
         let into = rim.toward_face(0, point, tangent)?;
         let uv = ocad_topoalgo::surface_to_uv(&rim.sides[1].surface, point).ok()?;
