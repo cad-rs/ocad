@@ -132,3 +132,20 @@ fn a_ball_inscribed_in_a_cone_leaves_its_skin_whole() {
         );
     }
 }
+
+#[test]
+fn a_ball_inscribed_in_a_turned_box_leaves_its_skin_whole() {
+    // Rounding makes the ball cross a side in a tiny ring, which then bounds
+    // both a scrap of the side and a scrap of the ball.
+    let axis = nalgebra::Unit::new_normalize(Vector3::new(1.0, 2.0, 3.0));
+    for radius in [3.1847105731328913, 2.637, 3.716] {
+        let block = box_solid([-radius; 3], 2.0 * radius, 2.0 * radius, 2.0 * radius).unwrap();
+        let ball = sphere_solid(radius).unwrap();
+        for step in 0..12 {
+            let turn = Rotation3::from_axis_angle(&axis, 0.37 * f64::from(step));
+            let by = Rigid3::new(*turn.matrix(), Vector3::new(17.0, -29.0, 41.0));
+            let (block, ball) = (transformed_body(&block, &by), transformed_body(&ball, &by));
+            close(joined(BoolOp::Common, &block, &ball), volume(&ball));
+        }
+    }
+}

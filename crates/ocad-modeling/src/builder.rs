@@ -3368,7 +3368,8 @@ fn same_domain_pair(a: &FaceImage, b: &FaceImage, t: &Tolerances) -> bool {
     }
     // One ring bounds two parts of a closed carrier, and only of such a one.
     // Walked the same way under the same normal, it bounds the same part.
-    if !matches!(a.surface, Surface::Sphere(_) | Surface::Torus(_)) {
+    let closed = |s: &Surface| matches!(s, Surface::Sphere(_) | Surface::Torus(_));
+    if !closed(&a.surface) && !closed(&b.surface) {
         return true;
     }
     match (boundary_differs(a, b), normals_agree(a, b)) {
