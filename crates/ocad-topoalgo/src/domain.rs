@@ -619,7 +619,7 @@ pub fn surface_to_uv_seeded(
                 samples.sort_by(|a, b| a.2.total_cmp(&b.2));
                 samples
             };
-            let samples = sample_grid(8);
+            let samples = s.samples_near(&p).unwrap_or_else(|| sample_grid(8));
             if samples.is_empty() {
                 return Err(DomainError::Unsupported);
             }

@@ -1773,6 +1773,75 @@ impl BSplineSurface {
         Ok(self.point_from_bases(u_start, v_start, &basis_u, &basis_v))
     }
 
+    /// Samples `(u, v, squared distance)` to start a projection of `p` from,
+    /// nearest first, on a surface of many patches; `None` where the surface
+    /// has few enough for an even grid over its domain to tell them apart.
+    ///
+    /// Patches are searched in the order of their controls' boxes, which hold
+    /// them, and no patch is left out that could hold a nearer sample than
+    /// the nearest found.
+    pub fn samples_near(&self, p: &Point3<f64>) -> Option<Vec<(f64, f64, f64)>> {
+        const FEW: usize = 8;
+        let patches = |knots: &[f64], degree: usize, count: usize| -> Vec<usize> {
+            (degree..count)
+                .filter(|&k| knots[k] < knots[k + 1])
+                .collect()
+        };
+        let along_u = patches(&self.knots_u, self.degree_u, self.n_u);
+        let along_v = patches(&self.knots_v, self.degree_v, self.n_v);
+        if along_u.len().max(along_v.len()) <= FEW {
+            return None;
+        }
+        let mut order = Vec::with_capacity(along_u.len() * along_v.len());
+        for &kv in &along_v {
+            for &ku in &along_u {
+                let mut lo = [f64::INFINITY; 3];
+                let mut hi = [f64::NEG_INFINITY; 3];
+                for j in kv - self.degree_v..=kv {
+                    let row = j * self.n_u;
+                    for c in &self.controls[row + ku - self.degree_u..=row + ku] {
+                        for axis in 0..3 {
+                            lo[axis] = lo[axis].min(c[axis]);
+                            hi[axis] = hi[axis].max(c[axis]);
+                        }
+                    }
+                }
+                let gap: f64 = (0..3)
+                    .map(|a| (lo[a] - p[a]).max(p[a] - hi[a]).max(0.0).powi(2))
+                    .sum();
+                order.push((gap, ku, kv));
+            }
+        }
+        order.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut nearest = f64::INFINITY;
+        let mut samples = Vec::new();
+        for (gap, ku, kv) in order {
+            if gap > nearest {
+                break;
+            }
+            let at = |knots: &[f64], k: usize, share: usize| {
+                knots[k] + (knots[k + 1] - knots[k]) * share as f64 / 2.0
+            };
+            for i in 0..=2 {
+                for j in 0..=2 {
+                    let (u, v) = (at(&self.knots_u, ku, i), at(&self.knots_v, kv, j));
+                    if let Ok(q) = self.point(u, v) {
+                        let distance = (q - p).norm_squared();
+                        nearest = nearest.min(distance);
+                        samples.push((u, v, distance));
+                    }
+                }
+            }
+        }
+        // Where the surface closes on itself, the point on its seam nearest `p`
+        // is there twice: the lower parameter goes first.
+        samples.sort_by(|a, b| {
+            let place = a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1));
+            a.2.total_cmp(&b.2).then(place)
+        });
+        Some(samples)
+    }
+
     fn point_from_bases(
         &self,
         u_start: usize,

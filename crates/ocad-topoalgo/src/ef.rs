@@ -866,8 +866,18 @@ fn project_window_point(
     }
     let ((u0, u1), (v0, v1)) = window;
     const GRID: usize = 8;
-    let mut samples = Vec::with_capacity((GRID + 1) * (GRID + 1));
-    for i in 0..=GRID {
+    let near = match surface {
+        Surface::Spline(spline) => spline.samples_near(p).map(|mut samples| {
+            samples.retain(|&(u, v, _)| (u0..=u1).contains(&u) && (v0..=v1).contains(&v));
+            samples
+        }),
+        _ => None,
+    };
+    // Every near patch may lie outside the window.
+    let near = near.filter(|samples| !samples.is_empty());
+    let even = near.is_none();
+    let mut samples = near.unwrap_or_default();
+    for i in (0..=GRID).filter(|_| even) {
         let u = u0 + (u1 - u0) * (i as f64) / (GRID as f64);
         for j in 0..=GRID {
             let v = v0 + (v1 - v0) * (j as f64) / (GRID as f64);

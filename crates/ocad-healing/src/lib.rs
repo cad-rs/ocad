@@ -608,8 +608,13 @@ fn project_on_grid(
         let d = (q - point).norm_squared();
         d.is_finite().then_some(d)
     };
-    let mut nodes = Vec::with_capacity((GRID + 1) * (GRID + 1));
-    for iu in 0..=GRID {
+    let near = match surface {
+        Surface::Spline(spline) => spline.samples_near(&point),
+        _ => None,
+    };
+    let even = near.is_none();
+    let mut nodes = near.unwrap_or_default();
+    for iu in (0..=GRID).filter(|_| even) {
         let u = domain_u.0 + (domain_u.1 - domain_u.0) * iu as f64 / GRID as f64;
         for iv in 0..=GRID {
             let v = domain_v.0 + (domain_v.1 - domain_v.0) * iv as f64 / GRID as f64;
