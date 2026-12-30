@@ -1321,6 +1321,14 @@ pub fn boolean(op: BoolOp, a: &Body, b: &Body, t: &Tolerances) -> Result<Body, B
     if let Some(body) = crate::lower_dim::boolean(op, a, b, t)? {
         return Ok(body);
     }
+    let turned = (
+        crate::ball_frame::turned_clear_of(a, b),
+        crate::ball_frame::turned_clear_of(b, a),
+    );
+    let (a, b) = (
+        turned.0.as_ref().unwrap_or(a),
+        turned.1.as_ref().unwrap_or(b),
+    );
     let rebased = rebase_sphere_frames(a, b, t);
     let (a_ref, b_ref) = match &rebased {
         Some((ra, rb)) => (ra, rb),

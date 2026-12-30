@@ -18,7 +18,7 @@
 
 use nalgebra::{Matrix3, Point3, Vector3};
 use ocad_brep::{Body, Surface};
-use ocad_math::Tolerances;
+use ocad_math::{Tolerances, deterministic};
 use ocad_topo::{FaceId, Loop, ShellId, SolidId};
 
 use crate::domain::{canonical_surface, geometric_plane, surface_to_uv_seeded};
@@ -40,7 +40,7 @@ const EVALUATION_BUDGET: u64 = 20_000_000;
 
 /// Relative agreement between a panel and its two halves that ends the
 /// bisection, measured against the panel's absolute integral.
-const PANEL_AGREEMENT: f64 = 1.0e-13;
+const PANEL_AGREEMENT: f64 = 1.0e-11;
 
 /// How close in `v` two boundary nodes must lie to a pole for a jump in
 /// `u` between them to count as a passage through it.
@@ -212,7 +212,229 @@ fn face_integral(
         scale(&mut integral, sign);
         return Ok(integral);
     }
+    if let Surface::Sphere(sphere) = surface {
+        return ball_face_integral(body, loops, sphere, geometry.sense, reference);
+    }
     carrier.loop_integral(body, loops, geometry.sense, reference, rule)
+}
+
+/// Green's theorem on a ball's face about an axis chosen for the face, so no
+/// outline comes near the one pole where the potential is singular: the
+/// densities integrated along the meridians from the pole opposite it. The
+/// outline fixes the integral up to whole spheres, and the area says which.
+fn ball_face_integral(
+    body: &Body,
+    loops: &[Loop],
+    sphere: &ocad_geom::Sphere,
+    sense: bool,
+    reference: Point3<f64>,
+) -> Result<Density, MomentError> {
+    /// The share of the ball below which an area is rounding.
+    const SPECK: f64 = 1.0e-9;
+    let (center, radius) = (sphere.center(), sphere.radius());
+    // Outline nodes as directions from the centre, with their weighted rates.
+    let mut nodes: Vec<(Vector3<f64>, Vector3<f64>)> = Vec::new();
+    for use_ in loops.iter().flat_map(|loop_| &loop_.uses) {
+        let edge = body.edge(use_.edge).map_err(|_| MomentError::Missing)?;
+        if edge.degenerated {
+            continue;
+        }
+        let (t0, t1) = edge.range;
+        let (first, last) = if use_.sense.is_forward() {
+            (t0, t1)
+        } else {
+            (t1, t0)
+        };
+        for (t, weight) in quadrature_by_span(&edge.curve, first, last) {
+            let out = edge.curve.point(t).map_err(|_| MomentError::Missing)? - center;
+            let rate = edge.curve.derivative(t).map_err(|_| MomentError::Missing)?;
+            let size = out.norm();
+            nodes.push((out / size, rate * (weight / size)));
+        }
+    }
+    let pole = -farthest_direction(&nodes);
+    let xs = ocad_math::gauss_points::gauss_points(PANEL_ORDER);
+    let ws = ocad_math::gauss_points::gauss_weights(PANEL_ORDER);
+    // The densities per radian of longitude and their area, along the
+    // meridian towards `side` as far as `reach`.
+    let along = |side: Vector3<f64>, reach: f64| -> (Density, f64) {
+        let mut sum = [0.0; COMPONENTS];
+        for (&x, &w) in xs.iter().zip(&ws) {
+            let angle = 0.5 * reach * (1.0 + x);
+            let (s, c) = (deterministic::sin(angle), deterministic::cos(angle));
+            let out = pole * c + side * s;
+            let area = 0.5 * reach * w * radius * radius * s;
+            add_scaled(
+                &mut sum,
+                &density(center + out * radius - reference, out),
+                area,
+            );
+        }
+        (sum, radius * radius * (1.0 - deterministic::cos(reach)))
+    };
+    let mut total = [0.0; COMPONENTS];
+    let mut area = 0.0;
+    for (out, rate) in nodes {
+        let across = out - pole * pole.dot(&out);
+        let off = across.norm();
+        if off <= 1.0e-12 {
+            continue;
+        }
+        let turn = pole.dot(&out.cross(&rate)) / (off * off);
+        let reach = deterministic::atan2(off, pole.dot(&out));
+        let (value, swept) = along(across / off, reach);
+        add_scaled(&mut total, &value, turn);
+        area += swept * turn;
+    }
+    let sign = if sense { 1.0 } else { -1.0 };
+    let whole = 4.0 * std::f64::consts::PI * radius * radius;
+    let share = sign * area / whole;
+    // A ball bounded by its seam alone, in one edge or in two that coincide,
+    // sweeps nothing; a face within the tolerance of nothing is no face.
+    let missing = 1.0 - (share - SPECK).ceil();
+    if missing != 0.0 {
+        const MERIDIANS: usize = 12;
+        let side = pole
+            .cross(&if pole.x.abs() < 0.6 {
+                Vector3::x()
+            } else {
+                Vector3::y()
+            })
+            .normalize();
+        let other = pole.cross(&side);
+        let step = std::f64::consts::TAU / MERIDIANS as f64;
+        for k in 0..MERIDIANS {
+            let turn = step * k as f64;
+            let towards = side * deterministic::cos(turn) + other * deterministic::sin(turn);
+            let (value, _) = along(towards, std::f64::consts::PI);
+            add_scaled(&mut total, &value, sign * missing * step);
+        }
+    }
+    Ok(total)
+}
+
+/// The direction that keeps farthest from every node of an outline, among
+/// directions spread evenly over the ball.
+fn farthest_direction(nodes: &[(Vector3<f64>, Vector3<f64>)]) -> Vector3<f64> {
+    const TRIED: usize = 200;
+    /// The turn between neighbours of a golden spiral, radians.
+    const GOLDEN: f64 = 2.399_963_229_728_653;
+    let mut best = (f64::INFINITY, Vector3::z());
+    for k in 0..TRIED {
+        let height = 1.0 - (2 * k + 1) as f64 / TRIED as f64;
+        let around = (1.0 - height * height).sqrt();
+        let turn = GOLDEN * k as f64;
+        let tried = Vector3::new(
+            around * deterministic::cos(turn),
+            around * deterministic::sin(turn),
+            height,
+        );
+        let nearest = nodes
+            .iter()
+            .map(|(out, _)| tried.dot(out))
+            .fold(f64::NEG_INFINITY, f64::max);
+        if nearest < best.0 {
+            best = (nearest, tried);
+        }
+    }
+    best.1
+}
+
+/// Quadrature of an edge span by span: a rule across the knots of a curve
+/// fitted to an intersection sees its rate break at each of them, and misses
+/// the seventh digit.
+fn quadrature_by_span(curve: &ocad_brep::Curve3, first: f64, last: f64) -> Vec<(f64, f64)> {
+    const ORDER: usize = 6;
+    let ocad_brep::Curve3::Spline(spline) = curve else {
+        return boundary_edge_quadrature(curve, first, last);
+    };
+    let (lo, hi) = (first.min(last), first.max(last));
+    let mut cuts = vec![lo, hi];
+    cuts.extend(spline.knots().iter().copied().filter(|&k| k > lo && k < hi));
+    if cuts.len() <= 32 {
+        return boundary_edge_quadrature(curve, first, last);
+    }
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup();
+    let sign = if last >= first { 1.0 } else { -1.0 };
+    let xs = ocad_math::gauss_points::gauss_points(ORDER);
+    let ws = ocad_math::gauss_points::gauss_weights(ORDER);
+    cuts.windows(2)
+        .flat_map(|pair| {
+            let (mid, half) = (0.5 * (pair[0] + pair[1]), 0.5 * (pair[1] - pair[0]));
+            xs.iter()
+                .zip(&ws)
+                .map(move |(&x, &w)| (mid + half * x, half * sign * w))
+        })
+        .collect()
+}
+
+/// Quadrature of an edge that comes close to the axis its carrier turns
+/// round: the longitude turns fast there, so the panels shrink towards the
+/// closest place.
+fn quadrature_past_axis(
+    curve: &ocad_brep::Curve3,
+    (first, last): (f64, f64),
+    axis: Option<(Point3<f64>, Vector3<f64>)>,
+) -> Result<Vec<(f64, f64)>, MomentError> {
+    const SAMPLES: usize = 64;
+    /// How close, against the edge's farthest place, counts as close.
+    const CLOSE: f64 = 0.2;
+    /// The halvings towards a place on the axis itself.
+    const HALVINGS: usize = 24;
+    let Some((origin, dir)) = axis else {
+        return Ok(boundary_edge_quadrature(curve, first, last));
+    };
+    let plain = || quadrature_by_span(curve, first, last);
+    let off = |t: f64| -> Result<f64, MomentError> {
+        let p = curve.point(t).map_err(|_| MomentError::Missing)? - origin;
+        Ok(p.cross(&dir).norm())
+    };
+    let at = |k: usize| crate::projection::parameter_at((first, last), k, SAMPLES);
+    let mut nearest = (f64::INFINITY, 0);
+    let mut farthest = 0.0_f64;
+    for k in 0..=SAMPLES {
+        let r = off(at(k))?;
+        farthest = farthest.max(r);
+        if r < nearest.0 {
+            nearest = (r, k);
+        }
+    }
+    // An edge that ends on the axis runs along a meridian there.
+    if nearest.0 > CLOSE * farthest || nearest.1 == 0 || nearest.1 == SAMPLES {
+        return Ok(plain());
+    }
+    let (mut lo, mut hi) = (at(nearest.1 - 1), at(nearest.1 + 1));
+    for _ in 0..60 {
+        let (a, b) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+        if off(a)? <= off(b)? {
+            hi = b;
+        } else {
+            lo = a;
+        }
+    }
+    let place = 0.5 * (lo + hi);
+    let closest = off(place)?;
+    let mut cuts = vec![first, place, last];
+    for end in [first, last] {
+        let mut step = end - place;
+        for _ in 0..HALVINGS {
+            step *= 0.5;
+            cuts.push(place + step);
+            if off(place + step)? <= 2.0 * closest {
+                break;
+            }
+        }
+    }
+    cuts.sort_by(f64::total_cmp);
+    if last < first {
+        cuts.reverse();
+    }
+    Ok(cuts
+        .windows(2)
+        .filter(|pair| pair[0] != pair[1])
+        .flat_map(|pair| quadrature_by_span(curve, pair[0], pair[1]))
+        .collect())
 }
 
 /// The box the face's loops span in the unwrapped parameters they walk in,
@@ -481,7 +703,7 @@ fn planar_face_integral(
             } else {
                 (t1, t0)
             };
-            for (param, weight) in boundary_edge_quadrature(&edge.curve, start, end) {
+            for (param, weight) in quadrature_by_span(&edge.curve, start, end) {
                 let p = edge.curve.point(param).map_err(|_| MomentError::Missing)?;
                 let dp = edge
                     .curve
@@ -578,6 +800,17 @@ impl<'a> Carrier<'a> {
         }
     }
 
+    /// The axis the carrier turns round along `u`.
+    fn axis(&self) -> Option<(Point3<f64>, Vector3<f64>)> {
+        match self.surface {
+            Surface::Revolution(s) => Some((s.origin, s.dir)),
+            Surface::Cone(s) => Some((s.apex(), s.axis())),
+            Surface::Cylinder(s) => Some((s.origin(), s.axis())),
+            Surface::Torus(s) => Some((s.center(), s.z_dir())),
+            _ => None,
+        }
+    }
+
     /// Whether each parameter is periodic.
     pub(crate) fn periodic(&self) -> (bool, bool) {
         (self.period_u.is_some(), self.period_v.is_some())
@@ -670,7 +903,7 @@ impl<'a> Carrier<'a> {
         reference: Point3<f64>,
         rule: &Rule,
     ) -> Result<Density, MomentError> {
-        if matches!(self.surface, Surface::Revolution(_)) {
+        if self.axis().is_some() {
             return self.along_turn((a, b), v, reference);
         }
         let breaks = Self::breaks(&self.knots_u, self.period_u, a, b);
@@ -690,7 +923,6 @@ impl<'a> Carrier<'a> {
     ) -> Result<Density, MomentError> {
         const SAMPLES: usize = 12;
         const HARMONICS: usize = 3;
-        use ocad_math::deterministic::sin;
         let mut total = [0.0; COMPONENTS];
         for k in 0..SAMPLES {
             let u = std::f64::consts::TAU * k as f64 / SAMPLES as f64;
@@ -698,7 +930,8 @@ impl<'a> Carrier<'a> {
             let mut share = b - a;
             for m in 1..=HARMONICS {
                 let m = m as f64;
-                share += 2.0 / m * (sin(m * (b - u)) - sin(m * (a - u)));
+                share +=
+                    2.0 / m * (deterministic::sin(m * (b - u)) - deterministic::sin(m * (a - u)));
             }
             let value = self.density_at(u, v, reference)?;
             add_scaled(&mut total, &value, share / SAMPLES as f64);
@@ -847,7 +1080,7 @@ impl<'a> Carrier<'a> {
             // Edge ends are never inverted for `u`: at a pole it is
             // undefined. Each node unwraps next to the node before it.
             let mut previous = cursor;
-            let mut quadrature = boundary_edge_quadrature(&edge.curve, first, last);
+            let mut quadrature = quadrature_past_axis(&edge.curve, (first, last), self.axis())?;
             if last >= first {
                 quadrature.sort_by(|a, b| a.0.total_cmp(&b.0));
             } else {

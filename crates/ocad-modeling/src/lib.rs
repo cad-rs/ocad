@@ -13,6 +13,7 @@
 //! (rule 13). Surfaces are shared by value into the result, which is what
 //! keeps analytic types analytic (G-01).
 
+mod ball_frame;
 pub mod blend;
 pub(crate) mod blend_fit;
 pub mod boolean;

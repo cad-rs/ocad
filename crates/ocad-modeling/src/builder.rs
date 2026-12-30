@@ -194,6 +194,14 @@ pub fn boolean_with_builder(
         }
         return Ok(body);
     }
+    let turned = (
+        crate::ball_frame::turned_clear_of(a, b),
+        crate::ball_frame::turned_clear_of(b, a),
+    );
+    let (a, b) = (
+        turned.0.as_ref().unwrap_or(a),
+        turned.1.as_ref().unwrap_or(b),
+    );
     if let Some(body) = fast_boolean(op, a, b, t)? {
         return Ok(body);
     }
