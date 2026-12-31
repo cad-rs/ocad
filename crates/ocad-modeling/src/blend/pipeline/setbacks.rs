@@ -120,6 +120,41 @@ pub(super) fn crosses(
     Ok(false)
 }
 
+/// Whether the face lies between the strip and its rim, edges and all.
+pub(super) fn swallows_face(
+    body: &Body,
+    strip: &Strip,
+    face: FaceId,
+    t: &Tolerances,
+) -> Option<bool> {
+    const PLACES: usize = 9;
+    let surface = &body.face(face).ok()?.surface;
+    let (mut low, mut high) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    for use_ in body.topo().face_loops(face)?.iter().flat_map(|l| &l.uses) {
+        for point in edge_points(body, use_.edge).ok()? {
+            if !strip.swallows(point) {
+                return Some(false);
+            }
+            let (u, v) = ocad_topoalgo::surface_to_uv(surface, point).ok()?;
+            for (k, x) in [u, v].into_iter().enumerate() {
+                low[k] = low[k].min(x);
+                high[k] = high[k].max(x);
+            }
+        }
+    }
+    let place = |k: usize, n: usize| low[k] + (high[k] - low[k]) * n as f64 / PLACES as f64;
+    for (n, m) in (1..PLACES).flat_map(|n| (1..PLACES).map(move |m| (n, m))) {
+        let (u, v) = (place(0, n), place(1, m));
+        let inside = ocad_topoalgo::point_in_domain(body, face, u, v, t).ok()?;
+        if inside != ocad_topoalgo::DomainSide::Outside
+            && !strip.swallows(surface.point(u, v).ok()?)
+        {
+            return Some(false);
+        }
+    }
+    Some(low[0].is_finite())
+}
+
 /// Points along the face's edges, but for the rim itself, its seams and the
 /// edges its ends or bites cut short.
 fn other_edge_points(

@@ -31,7 +31,7 @@ fn flat(body: &Body, face: FaceId) -> Option<(Vector3<f64>, f64)> {
 }
 
 /// The face of `after` that lies where a plane face stood in `before`.
-fn same_plane(
+pub(super) fn same_plane(
     before: &Body,
     face: FaceId,
     after: &Body,
@@ -341,7 +341,7 @@ pub(super) fn full(
 }
 
 /// The point halfway along an edge.
-fn middle_of(body: &Body, edge: EdgeId) -> Result<Point3<f64>, BlendError> {
+pub(super) fn middle_of(body: &Body, edge: EdgeId) -> Result<Point3<f64>, BlendError> {
     let geometry = body.edge(edge).map_err(|_| BlendError::Missing)?;
     let middle = 0.5 * (geometry.range.0 + geometry.range.1);
     geometry
@@ -350,7 +350,7 @@ fn middle_of(body: &Body, edge: EdgeId) -> Result<Point3<f64>, BlendError> {
         .map_err(|_| BlendError::Missing)
 }
 
-fn found_at(body: &Body, point: Point3<f64>, t: &Tolerances) -> Option<EdgeId> {
+pub(super) fn found_at(body: &Body, point: Point3<f64>, t: &Tolerances) -> Option<EdgeId> {
     let reach = match_tol(t, scale_of(body));
     ocad_topoalgo::edge_at(body, point, reach).ok().flatten()
 }

@@ -280,6 +280,18 @@ registry! {
     /// rounded by one ball, its corners of any number of edges, from the
     /// polyhedron its centre can reach (§226).
     RoundedPolyhedron = "rounded-polyhedron", Construction, on;
+    /// `ocad-modeling` `blend::onto_round`: a round whose ball reaches over
+    /// the plane beside its edge to an earlier round that turns the other way,
+    /// as the prism between the ball and the faces (§233).
+    RoundOntoRound = "round-onto-round", Construction, on;
+    /// `ocad-modeling` `blend::stages`: every edge of a prism, drafted or
+    /// not, with concave uprights: those rounded first, then the convex
+    /// ones, then the loops round its caps (§233).
+    PrismInStages = "prism-in-stages", Construction, on;
+    /// `ocad-modeling` `blend::swallowed`: a solid blended without its
+    /// voids, which are cut out again, or without the holes the blend takes
+    /// off whole (§233).
+    FeaturesSetAside = "features-set-aside", Construction, on;
     /// `ocad-modeling` `offset::solid`: a cylinder shelled open at one cap
     /// or both.
     OpenCylinderShell = "open-cylinder-shell", Construction, on;

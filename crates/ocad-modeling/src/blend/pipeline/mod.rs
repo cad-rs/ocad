@@ -269,6 +269,37 @@ pub(super) fn crossed(body: &Body, edges: &[EdgeId], spec: BlendSpec, t: &Tolera
     })
 }
 
+/// The faces that lie wholly between one of the rims and its strip. None where
+/// the strips cannot be laid.
+pub(super) fn swallowed(
+    body: &Body,
+    edges: &[EdgeId],
+    spec: BlendSpec,
+    t: &Tolerances,
+) -> Vec<FaceId> {
+    let Ok(Some(mut rims)) = classify::rims(body, edges, t) else {
+        return Vec::new();
+    };
+    let Some(sizes) = asked(&rims, spec, None) else {
+        return Vec::new();
+    };
+    let strips: Vec<_> = rims
+        .iter_mut()
+        .zip(sizes)
+        .filter_map(|(rim, size)| {
+            sections::run_past_ends(rim, size)?;
+            sections::strip(rim, size, t).ok()?
+        })
+        .collect();
+    (0..body.topo().len_faces() as u32)
+        .map(FaceId)
+        .filter(|&face| {
+            let within = |strip| setbacks::swallows_face(body, strip, face, t);
+            strips.iter().any(|strip| within(strip).unwrap_or(false))
+        })
+        .collect()
+}
+
 /// Stages 2 to 6.
 fn build(
     body: &Body,

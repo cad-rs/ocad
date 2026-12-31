@@ -51,11 +51,14 @@ use ocad_math::Tolerances;
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, ShellId, SolidId, VertexId};
 
 mod faces;
+mod onto_round;
 mod opened;
 mod pipeline;
 mod riding;
 mod setback;
 mod smooth_corner;
+mod stages;
+mod swallowed;
 mod tool;
 
 /// Blend operation failures.
@@ -1240,6 +1243,16 @@ pub fn fillet(
     fillet_on_faces(body, edges, radius, tolerances).or_else(|error| {
         faces::swallowing(body, edges, radius, tolerances)
             .or_else(|| faces::over_rounds(body, edges, radius, tolerances))
+            .or_else(|| {
+                fast_path::attempt(PathId::RoundOntoRound, || {
+                    onto_round::onto_round(body, edges, radius, tolerances)
+                })
+            })
+            .or_else(|| {
+                fast_path::attempt(PathId::PrismInStages, || {
+                    stages::in_stages(body, edges, radius, tolerances)
+                })
+            })
             .ok_or(error)
     })
 }
@@ -2276,6 +2289,13 @@ fn blend_dispatch_with_plan(
         && let Ok(Some(open)) = pipeline::try_open(body, edges, spec, plan, t)
     {
         return Ok(open);
+    }
+    if (overrun || declined)
+        && let Some(plain) = fast_path::attempt(PathId::FeaturesSetAside, || {
+            swallowed::without_features(body, edges, spec, plan, t)
+        })
+    {
+        return Ok(plain);
     }
     result.map_err(|error| match error {
         BlendError::Unsupported(_) => pipeline::declined(body, edges, spec, error, t),

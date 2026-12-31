@@ -4634,3 +4634,12 @@ solidcore, cadrs, scx, Workpiece, brepkit, vcad 因网络中断没有下载到, 
 - 核对: `up_to_a_round.rs` 对闭式积分 (截面宽度乘以到圆柱面的长度); 斜壁折痕只核对有效性与体积上下界, 没有闭式. brep-conformance 的 `two-calls-at-a-sharp-corner` 3 例, `down-the-crease-of-two-earlier-rounds` 斜壁 4 例转为通过.
 - 参照: 未查到专门讨论相切端面的公开资料; 仓库内已有的收尾 (条带与端面求交) 只是换了起点. 期望行为取自 brep-conformance 的真值.
 - 未做: 折痕圆角半径等于或大于两条旧圆角 (7 例).
+
+## 233. 分步与搁置特征的圆角 (2026-12-31)
+
+- **带空腔的实体** (`blend/swallowed.rs`, 登记为 `features-set-aside`): 各构造只认一个外壳. 只对外壳倒圆或倒角, 再把每个空腔作为实体减去. 空腔整个在去掉的部分里就随之消失, 离开条带的保留, 跨在条带上的被切开.
+- **被条带整个带走的孔**: 孔的各面 (边与面内采样点) 全在棱与条带之间时, 先删去这些面, 再倒圆.
+- **两圆角恰好相接** (`blend/onto_round.rs`, 登记为 `round-onto-round`): 直棱旁的平面正好被先前反向的圆角用完时, 环的拼接找不到剩下的边. 改为沿棱拉伸截面 (两面, 旧圆角的弧, 新球的弧) 围成的柱体, 减去或加上, 再用体积核对没有别的特征挡在其中. 球越过相接处落到旧圆角上时同样适用.
+- **棱柱 (可拔模) 全部倒圆** (`blend/stages.rs`, 登记为 `prism-in-stages`): 有凹竖棱时先倒凹的, 再倒凸的竖棱, 最后是两个底面的整圈, 那时已经光顺, 由 `smooth-chain-round` 完成.
+- 核对: `cargo xtask paths` 三个新用例均有闭式真值 (全倒圆的 L 形棱柱用 Steiner 公式的体积与面积), 通用算法在其中拒绝; `features_set_aside.rs` 对闭式体积. brep-conformance: `removes-a-hole-in-its-wedge` 6 例, `rim-after-a-concave-round` 6 例, `onto-an-earlier-round/prism` 4 例转为通过.
+- 参照: Steiner 公式与 "凸体被球滚过等于内缩后外扩" 是公开的数学事实 (§226 已用). 先外壳后空腔, 先竖棱后整圈的次序未查到可对照的实现, 以闭式真值为准.

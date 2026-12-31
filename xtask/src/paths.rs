@@ -484,6 +484,30 @@ const CORPUS: &[Case] = &[
         }),
     },
     Case {
+        name: "round-onto-round",
+        quick: true,
+        run: round_onto_round,
+        truth: Some(|| Truth::Measures {
+            volume: 4.0 * (109.0 + (1.0 - PI / 4.0) * (1.8 * 1.8 - 1.2 * 1.2)),
+            area: None,
+        }),
+    },
+    Case {
+        name: "l-prism-all-edges",
+        quick: true,
+        run: l_prism_all_edges,
+        truth: Some(l_prism_all_edges_truth),
+    },
+    Case {
+        name: "fillet-swallows-a-hole",
+        quick: true,
+        run: fillet_swallows_a_hole,
+        truth: Some(|| Truth::Measures {
+            volume: 480.0 - 10.0 * 4.0 * (1.0 - PI / 4.0),
+            area: None,
+        }),
+    },
+    Case {
         name: "rounded-box-rim",
         quick: true,
         run: rounded_box_rim,
@@ -985,6 +1009,87 @@ fn octahedron_truth() -> Truth {
         volume: 4.0 / 3.0 * a.powi(3) + area * r + bend * r * r + 4.0 / 3.0 * PI * r.powi(3),
         area: Some(area + 2.0 * bend * r + 4.0 * PI * r * r),
     }
+}
+
+/// The edge of `body` through a point, rounded by `r`.
+fn round_at(body: &Body, at: [f64; 3], r: f64, t: &Tolerances) -> Result<Body, String> {
+    let edge = ocad_topoalgo::edge_at(body, Point3::from(at), 1.0e-6)
+        .map_err(|error| error.to_string())?
+        .ok_or("no edge there")?;
+    built(ocad_modeling::fillet(body, &[edge], r, t))
+}
+
+/// An L prism, 4 high, its concave corner at (7, 6).
+fn l_prism(t: &Tolerances) -> Result<Body, String> {
+    let corners = [
+        [0.0, 0.0],
+        [10.0, 0.0],
+        [10.0, 6.0],
+        [7.0, 6.0],
+        [7.0, 13.0],
+        [0.0, 13.0],
+    ];
+    let side = |k: usize| {
+        let (a, b) = (Point2::from(corners[k]), Point2::from(corners[(k + 1) % 6]));
+        Ok(Curve2::Trimmed(Box::new(TrimmedCurve2 {
+            basis: Curve2::Line(built(Line2::try_new(a, b - a))?),
+            u1: 0.0,
+            u2: (b - a).norm(),
+            sense: true,
+        })))
+    };
+    let outline = (0..6).map(side).collect::<Result<_, String>>()?;
+    let plane = built(Plane::try_new(Point3::origin(), Vector3::x(), Vector3::y()))?;
+    let options = ocad_modeling::ExtrudeOptions::default();
+    let profile = Profile::new(plane, vec![outline]);
+    built(ocad_modeling::extrude(
+        &profile,
+        Vector3::z(),
+        4.0,
+        &options,
+        t,
+    ))
+}
+
+/// Its step of 3 taken up by a concave round of 1.8 and a convex one of 1.2.
+fn round_onto_round(t: &Tolerances) -> Result<Answer, String> {
+    let one = round_at(&l_prism(t)?, [7.0, 6.0, 2.0], 1.8, t)?;
+    round_at(&one, [10.0, 6.0, 2.0], 1.2, t).map(Answer::Body)
+}
+
+/// Every edge of it rounded.
+fn l_prism_all_edges(t: &Tolerances) -> Result<Answer, String> {
+    let body = l_prism(t)?;
+    let every: Vec<EdgeId> = (0..body.topo().len_edges() as u32).map(EdgeId).collect();
+    built(ocad_modeling::fillet(&body, &every, 0.8, t)).map(Answer::Body)
+}
+
+/// The prism the ball's centre keeps to, its concave corner filled, grown by
+/// the ball: Steiner's formula.
+fn l_prism_all_edges_truth() -> Truth {
+    let r = 0.8;
+    let fill = 2.0 * r;
+    let (w, h) = (10.0 - 2.0 * r, 4.0 - 2.0 * r);
+    let face = w * (6.0 - 2.0 * r) + (7.0 - 2.0 * r) * 7.0 + (1.0 - PI / 4.0) * fill * fill;
+    let rim = 2.0 * (w + 13.0 - 2.0 * r) - 2.0 * fill + FRAC_PI_2 * fill;
+    let skin = 2.0 * face + rim * h;
+    let bend = FRAC_PI_2 * rim + PI * h;
+    Truth::Measures {
+        volume: face * h + skin * r + bend * r * r + 4.0 / 3.0 * PI * r.powi(3),
+        area: Some(skin + 2.0 * bend * r + 4.0 * PI * r * r),
+    }
+}
+
+fn fillet_swallows_a_hole(t: &Tolerances) -> Result<Answer, String> {
+    let bar = block([0.0; 3], [8.0, 6.0, 10.0])?;
+    let drill = rod([0.3, 0.3, -1.0], 0.2, 12.0)?;
+    let drilled = built(ocad_modeling::boolean_with_builder(
+        BoolOp::Cut,
+        &bar,
+        &drill,
+        t,
+    ))?;
+    round_at(&drilled, [0.0, 0.0, 4.0], 2.0, t).map(Answer::Body)
 }
 
 fn box_fillet_edges(t: &Tolerances) -> Result<Answer, String> {
