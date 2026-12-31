@@ -30,6 +30,7 @@ mod push;
 mod reshape;
 pub(crate) mod revolve;
 pub mod section;
+mod settle;
 pub(crate) mod skin;
 pub mod slice;
 mod solids;

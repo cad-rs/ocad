@@ -234,7 +234,12 @@ fn meeting(a: &Strip, b: &Strip, mut x: f64, v: f64, mut there: [f64; 2]) -> Opt
     None
 }
 
-fn cut(strip: &Strip, end: &End, last: bool, t: &Tolerances) -> Result<Option<Cut>, BlendError> {
+pub(super) fn cut(
+    strip: &Strip,
+    end: &End,
+    last: bool,
+    t: &Tolerances,
+) -> Result<Option<Cut>, BlendError> {
     let Some(wall) = &end.wall else {
         let rails = [if last { 1.0 } else { 0.0 }; 2];
         return Ok(Some(Cut {

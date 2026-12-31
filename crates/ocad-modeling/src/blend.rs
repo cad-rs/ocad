@@ -2397,6 +2397,14 @@ fn blend_dispatch_by_shape(
     if swings_over_an_upright(body, edges, spec) {
         return blend_planar(body, edges, spec, plan, t);
     }
+    // Two rounds of planes meet in the exact curve their cylinders cross in.
+    if edges.len() == 2
+        && matches!(spec, BlendSpec::Fillet { .. })
+        && all_planar(body)
+        && let Ok(result) = blend_planar(body, edges, spec, plan, t)
+    {
+        return Ok(result);
+    }
     // One smooth chain has no corner to patch.
     let one_chain = edges.len() > 1 && {
         let (chain, _) = blend_smooth_chain(body, &blend_edge_face_map(body), edges[0]);
@@ -2424,20 +2432,24 @@ fn blend_dispatch_by_shape(
     if let Some(result) = try_blend_smooth_chain(body, edges, spec, t)? {
         return Ok(result);
     }
-    let all_planar = body.topo().len_solids() == 1
-        && body.solid_faces(SolidId(0)).is_ok_and(|faces| {
-            faces.iter().all(|use_| {
-                body.face(use_.face)
-                    .is_ok_and(|geometry| matches!(geometry.surface, Surface::Plane(_)))
-            })
-        });
-    if all_planar {
+    if all_planar(body) {
         if let Ok(Some(result)) = try_blend_developable_line(body, edges, spec, t, true) {
             return Ok(result);
         }
         return blend_planar_or_edge_cut(body, edges, spec, plan, t);
     }
     blend_planar_or_edge_cut(body, edges, spec, plan, t)
+}
+
+/// Whether the body is one solid of plane faces.
+fn all_planar(body: &Body) -> bool {
+    body.topo().len_solids() == 1
+        && body.solid_faces(SolidId(0)).is_ok_and(|faces| {
+            faces.iter().all(|use_| {
+                body.face(use_.face)
+                    .is_ok_and(|geometry| matches!(geometry.surface, Surface::Plane(_)))
+            })
+        })
 }
 
 fn blend_planar_or_edge_cut(
@@ -23496,6 +23508,13 @@ fn try_blend_trihedral_corner(
         range: (f64, f64),
     }
 
+    // Three concave edges between planes: the ball lies outside the solid.
+    let hollow = plane_indices.len() == 3
+        && prelim
+            .iter()
+            .all(|p| matches!(&p.kind, PrelimKind::Line { convex: false, .. }));
+    // From the ball's centre to its contacts, along the outward normals.
+    let reach = if hollow { -radius } else { radius };
     let mixed_toric = {
         let mut has_concave = false;
         let mut all_lines = true;
@@ -23509,7 +23528,7 @@ fn try_blend_trihedral_corner(
                 _ => all_lines = false,
             }
         }
-        if !has_concave {
+        if !has_concave || hollow {
             None
         } else {
             let Some(corner_surfaces) = corner_surfaces.as_ref() else {
@@ -23683,7 +23702,7 @@ fn try_blend_trihedral_corner(
                 system[(row, 0)] = normal.x;
                 system[(row, 1)] = normal.y;
                 system[(row, 2)] = normal.z;
-                rhs[row] = -radius;
+                rhs[row] = -reach;
             }
             let offset = system
                 .try_inverse()
@@ -23804,7 +23823,7 @@ fn try_blend_trihedral_corner(
                 let Some(normal) = corner_surfaces[index].outward_at(center) else {
                     return Ok(None);
                 };
-                let contact = Point3::from(center.coords + normal * radius);
+                let contact = Point3::from(center.coords + normal * reach);
                 if !corner_surfaces[index].contains(contact, corner_point, tol) {
                     return Ok(None);
                 }
@@ -25308,7 +25327,8 @@ fn try_blend_trihedral_corner(
         let desired = (centroid - center.coords)
             .try_normalize(1.0e-9)
             .ok_or_else(|| BlendError::Degenerate("degenerate corner sphere loop".to_string()))?;
-        if area.dot(&desired) < 0.0 {
+        // A loop runs about the outward normal, which points into a hollow's ball.
+        if (area.dot(&desired) < 0.0) != hollow {
             loop_uses.reverse();
             for edge_use in &mut loop_uses {
                 edge_use.sense = edge_use.sense.flipped();
@@ -25328,7 +25348,7 @@ fn try_blend_trihedral_corner(
         builder
             .add_face(
                 Surface::Sphere(sphere),
-                true,
+                !hollow,
                 vec![Loop { uses: loop_uses }],
                 t,
             )

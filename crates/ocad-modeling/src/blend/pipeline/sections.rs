@@ -177,6 +177,31 @@ impl Strip {
         })
     }
 
+    /// [`Self::swallows`], between the strip's ends and no farther out than
+    /// the edge.
+    pub fn swallows_within(&self, q: Point3<f64>) -> bool {
+        let far = |k: &usize| (q - self.stations[*k].edge_point).norm_squared();
+        let nearest = (0..self.stations.len()).min_by(|a, b| far(a).total_cmp(&far(b)));
+        nearest.is_some_and(|k| {
+            let station = &self.stations[k];
+            let out = (station.edge_point - station.center).norm();
+            k > 0
+                && k + 1 < self.stations.len()
+                && (q - station.center).norm() < 1.05 * out
+                && self.swallows(q)
+        })
+    }
+
+    /// Gives each station the point its contacts' tangents meet in for the
+    /// edge's, where the strip was laid along its ball's centres.
+    pub fn on_tangents(&mut self) {
+        for station in &mut self.stations {
+            let [a, b] = station.contacts.map(|contact| contact - station.center);
+            let part = a.norm_squared() / (a.norm_squared() + a.dot(&b));
+            station.edge_point = station.center + (a + b) * part;
+        }
+    }
+
     /// The place of the station whose contact on the side is nearest `q`.
     pub fn nearest(&self, side: usize, q: Point3<f64>) -> Option<f64> {
         let far = |station: &Station| (q - station.contacts[side]).norm_squared();
@@ -300,10 +325,13 @@ fn closed(rim: &Rim, size: Size, x: f64, near: [(f64, f64); 2]) -> Option<Statio
     let Size::Ball(radius) = size.here(rim, x)? else {
         return None;
     };
-    let (point, _) = rim.at(x)?;
+    let (mut point, _) = rim.at(x)?;
     let [a, b] = rim.normals_at(point)?;
     let out = (a + b).try_normalize(1.0e-9)?;
     let reach = if rim.convex { -radius } else { radius };
+    if rim.of_centres {
+        point -= out * reach;
+    }
     let uv = |side: usize| {
         let surface = &rim.sides[side].surface;
         let (u, v) = ocad_topoalgo::surface_to_uv(surface, point).ok()?;
@@ -500,6 +528,10 @@ pub(super) fn never_ends(rim: &Rim, size: Size) -> bool {
 /// planes make there.
 fn opening(rim: &Rim, size: Size, start: f64) -> Option<[(f64, f64); 2]> {
     let (point, tangent) = rim.at(start)?;
+    if rim.of_centres {
+        let foot = |side: usize| ocad_topoalgo::surface_to_uv(&rim.sides[side].surface, point).ok();
+        return Some([foot(0)?, foot(1)?]);
+    }
     let into = [
         rim.toward_face(0, point, tangent)?,
         rim.toward_face(1, point, tangent)?,

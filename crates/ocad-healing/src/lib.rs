@@ -959,12 +959,12 @@ pub fn analyze(body: &Body, options: &HealingOptions) -> HealingAnalysis {
         let Ok(data) = body.solid(solid) else {
             continue;
         };
-        let Some((outer_min, outer_max)) = shell_bounds(body, data.shell) else {
+        let Some((outer_min, outer_max)) = shell_bounds(body, data.shell, true) else {
             continue;
         };
         let tol = t.linear.max(1.0e-12);
         for void in data.voids {
-            let Some((void_min, void_max)) = shell_bounds(body, void) else {
+            let Some((void_min, void_max)) = shell_bounds(body, void, false) else {
                 continue;
             };
             if (0..3).any(|k| void_min[k] < outer_min[k] - tol || void_max[k] > outer_max[k] + tol)
@@ -980,7 +980,9 @@ pub fn analyze(body: &Body, options: &HealingOptions) -> HealingAnalysis {
 /// ends, circle and ellipse arcs by their ends and the turning points they
 /// pass, other curves by samples along them. A curved shell's vertices
 /// alone (a cylinder's sit on its seam) bound only a sliver of it.
-fn shell_bounds(body: &Body, shell: ShellId) -> Option<([f64; 3], [f64; 3])> {
+/// With `bulges`, the whole of a ball, ring or spline a face lies on counts
+/// too: such a face stands out past its edges.
+fn shell_bounds(body: &Body, shell: ShellId, bulges: bool) -> Option<([f64; 3], [f64; 3])> {
     let faces = body.topo().shell_faces(shell)?;
     let mut min = [f64::INFINITY; 3];
     let mut max = [f64::NEG_INFINITY; 3];
@@ -994,6 +996,25 @@ fn shell_bounds(body: &Body, shell: ShellId) -> Option<([f64; 3], [f64; 3])> {
         }
     };
     for use_ in faces {
+        match body.face(use_.face).ok().map(|g| &g.surface) {
+            Some(Surface::Sphere(ball)) if bulges => {
+                let reach = nalgebra::Vector3::repeat(ball.radius());
+                add(ball.center() - reach);
+                add(ball.center() + reach);
+            }
+            Some(Surface::Torus(ring)) if bulges => {
+                let reach = nalgebra::Vector3::repeat(ring.major_radius() + ring.minor_radius());
+                add(ring.center() - reach);
+                add(ring.center() + reach);
+            }
+            Some(Surface::Spline(spline)) if bulges => {
+                spline
+                    .controls()
+                    .iter()
+                    .for_each(|c| add(Point3::new(c.x, c.y, c.z)));
+            }
+            _ => {}
+        }
         let loops = body.topo().face_loops(use_.face)?;
         for loop_ in loops {
             for edge in &loop_.uses {

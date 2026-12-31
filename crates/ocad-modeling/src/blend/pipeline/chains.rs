@@ -17,6 +17,8 @@
 //! its size along an arc between them, evenly at both ends of it, and leaves
 //! the envelope of the balls on the way.
 
+mod rolled;
+
 use super::assemble::{close, head, tail};
 use super::sections::{Arc, Size, arcs_strip};
 use super::*;
@@ -26,6 +28,7 @@ use std::f64::consts::FRAC_PI_2;
 /// An edge of the chain, in the direction of the floor's loop.
 struct Piece {
     edge: EdgeId,
+    floor: FaceId,
     wall: FaceId,
     path: Path,
     /// How far the wall's contact stands above the ball's centre, as an
@@ -86,6 +89,8 @@ enum Path {
         sweep: f64,
         side: f64,
     },
+    /// Between curved faces; its strip is laid as the chain is read.
+    Rolled,
 }
 
 impl Path {
@@ -111,6 +116,7 @@ impl Path {
             Path::Slant {
                 foot, start, side, ..
             } => (*foot, *start * *side),
+            Path::Rolled => (Point3::origin(), Vector3::zeros()),
         }
     }
 }
@@ -149,6 +155,8 @@ struct Laid {
 struct Joint {
     contacts: [Point3<f64>; 2],
     section: Bit,
+    /// The vertex the strip closes on, where the faces come to touch.
+    tip: Option<VertexId>,
 }
 
 impl Chain {
@@ -170,7 +178,7 @@ impl Chain {
     /// the ball changes.
     fn run_radius(&self, piece: &Piece) -> Option<f64> {
         let with = |ball: f64| match &piece.path {
-            Path::Straight { .. } => None,
+            Path::Straight { .. } | Path::Rolled => None,
             Path::Round { radius, side, .. } => Some(radius - side * Self::inset(piece.lean, ball)),
             Path::Slant { radius, side, .. } => Some(radius - side * ball),
         };
@@ -251,6 +259,7 @@ impl Chain {
         Some(Joint {
             contacts: [center + self.up * radius, center + arm * radius],
             section: (Curve3::Circle(circle), (0.0, self.up.angle(&arm))),
+            tip: None,
         })
     }
 
@@ -454,6 +463,7 @@ impl Chain {
                 };
                 self.enveloped(arc, r, t)
             }
+            Path::Rolled => None,
         }
     }
 
@@ -483,7 +493,7 @@ impl Chain {
     fn along(&self, path: &Path) -> Option<Vector3<f64>> {
         match path {
             Path::Straight { from, to, .. } => (to - from).try_normalize(1.0e-12),
-            Path::Round { .. } | Path::Slant { .. } => None,
+            Path::Round { .. } | Path::Slant { .. } | Path::Rolled => None,
         }
     }
 
@@ -568,6 +578,7 @@ impl Chain {
         let joint = |side: usize| Joint {
             contacts: [top, foot[side]],
             section: (strip.rails[side].clone(), (0.0, 1.0)),
+            tip: None,
         };
         let joints = [joint(0), joint(1)];
         let patch = Laid {
@@ -651,6 +662,7 @@ impl Chain {
                     None
                 };
             }
+            Path::Rolled => return None,
         };
         let (radius, _) = piece.radius_at(x);
         Some(Ball {
@@ -778,6 +790,7 @@ impl<'a> Reader<'a> {
         for k in run {
             let use_ = &uses[k];
             let wall = self.fellow(use_.edge, floor)?;
+            let wall_face = wall;
             let (start, along) = self.end_of(use_, false)?;
             let (end, _) = self.end_of(use_, true)?;
             let side = self.outward(wall, start)?;
@@ -833,6 +846,10 @@ impl<'a> Reader<'a> {
                         let arm = p - foot;
                         (arm - axis * arm.dot(&axis)).try_normalize(1.0e-12)
                     };
+                    let [start, end] = [
+                        self.on_upright(tail(self.body, use_)?, wall_face, floor, start),
+                        self.on_upright(head(self.body, use_)?, wall_face, floor, end),
+                    ];
                     let arm = level(start)?;
                     let about = axis * axis.cross(&arm).dot(&along).signum();
                     let angle = |p: Point3<f64>| {
@@ -842,7 +859,7 @@ impl<'a> Reader<'a> {
                     };
                     let middle = curve.point(0.5 * (edge.range.0 + edge.range.1)).ok()?;
                     let sweep = angle(end)?;
-                    if angle(middle)? >= sweep || sweep > 3.0 {
+                    if angle(middle)? >= sweep || sweep > 4.0 {
                         return None;
                     }
                     // Round the outside of the cylinder the strip lies within
@@ -864,6 +881,7 @@ impl<'a> Reader<'a> {
             };
             pieces.push(Piece {
                 edge: use_.edge,
+                floor,
                 wall,
                 path,
                 lean,
@@ -886,6 +904,34 @@ impl<'a> Reader<'a> {
             closed,
             still: tol,
         })
+    }
+
+    /// The point `p` of a vertex, on the edge the wall has there besides the
+    /// floor's: where walls only touch, the vertex is found less surely.
+    fn on_upright(
+        &self,
+        vertex: VertexId,
+        wall: FaceId,
+        floor: FaceId,
+        p: Point3<f64>,
+    ) -> Point3<f64> {
+        let edges = self.around.get(&vertex).into_iter().flatten();
+        let upright = edges.copied().find(|edge| {
+            let faces = self.faces.get(edge);
+            faces.is_some_and(|faces| faces.contains(&wall) && !faces.contains(&floor))
+        });
+        upright
+            .and_then(|edge| {
+                let edge = self.body.edge(edge).ok()?;
+                let range = (
+                    edge.range.0.min(edge.range.1),
+                    edge.range.0.max(edge.range.1),
+                );
+                let (at, _) =
+                    ocad_geom::project::curve_closest_point(&edge.curve, range, p).ok()?;
+                edge.curve.point(at).ok()
+            })
+            .unwrap_or(p)
     }
 
     /// The point where a use ends or starts, and the way it runs there.
@@ -1031,6 +1077,24 @@ pub(in crate::blend) fn try_sized(
     let Some(reader) = Reader::new(body) else {
         return Ok(None);
     };
+    // Its strips are exact where it answers, which later rounds build on.
+    let on_a_plane = along_planes(&reader, radii, t);
+    if matches!(on_a_plane, Ok(Some(_))) {
+        return on_a_plane;
+    }
+    match rolled_all(&reader, radii, t) {
+        Some(works) => finished(body, &works, t),
+        None => on_a_plane,
+    }
+}
+
+/// Every edge as part of a chain round one plane.
+fn along_planes(
+    reader: &Reader,
+    radii: &BTreeMap<EdgeId, f64>,
+    t: &Tolerances,
+) -> Result<Option<Body>, BlendError> {
+    let body = reader.body;
     let tol = match_tol(t, 1.0);
     let passes = |chain: &Chain| chain.pieces.len() > 1;
     let mut left: BTreeSet<EdgeId> = radii.keys().copied().collect();
@@ -1098,11 +1162,40 @@ pub(in crate::blend) fn try_sized(
     {
         return Ok(None);
     }
-    let Some(result) = rebuilt(body, &works, t)? else {
+    finished(body, &works, t)
+}
+
+fn finished(body: &Body, works: &[Work], t: &Tolerances) -> Result<Option<Body>, BlendError> {
+    let Some(result) = rebuilt(body, works, t)? else {
         return Ok(None);
     };
     validate_result_like(&result, body, t)?;
     Ok(Some(result))
+}
+
+/// Every edge as part of a chain between curved faces.
+fn rolled_all(reader: &Reader, radii: &BTreeMap<EdgeId, f64>, t: &Tolerances) -> Option<Vec<Work>> {
+    let mut left = radii.clone();
+    let mut works: Vec<Work> = Vec::new();
+    while let Some((&edge, &radius)) = left.first_key_value() {
+        let work = reader.rolled(edge, radius, t)?;
+        for piece in &work.chain.pieces {
+            if left
+                .remove(&piece.edge)
+                .is_some_and(|asked| asked != radius)
+            {
+                return None;
+            }
+        }
+        let ends = |work: &Work| -> BTreeSet<VertexId> {
+            work.chain.pieces.iter().flat_map(|p| p.ends).collect()
+        };
+        if works.iter().any(|by| !ends(by).is_disjoint(&ends(&work))) {
+            return None;
+        }
+        works.push(work);
+    }
+    Some(works)
 }
 
 /// Whether a strip of `work` runs under one of `by` that is not its
@@ -1138,17 +1231,24 @@ struct Work {
 struct Added {
     /// Each joint's vertices, on the floor and on the wall.
     vertices: Vec<[VertexId; 2]>,
-    sections: Vec<EdgeId>,
+    /// None where a strip closes on a point.
+    sections: Vec<Option<EdgeId>>,
     /// Along the floor, where there is a stretch of it, and along the wall.
     rails: Vec<(Option<EdgeId>, EdgeId)>,
 }
 
 fn rebuilt(body: &Body, works: &[Work], t: &Tolerances) -> Result<Option<Body>, BlendError> {
     let mut builder = BodyBuilder::new();
+    let tips: BTreeSet<VertexId> = works
+        .iter()
+        .flat_map(|work| &work.joints)
+        .filter_map(|joint| joint.tip)
+        .collect();
     let gone: BTreeSet<VertexId> = works
         .iter()
         .flat_map(|work| &work.chain.pieces)
         .flat_map(|piece| piece.ends)
+        .filter(|vertex| !tips.contains(vertex))
         .collect();
     let mut vertices = BTreeMap::new();
     for vertex in (0..body.topo().len_vertices() as u32).map(VertexId) {
@@ -1160,7 +1260,7 @@ fn rebuilt(body: &Body, works: &[Work], t: &Tolerances) -> Result<Option<Body>, 
     }
     let added = works
         .iter()
-        .map(|work| add_edges(&mut builder, work, t))
+        .map(|work| add_edges(&mut builder, work, &vertices, t))
         .collect::<Result<Vec<_>, _>>()?;
 
     let chained: BTreeMap<EdgeId, (usize, usize)> = works
@@ -1207,7 +1307,7 @@ fn rebuilt(body: &Body, works: &[Work], t: &Tolerances) -> Result<Option<Body>, 
                 target,
             )
             .map_err(|_| BlendError::Missing)?;
-            if off > t.linear {
+            if off > match_tol(t, 1.0) {
                 return Ok(None);
             }
             range[which] = at;
@@ -1241,7 +1341,7 @@ fn rebuilt(body: &Body, works: &[Work], t: &Tolerances) -> Result<Option<Body>, 
             for use_ in &loop_.uses {
                 if let Some(&(w, k)) = chained.get(&use_.edge) {
                     let (floor, wall) = added[w].rails[k];
-                    if works[w].chain.floor == face {
+                    if works[w].chain.pieces[k].floor == face {
                         uses.extend(floor.map(|edge| EdgeUse {
                             edge,
                             sense: Sense::Forward,
@@ -1268,15 +1368,15 @@ fn rebuilt(body: &Body, works: &[Work], t: &Tolerances) -> Result<Option<Body>, 
                             .find(|cut| cut.0 == use_.edge && cut.1 == corner && cut.3 == side)
                     };
                     let on_end = !work.chain.closed
-                        && face != work.chain.floor
-                        && work.chain.pieces.iter().all(|piece| piece.wall != face);
+                        && (work.chain.pieces.iter())
+                            .all(|piece| ![piece.floor, piece.wall].contains(&face));
                     if !on_end {
                         continue;
                     }
                     for (side, sense) in [(0, Sense::Forward), (1, Sense::Reversed)] {
                         if let Some(&(_, _, joint, _)) = cut(side) {
                             uses.push(EdgeUse {
-                                edge: added.sections[joint],
+                                edge: added.sections[joint].ok_or(BlendError::Missing)?,
                                 sense,
                             });
                         }
@@ -1333,10 +1433,19 @@ fn rebuilt(body: &Body, works: &[Work], t: &Tolerances) -> Result<Option<Body>, 
     Ok(Some(result))
 }
 
-fn add_edges(builder: &mut BodyBuilder, work: &Work, t: &Tolerances) -> Result<Added, BlendError> {
+fn add_edges(
+    builder: &mut BodyBuilder,
+    work: &Work,
+    kept: &BTreeMap<VertexId, VertexId>,
+    t: &Tolerances,
+) -> Result<Added, BlendError> {
     let chain = &work.chain;
     let mut vertices: Vec<[VertexId; 2]> = Vec::with_capacity(work.joints.len());
     for (index, joint) in work.joints.iter().enumerate() {
+        if let Some(tip) = joint.tip {
+            vertices.push([*kept.get(&tip).ok_or(BlendError::Missing)?; 2]);
+            continue;
+        }
         // Both sections of a turn start in one point of the floor.
         let turn = |k: &usize| chain.lost(*k);
         let twin = (0..chain.pieces.len())
@@ -1349,23 +1458,27 @@ fn add_edges(builder: &mut BodyBuilder, work: &Work, t: &Tolerances) -> Result<A
         let floor = twin.unwrap_or_else(|| add(0));
         vertices.push([floor, add(1)]);
     }
-    let mut edge = |bit: &Bit, from: VertexId, to: VertexId| {
+    let edge = |builder: &mut BodyBuilder, bit: &Bit, from: VertexId, to: VertexId| {
         builder
             .add_edge_unchecked(bit.0.clone(), bit.1, from, to, t.linear)
             .map_err(map_build_error)
     };
     let mut sections = Vec::with_capacity(work.joints.len());
     for (joint, ends) in work.joints.iter().zip(&vertices) {
-        sections.push(edge(&joint.section, ends[0], ends[1])?);
+        sections.push(if joint.tip.is_some() {
+            None
+        } else {
+            Some(edge(builder, &joint.section, ends[0], ends[1])?)
+        });
     }
     let mut rails = Vec::with_capacity(work.laid.len());
     for (k, laid) in work.laid.iter().enumerate() {
         let [from, to] = [false, true].map(|last| vertices[chain.joint_of(k, last)]);
         let floor = match &laid.floor {
-            Some(bit) => Some(edge(bit, from[0], to[0])?),
+            Some(bit) => Some(edge(builder, bit, from[0], to[0])?),
             None => None,
         };
-        rails.push((floor, edge(&laid.wall, from[1], to[1])?));
+        rails.push((floor, edge(builder, &laid.wall, from[1], to[1])?));
     }
     Ok(Added {
         vertices,
@@ -1386,50 +1499,83 @@ fn add_faces(
         let [start, end] = [false, true].map(|last| chain.joint_of(k, last));
         let (floor, wall) = added.rails[k];
         let use_ = |edge, sense| EdgeUse { edge, sense };
-        if chain.pivots(k) {
-            let uses = vec![
-                use_(added.sections[start], Sense::Forward),
-                use_(wall, Sense::Forward),
-                use_(added.sections[end], Sense::Reversed),
-            ];
-            let face = builder
-                .add_face(laid.surface.clone(), laid.sense, vec![Loop { uses }], t)
-                .map_err(map_build_error)?;
-            faces.push(face);
-            continue;
-        }
-        let back = match floor {
-            Some(edge) => edge,
-            None => builder
+        // A ball that only turns leaves a part of itself, with nothing of a
+        // seam where it closes on a point.
+        let turns = matches!(laid.surface, Surface::Sphere(_));
+        let across = [start, end].map(|joint| added.sections[joint]);
+        let shut = |builder: &mut BodyBuilder| {
+            builder
                 .add_degenerated_edge(added.vertices[start][0], t)
-                .map_err(map_build_error)?,
+                .map_err(map_build_error)
         };
-        let uses = vec![
-            use_(added.sections[start], Sense::Forward),
-            use_(wall, Sense::Forward),
-            use_(added.sections[end], Sense::Reversed),
-            use_(back, Sense::Reversed),
-        ];
+        let back = match floor {
+            Some(edge) => Some(edge),
+            None if turns => None,
+            None => Some(shut(builder)?),
+        };
+        let mut tips = [None; 2];
+        for (tip, joint) in tips.iter_mut().zip([start, end]) {
+            if added.sections[joint].is_none() && !turns {
+                let point = added.vertices[joint][0];
+                let edge = builder.add_degenerated_edge(point, t);
+                *tip = Some(edge.map_err(map_build_error)?);
+            }
+        }
+        let [from, to] = [0, 1].map(|which: usize| across[which].or(tips[which]));
+        let uses: Vec<EdgeUse> = [
+            (from, Sense::Forward),
+            (Some(wall), Sense::Forward),
+            (to, Sense::Reversed),
+            (back, Sense::Reversed),
+        ]
+        .into_iter()
+        .filter_map(|(edge, sense)| Some(use_(edge?, sense)))
+        .collect();
         let face = builder
             .add_face(laid.surface.clone(), laid.sense, vec![Loop { uses }], t)
             .map_err(map_build_error)?;
         faces.push(face);
+        let Some(back) = back.filter(|_| !turns) else {
+            continue;
+        };
+        for (at, tip) in [0.0, 1.0].into_iter().zip(tips) {
+            if let Some(edge) = tip {
+                iso(builder, face, edge, [at, 0.0], [0.0, 1.0])?;
+            }
+        }
+        if tips != [None; 2] {
+            iso(builder, face, back, [0.0, 0.0], [1.0, 0.0])?;
+            iso(builder, face, wall, [0.0, 1.0], [1.0, 0.0])?;
+        }
         if floor.is_some() {
             continue;
         }
         for (edge, from, along) in [
-            (added.sections[start], [0.0, 0.0], [1.0, 0.0]),
-            (added.sections[end], [0.0, 1.0], [1.0, 0.0]),
-            (wall, [1.0, 0.0], [0.0, 1.0]),
-            (back, [0.0, 0.0], [0.0, 1.0]),
+            (across[0], [0.0, 0.0], [1.0, 0.0]),
+            (across[1], [0.0, 1.0], [1.0, 0.0]),
+            (Some(wall), [1.0, 0.0], [0.0, 1.0]),
+            (Some(back), [0.0, 0.0], [0.0, 1.0]),
         ] {
-            let line = Line2::try_new(from.into(), along.into())
-                .map(Curve2::Line)
-                .map_err(|_| BlendError::Missing)?;
-            builder
-                .add_face_pcurve_with_sense(face, edge, line, (0.0, 1.0), None)
-                .map_err(map_build_error)?;
+            let edge = edge.ok_or(BlendError::Missing)?;
+            iso(builder, face, edge, from, along)?;
         }
     }
     Ok(faces)
+}
+
+/// The straight curve of an edge in a strip's parameters, over `[0, 1]`.
+fn iso(
+    builder: &mut BodyBuilder,
+    face: FaceId,
+    edge: EdgeId,
+    from: [f64; 2],
+    along: [f64; 2],
+) -> Result<(), BlendError> {
+    let line = Line2::try_new(from.into(), along.into())
+        .map(Curve2::Line)
+        .map_err(|_| BlendError::Missing)?;
+    builder
+        .add_face_pcurve_with_sense(face, edge, line, (0.0, 1.0), None)
+        .map(|_| ())
+        .map_err(map_build_error)
 }

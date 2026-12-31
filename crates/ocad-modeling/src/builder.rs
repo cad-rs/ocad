@@ -197,6 +197,8 @@ pub fn boolean_with_builder(
         }
         return Ok(body);
     }
+    let settled = crate::settle::settled_on(b, a, t);
+    let b = settled.as_ref().unwrap_or(b);
     let turned = (
         crate::ball_frame::turned_clear_of(a, b),
         crate::ball_frame::turned_clear_of(b, a)

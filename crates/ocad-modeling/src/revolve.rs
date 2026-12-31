@@ -86,9 +86,28 @@ pub(crate) fn least_radius(piece: &Piece) -> f64 {
     }
 }
 
-/// The piece, or its two halves where an arc touches the axis on its way: the
-/// solid is pinched to a point there.
+/// The piece, or its two parts where an arc or a spline touches the axis on
+/// its way: the solid is pinched to a point there.
 fn parted_at_axis(piece: Piece, tol: f64) -> Vec<Piece> {
+    if let Piece::Spline(curve) = &piece {
+        let (s, x) = piece.leftmost();
+        let (lo, hi) = curve.domain();
+        let ends = 1.0e-6 * (hi - lo);
+        let mut at = lo + (hi - lo) * s;
+        let within = |at: f64| at - lo > ends && hi - at > ends;
+        // A closed curve that starts on the axis comes back to it: no one
+        // face can have its pole at both ends.
+        if !within(at) && (piece.end() - piece.start()).norm() <= tol {
+            at = 0.5 * (lo + hi);
+        }
+        if x <= tol
+            && within(at)
+            && let (Ok(first), Ok(last)) = (curve.segment(lo, at), curve.segment(at, hi))
+        {
+            return vec![Piece::Spline(first), Piece::Spline(last)];
+        }
+        return vec![piece];
+    }
     let Piece::Arc {
         center,
         radius,
@@ -209,7 +228,12 @@ pub(crate) fn revolve_profile_with(
     for pieces in loops {
         let mut run = Vec::with_capacity(pieces.len());
         for piece in pieces {
-            let whole = full.then(|| piece.clone());
+            // A closed spline that starts on the axis has a pole at both ends.
+            let poles = matches!(piece, Piece::Spline(_))
+                && [piece.start(), piece.end()]
+                    .iter()
+                    .all(|p| p.x.abs() <= tol);
+            let whole = (full && !poles).then(|| piece.clone());
             for piece in whole.map_or_else(|| parted_at_axis(piece, tol), |p| vec![p]) {
                 run.push(if spindle_bands {
                     piece

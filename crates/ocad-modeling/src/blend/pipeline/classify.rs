@@ -15,6 +15,8 @@ pub(super) struct Rim {
     pub sides: [Side; 2],
     pub spokes: Vec<Spoke>,
     pub convex: bool,
+    /// Whether it is the way of a ball's centre rather than an edge.
+    pub of_centres: bool,
     length: f64,
 }
 
@@ -43,6 +45,28 @@ pub(super) struct Wall {
 }
 
 impl Wall {
+    /// The face across an end at `point`, past which the rim would go on along
+    /// `way`.
+    pub fn across(
+        body: &Body,
+        face: FaceId,
+        edges: [EdgeId; 2],
+        point: Point3<f64>,
+        way: Vector3<f64>,
+    ) -> Option<Wall> {
+        let surface = body.face(face).ok()?.surface.clone();
+        let mut wall = Wall {
+            face,
+            surface,
+            past: 1.0,
+            edges,
+        };
+        let step = 1.0e-4 * way.norm();
+        let rise = (wall.beyond(point + way * 1.0e-4)? - wall.beyond(point)?) / step;
+        wall.past = rise.signum();
+        (rise.abs() > 1.0e-3).then_some(wall)
+    }
+
     /// How far a point stands past the end face.
     pub fn beyond(&self, p: Point3<f64>) -> Option<f64> {
         beyond(&self.surface, self.past, p)
@@ -236,6 +260,47 @@ impl Rim {
         self.length
     }
 
+    /// An edge alone between two faces. `ends` are its vertices in the direction
+    /// it is run in, and whether the faces come to touch there.
+    pub fn stretch(
+        (edge, forward): (EdgeId, bool),
+        (curve, range): (Curve3, (f64, f64)),
+        sides: [Side; 2],
+        ends: [(VertexId, bool); 2],
+        t: &Tolerances,
+    ) -> Option<Rim> {
+        let piece = Piece::new(edge, curve, range, forward, 0.0)?;
+        let length = piece.end();
+        // Where they do not touch, other strips take over.
+        let ends = ends.map(|(vertex, touch)| End {
+            vertex,
+            wall: None,
+            meets: (!touch).then_some((0, 0)),
+        });
+        let mut rim = Rim {
+            pieces: vec![piece],
+            ends: Some(ends),
+            reach: (0.0, 1.0),
+            sides,
+            spokes: Vec::new(),
+            convex: true,
+            of_centres: false,
+            length,
+        };
+        rim.convex = convexity(&rim, t)?;
+        Some(rim)
+    }
+
+    /// The rim with the way of the ball's centre, over `[0, 1]`, for its edge.
+    pub fn led_by(mut self, centres: Curve3) -> Option<Rim> {
+        let edge = self.pieces.first()?.edge;
+        let piece = Piece::new(edge, centres, (0.0, 1.0), true, 0.0)?;
+        self.length = piece.end();
+        self.pieces = vec![piece];
+        self.of_centres = true;
+        Some(self)
+    }
+
     /// The share of the rim's length that lies before `x`: less than none or
     /// more than all of it past an open rim's ends.
     pub fn along(&self, x: f64) -> f64 {
@@ -335,7 +400,7 @@ impl Rim {
 
     /// Whether the rim's faces come to touch at its start and at its end.
     pub fn dies(&self) -> [bool; 2] {
-        let dies = |end: &End| end.wall.is_none();
+        let dies = |end: &End| end.wall.is_none() && end.meets.is_none();
         self.ends
             .as_ref()
             .map_or([false; 2], |[a, b]| [dies(a), dies(b)])
@@ -360,6 +425,9 @@ impl Rim {
         } else {
             piece.at(at)?
         };
+        if self.of_centres {
+            return Some((point, tangent));
+        }
         // An edge fitted through a section's points carries the fit's ripple
         // in its derivative, and a strip built square to that takes on the
         // ripple. The faces' normals tell the direction without it.
@@ -737,6 +805,7 @@ fn rim_from(
         sides,
         spokes,
         convex: true,
+        of_centres: false,
         length,
     };
     let Some(convex) = convexity(&rim, t) else {

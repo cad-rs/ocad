@@ -361,11 +361,22 @@ impl Piece {
 
     /// The least first coordinate of its points.
     pub(crate) fn least_x(&self) -> f64 {
+        self.leftmost().1
+    }
+
+    /// How far along the piece its first coordinate is least, and that
+    /// coordinate.
+    pub(crate) fn leftmost(&self) -> (f64, f64) {
         let x = |s: f64| self.point_at(s).x;
         let stops = spline::stops(self);
-        let mut least = f64::INFINITY;
+        let mut least = (0.0, f64::INFINITY);
+        let mut keep = |s: f64| {
+            if x(s) < least.1 {
+                least = (s, x(s));
+            }
+        };
         for k in 0..stops.len() {
-            least = least.min(x(stops[k]));
+            keep(stops[k]);
             let (mut a, mut b) = (
                 stops[k.saturating_sub(1)],
                 stops[(k + 1).min(stops.len() - 1)],
@@ -381,7 +392,7 @@ impl Piece {
                     a += third;
                 }
             }
-            least = least.min(x(0.5 * (a + b)));
+            keep(0.5 * (a + b));
         }
         least
     }

@@ -641,17 +641,20 @@ fn revolution_face_volume(
             let mut nodes = edge_quadrature(&edge.curve, start, end);
             nodes.sort_by(|a, b| (a.0 - start).abs().total_cmp(&(b.0 - start).abs()));
             // An edge leaves the axis at an azimuth its end point there does
-            // not tell: that of its tangent, read against a point beside it.
-            // One along the axis has none.
+            // not tell: that of its tangent, read against a point beside it;
+            // where it leaves along the axis, that point's own.
             let azimuth_at_axis = |t: f64, beside: f64, ahead: f64| {
                 let off_axis = |q: nalgebra::Vector3<f64>| q - surface.dir * q.dot(&surface.dir);
                 let along = off_axis(edge.curve.derivative(t).ok()? * ahead);
                 let point = edge.curve.point(beside).ok()?;
                 let arm = off_axis(point - surface.origin);
-                if arm.norm() <= 1.0e-9 || along.norm() <= 1.0e-9 {
+                if arm.norm() <= 1.0e-12 {
                     return None;
                 }
                 let (raw_u, _) = surface_to_uv(&parameterized, point).ok()?;
+                if along.norm() <= 1.0e-9 {
+                    return Some(raw_u);
+                }
                 let sine = surface.dir.dot(&along.cross(&arm));
                 Some(raw_u - ocad_math::deterministic::atan2(sine, along.dot(&arm)))
             };
