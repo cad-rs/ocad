@@ -5,10 +5,11 @@ use std::collections::BTreeMap;
 use ocad_brep::Body;
 use ocad_build::BodyBuilder;
 use ocad_math::Tolerances;
-use ocad_topo::{EdgeId, EdgeUse, FaceUse, Loop, ShellId, SolidId, VertexId};
+use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, ShellId, SolidId, VertexId};
 
 use crate::delete::{Made, unsupported};
 use crate::operations::OperationError;
+use crate::pinch::Copies;
 
 pub(crate) fn shells_of(body: &Body, solid: SolidId) -> Vec<ShellId> {
     let topo = body.topo();
@@ -48,20 +49,48 @@ pub(crate) fn gathered(parts: &[Body], t: &Tolerances) -> Made<Body> {
 }
 
 fn copy(out: &mut BodyBuilder, body: &Body, solid: SolidId, t: &Tolerances) -> Made<()> {
-    let broken = || unsupported("a body cannot be taken apart into its solids");
+    let shells: Vec<Vec<FaceUse>> = shells_of(body, solid)
+        .into_iter()
+        .map(|shell| body.topo().shell_faces(shell).map(<[FaceUse]>::to_vec))
+        .collect::<Option<_>>()
+        .ok_or_else(broken)?;
+    copy_shells(out, body, &shells, &Copies::new(), t)
+}
+
+fn broken() -> OperationError {
+    unsupported("a body cannot be taken apart into its solids")
+}
+
+/// One solid of the faces in `shells`, the outer one first, each pass along
+/// an edge on the copy of it that `copies` names.
+pub(crate) fn copy_shells(
+    out: &mut BodyBuilder,
+    body: &Body,
+    shells: &[Vec<FaceUse>],
+    copies: &Copies,
+    t: &Tolerances,
+) -> Made<()> {
     let topo = body.topo();
     let mut vertices: BTreeMap<VertexId, VertexId> = BTreeMap::new();
-    let mut edges: BTreeMap<EdgeId, EdgeId> = BTreeMap::new();
-    let mut shells = Vec::new();
-    for shell in shells_of(body, solid) {
+    let mut edges: BTreeMap<(EdgeId, usize), EdgeId> = BTreeMap::new();
+    let mut made = Vec::new();
+    for shell in shells {
         let mut uses = Vec::new();
-        for use_ in topo.shell_faces(shell).ok_or_else(broken)? {
+        let copy_of = |face: FaceId, edge: EdgeId, sense: Sense| {
+            let pass = (edge, face, sense.is_forward());
+            copies.get(&pass).copied().unwrap_or(0)
+        };
+        for use_ in shell {
             let geometry = body.face(use_.face).map_err(|_| broken())?;
             let mut loops = Vec::new();
             for loop_ in topo.face_loops(use_.face).ok_or_else(broken)? {
                 let mut mapped = Vec::new();
                 for edge_use in &loop_.uses {
-                    let edge = match edges.get(&edge_use.edge) {
+                    let which = (
+                        edge_use.edge,
+                        copy_of(use_.face, edge_use.edge, edge_use.sense),
+                    );
+                    let edge = match edges.get(&which) {
                         Some(&edge) => edge,
                         None => {
                             let source = body.edge(edge_use.edge).map_err(|_| broken())?;
@@ -94,7 +123,7 @@ fn copy(out: &mut BodyBuilder, body: &Body, solid: SolidId, t: &Tolerances) -> M
                                 )
                             }
                             .map_err(|_| broken())?;
-                            edges.insert(edge_use.edge, edge);
+                            edges.insert(which, edge);
                             edge
                         }
                     };
@@ -115,7 +144,20 @@ fn copy(out: &mut BodyBuilder, body: &Body, solid: SolidId, t: &Tolerances) -> M
                 .and_then(|()| out.set_face_outer(face, geometry.outer.clone()))
                 .map_err(|_| broken())?;
             for image in &geometry.pcurves {
-                if let Some(&edge) = edges.get(&image.edge) {
+                // Without a sense it serves both passes.
+                let senses = match image.sense {
+                    Some(sense) => vec![sense],
+                    None => vec![Sense::Forward, Sense::Reversed],
+                };
+                let mut on: Vec<EdgeId> = senses
+                    .into_iter()
+                    .filter_map(|sense| {
+                        let copy = copy_of(use_.face, image.edge, sense);
+                        edges.get(&(image.edge, copy)).copied()
+                    })
+                    .collect();
+                on.dedup();
+                for edge in on {
                     out.add_face_pcurve_with_sense(
                         face,
                         edge,
@@ -131,10 +173,10 @@ fn copy(out: &mut BodyBuilder, body: &Body, solid: SolidId, t: &Tolerances) -> M
                 sense: use_.sense,
             });
         }
-        shells.push(out.add_shell(uses, t).map_err(|_| broken())?);
+        made.push(out.add_shell(uses, t).map_err(|_| broken())?);
     }
-    let outer = shells.remove(0);
-    out.add_solid_with_voids(outer, shells)
+    let outer = made.remove(0);
+    out.add_solid_with_voids(outer, made)
         .map_err(|_| broken())?;
     Ok(())
 }

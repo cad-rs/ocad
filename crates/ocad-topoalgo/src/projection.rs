@@ -106,7 +106,7 @@ pub fn point_to_uv_seeded(
 }
 
 /// Whether the point sits on a parameterization pole where its first
-/// parameter is undefined (a sphere pole, a cone apex).
+/// parameter is undefined (a sphere pole, a cone apex, a torus on its axis).
 fn on_pole(surface: &Surface, p: Point3<f64>) -> bool {
     match surface {
         Surface::Sphere(s) => {
@@ -114,6 +114,10 @@ fn on_pole(surface: &Surface, p: Point3<f64>) -> bool {
             d.dot(&s.x_dir()).hypot(d.dot(&s.y_dir())) <= 1.0e-12 * s.radius()
         }
         Surface::Cone(s) => (p - s.apex()).norm() <= 1.0e-10 * (1.0 + p.coords.norm()),
+        Surface::Torus(s) => {
+            let d = p - s.center();
+            d.dot(&s.x_dir()).hypot(d.dot(&s.y_dir())) <= 1.0e-10 * (1.0 + p.coords.norm())
+        }
         Surface::Revolution(s) => {
             let d = p - s.origin;
             let axial = d.dot(&s.dir);

@@ -231,7 +231,8 @@ pub fn boolean_with_builder(
     }
     let (body, _stages) = Builder::new(&engine, op, *t).build_with_history_stage_by_stage()?;
     let body = crate::blend::reorder_reference_body(&body, &[a, b], Some((0, FaceId(0))), None);
-    Ok(without_bare_edges(body, t))
+    let body = without_bare_edges(body, t);
+    Ok(crate::pinch::parted(&body, t).unwrap_or(body))
 }
 
 /// `body` rid of edges no face uses, such as a line two solids only touch
@@ -2159,6 +2160,28 @@ fn is_inside_hole_shell(
     false
 }
 
+/// For every point the first of those `used` that lies within `near` of it,
+/// or itself.
+fn first_at_each_place(points: &[Point3<f64>], used: &BTreeSet<usize>, near: f64) -> Vec<usize> {
+    let mut one: Vec<usize> = (0..points.len()).collect();
+    let mut along: Vec<usize> = used.iter().copied().collect();
+    along.sort_by(|&a, &b| points[a].x.total_cmp(&points[b].x).then(a.cmp(&b)));
+    for (k, &a) in along.iter().enumerate() {
+        for &b in &along[k + 1..] {
+            if points[b].x - points[a].x > near {
+                break;
+            }
+            if (points[b] - points[a]).norm() <= near {
+                let (low, high) = (one[a].min(one[b]), one[a].max(one[b]));
+                one[a] = low;
+                one[b] = low;
+                one[high] = low;
+            }
+        }
+    }
+    one
+}
+
 /// Assembles the general-fuse (all split images) result body: unique
 /// vertices, welded edges, same-domain welded faces, and one solid per
 /// unique closed shell image of the source solids.
@@ -2209,6 +2232,10 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
             [p0, p1]
         })
         .collect();
+    // An operand's solids that touch bring a vertex each to one place, and
+    // edges of both are welded into one here: it needs the one vertex.
+    let one = first_at_each_place(&split.points, &used_points, 1.0e-2 * t.linear);
+    let used_points: BTreeSet<usize> = used_points.iter().map(|&v| one[v]).collect();
     // Split every used piece at the used vertices lying inside its span,
     // then weld the sub-pieces into result edges. Coincident split rows
     // can otherwise carry overlapping edges with different intermediate
@@ -2227,6 +2254,7 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
     let mut piece_subs: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for &piece in &used_pieces {
         let (p0, p1) = split.piece_ends(piece);
+        let (p0, p1) = (one[p0], one[p1]);
         let curve = split.piece_curve(piece);
         let range = split.piece_range(piece);
         let degenerate =

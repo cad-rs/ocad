@@ -25,6 +25,7 @@ pub(crate) mod lower_dim;
 pub mod offset;
 pub mod operations;
 pub mod pcurve;
+mod pinch;
 pub mod port;
 mod push;
 mod reshape;

@@ -857,7 +857,12 @@ pub(crate) fn walk_face_loops(
                     if let Some(tangent) = tangent
                         && tangent.norm() > 1e-14
                     {
-                        let beside = pos + tangent.normalize() * 1e-3;
+                        let mut beside = pos + tangent.normalize() * 1e-3;
+                        // A run tangent to the axis has no angle there yet.
+                        if eval.at_angular_pole(beside) {
+                            let next = samples.gids[neighbor_idx] as usize;
+                            beside = *points.get(next).ok_or(TessError::Missing)?;
+                        }
                         if let Ok((beside_u, _)) = eval.project(beside, None) {
                             let twin: Vec<&FaceNode> = nodes
                                 .iter()

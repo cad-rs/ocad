@@ -382,3 +382,15 @@ fn a_profile_along_a_spline_weighs_its_area_by_the_length() {
     let wide = drawn(vec![rectangle(30.0, 30.0)], 0.0);
     assert!(sweep(&wide, &along, &SweepOptions::default(), &T).is_err());
 }
+
+#[test]
+fn a_disc_carried_through_many_turns_keeps_its_volume() {
+    let disc = drawn(vec![vec![arc([1.5, 0.0], 0.5, 0.0, 2.0 * PI)]], 0.0);
+    let up = |z: f64| Vector4::new(0.0, 0.0, z, 1.0);
+    let knots = [[0.0; 4], [1.0; 4]].concat();
+    let path = BSplineCurve::try_new(3, knots, [0.0, 2.0, 4.0, 6.0].map(up).to_vec()).unwrap();
+    let twist = 2.0 * PI * 9.0;
+    let made = sweep(&disc, &[Curve3::Spline(path)], &SweepOptions { twist }, &T).unwrap();
+    let got = ocad_topoalgo::solid_volume(&made, SolidId(0), &T).unwrap();
+    near(got, 1.5 * PI);
+}

@@ -125,46 +125,51 @@ fn project_onto_spline(curve: &BSplineCurve, p: Point3<f64>) -> f64 {
             best_index = index;
         }
     }
-    let mut lo = if best_index == 0 {
-        t0
-    } else {
-        samples[best_index - 1].0
-    };
-    let mut hi = if best_index + 1 == samples.len() {
-        t1
-    } else {
-        samples[best_index + 1].0
-    };
-    let phi = (5.0_f64.sqrt() - 1.0) / 2.0;
-    let mut c = hi - phi * (hi - lo);
-    let mut d = lo + phi * (hi - lo);
-    let mut fc = distance(c);
-    let mut fd = distance(d);
-    for _ in 0..80 {
-        if hi - lo <= 1e-15 * span.abs().max(1.0) {
-            break;
+    let last = samples.len() - 1;
+    let near = |index: usize| {
+        let (mut lo, mut hi) = (
+            samples[index.max(1) - 1].0,
+            samples[(index + 1).min(last)].0,
+        );
+        let phi = (5.0_f64.sqrt() - 1.0) / 2.0;
+        let mut c = hi - phi * (hi - lo);
+        let mut d = lo + phi * (hi - lo);
+        let mut fc = distance(c);
+        let mut fd = distance(d);
+        for _ in 0..80 {
+            if hi - lo <= 1e-15 * span.abs().max(1.0) {
+                break;
+            }
+            if fc < fd {
+                hi = d;
+                d = c;
+                fd = fc;
+                c = hi - phi * (hi - lo);
+                fc = distance(c);
+            } else {
+                lo = c;
+                c = d;
+                fc = fd;
+                d = lo + phi * (hi - lo);
+                fd = distance(d);
+            }
         }
-        if fc < fd {
-            hi = d;
-            d = c;
-            fd = fc;
-            c = hi - phi * (hi - lo);
-            fc = distance(c);
-        } else {
-            lo = c;
-            c = d;
-            fc = fd;
-            d = lo + phi * (hi - lo);
-            fd = distance(d);
+        let middle = (lo + hi) / 2.0;
+        let mut best = (middle, distance(middle));
+        for t in [t0, t1, lo, hi, samples[index].0] {
+            let d = distance(t);
+            if d < best.1 {
+                best = (t, d);
+            }
         }
-    }
-    let mut best_t = (lo + hi) / 2.0;
-    let mut best = distance(best_t);
-    for candidate in [t0, t1, lo, hi, samples[best_index].0] {
-        let d = distance(candidate);
+        best
+    };
+    let (mut best_t, best) = near(best_index);
+    // A closed curve may pass the point on either side of its seam.
+    if best_index == 0 || best_index == last {
+        let (other, d) = near(last - best_index);
         if d < best {
-            best = d;
-            best_t = candidate;
+            best_t = other;
         }
     }
     best_t = best_t.clamp(t0, t1);
@@ -11732,6 +11737,10 @@ ENDSEC;\nEND-ISO-10303-21;\n";
 #7=B_SPLINE_CURVE_WITH_KNOTS('',3,(#1,#2,#3,#1),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.);\n\
 #8=EDGE_CURVE('',#6,#4,#7,.T.);\n\
 #9=EDGE_CURVE('',#4,#6,#7,.T.);\n\
+#10=CARTESIAN_POINT('',(0.001188,0.117612,0.));\n\
+#11=VERTEX_POINT('',#10);\n\
+#12=EDGE_CURVE('',#11,#4,#7,.T.);\n\
+#13=EDGE_CURVE('',#4,#11,#7,.T.);\n\
 ENDSEC;\nEND-ISO-10303-21;\n",
         );
         let range = |id: u64| {
@@ -11743,6 +11752,9 @@ ENDSEC;\nEND-ISO-10303-21;\n",
         let close = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).hypot(a.1 - b.1) < 1.0e-5;
         assert!(close(range(8), (0.5, 1.0)), "{:?}", range(8));
         assert!(close(range(9), (0.0, 0.5)), "{:?}", range(9));
+        // Its other end may lie right by the seam, on the far side of it.
+        assert!(close(range(12), (0.99, 1.0)), "{:?}", range(12));
+        assert!(close(range(13), (0.0, 0.99)), "{:?}", range(13));
     }
 
     #[test]

@@ -19,6 +19,11 @@ use super::{
 /// Steps the frame is carried by over each span of the path.
 const STEPS: usize = 1024;
 
+/// The twist one span takes with the stations it may have.
+const TURN: f64 = 4.0 * std::f64::consts::TAU;
+
+const MOST_PARTS: f64 = 1024.0;
+
 /// Taylor coefficients about a station.
 type Series = [f64; 4];
 type Vectors = [Vector3<f64>; 4];
@@ -162,8 +167,9 @@ fn mirrored(v: Vector3<f64>, n: Vector3<f64>) -> Vector3<f64> {
     }
 }
 
-/// The path's spans between its distinct knots.
-fn spans(path: &BSplineCurve) -> Result<Vec<Span>, OperationError> {
+/// The path's spans between its distinct knots, each cut so that none turns
+/// more than about `TURN` of `twist`.
+fn spans(path: &BSplineCurve, twist: f64) -> Result<Vec<Span>, OperationError> {
     let weight = path.controls()[0].w;
     if path
         .controls()
@@ -182,8 +188,19 @@ fn spans(path: &BSplineCurve) -> Result<Vec<Span>, OperationError> {
         .filter(|k| (lo..=hi).contains(k))
         .collect();
     stops.dedup();
-    stops
-        .windows(2)
+    let parts = (twist.abs() / (TURN * (stops.len() - 1) as f64))
+        .ceil()
+        .max(1.0);
+    if parts > MOST_PARTS {
+        return Err(unsupported("a sweep with this many turns"));
+    }
+    let mut cuts = Vec::new();
+    for pair in stops.windows(2) {
+        let part = |k: usize| pair[0] + (pair[1] - pair[0]) * k as f64 / parts;
+        cuts.extend((0..parts as usize).map(part));
+    }
+    cuts.extend(stops.last());
+    cuts.windows(2)
         .map(|w| {
             let piece = path
                 .segment(w[0], w[1])
@@ -224,7 +241,7 @@ pub(crate) fn sweep_along(
         }));
         return super::sweep_profile(profile, &[line], tolerances);
     }
-    let spans = spans(path)?;
+    let spans = spans(path, twist)?;
     let start = Course::new(&spans[0], 0.0)?;
     let (frame, flip) = frame_along(profile, &start.way[0])?;
     let size = 1.0 + ends[0].coords.norm();

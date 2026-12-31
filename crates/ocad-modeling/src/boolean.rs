@@ -4893,7 +4893,7 @@ fn collect_regions(
                 if !inside_own(sample_uv) && !single_closed_piece {
                     let left_uv = group
                         .first()
-                        .and_then(|c| left_of_cycle(c, &pieces, &surface, t).ok());
+                        .and_then(|c| left_of_cycle(c, &pieces, &surface, 0.5, t).ok());
                     if inside_own(left_uv) {
                         sample_uv = left_uv;
                     }
@@ -4966,12 +4966,9 @@ fn collect_regions(
                                     .into_iter()
                                     .map(|(index, forward)| {
                                         let uv_piece = &pieces[index];
-                                        (
-                                            uv_piece.piece,
-                                            // Walk flags live in the face's
-                                            // uv frame; edges are stored raw.
-                                            forward == uv_piece.face_forward,
-                                        )
+                                        // Walk flags live in the face's uv
+                                        // frame; edges are stored raw.
+                                        (uv_piece.piece, forward == uv_piece.face_forward)
                                     })
                                     .collect(),
                                 area: cycle.area,
@@ -7255,13 +7252,18 @@ fn pole_places(joints: &[f64], from: f64, delta: f64, period: f64) -> Option<Vec
     Some(places)
 }
 
-/// Whether a surface point sits at a sphere's pole or a cone's apex, where
-/// there is no longitude to read.
+/// Whether a surface point sits at a sphere's pole, a cone's apex or where a
+/// torus meets its own axis, where there is no longitude to read.
 fn on_pole(surface: &Surface, p: Point3<f64>) -> bool {
     let s = match surface {
         Surface::Sphere(s) => s,
         Surface::Cone(s) => {
             return (p - s.apex()).norm() <= 1.0e-10 * (1.0 + p.coords.norm());
+        }
+        Surface::Torus(s) => {
+            let d = p - s.center();
+            let radial = d.dot(&s.x_dir()).hypot(d.dot(&s.y_dir()));
+            return radial <= 1.0e-10 * (1.0 + p.coords.norm());
         }
         _ => return false,
     };
@@ -7700,8 +7702,7 @@ fn group_cycles(
         (radius > t.linear).then_some((center, radius))
     };
     let mut groups: Vec<Vec<Cycle>> = outers.iter().map(|&i| vec![cycles[i].clone()]).collect();
-    for &hole in &holes {
-        let sample = left_of_cycle(&cycles[hole], pieces, surface, t)?;
+    let container = |hole: usize, sample: (f64, f64)| -> Option<usize> {
         let mut best: Option<(usize, f64)> = None;
         for (group_index, &outer) in outers.iter().enumerate() {
             if share_piece(&cycles[hole], &cycles[outer]) {
@@ -7744,7 +7745,23 @@ fn group_cycles(
                 }
             }
         }
-        if let Some((group_index, _)) = best {
+        best.map(|(group_index, _)| group_index)
+    };
+    for &hole in &holes {
+        let beside = |part: f64| {
+            let sample = left_of_cycle(&cycles[hole], pieces, surface, part, t);
+            sample.map(|sample| container(hole, sample))
+        };
+        let mut found = beside(0.5)?;
+        if found.is_none() {
+            // The first place may be the one where the hole touches the
+            // outline from inside.
+            found = beside(0.31)?;
+            if beside(0.73)? != found {
+                found = None;
+            }
+        }
+        if let Some(group_index) = found {
             groups[group_index].push(cycles[hole].clone());
         }
         // No container: the cycle bounds the infinite face; drop it. Its
@@ -7763,13 +7780,14 @@ fn share_piece(a: &Cycle, b: &Cycle) -> bool {
 }
 
 /// A witness point inside the face area one cycle bounds: just left of the
-/// first non-degenerate piece's midpoint. A cycle of closed pieces alone
+/// first non-degenerate piece, `part` of the way along it. A cycle of closed pieces alone
 /// (a full-circle rim) has no chord to nudge off, so its witness is the
 /// projected curve center — the one point every rim traversal encloses.
 fn left_of_cycle(
     cycle: &Cycle,
     pieces: &[UvPiece],
     surface: &Surface,
+    part: f64,
     t: &Tolerances,
 ) -> Result<(f64, f64), BoolError> {
     if cycle.uses.is_empty() {
@@ -7828,7 +7846,7 @@ fn left_of_cycle(
             (end_param, start_param)
         };
         let span = t_to - t_from;
-        let tm = 0.5 * (t_from + t_to);
+        let tm = t_from + part * span;
         let Some(p_mid) = uv_piece.curve.point(tm).ok() else {
             continue;
         };
@@ -7843,7 +7861,7 @@ fn left_of_cycle(
             poly
         };
         let anchor = poly
-            .get(poly.len() / 2)
+            .get((poly.len() as f64 * part) as usize)
             .copied()
             .or_else(|| poly.first().copied())
             .or(Some(if forward {
@@ -8120,7 +8138,7 @@ fn region_kept(
     let own_sheet = own.topo().len_solids() == 0;
     let other_sheet = other.topo().len_solids() == 0;
     if own_sheet && other_sheet && matches!(op, BoolOp::Common | BoolOp::Cut | BoolOp::Fuse) {
-        let witness_uv = left_of_cycle(outer, pieces, &geometry.surface, t)?;
+        let witness_uv = left_of_cycle(outer, pieces, &geometry.surface, 0.5, t)?;
         let witness =
             ocad_topoalgo::uv_to_surface_point(&geometry.surface, witness_uv.0, witness_uv.1)
                 .map_err(|_| BoolError::UnsupportedGeometry("sheet witness uv".into()))?;

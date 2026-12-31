@@ -2674,14 +2674,15 @@ impl SweptFaceDomain {
                     }
                     // Between two meridians of a turned face the side the face
                     // lies on tells the way round the pole.
-                    let turned = matches!(surface, Surface::Revolution(_));
+                    let turned = matches!(surface, Surface::Revolution(_) | Surface::Torus(_));
                     let apart = (frac - frac.round()).abs() > 1.0e-6;
                     if turned
                         && last.2
                         && apart
                         && let Some(inside) = branched.iter().find(|s| !s.2)
                     {
-                        let above = inside.1 > last.1;
+                        let rise = inside.1 - last.1;
+                        let above = rise > period_v.map_or(0.0, |p| (rise / p).round() * p);
                         let turn = turn_at_pole(last.0, first_pu, above, geometry.sense, None);
                         turns = ((last.0 + turn - first_pu) / p).round();
                     }
