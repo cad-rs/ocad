@@ -4,7 +4,7 @@
 //! the new edge there, from one rail to the other. Where the edge's own faces
 //! come to touch, the strip closes on that point by itself.
 
-use super::classify::{End, Rim, Wall};
+use super::classify::{End, Graze, Rim, Wall};
 use super::sections::Strip;
 use super::*;
 use nalgebra::Matrix3;
@@ -249,7 +249,14 @@ pub(super) fn cut(
         }));
     };
     let spread = spread(strip, if last { 1.0 } else { 0.0 });
-    let cut = through(|s| crossing(strip, wall, last, spread(s)), t)?;
+    let cut = if let Some(graze) = wall.graze {
+        let Some(touch) = touching(strip, wall, last, graze.side as f64) else {
+            return Ok(None);
+        };
+        through(|s| beside(strip, wall, last, spread(s), touch), t)?
+    } else {
+        through(|s| crossing(strip, wall, last, spread(s)), t)?
+    };
     Ok(cut.map(|(curve, rails)| Cut {
         curve: Some(curve),
         rails,
@@ -334,6 +341,49 @@ pub(super) fn spread(strip: &Strip, x: f64) -> impl Fn(f64) -> f64 + use<> {
         let (a, b) = ((0.5 * turn * f).sin(), (0.5 * turn * (1.0 - f)).sin());
         0.5 * (k + a / (a + b))
     }
+}
+
+/// Where the rail at `v` touches an end face that touches the rail's own.
+fn touching(strip: &Strip, end: &Wall, last: bool, v: f64) -> Option<f64> {
+    const STEP: f64 = 1.0e-3;
+    let off = |x: f64| end.beyond(strip.surface.point(x, v).ok()?);
+    let near = strip.stations.iter().map(|station| station.x);
+    let near = near.filter(|x| (*x > 0.5) == last);
+    let (x, _) = near
+        .filter_map(|x| Some((x, off(x)?.abs())))
+        .min_by(|a, b| a.1.total_cmp(&b.1))?;
+    let slope = |x: f64| Some(off(x + STEP)? - off(x - STEP)?);
+    let count = strip.stations.len() as f64;
+    let within = |x: f64| x.clamp(STEP, 1.0 - STEP);
+    let (low, high) = (within(x - 2.0 / count), within(x + 2.0 / count));
+    let sign = slope(high)?.signum();
+    zero(|x| Some(sign * slope(x)?), high, low)
+}
+
+/// Where the strip's line at `v` goes through an end face that one of its
+/// rails touches at `touch`.
+fn beside(strip: &Strip, end: &Wall, last: bool, v: f64, touch: f64) -> Option<(f64, Point3<f64>)> {
+    let Graze { side, short } = end.graze?;
+    let at = |x: f64| {
+        let p = strip.surface.point(x, v).ok()?;
+        Some((end.beyond(p)?, p))
+    };
+    let (off, p) = at(touch)?;
+    if v == side as f64 || off == 0.0 {
+        return Some((touch, p));
+    }
+    let edge = if last { 1.0 } else { 0.0 };
+    let f = |x: f64| Some(at(x)?.0);
+    let x = if short {
+        let stride = (0.5 - edge) / 64.0;
+        let inside = (1..=64)
+            .map(|k| touch + stride * k as f64)
+            .find(|&x| f(x).is_some_and(|off| off <= 0.0))?;
+        zero(f, touch, inside)?
+    } else {
+        zero(f, edge, touch)?
+    };
+    Some((x, at(x)?.1))
 }
 
 /// Where the strip's line at `v` goes through the end face, the first time

@@ -2398,12 +2398,13 @@ fn blend_dispatch_by_shape(
         return blend_planar(body, edges, spec, plan, t);
     }
     // Two rounds of planes meet in the exact curve their cylinders cross in.
-    if edges.len() == 2
-        && matches!(spec, BlendSpec::Fillet { .. })
-        && all_planar(body)
-        && let Ok(result) = blend_planar(body, edges, spec, plan, t)
-    {
-        return Ok(result);
+    if edges.len() == 2 && matches!(spec, BlendSpec::Fillet { .. }) && all_planar(body) {
+        if let Ok(result) = blend_planar(body, edges, spec, plan, t) {
+            return Ok(result);
+        }
+        if let Some(result) = blend_in_turn(body, [edges[0], edges[1]], spec, t) {
+            return Ok(result);
+        }
     }
     // One smooth chain has no corner to patch.
     let one_chain = edges.len() > 1 && {
@@ -2441,6 +2442,28 @@ fn blend_dispatch_by_shape(
     blend_planar_or_edge_cut(body, edges, spec, plan, t)
 }
 
+/// Two edges of one corner rounded one after the other, the second up to the
+/// round along the first. Where their walls lean apart the rounds end at
+/// unlike heights on the edge between them, and the lower one has to be last.
+fn blend_in_turn(body: &Body, edges: [EdgeId; 2], spec: BlendSpec, t: &Tolerances) -> Option<Body> {
+    let ends = |edge| [body.topo().edge_start(edge), body.topo().edge_end(edge)];
+    let [mine, theirs] = edges.map(ends);
+    if !mine.iter().any(|end| theirs.contains(end)) {
+        return None;
+    }
+    let [a, b] = edges;
+    [(a, b), (b, a)].into_iter().find_map(|(first, second)| {
+        let one = blend_dispatch(body, &[first], spec, t).ok()?;
+        let geometry = body.edge(second).ok()?;
+        let (from, to) = geometry.range;
+        let left = [0.5, 0.3, 0.7].into_iter().find_map(|part| {
+            let point = geometry.curve.point(from + part * (to - from)).ok()?;
+            ocad_topoalgo::edge_at(&one, point, 10.0 * t.linear).ok()?
+        })?;
+        pipeline::try_open(&one, &[left], spec, None, t).ok()?
+    })
+}
+
 /// Whether the body is one solid of plane faces.
 fn all_planar(body: &Body) -> bool {
     body.topo().len_solids() == 1
@@ -2462,17 +2485,19 @@ fn blend_planar_or_edge_cut(
     match blend_planar(body, edges, spec, plan, t) {
         Ok(result) => Ok(result),
         Err(error) => {
+            // The cutters stop square at the edge's ends.
+            let square = ends_square(body, edges);
+            if !square && let Ok(Some(result)) = pipeline::try_open(body, edges, spec, plan, t) {
+                return Ok(result);
+            }
             if let Ok(Some(result)) = try_blend_planar_edge_cut(body, edges, spec, t) {
                 return Ok(result);
             }
-            // The planar chamfer's cutter stops square at the edge's ends.
-            if ends_square(body, edges) {
+            if square {
                 if let Ok(Some(result)) = try_blend_planar_chamfer_plan(body, edges, spec, plan, t)
                 {
                     return Ok(result);
                 }
-            } else if let Ok(Some(result)) = pipeline::try_open(body, edges, spec, plan, t) {
-                return Ok(result);
             }
             if matches!(error, BlendError::Unsupported(_))
                 && let Ok(Some(result)) = tool::try_blend_by_tool(body, edges, spec, plan, t)
@@ -2485,7 +2510,7 @@ fn blend_planar_or_edge_cut(
 }
 
 /// Whether every face across an end of these straight edges is a plane square
-/// to its edge.
+/// to its edge. Says no where another edge carries one on.
 fn ends_square(body: &Body, edges: &[EdgeId]) -> bool {
     let edge_faces = blend_edge_face_map(body);
     edges.iter().all(|&edge| {
@@ -2504,15 +2529,23 @@ fn ends_square(body: &Body, edges: &[EdgeId]) -> bool {
                 .is_some_and(|normal| normal.cross(&along).norm() <= 1.0e-6),
             _ => false,
         };
-        edge_faces
-            .iter()
-            .filter(|&(&other, _)| {
-                ends.contains(&body.topo().edge_start(other))
-                    || ends.contains(&body.topo().edge_end(other))
-            })
-            .flat_map(|(_, faces)| faces)
-            .filter(|face| !sides.contains(face))
-            .all(square)
+        let carried = edge_faces.iter().any(|(&other, faces)| {
+            other != edge
+                && sides.iter().all(|side| faces.contains(side))
+                && [body.topo().edge_start(other), body.topo().edge_end(other)]
+                    .iter()
+                    .any(|vertex| ends.contains(vertex))
+        });
+        !carried
+            && edge_faces
+                .iter()
+                .filter(|&(&other, _)| {
+                    ends.contains(&body.topo().edge_start(other))
+                        || ends.contains(&body.topo().edge_end(other))
+                })
+                .flat_map(|(_, faces)| faces)
+                .filter(|face| !sides.contains(face))
+                .all(square)
     })
 }
 

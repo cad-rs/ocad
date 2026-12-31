@@ -242,7 +242,7 @@ pub(super) fn assemble(
             else {
                 return Ok(None);
             };
-            let within = if rims.iter().any(|rim| rim.ends_on(edge)) {
+            let within = if rims.iter().any(|rim| rim.may_grow(edge)) {
                 run_on(&geometry.curve, geometry.range, which)
             } else {
                 geometry.range
@@ -1055,6 +1055,37 @@ fn ridden_band(
         .map_err(map_build_error)
 }
 
+/// The cylinder a ball rolls out along a straight edge between planes. What is
+/// built on the solid next comes nearer to its rails on it than on a surface
+/// that stops there.
+fn tube(rim: &Rim, strip: &Strip) -> Option<Surface> {
+    let planes = rim
+        .sides
+        .iter()
+        .all(|side| matches!(side.surface, Surface::Plane(_)));
+    if !planes || strip.flat || rim.ends.is_none() {
+        return None;
+    }
+    let (first, last) = (strip.stations.first()?, strip.stations.last()?);
+    let axis = (last.center - first.center).try_normalize(1.0e-9)?;
+    let radius = (first.contacts[0] - first.center).norm();
+    let middle = strip.surface.point(first.x, 0.5).ok()?;
+    let x = (first.center - middle).try_normalize(1.0e-9)?;
+    let x = (x - axis * x.dot(&axis)).try_normalize(1.0e-9)?;
+    let off = |p: Point3<f64>| {
+        let from = p - first.center;
+        (from - axis * from.dot(&axis)).norm() - radius
+    };
+    let on = strip.stations.iter().all(|station| {
+        [0.0, 0.25, 0.5, 0.75, 1.0].iter().all(|&v| {
+            let point = strip.surface.point(station.x, v);
+            point.is_ok_and(|p| off(p).abs() <= 1.0e-11 * (1.0 + p.coords.norm()))
+        })
+    });
+    let tube = || Cylinder::try_new(first.center, axis, x, axis.cross(&x), radius).ok();
+    on.then(tube).flatten().map(Surface::Cylinder)
+}
+
 /// Adds a strip's face from one edge across it to the next, its outward side
 /// the one its two faces share.
 fn band(
@@ -1072,19 +1103,27 @@ fn band(
     let uses = band_loop(rim, rails, [start, end].map(|end| (end.edge, end.flipped)));
     let (end_edge, end_stops) = (end.edge, end.stops);
     let station = &strip.stations[strip.stations.len() / 2];
-    let (_, du, dv) = strip
-        .surface
-        .point_and_derivatives(station.x, 0.5)
-        .map_err(|_| BlendError::Missing)?;
+    let tube = tube(rim, strip);
+    let (_, du, dv) = match &tube {
+        // Its seam is opposite the strip.
+        Some(tube) => tube.point_and_derivatives(std::f64::consts::PI, 0.0),
+        None => strip.surface.point_and_derivatives(station.x, 0.5),
+    }
+    .map_err(|_| BlendError::Missing)?;
     let shared = rim.sides[0]
         .normal(station.uv[0])
         .zip(rim.sides[1].normal(station.uv[1]))
         .map(|(a, b)| a + b)
         .ok_or(BlendError::Missing)?;
     let sense = du.cross(&dv).dot(&shared) >= 0.0;
+    let exact = tube.is_some();
+    let surface = tube.unwrap_or_else(|| strip.surface.clone());
     let face = builder
-        .add_face(strip.surface.clone(), sense, vec![Loop { uses }], t)
+        .add_face(surface, sense, vec![Loop { uses }], t)
         .map_err(map_build_error)?;
+    if exact {
+        return Ok(face);
+    }
     let mut line = |edge: EdgeId, from: [f64; 2], along: [f64; 2], range, sense| {
         let line = Line2::try_new(from.into(), along.into())
             .map_err(|_| BlendError::Missing)

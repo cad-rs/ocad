@@ -42,6 +42,18 @@ pub(super) struct Wall {
     past: f64,
     /// The end face's edges with the rim's faces, in the order of its sides.
     pub edges: [EdgeId; 2],
+    pub graze: Option<Graze>,
+}
+
+/// An end face that touches one of the rim's faces where the rim ends, as the
+/// round along an edge that met this one does.
+#[derive(Clone, Copy)]
+pub(super) struct Graze {
+    /// The side whose face it touches.
+    pub side: usize,
+    /// Whether the strip ends before the rim does, but on the touched face,
+    /// rather than past it.
+    pub short: bool,
 }
 
 impl Wall {
@@ -60,11 +72,61 @@ impl Wall {
             surface,
             past: 1.0,
             edges,
+            graze: None,
         };
         let step = 1.0e-4 * way.norm();
         let rise = (wall.beyond(point + way * 1.0e-4)? - wall.beyond(point)?) / step;
         wall.past = rise.signum();
         (rise.abs() > 1.0e-3).then_some(wall)
+    }
+
+    /// Reads how the face touches one of the rim's `sides` at `point`, where
+    /// the rim comes to it along the unit `way`. `None` where it does not.
+    fn grazing(
+        &mut self,
+        body: &Body,
+        sides: &[Side; 2],
+        point: Point3<f64>,
+        way: Vector3<f64>,
+        length: f64,
+    ) -> Option<()> {
+        let normal = |surface: &Surface| {
+            let (u, v) = ocad_topoalgo::surface_to_uv(surface, point).ok()?;
+            let (_, du, dv) = surface_partials_extended(surface, u, v).ok()?;
+            du.cross(&dv).try_normalize(1.0e-12)
+        };
+        let mine = normal(&self.surface)?;
+        let touched = |side: &usize| {
+            normal(&sides[*side].surface).is_some_and(|n| n.cross(&mine).norm() < 1.0e-6)
+        };
+        let side = (0..2).find(touched)?;
+        // Which way the end face leaves along the other of the rim's faces.
+        let edge = body.edge(self.edges[1 - side]).ok()?;
+        let [first, last] = [edge.range.0, edge.range.1].map(|s| edge.curve.point(s).ok());
+        let from_start = (first? - point).norm() <= (last? - point).norm();
+        let (at, sign) = if from_start {
+            (edge.range.0, 1.0)
+        } else {
+            (edge.range.1, -1.0)
+        };
+        let leaves = edge.curve.derivative(at).ok()?.try_normalize(1.0e-12)? * sign;
+        let along = leaves.dot(&way);
+        if along.abs() < 0.9 {
+            return None;
+        }
+        self.past = 1.0;
+        let clear = self.beyond(point + way * (0.01 * length))?;
+        if clear.abs() <= 1.0e-9 * length {
+            return None;
+        }
+        let short = along < 0.0;
+        self.past = if short {
+            -clear.signum()
+        } else {
+            clear.signum()
+        };
+        self.graze = Some(Graze { side, short });
+        Some(())
     }
 
     /// How far a point stands past the end face.
@@ -330,7 +392,7 @@ impl Rim {
             } else {
                 self.pieces.first()
             };
-            let Some(wall) = &end.wall else {
+            let Some(wall) = end.wall.as_ref().filter(|wall| wall.graze.is_none()) else {
                 return false;
             };
             let across = piece.and_then(|piece| piece.at(at)).and_then(|(p, along)| {
@@ -378,6 +440,14 @@ impl Rim {
     /// Whether the edge is one of the rim's, or ends on it.
     pub fn touches(&self, edge: EdgeId) -> bool {
         self.has(edge) || self.spokes.iter().any(|spoke| spoke.edge == edge) || self.ends_on(edge)
+    }
+
+    /// Whether the edge is one an end face meets the rim's faces in, where the
+    /// strip may end past the rim.
+    pub fn may_grow(&self, edge: EdgeId) -> bool {
+        let past = |wall: &Wall| wall.graze.is_some_and(|graze| !graze.short);
+        let mut walls = self.walls().filter(|wall| !past(wall));
+        walls.any(|wall| wall.edges.contains(&edge))
     }
 
     /// Whether the edge is one an end face meets the rim's faces in.
@@ -638,6 +708,7 @@ fn end_at(
         surface: geometry.surface.clone(),
         past: 1.0,
         edges: [a, b],
+        graze: None,
     });
     Ok(Some(End {
         vertex,
@@ -824,10 +895,16 @@ fn rim_from(
             let rise = end.beyond(point + step)? - end.beyond(point)?;
             Some(rise / step.norm()).filter(|rise| rise.abs() > 1.0e-3)
         });
-        let Some(rise) = rise else {
+        if let Some(rise) = rise {
+            end.past = rise.signum();
+            continue;
+        }
+        let read = way.and_then(|(point, step)| {
+            end.grazing(body, &rim.sides, point, step.normalize(), length)
+        });
+        if read.is_none() {
             return Ok(Walk::Unread);
-        };
-        end.past = rise.signum();
+        }
     }
     Ok(Walk::Whole(Box::new(rim)))
 }

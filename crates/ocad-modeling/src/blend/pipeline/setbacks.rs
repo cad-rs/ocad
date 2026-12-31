@@ -102,9 +102,11 @@ pub(super) fn crosses(
     strip: &Strip,
     bites: &[Bite],
 ) -> Result<bool, BlendError> {
+    let swallows =
+        |&q: &Point3<f64>| strip.swallows(q) && !(rim.ends.is_some() && strip.ends_before(q));
     for edge in (0..body.topo().len_edges() as u32).map(EdgeId) {
         let known = rim.touches(edge) || bites.iter().any(|bite| bite.touches(edge));
-        if !known && edge_points(body, edge)?.iter().any(|&q| strip.swallows(q)) {
+        if !known && edge_points(body, edge)?.iter().any(swallows) {
             return Ok(true);
         }
     }

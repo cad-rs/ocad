@@ -102,7 +102,7 @@ pub(super) struct Station {
     pub contacts: [Point3<f64>; 2],
     /// The ball's centre; the chord's middle for a chamfer; the corner of the
     /// two contacts' tangents for a conic.
-    center: Point3<f64>,
+    pub center: Point3<f64>,
 }
 
 /// A rim's strip: `u` runs once round the rim, or over an open one's reach,
@@ -175,6 +175,14 @@ impl Strip {
             let (s, t) = parts(q - hub, a - hub, b - hub);
             s > 0.0 && t > 0.0 && (q - hub).norm() > (a - hub).norm()
         })
+    }
+
+    /// Whether `q` is past an end of the strip.
+    pub fn ends_before(&self, q: Point3<f64>) -> bool {
+        let far = |k: &usize| (q - self.stations[*k].edge_point).norm_squared();
+        let last = self.stations.len() - 1;
+        let nearest = (0..=last).min_by(|a, b| far(a).total_cmp(&far(b)));
+        nearest.is_some_and(|k| k == 0 || k == last)
     }
 
     /// [`Self::swallows`], between the strip's ends and no farther out than
@@ -435,6 +443,10 @@ pub(super) fn run_past_ends(rim: &mut Rim, size: Size) -> Option<()> {
             continue;
         };
         let out = if k == 0 { -stride } else { stride };
+        if end.graze.is_some_and(|graze| graze.short) {
+            span[k] += 2.0 * out;
+            continue;
+        }
         let mut seed = opening(rim, size, span[k])?;
         let mut clear = false;
         for _ in 0..64 {
