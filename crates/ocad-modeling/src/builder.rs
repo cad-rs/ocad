@@ -1804,6 +1804,33 @@ fn is_internal_face_edge(
     let tangent = deriv / len;
     let tangent_for = |dir: bool| if dir { tangent } else { -tangent };
     let base_tangent = tangent_for(f1_dir);
+    // Where the faces part clearly at the edge itself, their tangent planes
+    // there say which comes first. A step off the edge, as wide as its
+    // tolerance, bends by more than thin faces part.
+    let into = |def: &FaceDef, flip: bool, dir: bool| {
+        let normal = face_normal_at_edge(body, def, flip, edge, t_param)?;
+        normal.cross(&tangent_for(dir)).try_normalize(1.0e-14)
+    };
+    if let (Some(first), Some(second), Some(between)) = (
+        into(def_f1, f1.flip, f1_dir),
+        into(def_f2, f2.flip, f2_dir),
+        into(def_cand, candidate.flip, cand_dir),
+    ) && let Some(normal) = face_normal_at_edge(body, def_f1, f1.flip, edge, t_param)
+        && let Some(axis) = normal.cross(&first).try_normalize(1.0e-14)
+    {
+        const CLEAR: f64 = 1.0e-3;
+        let turn = |way| angle_with_ref(first, way, axis).rem_euclid(std::f64::consts::TAU);
+        let (reached, whole) = (turn(between), turn(second));
+        let clear = |a: f64, b: f64| (a - b).abs() > CLEAR;
+        if [0.0, whole, std::f64::consts::TAU]
+            .iter()
+            .all(|&other| clear(reached, other))
+            && clear(whole, 0.0)
+            && clear(whole, std::f64::consts::TAU)
+        {
+            return u8::from(reached < whole);
+        }
+    }
     let entries = [(candidate, def_cand, cand_dir), (f2, def_f2, f2_dir)];
     let (dt3d, small_faces) = min_step_3d(body, faces, f1, edge, &[candidate, f2], p, memo);
     let bounds_f1 = match memo_face_uv_bounds(memo, body, def_f1, f1.face, f1.flip) {

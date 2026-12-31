@@ -1197,6 +1197,129 @@ pub fn march_imp_param(
     march_imp_param_in(imp, ps, t, None)
 }
 
+/// The samples of a polyline, and between them the places where `value` turns
+/// back having passed zero: a section that dips over the line and returns
+/// within one step changes no sign from sample to sample.
+fn with_turns(
+    samples: Vec<(f64, f64)>,
+    value: impl Fn((f64, f64)) -> Option<f64>,
+) -> Vec<(f64, f64)> {
+    const PHI: f64 = 0.618_033_988_749_894_9;
+    const STEPS: usize = 40;
+    let values: Vec<Option<f64>> = samples.iter().map(|&at| value(at)).collect();
+    let between =
+        |a: (f64, f64), b: (f64, f64), s: f64| (a.0 + (b.0 - a.0) * s, a.1 + (b.1 - a.1) * s);
+    // The place of the least value towards zero between two samples, if it
+    // lies beyond.
+    let turn = |k: usize, side: f64| -> Option<(f64, f64)> {
+        let reach = |s: f64| {
+            value(between(samples[k], samples[k + 1], s)).map_or(f64::INFINITY, |f| side * f)
+        };
+        let (mut lo, mut hi) = (0.0, 1.0);
+        for _ in 0..STEPS {
+            let (m1, m2) = (hi - PHI * (hi - lo), lo + PHI * (hi - lo));
+            let (f1, f2) = (reach(m1), reach(m2));
+            if f1.min(f2) < 0.0 {
+                let s = if f1 < f2 { m1 } else { m2 };
+                return Some(between(samples[k], samples[k + 1], s));
+            }
+            if f1 < f2 {
+                hi = m2;
+            } else {
+                lo = m1;
+            }
+        }
+        None
+    };
+    let mut out = Vec::with_capacity(samples.len());
+    for (k, &sample) in samples.iter().enumerate() {
+        out.push(sample);
+        let (Some(here), Some(&Some(next))) = (values[k], values.get(k + 1)) else {
+            continue;
+        };
+        if here * next <= 0.0 {
+            continue;
+        }
+        // Only next to a sample nearer zero than its neighbours.
+        let nearest = |i: usize| {
+            let size = |i: usize| values.get(i).copied().flatten().map(f64::abs);
+            let own = size(i).unwrap_or(f64::INFINITY);
+            [i.checked_sub(1), Some(i + 1)]
+                .into_iter()
+                .flatten()
+                .all(|other| size(other).is_none_or(|other| other >= own))
+        };
+        if nearest(k) || nearest(k + 1) {
+            out.extend(turn(k, here.signum()));
+        }
+    }
+    out
+}
+
+/// The other parameters of a point on the border of a surface's window, where
+/// the surface closes on itself along that border but reports no period.
+fn seam_images(ps: &dyn ParamSurface, seed: [f64; 2], tolerance: f64) -> Vec<[f64; 2]> {
+    let window = ps.window();
+    let Ok(here) = ps.point(seed[0], seed[1]) else {
+        return Vec::new();
+    };
+    let sides = [(0, window.0, ps.u_period()), (1, window.1, ps.v_period())];
+    let mut images = Vec::new();
+    for (axis, (lo, hi), period) in sides {
+        let near = 1.0e-9 * (hi - lo);
+        if period.is_some() || !near.is_finite() || near <= 0.0 {
+            continue;
+        }
+        let across = if (seed[axis] - lo).abs() <= near {
+            hi
+        } else if (seed[axis] - hi).abs() <= near {
+            lo
+        } else {
+            continue;
+        };
+        let mut image = seed;
+        image[axis] = across;
+        if ps
+            .point(image[0], image[1])
+            .is_ok_and(|there| (there - here).norm() <= tolerance)
+        {
+            images.push(image);
+        }
+    }
+    images
+}
+
+/// A point of the section a little way into the window from a seed on its
+/// border.
+fn way_in(
+    view: &ImplicitView<'_>,
+    ps: &dyn ParamSurface,
+    seed: [f64; 2],
+    tolerance: f64,
+) -> Option<Point3<f64>> {
+    const REACH: f64 = 0.02;
+    let window = ps.window();
+    let spans = [window.0.1 - window.0.0, window.1.1 - window.1.0];
+    let (_, gu, gv, ..) = level(view, ps, seed[0], seed[1])?;
+    let along = [gv, -gu];
+    let share = (along[0] / spans[0]).abs().max((along[1] / spans[1]).abs());
+    if !share.is_finite() || share <= 0.0 {
+        return None;
+    }
+    [REACH / share, -REACH / share]
+        .into_iter()
+        .find_map(|step| {
+            let mut at = [seed[0] + step * along[0], seed[1] + step * along[1]];
+            let inside = at[0] >= window.0.0
+                && at[0] <= window.0.1
+                && at[1] >= window.1.0
+                && at[1] <= window.1.1;
+            (inside && level_correct(view, ps, &mut at, &window, tolerance, false))
+                .then(|| ps.point(at[0], at[1]).ok())
+                .flatten()
+        })
+}
+
 /// [`march_imp_param`] with an optional implicit-carrier UV window (flat
 /// `(u1, u2, v1, v2)`): window borders lying strictly inside the
 /// parametric patch are emitted as region-boundary curves when the two
@@ -1368,7 +1491,9 @@ pub fn march_imp_param_in(
         out
     };
     for arc in &arcs {
-        let pts = resample_arc(arc);
+        let pts = with_turns(resample_arc(arc), |(u, v)| {
+            implicit_value_at(&view, ps, u, v).map(|(f, _)| f)
+        });
         if pts.len() < 2 {
             continue;
         }
@@ -1516,6 +1641,20 @@ pub fn march_imp_param_in(
             push_seed(m);
         }
     }
+    // Where the surface closes on itself without saying so, the section goes on
+    // from the other side of the seam.
+    let images: Vec<[f64; 2]> = seeds
+        .iter()
+        .flat_map(|&seed| seam_images(ps, seed, tol_point))
+        .collect();
+    for image in images {
+        if seeds
+            .iter()
+            .all(|q| (q[0] - image[0]).abs() > seed_du || (q[1] - image[1]).abs() > seed_dv)
+        {
+            seeds.push(image);
+        }
+    }
     if seeds.is_empty() && boundary_curves.is_empty() {
         return Ok(SurfacePairResult::Empty);
     }
@@ -1579,7 +1718,14 @@ pub fn march_imp_param_in(
                 continue;
             }
         }
-        if lines_hit(&lines, &indices, seed_point, wu.max(wv) * 2.0e-3) {
+        // A seed on a seam lies on the end of a line that came to the seam from
+        // the other side; what counts there is the way into the surface.
+        let floor = wu.max(wv) * 2.0e-3;
+        if lines_hit(&lines, &indices, seed_point, floor)
+            && (seam_images(ps, *seed, tol_point).is_empty()
+                || way_in(&view, ps, *seed, tol_point)
+                    .is_none_or(|inside| lines_hit(&lines, &indices, inside, floor)))
+        {
             continue;
         }
         let mut forward = Vec::new();

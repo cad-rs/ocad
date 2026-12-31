@@ -2492,18 +2492,14 @@ fn blend_in_turn(body: &Body, edges: [EdgeId; 2], spec: BlendSpec, t: &Tolerance
     }
     let [a, b] = edges;
     [(a, b), (b, a)].into_iter().find_map(|(first, second)| {
-        eprintln!("TURN {first:?} {second:?}");
         let one = blend_dispatch(body, &[first], spec, t).ok()?;
-        eprintln!("TURN one done");
         let geometry = body.edge(second).ok()?;
         let (from, to) = geometry.range;
         let left = [0.5, 0.3, 0.7].into_iter().find_map(|part| {
             let point = geometry.curve.point(from + part * (to - from)).ok()?;
             ocad_topoalgo::edge_at(&one, point, 10.0 * t.linear).ok()?
         })?;
-        let r = pipeline::try_open(&one, &[left], spec, None, t);
-        eprintln!("TURN two {:?}", r.as_ref().map(|r| r.is_some()));
-        r.ok()?
+        pipeline::try_open(&one, &[left], spec, None, t).ok()?
     })
 }
 
@@ -2530,7 +2526,6 @@ fn blend_planar_or_edge_cut(
         Err(error) => {
             // The cutters stop square at the edge's ends.
             let square = ends_square(body, edges);
-            eprintln!("SQUARE {square}");
             if !square && let Ok(Some(result)) = pipeline::try_open(body, edges, spec, plan, t) {
                 return Ok(result);
             }

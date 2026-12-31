@@ -2752,16 +2752,9 @@ fn resolve_corner_mitre(
                 // projection (the reference seeds the vertex from the
                 // shared vertex's data) and refine the crossing by Newton —
                 // the same discipline as the wall-cap edge sections.
-                let Some(uv) = cap.uv_of(source_point) else {
-                    eprintln!("debug: seed uv_of failed");
-                    return None;
-                };
-                let Some((foot, _)) =
-                    cap.crossing_with_ruling(&ruling, source_point, uv, tolerances.linear * 256.0)
-                else {
-                    eprintln!("debug: seed crossing failed");
-                    return None;
-                };
+                let uv = cap.uv_of(source_point)?;
+                let (foot, _) =
+                    cap.crossing_with_ruling(&ruling, source_point, uv, tolerances.linear * 256.0)?;
                 // Every incident cap must agree on the vertex (the
                 // section network's connexity gate).
                 match resolved {

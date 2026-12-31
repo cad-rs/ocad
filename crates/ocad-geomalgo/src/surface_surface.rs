@@ -2262,8 +2262,12 @@ fn sphere_sphere(
         return SurfacePairResult::Empty;
     }
     let dir = d_vec / d;
+    // What the rounding of the centers adds to a touch would open it into a
+    // circle as wide as its root.
+    let rounding =
+        8.0 * f64::EPSILON * (s1.center().coords.norm() + s2.center().coords.norm() + r1 + r2);
     let t_internal = r_max - d - r_min;
-    if t_internal >= 0.0 && t_internal <= t.linear {
+    if t_internal >= -rounding && t_internal <= t.linear {
         let along = if r1 == r_max {
             (r1 + (r2 + d)) * 0.5
         } else {
@@ -2277,7 +2281,7 @@ fn sphere_sphere(
     let mut alpha = 0.5 * (r1 * r1 - r2 * r2 + d * d) / d;
     let beta_sq = r1 * r1 - alpha * alpha;
     let beta = if beta_sq > 0.0 { beta_sq.sqrt() } else { 0.0 };
-    if beta <= 1.0e-9 {
+    if beta <= 1.0e-9 || d >= r1 + r2 - rounding {
         alpha = (r1 + (d - r2)) * 0.5;
         return SurfacePairResult::Points(vec![s1.center() + dir * alpha]);
     }
@@ -2948,13 +2952,20 @@ fn cycy_branch_spline(
     s0: f64,
     s1: f64,
     scale: f64,
+    tolerance: f64,
 ) -> Option<SectionCurve> {
+    // A finer aim runs out of samples halfway through a refinement, and what
+    // it leaves is worse.
+    const FINEST: f64 = 1.0e-8;
     // Trimmed edges end on the fit, so their gaps at a vertex are its error:
-    // a tenth of the nanometre the checker allows a unit-sized face.
+    // a tenth of the nanometre the checker allows a unit-sized face, and
+    // well within the tolerance however large the cylinders are.
     // Far from the origin the points themselves are rounded more coarsely
     // than that, and a finer fit would follow the rounding.
     let far = eval(s0)?.coords.amax();
-    let target = (1.0e-10 * (1.0 + scale)).max(32.0 * f64::EPSILON * far);
+    let target = (1.0e-10 * (1.0 + scale))
+        .min((0.1 * tolerance).max(FINEST))
+        .max(32.0 * f64::EPSILON * far);
     let (tau0, tau1) = (map.tau(s0), map.tau(s1));
     let at = |tau: f64| eval(map.angle(tau).clamp(s0, s1));
     let homogeneous =
@@ -3035,7 +3046,7 @@ fn cycy_branch_spline(
 fn cylinder_cylinder_general(
     c1: &Cylinder,
     c2: &Cylinder,
-    _t: &Tolerances,
+    t: &Tolerances,
     win_a: Option<(f64, f64, f64, f64)>,
     win_b: Option<(f64, f64, f64, f64)>,
 ) -> Option<SurfacePairResult> {
@@ -3217,7 +3228,8 @@ fn cylinder_cylinder_general(
                     }
                     Some(a_cyl.point(u, v1))
                 };
-                if let Some(curve) = cycy_branch_spline(&point_eval, &map, s0, s1, scale) {
+                if let Some(curve) = cycy_branch_spline(&point_eval, &map, s0, s1, scale, t.linear)
+                {
                     curves.push(curve);
                 }
             }
