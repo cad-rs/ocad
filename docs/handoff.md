@@ -28,12 +28,17 @@
 
 - 一步之内的两个交点, 远离原点的切点 (`ef.rs`). 门禁已通过.
 
-## 本批 (§238)
+## 已推送 (§238), `7549ca4`
 
 - 清掉了 `5a57f17` 误带入库的调试打印 (`blend.rs`, `offset/mod.rs`). 门禁已通过.
 - 漏掉的交线: 闭合面接缝另一侧的半圈, 边界上一步之内的两次穿越, 大圆柱交线的拟合精度, 两球相切的舍入, 棱旁各面的次序. 全部 4575 例未通过的由 194 降到 187, 无退步.
-- 按类: 圆角约占一半. 缝隙类 (`slight-chain-kinks` 20, `every-edge-of-a-curved-solid` 12, `spline-walls-at-a-sharp-corner` 4 等) 留给统一的容差策略.
-- 下一步: `slight-chain-kinks` 中的 `7d0684f4` 与 `b61e1992` 缝隙有 0.9 与 1.3 mm, 是正确性错误; 其后是下表的功能缺口, 以及 §238 末尾列出的三处漏交.
+
+## 本批 (§239)
+
+- 收口弧不在第三个面上的圆角先交流水线, 都答不了才退回旧结果 (仍不报错, 见 §239 的未做); 曲面墙的棱柱可以全部倒圆 (`every-edge-of-a-curved-solid` 全族通过).
+- 门禁已通过. 圆角与倒角 1768 例, 未通过的由 110 降到 96, 无退步; 连同其余三类 (未重跑, 上次 77 例) 约 173 例.
+- 下一步: 下表的功能缺口, 以及 §238 末尾列出的三处漏交. 缝隙类 (`slight-chain-kinks` 18, `spline-walls-at-a-sharp-corner` 4 等) 留给统一的容差策略.
+- 内存 32 GB 的机器上不要同时跑门禁和套件: 曾因内存不足双双被停.
 
 ## 剩下的功能缺口 (圆角与倒角)
 
@@ -47,7 +52,7 @@
 | `post-sunk-into-a-leaning-wall`, `post-hole-in-a-leaning-wall` | 2 + 2 | 斜墙: 两条带在折痕上高度不同, 斜接只会收于同一点 (`vertices.rs` 的 `mitre`) |
 | `rides-a-rim-along-its-edge` | 3 | 另一条棱穿过圆角 |
 
-其余多为缝隙类: `slight-chain-kinks` 28, `every-edge-of-a-curved-solid`, `spline-walls-at-a-sharp-corner`, `rim-round-ending-at-a-cusp`, 以及 `helical-sweep`, `revolve`, `long-chains`.
+其余多为缝隙类: `slight-chain-kinks` 18, `spline-walls-at-a-sharp-corner`, `rim-round-ending-at-a-cusp`, 以及 `helical-sweep`, `revolve`, `long-chains`.
 
 ## 怎样重跑
 

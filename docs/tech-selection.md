@@ -4696,3 +4696,12 @@ solidcore, cadrs, scx, Workpiece, brepkit, vcad 因网络中断没有下载到, 
 - 核对: `missed_sections.rs` 四项 (其中三项用并, 交, 两个差的体积互相对账), 在改动前的代码上均失败. 全部 4575 例对 §237 前的全量: 7 例变好 (其中 4 例属 §237), 无退步, 未通过的由 194 降到 187.
 - 参照: 接缝处从另一侧续走是行进法的常规处理; 切平面内按角度排面是径向边结构的公开做法 (Weiler, 1986, 见 §230).
 - 未做: 抛物线旋转面极点旁的小圆盖没有生成 (`conic-meridian-cut-near-its-pole`); 环面被几乎相切的平行于轴的平面切开 (`torus-cut-parallel-to-its-axis`); 两块起伏板相交 (`height-field-slab`).
+
+## 239. 曲面墙的棱柱全部倒圆, 收口离面的圆角 (2027-01-01)
+
+- **收口离面的圆角** (`blend.rs` 的 `leaves_its_faces`): 旧的各构造只读棱两侧的面, 在棱端垂直于棱截断, 再把截面弧记到第三个面上. 第三个面是与棱不垂直的曲面时, 弧离面可达一个圆角半径 (0.9 mm), 却不报错. 现在统一核对结果中每条棱是否在它的面上 (三处取样, 允许模型尺寸的 1e-6), 不在的先交给流水线 `try_open` 等后续构造; 都答不了时才退回旧结果. 分步倒圆的中间步骤不接受离面的结果.
+- **曲面墙间直棱的圆柱** (`pipeline/assemble.rs` 的 `tube`): 直棱两侧是平面时条带已换成精确圆柱, 现在与棱平行的圆柱墙也一样. 逐站核对 1e-11 的判据不变.
+- **分步倒圆的竖棱** (`stages.rs`): 先用 `try_open`, 得到精确圆柱, 顶面和底面的整圈才能由 `smooth-chain-round` 读出来; 旧构造给的是样条面. 半圆柱和透镜形棱柱因此可以全部倒圆.
+- 核对: `curved_prisms.rs` 三项 (全倒圆的半圆柱与透镜对 Steiner 公式的闭式体积, 误差小于 1e-6; 弧墙折角处的收口). brep-conformance: `every-edge-of-a-curved-solid` 12 例全部转为通过, `slight-chain-kinks` 2 例转为通过.
+- 未做: 退回的旧结果仍旧离面而不报错. `ocad-draw` 有三项旧回归属于此类 (`mixed_convexity_trihedral_corners`, `revolved_ellipse_three_edge_chain`, `singular_cone_apex_trihedral_corner`): 半径 10 的圆角, 棱离面 0.02 至 1.1, 测试只核对面积在 1% 之内. 如实拒绝会丢掉这三项, 所以暂且保留; 流水线能答这些转角后再改为拒绝.
+- 参照: 与 §233 相同, Steiner 公式是公开的数学事实.

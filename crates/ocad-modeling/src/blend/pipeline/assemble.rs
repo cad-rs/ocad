@@ -1055,19 +1055,23 @@ fn ridden_band(
         .map_err(map_build_error)
 }
 
-/// The cylinder a ball rolls out along a straight edge between planes. What is
-/// built on the solid next comes nearer to its rails on it than on a surface
-/// that stops there.
+/// The cylinder a ball rolls out along a straight edge between walls that run
+/// along it. What is built on the solid next comes nearer to its rails on it
+/// than on a surface that stops there.
 fn tube(rim: &Rim, strip: &Strip) -> Option<Surface> {
-    let planes = rim
-        .sides
-        .iter()
-        .all(|side| matches!(side.surface, Surface::Plane(_)));
-    if !planes || strip.flat || rim.ends.is_none() {
+    if strip.flat || rim.ends.is_none() {
         return None;
     }
     let (first, last) = (strip.stations.first()?, strip.stations.last()?);
     let axis = (last.center - first.center).try_normalize(1.0e-9)?;
+    let straight = rim.sides.iter().all(|side| match &side.surface {
+        Surface::Plane(_) => true,
+        Surface::Cylinder(wall) => wall.axis().cross(&axis).norm() <= 1.0e-12,
+        _ => false,
+    });
+    if !straight {
+        return None;
+    }
     let radius = (first.contacts[0] - first.center).norm();
     let middle = strip.surface.point(first.x, 0.5).ok()?;
     let x = (first.center - middle).try_normalize(1.0e-9)?;

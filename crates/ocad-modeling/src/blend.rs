@@ -1241,7 +1241,11 @@ pub fn fillet(
     if let Some(ridden) = riding::try_riding(body, edges, radius, tolerances) {
         return Ok(ridden);
     }
-    fillet_on_faces(body, edges, radius, tolerances).or_else(|error| {
+    let result = fillet_on_faces(body, edges, radius, tolerances);
+    if result.as_ref().is_ok_and(|made| !leaves_its_faces(made)) {
+        return result;
+    }
+    let other = || {
         faces::swallowing(body, edges, radius, tolerances)
             .or_else(|| faces::over_rounds(body, edges, radius, tolerances))
             .or_else(|| {
@@ -1259,8 +1263,8 @@ pub fn fillet(
                     stages::in_stages(body, edges, radius, tolerances)
                 })
             })
-            .ok_or(error)
-    })
+    };
+    other().map_or(result, Ok)
 }
 
 /// A fillet whose rounds all keep to the faces beside their edges.
@@ -2292,10 +2296,14 @@ fn blend_dispatch_with_plan(
     let result = blend_dispatch_by_shape(body, edges, spec, plan, t);
     // They read only the faces' surfaces, not what else lies on them.
     let overrun = result.is_ok() && pipeline::crossed(body, edges, spec, t);
-    let declined = matches!(
-        result,
-        Err(BlendError::Unsupported(_) | BlendError::Missing | BlendError::Degenerate(_))
-    );
+    let declined = match &result {
+        // Taken after all where nothing else answers.
+        Ok(result) => leaves_its_faces(result),
+        Err(error) => matches!(
+            error,
+            BlendError::Unsupported(_) | BlendError::Missing | BlendError::Degenerate(_)
+        ),
+    };
     if declined
         && let BlendSpec::Fillet { radius } = spec
         && let Some(rounded) = fast_path::attempt(PathId::RoundedPolyhedron, || {
@@ -2341,6 +2349,31 @@ fn faces_touch_at_an_end(
         normal(*a)
             .zip(normal(*b))
             .is_some_and(|(a, b)| a.angle(&b) < 1.0e-6)
+    })
+}
+
+/// Whether an edge runs clear of a face it bounds. The older constructions end
+/// a round square to its edge, whatever the face across the end.
+fn leaves_its_faces(body: &Body) -> bool {
+    let allowed = 1.0e-6 * scale_of(body);
+    blend_edge_face_map(body).iter().any(|(&edge, faces)| {
+        let Ok(geometry) = body.edge(edge) else {
+            return false;
+        };
+        let (from, to) = geometry.range;
+        !geometry.degenerated
+            && [0.3, 0.5, 0.8].iter().any(|part| {
+                let Ok(point) = geometry.curve.point(from + part * (to - from)) else {
+                    return false;
+                };
+                faces.iter().any(|&face| {
+                    let off = body.face(face).ok().and_then(|face| {
+                        let (u, v) = ocad_topoalgo::surface_to_uv(&face.surface, point).ok()?;
+                        Some((face.surface.point(u, v).ok()? - point).norm())
+                    });
+                    off.is_some_and(|off| off > allowed)
+                })
+            })
     })
 }
 

@@ -34,14 +34,26 @@ pub(super) fn in_stages(
     for places in uprights.iter().filter(|places| !places.is_empty()) {
         let edges = places.iter().map(|&place| found_at(&made, place, t));
         let edges = edges.collect::<Option<Vec<_>>>()?;
-        made = fillet_on_faces(&made, &edges, radius, t).ok()?;
+        // Its strips along straight walls are exact cylinders, which the loops
+        // round the caps are read from.
+        let open = pipeline::try_open(&made, &edges, BlendSpec::Fillet { radius }, None, t);
+        made = match open {
+            Ok(Some(open)) => open,
+            _ => cleanly(&made, &edges, radius, t)?,
+        };
     }
     for (cap, _) in caps {
         let cap = same_plane(body, cap, &made, t).ok()??;
         let rim: Vec<EdgeId> = outline(&made, cap)?.iter().map(|use_| use_.edge).collect();
-        made = fillet_on_faces(&made, &rim, radius, t).ok()?;
+        made = cleanly(&made, &rim, radius, t)?;
     }
     Some(made)
+}
+
+/// One stage, where its rounds end on the faces they meet.
+fn cleanly(body: &Body, edges: &[EdgeId], radius: f64, t: &Tolerances) -> Option<Body> {
+    let made = fillet_on_faces(body, edges, radius, t).ok()?;
+    (!leaves_its_faces(&made)).then_some(made)
 }
 
 /// The one loop of a face.
