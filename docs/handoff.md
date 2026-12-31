@@ -6,11 +6,15 @@
 
 - `d8080a8` 及以前: 带空腔的圆角, 分步倒圆的 L 形棱柱, 接到前一条圆角的收尾等 (`tech-selection.md` §231 至 §233).
 
-## 本批 (§234)
+## 已推送 (§234), `aea9f30`
 
 - 凸凹翻转的棱 (`blend/pipeline/flips.rs`), 收口条带的面积 (`measure.rs` 的 `collapsed_side`), 曲面旁的 G2 圆角 (`sections.rs` 的 `bend`).
 - 套件对照: 圆角, 倒角, 修改三类 11 例变好, 无退步; 这三类共 2520 例, 还有 142 例未过.
 - 门禁 (`cargo xtask ci`) 已通过.
+
+## 本批 (§235)
+
+- 越过窄倒角的填角 (`blend/run_on.rs`), 删面时椭圆柱与椭球的续接 (`delete_conics.rs`), 保留面自成实体的捷径 (`delete.rs`). 套件 10 例变好.
 
 ## 进行中: 会话容差的对照实验
 
@@ -24,9 +28,7 @@
 | 测试 | 例数 | 现象 |
 |---|---|---|
 | `down-the-crease-of-two-earlier-rounds` | 7 | 折痕圆角半径等于或大于旧圆角 |
-| `delete-faces-closing-past-their-edges` | 6 | 邻面不是解析曲面 |
 | `three-radii-at-a-corner` | 5 | 转角面内有折痕 |
-| `ends-against-a-narrow-corner-chamfer` | 4 | 边线越过整条窄倒角 |
 | `crowned-bar-on-a-hub` | 4 | 内外判定不符 |
 | `posts-on-a-ball` | 3 + 2 | 不等半径在立柱转角相遇; 冠面上的叶片倒角 |
 | `foot-through-a-valley-round` | 3 | 少数采样点位置不符 |

@@ -242,8 +242,8 @@ pub fn move_faces(
 /// Takes `faces` out of a solid and closes the gap by running the faces
 /// round them on along their own surfaces until they meet (O-604).
 ///
-/// The faces beside the deleted ones are planes, cylinders, cones, spheres
-/// or tori. Refused where they do not close the gap by themselves.
+/// The faces beside the deleted ones are planes, cylinders, cones, spheres,
+/// tori, spheroids or elliptic cylinders. Refused where they do not close the gap by themselves.
 pub fn delete_faces(
     body: &Body,
     faces: &[FaceId],

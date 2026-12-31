@@ -4652,3 +4652,12 @@ solidcore, cadrs, scx, Workpiece, brepkit, vcad 因网络中断没有下载到, 
 - 核对: `turning_and_smooth.rs`: 翻转一例绕 x 轴转半圈后实体与空气互换, 体积恰为 4000; G2 一例量条带两端的曲率, 球面一侧为 1/R, 平面一侧为零. brep-conformance: `convexity-flips-along-an-edge` 4 例, `posts-on-a-ball` 的 `fillet_g2` 4 例转为通过.
 - 参照: 端点曲率公式是有理 Bézier 曲线的教科书结果 (Farin). 在切点分棱未查到可对照的实现, 以对称性给出的精确体积为准.
 - 未做: 棱上有两个以上切点.
+
+## 235. 越过窄倒角的填角, 椭圆柱与椭球的续接 (2026-12-31)
+
+- **没入墙中的填角** (`blend/run_on.rs`, 登记为 `round-into-walls`): 凹腔底边的端头是一个比圆角还窄的倒角时, 条带越过整条邻边, `blend_planar` 拒绝. 改为沿棱拉伸圆角截面 (两接触点, 棱, 弧), 两端延长到截面完全在材料之内, 再并进实体: 倒角面与其后的端墙自会把它裁好. 延长量取自各顶点沿棱的投影中第一个使截面整个没入的位置; 沿途两接触线必须始终贴着材料, 否则不答. 只在通用算法拒绝之后尝试.
+- **椭圆柱与椭球** (`delete_conics.rs`): 删面续接以前只认平面, 圆柱, 圆锥, 球, 环. 拉伸面和旋转面的母线若是椭圆的一部分 (最小二乘拟合, 残差不超过 1e-10), 就换成整椭圆, 得到有符号的一阶距离和一个实心工具体. 正球按圆弧旋转, 得到球面.
+- **保留面自成封闭实体** (`delete.rs` 的 `bounds_alone`, 登记为 `gap-filled-whole`): 各邻面围成的区域若是单个连通实体, 而且每个保留面的采样点都在它的边界上, 它就是答案, 不再减去原体再并回. 椭圆柱的工具体与原面重合而参数化不同, 走通用的布尔会超过 60 秒.
+- 核对: `flush_ends.rs` 按离侧墙的深度逐片积分; `deleted_faces.rs` 对椭圆柱与两种椭球的闭式体积; `cargo xtask paths` 新增 `round-past-a-chamfer` 与 `delete-a-flat`. brep-conformance: `ends-against-a-narrow-corner-chamfer` 4 例, `delete-faces-closing-past-their-edges` 6 例转为通过, 删面各族无退步.
+- 参照: 邻面续接的做法来自 springrep (见 `delete.rs` 的文件头), 它也只认解析曲面; 椭圆部分是在其上的扩展. 填角没入墙中未查到可对照的实现, 期望行为取自 brep-conformance 的真值.
+- 未做: 母线是抛物线, 双曲线或一般样条的邻面.

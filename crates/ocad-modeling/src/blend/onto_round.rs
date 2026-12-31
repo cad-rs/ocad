@@ -213,7 +213,7 @@ fn section(
     Some((profile, [first, last]))
 }
 
-fn trimmed(basis: Curve2, end: f64) -> Curve2 {
+pub(super) fn trimmed(basis: Curve2, end: f64) -> Curve2 {
     Curve2::Trimmed(Box::new(TrimmedCurve2 {
         basis,
         u1: 0.0,

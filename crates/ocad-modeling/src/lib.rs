@@ -20,6 +20,7 @@ pub mod boolean;
 pub mod builder;
 pub(crate) mod chamfer_stripe;
 mod delete;
+mod delete_conics;
 pub(crate) mod extrude;
 pub(crate) mod lower_dim;
 pub mod offset;

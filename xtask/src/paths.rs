@@ -508,6 +508,21 @@ const CORPUS: &[Case] = &[
         }),
     },
     Case {
+        name: "round-past-a-chamfer",
+        quick: true,
+        run: round_past_a_chamfer,
+        truth: Some(round_past_a_chamfer_truth),
+    },
+    Case {
+        name: "delete-a-flat",
+        quick: true,
+        run: delete_a_flat,
+        truth: Some(|| Truth::Measures {
+            volume: PI * 25.0 * 8.0,
+            area: Some(PI * (2.0 * 25.0 + 10.0 * 8.0)),
+        }),
+    },
+    Case {
         name: "fillet-turns-over",
         quick: false,
         run: fillet_turns_over,
@@ -1100,6 +1115,62 @@ fn fillet_swallows_a_hole(t: &Tolerances) -> Result<Answer, String> {
         t,
     ))?;
     round_at(&drilled, [0.0, 0.0, 4.0], 2.0, t).map(Answer::Body)
+}
+
+/// One floor edge of a pocket whose corners have chamfers of 0.6 rounded by
+/// 1.5, so that it runs on past them to the end walls.
+fn round_past_a_chamfer(t: &Tolerances) -> Result<Answer, String> {
+    let slab = block([0.0; 3], [30.0, 20.0, 10.0])?;
+    let pocket = block([5.0, 5.0, 4.0], [20.0, 10.0, 7.0])?;
+    let mut uprights = Vec::new();
+    for at in [[5.0, 5.0], [25.0, 5.0], [25.0, 15.0], [5.0, 15.0]] {
+        let at = Point3::new(at[0], at[1], 7.0);
+        uprights.push(built(ocad_topoalgo::edge_at(&pocket, at, 1.0e-6))?.ok_or("no edge there")?);
+    }
+    let spec = ocad_modeling::ChamferSpec::Symmetric(0.6);
+    let pocket = built(ocad_modeling::chamfer(&pocket, &uprights, spec, t))?;
+    let body = built(ocad_modeling::boolean_with_builder(
+        BoolOp::Cut,
+        &slab,
+        &pocket,
+        t,
+    ))?;
+    round_at(&body, [15.0, 5.0, 4.0], 1.5, t).map(Answer::Body)
+}
+
+/// Its fill by slices at their depth from the side wall.
+fn round_past_a_chamfer_truth() -> Truth {
+    let (r, leg, steps) = (1.5_f64, 0.6, 200_000_u32);
+    let slice = |k: u32| {
+        let s = (f64::from(k) + 0.5) / f64::from(steps);
+        let depth = r * s * s;
+        let height = r - (2.0 * r * depth - depth * depth).sqrt();
+        height * (20.0 - 2.0 * leg + 2.0 * depth.min(leg)) * 2.0 * r * s / f64::from(steps)
+    };
+    let fill: f64 = (0..steps).map(slice).sum();
+    Truth::Measures {
+        volume: 6000.0 - 6.0 * (200.0 - 2.0 * leg * leg) + fill,
+        area: None,
+    }
+}
+
+/// A rod of radius 5 with a flat at x = 4 taken off again.
+fn delete_a_flat(t: &Tolerances) -> Result<Answer, String> {
+    let side = block([4.0, -6.0, -1.0], [3.0, 12.0, 10.0])?;
+    let rod = built(ocad_modeling::boolean_with_builder(
+        BoolOp::Cut,
+        &rod([0.0; 3], 5.0, 8.0)?,
+        &side,
+        t,
+    ))?;
+    let flat = built(ocad_topoalgo::face_at(
+        &rod,
+        Point3::new(4.0, 1.0, 4.0),
+        1.0e-6,
+        t,
+    ))?
+    .ok_or("no face there")?;
+    built(ocad_modeling::delete_faces(&rod, &[flat], t)).map(Answer::Body)
 }
 
 /// The edge between a level top and a saddle, convex to where they touch and

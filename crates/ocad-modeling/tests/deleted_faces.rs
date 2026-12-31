@@ -4,9 +4,13 @@
 use nalgebra::{Point2, Point3, Vector2, Vector3};
 use ocad_brep::Body;
 use ocad_build::prim::{box_solid, cylinder_solid};
-use ocad_geom::{Circle2, Curve2, Line2, Plane, TrimmedCurve2};
+use ocad_geom::convert_curve::ellipse_arc_to_bspline;
+use ocad_geom::{Circle2, Curve2, Ellipse3, Line2, Plane, TrimmedCurve2};
 use ocad_math::{Rigid3, Tolerances};
-use ocad_modeling::{BoolOp, OperationError, Profile, boolean_with_builder, delete_faces, revolve};
+use ocad_modeling::{
+    BoolOp, ExtrudeOptions, OperationError, Profile, boolean_with_builder, delete_faces, extrude,
+    revolve,
+};
 use ocad_topo::{FaceId, SolidId};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -55,6 +59,41 @@ fn arc(center: [f64; 2], radius: f64, from: f64, to: f64) -> Curve2 {
         u2: to,
         sense: true,
     }))
+}
+
+fn ellipse_arc(radii: [f64; 2], from: f64, to: f64) -> Curve2 {
+    let (x, y) = (Vector3::x(), Vector3::y());
+    let whole = Ellipse3::try_new(Point3::origin(), x, y, radii[0], radii[1]).unwrap();
+    Curve2::Spline(ellipse_arc_to_bspline(&whole, from, to).unwrap())
+}
+
+#[test]
+fn an_elliptic_rod_runs_on_over_its_flat() {
+    let from = 0.8_f64.acos();
+    let outline = vec![
+        line([4.0, -1.8], [4.0, 1.8]),
+        ellipse_arc([5.0, 3.0], from, TAU - from),
+    ];
+    let plane = Plane::try_new(Point3::origin(), Vector3::x(), Vector3::y()).unwrap();
+    let profile = Profile::new(plane, vec![outline]);
+    let rod = extrude(&profile, Vector3::z(), 6.0, &ExtrudeOptions::default(), &T).unwrap();
+    let whole = without(&rod, &[[4.0, 0.5, 3.0]]).unwrap();
+    let want = PI * 15.0 * 6.0;
+    assert!((volume(&whole) - want).abs() < 1.0e-6, "{}", volume(&whole));
+}
+
+#[test]
+fn half_a_spheroid_runs_on_over_its_equator() {
+    for [out, up] in [[6.0, 3.0], [3.0, 6.0]] {
+        let half = turned(vec![
+            ellipse_arc([out, up], -FRAC_PI_2, 0.0),
+            line([out, 0.0], [0.0, 0.0]),
+            line([0.0, 0.0], [0.0, -up]),
+        ]);
+        let whole = without(&half, &[[0.4 * out, 0.3, 0.0]]).unwrap();
+        let want = 4.0 / 3.0 * PI * out * out * up;
+        assert!((volume(&whole) - want).abs() < 1.0e-6, "{}", volume(&whole));
+    }
 }
 
 fn turned(meridian: Vec<Curve2>) -> Body {

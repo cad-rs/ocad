@@ -55,6 +55,7 @@ mod onto_round;
 mod opened;
 mod pipeline;
 mod riding;
+mod run_on;
 mod setback;
 mod smooth_corner;
 mod stages;
@@ -1246,6 +1247,11 @@ pub fn fillet(
             .or_else(|| {
                 fast_path::attempt(PathId::RoundOntoRound, || {
                     onto_round::onto_round(body, edges, radius, tolerances)
+                })
+            })
+            .or_else(|| {
+                fast_path::attempt(PathId::RoundIntoWalls, || {
+                    run_on::into_walls(body, edges, radius, tolerances)
                 })
             })
             .or_else(|| {

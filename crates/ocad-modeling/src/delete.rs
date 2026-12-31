@@ -23,15 +23,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use nalgebra::{Matrix3, Point3, Vector3};
 use ocad_brep::{Body, Curve3, Surface};
 use ocad_geom::{Cone, Plane};
+use ocad_kernel::fast_path::{self, PathId};
 use ocad_math::{Rigid3, Tolerances};
 use ocad_topo::{EdgeId, FaceId, SolidId};
 use ocad_topoalgo::{
-    DomainSide, body_bounds_tight, face_normal_at, face_samples, point_in_domain, solid_volume,
-    surface_to_uv, uv_to_surface_point,
+    DomainSide, PointClass, body_bounds_tight, classify_point, face_normal_at, face_samples,
+    point_in_domain, solid_volume, surface_to_uv, uv_to_surface_point,
 };
 
 use crate::boolean::BoolOp;
 use crate::builder::boolean_with_builder;
+use crate::delete_conics;
 use crate::operations::OperationError;
 use crate::solids::{alone, shells_of};
 
@@ -93,6 +95,13 @@ pub(crate) fn delete_faces(body: &Body, faces: &[FaceId], t: &Tolerances) -> Mad
 
     let filled = region(body, &gone, &near, Side::Within, &room, t)?;
     let shorn = region(body, &gone, &near, Side::Beyond, &room, t)?;
+    if let (Some(filled), None) = (&filled, &shorn)
+        && let Some(whole) = fast_path::attempt(PathId::GapFilledWhole, || {
+            bounds_alone(body, &gone, filled, t).then(|| filled.clone())
+        })
+    {
+        return Ok(whole);
+    }
     let marks = Marks {
         body,
         gone: &gone,
@@ -152,6 +161,26 @@ pub(crate) fn delete_faces(body: &Body, faces: &[FaceId], t: &Tolerances) -> Mad
     Ok(out)
 }
 
+/// Whether `filled`, which holds all of the solid, is the solid with its gap
+/// closed: of one piece, and all that is kept of the solid's skin on its own.
+fn bounds_alone(body: &Body, gone: &BTreeSet<FaceId>, filled: &Body, t: &Tolerances) -> bool {
+    let topo = filled.topo();
+    if topo.len_solids() != 1 || topo.len_shells() != 1 {
+        return false;
+    }
+    (0..body.topo().len_faces() as u32)
+        .map(FaceId)
+        .filter(|face| !gone.contains(face))
+        .all(|face| {
+            samples_of(body, face, t).is_ok_and(|samples| {
+                samples.iter().all(|&p| {
+                    classify_point(filled, SolidId(0), p, t)
+                        .is_ok_and(|class| class == PointClass::OnBoundary)
+                })
+            })
+        })
+}
+
 pub(crate) fn run(op: BoolOp, a: &Body, b: &Body, t: &Tolerances) -> Made<Body> {
     boolean_with_builder(op, a, b, t).map_err(|e| unsupported(format!("closing the gap: {e}")))
 }
@@ -177,10 +206,11 @@ pub(crate) fn samples_of(body: &Body, face: FaceId, t: &Tolerances) -> Made<Vec<
 }
 
 /// `surface` as the closing works with it: a cone opening along its axis
-/// towards the `samples` of the face on it.
+/// towards the `samples` of the face on it, part of an ellipse swept or turned
+/// as all of it.
 fn towards(surface: &Surface, samples: &[Point3<f64>]) -> Surface {
     let (Surface::Cone(cone), Some(&p)) = (surface, samples.first()) else {
-        return surface.clone();
+        return delete_conics::whole(surface).unwrap_or_else(|| surface.clone());
     };
     let up = (p - cone.apex()).dot(&cone.axis()) >= 0.0;
     if up && cone.semi_angle() > 0.0 {
@@ -212,7 +242,7 @@ pub(crate) fn height(surface: &Surface, p: Point3<f64>) -> Option<f64> {
             let (out, along) = split(s.center(), s.z_dir());
             (out - s.major_radius()).hypot(along) - s.minor_radius()
         }
-        _ => return None,
+        _ => return delete_conics::height(surface, p),
     })
 }
 
@@ -267,7 +297,7 @@ fn neighbours(
         let votes: Vec<bool> = samples.iter().filter_map(|&p| away(p)).collect();
         let Some(&material_inside) = votes.first() else {
             return Err(unsupported(
-                "closing a gap against a face that is not a plane, cylinder, cone, sphere or torus",
+                "closing a gap against a face that is not a plane, cylinder, cone, sphere, torus or spheroid",
             ));
         };
         if votes.iter().any(|&vote| vote != material_inside) {
@@ -331,12 +361,12 @@ impl Room {
         t: &Tolerances,
     ) -> Made<Body> {
         let op = if inner { BoolOp::Common } else { BoolOp::Cut };
-        run(op, held, &self.inner(surface)?, t)
+        run(op, held, &self.inner(surface, t)?, t)
     }
 
     /// The solid on the inner side of `surface`, past the room's walls
     /// wherever the surface runs that far.
-    fn inner(&self, surface: &Surface) -> Made<Body> {
+    fn inner(&self, surface: &Surface, t: &Tolerances) -> Made<Body> {
         let built = |body: Result<Body, _>, origin: Point3<f64>, z: Vector3<f64>, x| {
             let body: Body =
                 body.map_err(|_: ocad_build::BuildError| unsupported("no tool can be built"))?;
@@ -375,6 +405,9 @@ impl Room {
             Surface::Torus(s) if s.major_radius() > s.minor_radius() => {
                 let tool = ocad_build::prim::torus_solid(s.major_radius(), s.minor_radius());
                 built(tool, s.center(), s.z_dir(), s.x_dir())
+            }
+            Surface::Extrusion(_) | Surface::Revolution(_) => {
+                delete_conics::inside(surface, self.centre, r, t)
             }
             _ => Err(unsupported("closing a gap against a surface of this kind")),
         }

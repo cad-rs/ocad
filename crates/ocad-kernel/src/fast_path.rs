@@ -284,6 +284,10 @@ registry! {
     /// the plane beside its edge to an earlier round that turns the other way,
     /// as the prism between the ball and the faces (§233).
     RoundOntoRound = "round-onto-round", Construction, on;
+    /// `ocad-modeling` `blend::run_on`: a round in a concave corner that runs
+    /// on past a narrow face at its edge's end into the walls beyond, as a
+    /// prism joined on (§235).
+    RoundIntoWalls = "round-into-walls", Construction, on;
     /// `ocad-modeling` `blend::stages`: every edge of a prism, drafted or
     /// not, with concave uprights: those rounded first, then the convex
     /// ones, then the loops round its caps (§233).
@@ -296,6 +300,10 @@ registry! {
     /// convex to concave where its faces touch, as two edges that end there
     /// (§234).
     TurningEdge = "turning-edge", Construction, on;
+    /// `ocad-modeling` `delete`: faces taken out of a solid whose other
+    /// faces bound the closed solid by themselves, without cutting the solid
+    /// out of it and joining the rest back on (§235).
+    GapFilledWhole = "gap-filled-whole", Shortcut, on;
     /// `ocad-modeling` `offset::solid`: a cylinder shelled open at one cap
     /// or both.
     OpenCylinderShell = "open-cylinder-shell", Construction, on;
