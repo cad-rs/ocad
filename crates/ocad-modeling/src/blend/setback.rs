@@ -167,11 +167,7 @@ pub(super) fn set_back(
     }
     let found = places
         .iter()
-        .map(|&p| {
-            ocad_topoalgo::edge_at(&result, p, 10.0 * t.linear)
-                .ok()
-                .flatten()
-        })
+        .map(|&p| ocad_topoalgo::edge_at(&result, p, slack(t)).ok().flatten())
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| unsupported("an edge is lost with its corner"))?;
     result = round(&result, &found)?;
@@ -214,7 +210,7 @@ fn patched(
     t: &Tolerances,
 ) -> Result<Body, BlendError> {
     let topo = body.topo();
-    let slack = 10.0 * t.linear;
+    let slack = slack(t);
     let side = |face: FaceId| -> Result<bool, BlendError> {
         let geometry = body.face(face).map_err(broken)?;
         let Surface::Plane(plane) = &geometry.surface else {

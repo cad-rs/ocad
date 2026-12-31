@@ -392,7 +392,7 @@ impl CdtBuilder {
             .filter(|&t| self.inside.get(t as usize).copied().unwrap_or(false))
             .collect();
         let mut pops = 0usize;
-        let max_points = 1_000_000usize;
+        let max_points = 4_000_000usize;
         let max_pops = 120 * max_points;
         while let Some(t) = queue.pop() {
             if pops.is_multiple_of(256) {
@@ -1177,6 +1177,7 @@ pub(crate) fn build_face_domain(
     // band machinery on a transposed view, so every chain - holes included -
     // has to transpose together.
     let mut chains: Vec<(bool, i64, Vec<FaceNode>)> = Vec::new();
+    let holed = walked.len() > 1;
     for mut nodes in walked {
         cancel.check()?;
         if nodes.len() < 2 {
@@ -1224,10 +1225,10 @@ pub(crate) fn build_face_domain(
                 face_debug(face, &format!("loop v range {:.4}..{:.4}", lo.y, hi.y));
             }
             // A loop that starts and ends on poles of a face with more
-            // than one pole drifts a whole period only along them: it is a
-            // sector closed across the pole rows, as a sphere's seam wire
-            // is, not a winding loop.
-            let pole_sector = poles.len() > 1
+            // than one pole, or with holes, drifts a whole period only along
+            // them: it is a sector closed across the pole rows, as a
+            // sphere's seam wire is, not a winding loop.
+            let pole_sector = (poles.len() > 1 || (poles.len() == 1 && holed))
                 && nodes.first().is_some_and(|n| eval.at_angular_pole(n.pos))
                 && nodes.last().is_some_and(|n| eval.at_angular_pole(n.pos));
             if ok && (w_u != 0 || w_v != 0) && !pole_sector {

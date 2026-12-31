@@ -9,9 +9,11 @@
 //! tessellation limits. Other tessellators do the same before meshing faces
 //! so both neighbouring faces share one refined polyline.
 
+use std::collections::BTreeSet;
+
 use nalgebra::Vector3;
 use ocad_brep::{Body, Curve3, Pcurve};
-use ocad_topo::EdgeId;
+use ocad_topo::{EdgeId, FaceId};
 
 use crate::TessError;
 use crate::cancel::CancelToken;
@@ -77,6 +79,7 @@ pub struct EdgeSampler<'a> {
     body: &'a Body,
     params: TessellationParams,
     sides: Vec<Vec<EdgeSide<'a>>>,
+    lunes: BTreeSet<EdgeId>,
 }
 
 impl<'a> EdgeSampler<'a> {
@@ -104,6 +107,7 @@ impl<'a> EdgeSampler<'a> {
             body,
             params: *params,
             sides,
+            lunes: lune_edges(body),
         })
     }
 
@@ -133,7 +137,13 @@ impl<'a> EdgeSampler<'a> {
             .tolerance
             .max(SAMPLE_GAP_FLOOR)
             .max(0.01 * self.params.linear_deflection);
-        Ok(drop_bunched_samples(&geometry.curve, ts, gap))
+        let mut ts = drop_bunched_samples(&geometry.curve, ts, gap);
+        if let (&[from, to], true) = (ts.as_slice(), self.lunes.contains(&edge))
+            && !matches!(geometry.curve, Curve3::Line(_))
+        {
+            ts.insert(1, 0.5 * (from + to));
+        }
+        Ok(ts)
     }
 
     /// Samples every edge in edge order on the calling thread.
@@ -145,6 +155,21 @@ impl<'a> EdgeSampler<'a> {
         }
         Ok(out)
     }
+}
+
+/// Edges of loops of two edges. Such a loop encloses nothing once both are
+/// drawn as one chord, however flat they are.
+fn lune_edges(body: &Body) -> BTreeSet<EdgeId> {
+    let topo = body.topo();
+    (0..topo.len_faces() as u32)
+        .filter_map(|face| topo.face_loops(FaceId(face)))
+        .flatten()
+        .filter_map(|loop_| match loop_.uses.as_slice() {
+            [a, b] if a.edge != b.edge => Some([a.edge, b.edge]),
+            _ => None,
+        })
+        .flatten()
+        .collect()
 }
 
 /// Drops interior samples bunched within `gap` of the last kept sample or

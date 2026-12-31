@@ -653,7 +653,9 @@ fn rows_equal(s: &BSplineSurface) -> bool {
 
 /// Deterministic one-dimensional minimizer: a coarse sweep (or a local
 /// window around the hint) followed by golden-section refinement. A periodic
-/// carrier keeps the hint's window unwrapped across the seam.
+/// carrier keeps the hint's window unwrapped across the seam. A refinement
+/// that ends above the sweep's best sample went down beside another minimum,
+/// so the sweep is made again, closer, round that sample.
 fn minimize_1d(
     lo: f64,
     hi: f64,
@@ -679,6 +681,35 @@ fn minimize_1d(
     } else {
         (lo, hi)
     };
+    let (mut scan_a, mut scan_b) = (scan_a, scan_b);
+    for _ in 0..RESCANS {
+        let (t, window) = sweep_and_refine(scan_a, scan_b, span, &cost);
+        if hint.is_none() && t >= hi - span * AT_THE_END {
+            // The foot may lie just past the seam of a closed carrier.
+            let (past, _) = sweep_and_refine(lo, lo + span / 48.0, span, &cost);
+            return Ok(if cost(past) < cost(t) { past } else { t });
+        }
+        match window {
+            None => return Ok(t),
+            Some(window) => (scan_a, scan_b) = window,
+        }
+    }
+    Ok(sweep_and_refine(scan_a, scan_b, span, &cost).0)
+}
+
+/// How often a sweep is made closer round its best sample.
+const RESCANS: usize = 3;
+/// How near the end of the domain, over its span, a foot counts as on it.
+const AT_THE_END: f64 = 1.0e-9;
+
+/// One sweep of the window and the refinement round its best sample; with it
+/// the window to sweep again where the refinement came out worse.
+fn sweep_and_refine(
+    scan_a: f64,
+    scan_b: f64,
+    span: f64,
+    cost: impl Fn(f64) -> f64,
+) -> (f64, Option<(f64, f64)>) {
     let samples = 48usize;
     let mut values = Vec::with_capacity(samples + 1);
     values.push(scan_a);
@@ -705,6 +736,7 @@ fn minimize_1d(
     } else {
         values[best_index + 1]
     };
+    let window = (left, right);
     let phi = (5.0_f64.sqrt() - 1.0) / 2.0;
     let mut c = right - phi * (right - left);
     let mut d = left + phi * (right - left);
@@ -730,7 +762,12 @@ fn minimize_1d(
     }
     let t = (left + right) * 0.5;
     let ct = cost(t);
-    if ct <= best_c { Ok(t) } else { Ok(best_t) }
+    if ct <= best_c {
+        return (t, None);
+    }
+    // A sample that hits the point to rounding leaves nothing to look for.
+    let settled = best_c <= 1.0e-20;
+    (best_t, (!settled).then_some(window))
 }
 
 /// Wraps `value` to the period image nearest `reference`.
@@ -922,5 +959,26 @@ mod tests {
             (near - farther).norm() < 0.05,
             "near-pole normal turned: {near:?} vs {farther:?}"
         );
+    }
+
+    #[test]
+    fn a_minimum_just_past_the_seam_is_found() {
+        // The distance round a closed profile of length 12 to a point 0.07
+        // past its start: the sweep's best sample is the end.
+        let cost = |t: f64| {
+            let away = (t - 0.07).abs() % 12.0;
+            away.min(12.0 - away)
+        };
+        let found = super::minimize_1d(0.0, 12.0, None, false, cost).unwrap();
+        assert!((found - 0.07).abs() < 1.0e-9, "{found}");
+    }
+
+    #[test]
+    fn a_minimum_beside_another_in_one_step_of_the_sweep_is_found() {
+        // Down to nothing at 0.27, and to a little above it at 0.41: one step
+        // of the sweep over 48 units holds both.
+        let cost = |t: f64| (t - 0.27).abs().min(0.02 + 0.5 * (t - 0.41).abs());
+        let found = super::minimize_1d(0.0, 48.0, None, false, cost).unwrap();
+        assert!((found - 0.27).abs() < 1.0e-9, "{found}");
     }
 }

@@ -7,6 +7,7 @@
 
 pub mod bounds;
 pub mod classify;
+mod contact;
 pub mod domain;
 pub mod ef;
 pub mod engine;

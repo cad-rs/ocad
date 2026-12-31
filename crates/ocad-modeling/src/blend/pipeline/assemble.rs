@@ -261,7 +261,7 @@ pub(super) fn assemble(
             let astray = if rims.iter().any(|rim| rim.ends_on(edge)) {
                 t.linear
             } else {
-                10.0 * t.linear
+                slack(t)
             };
             if off > astray || (reach - old).norm() > 10.0 * match_tol(t, 1.0) {
                 return Ok(None);

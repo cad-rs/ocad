@@ -20,7 +20,7 @@ pub(in crate::blend) fn halves(
     let middle = 0.5 * (geometry.range.0 + geometry.range.1);
     let place = geometry.curve.point(middle).ok()?;
     made = try_open(&made, &[one], spec, None, t).ok()??;
-    let two = ocad_topoalgo::edge_at(&made, place, 10.0 * t.linear).ok()??;
+    let two = ocad_topoalgo::edge_at(&made, place, slack(t)).ok()??;
     try_open(&made, &[two], spec, None, t).ok()?
 }
 

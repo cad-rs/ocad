@@ -85,7 +85,7 @@ pub(super) fn clear(
                 }
             }
             // Rails that touch leave nothing of the face between them.
-            let met = |&q: &Point3<f64>| strip.reaches(side, q, 10.0 * t.linear);
+            let met = |&q: &Point3<f64>| strip.reaches(side, q, slack(t));
             if others.iter().any(|&q| strip.covers(side, q)) || contacts.iter().any(met) {
                 return Ok(false);
             }

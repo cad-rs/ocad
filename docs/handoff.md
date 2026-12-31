@@ -12,16 +12,17 @@
 - 套件对照: 圆角, 倒角, 修改三类 11 例变好, 无退步; 这三类共 2520 例, 还有 142 例未过.
 - 门禁 (`cargo xtask ci`) 已通过.
 
-## 本批 (§235)
+## 已推送 (§235), `8bd2b46`
 
-- 越过窄倒角的填角 (`blend/run_on.rs`), 删面时椭圆柱与椭球的续接 (`delete_conics.rs`), 保留面自成实体的捷径 (`delete.rs`). 套件 10 例变好.
+- 越过窄倒角的填角 (`blend/run_on.rs`), 删面时椭圆柱与椭球的续接 (`delete_conics.rs`), 保留面自成实体的捷径 (`delete.rs`). 套件 10 例变好, 无退步. 门禁已通过.
 
-## 进行中: 会话容差的对照实验
+## 本批 (§236)
 
-- 事实: 适配器用 `Tolerances::spike()`, 线性容差 1e-9, `hello` 也这样声明. 套件契约 (`doc/contract.md` 的 Tolerance 一节) 要求适配器把内核的容差设为 1e-7, 并在 `configuration` 里列出改动.
-- 有 122 例只因自家检查器报缝隙而失败, 其中 42 例的缝隙小于 1e-7.
-- 正在用同一个可执行文件, 以 1e-9 和 1e-7 各跑一遍全部布尔, 构造, 圆角, 倒角, 修改, 再逐例比较. 尚无结论.
-- 采用的条件: 没有退步, 或退步的例子逐一查清. 采用时同时改 `KERNEL_TOLERANCE` 与 `configuration`. 大于 1e-7 的缝隙是真实的精度问题, 不能靠放宽掩盖 (需求 TL-03).
+- 适配器的会话容差由 1e-9 改为套件契约规定的 1e-7, 在 `configuration` 里列出. 大于 1e-7 的缝隙是真实的精度问题, 不能靠放宽掩盖 (需求 TL-03).
+- 圆柱面的接缝合并, 贴着外皮的空腔计数, 网格的几种拒绝.
+- 全部 4575 例 (布尔, 构造, 圆角, 倒角, 修改) 未通过的由 279 例降到 229 例.
+- 之后又修正了交线端点的参数 (`make_blocks.rs` 的 `foot_near`), 布尔的缝隙类失败会再减少几十例, 全量对照尚在进行.
+- 改用 1e-7 后仍变差的: `box-faces-a-hair-apart` 3 例 (两盒的面相距 1e-9 至 1e-6 不等时布尔默默给出错误结果; 该组在 1e-9 下也有 5 例错), `spline-prism` 与 `shaft-a-hair-off-its-bore-axis` 各 1 例.
 
 ## 剩下的功能缺口 (圆角与倒角)
 
@@ -32,8 +33,8 @@
 | `crowned-bar-on-a-hub` | 4 | 内外判定不符 |
 | `posts-on-a-ball` | 3 + 2 | 不等半径在立柱转角相遇; 冠面上的叶片倒角 |
 | `foot-through-a-valley-round` | 3 | 少数采样点位置不符 |
+| `post-sunk-into-a-leaning-wall`, `post-hole-in-a-leaning-wall` | 2 + 2 | 斜墙: 两条带在折痕上高度不同, 斜接只会收于同一点 (`vertices.rs` 的 `mitre`) |
 | `rides-a-rim-along-its-edge` | 3 | 另一条棱穿过圆角 |
-| `post-sunk-into-a-leaning-wall`, `post-hole-in-a-leaning-wall` | 2 + 2 | 只支持直棱 |
 
 其余多为缝隙类: `slight-chain-kinks` 28, `every-edge-of-a-curved-solid`, `spline-walls-at-a-sharp-corner`, `rim-round-ending-at-a-cusp`, 以及 `helical-sweep`, `revolve`, `long-chains`.
 

@@ -38,8 +38,9 @@ pub const KERNEL_NAME: &str = "ocad";
 /// The kernel release reported in `hello`.
 pub const KERNEL_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The linear tolerance the kernel declares, in mm.
-pub const KERNEL_TOLERANCE: f64 = 1.0e-9;
+/// The linear tolerance the adapter sets and declares, in mm: the suite's
+/// own, as its contract asks of every kernel.
+pub const KERNEL_TOLERANCE: f64 = 1.0e-7;
 
 /// Every function of protocol 1.1.0, in the order of the published API.
 pub const FUNCTIONS: &[&str] = &[
@@ -337,7 +338,10 @@ impl Adapter {
         Adapter {
             solids: BTreeMap::new(),
             next: 1,
-            tolerances: Tolerances::spike(),
+            tolerances: Tolerances {
+                linear: KERNEL_TOLERANCE,
+                ..Tolerances::spike()
+            },
             moments: BTreeMap::new(),
         }
     }
@@ -371,7 +375,10 @@ impl Adapter {
             name: KERNEL_NAME.to_string(),
             version: KERNEL_VERSION.to_string(),
             tolerance: KERNEL_TOLERANCE,
-            configuration: String::new(),
+            configuration: format!(
+                "linear tolerance {KERNEL_TOLERANCE:e} mm (default {:e})",
+                Tolerances::spike().linear
+            ),
             protocol: PROTOCOL_VERSION.to_string(),
             supports: self
                 .supports()
@@ -2498,7 +2505,10 @@ mod tests {
         let hello = ok_value(call(&mut adapter, json!({"cmd": "hello"})));
         assert_eq!(hello["name"], KERNEL_NAME);
         assert_eq!(hello["protocol"], PROTOCOL_VERSION);
-        assert_eq!(hello["configuration"], "");
+        assert_eq!(
+            hello["configuration"],
+            "linear tolerance 1e-7 mm (default 1e-9)"
+        );
         assert_eq!(hello["supports"], json!(SUPPORTED_FUNCTIONS));
         let supported: Vec<&str> = hello["supports"]
             .as_array()

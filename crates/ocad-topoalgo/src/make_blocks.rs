@@ -229,6 +229,36 @@ fn project_on_curve(curve: &Curve3, range: (f64, f64), p: Point3<f64>) -> Option
     ocad_geom::project::curve_closest_point(curve, range, p).ok()
 }
 
+/// The foot of `p` on the curve a hair from its place at `t`, on either side
+/// of it: a section's ends are found less exactly than the vertices it runs
+/// to. `t` itself where the curve does not go on or comes no nearer.
+fn foot_near(curve: &Curve3, t: f64, p: Point3<f64>) -> f64 {
+    const STEPS: usize = 4;
+    let (lo, hi) = match curve {
+        Curve3::Spline(spline) => spline.domain(),
+        _ => (f64::NEG_INFINITY, f64::INFINITY),
+    };
+    let off = |t: f64| curve.point(t).map_or(f64::INFINITY, |q| (q - p).norm());
+    let mut best = (off(t), t);
+    let mut at = t;
+    for _ in 0..STEPS {
+        let (Ok(q), Ok(d)) = (curve.point(at), curve.derivative(at)) else {
+            break;
+        };
+        let speed = d.norm_squared();
+        if speed <= f64::MIN_POSITIVE {
+            break;
+        }
+        at = (at + (p - q).dot(&d) / speed).clamp(lo, hi);
+        let reached = off(at);
+        if reached >= best.0 {
+            break;
+        }
+        best = (reached, at);
+    }
+    best.1
+}
+
 /// The reference's vertex-on-curve test: endpoint proximity first, then
 /// the bounded projection, both within the doubled tolerance sum with a
 /// carrier-dependent floor.
@@ -251,7 +281,12 @@ fn is_vertex_on_curve(
     let d1 = (v_pt - p1).norm();
     if d0 < sum || d1 < sum {
         let t = if d0 <= d1 { range.0 } else { range.1 };
-        return Some(t);
+        // Within tolerance the section's own end is the truer of the two.
+        return Some(if d0.min(d1) <= tol_v.min(tol_c) {
+            t
+        } else {
+            foot_near(curve, t, v_pt)
+        });
     }
     let (t, dist) = project_on_curve(curve, range, v_pt)?;
     if dist < sum { Some(t) } else { None }

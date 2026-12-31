@@ -396,7 +396,7 @@ impl Reader<'_> {
                 continue;
             };
             // One ball has to touch both lines.
-            if (known.center - ball.center).norm() > 10.0 * t.linear {
+            if (known.center - ball.center).norm() > slack(t) {
                 return None;
             }
             known.contacts[side] = ball.contacts[side];
@@ -576,9 +576,9 @@ impl Reader<'_> {
         t: &Tolerances,
     ) -> Option<(Laid, [Option<Joint>; 2])> {
         // Of the ends, to the strip's own first and last contacts.
-        let slack = 100.0 * t.linear;
+        let near = 10.0 * slack(t);
         if let [Some(from), Some(to)] = ends.map(Stop::ball)
-            && (to.center - from.center).norm() <= 10.0 * t.linear
+            && (to.center - from.center).norm() <= slack(t)
         {
             let laid = self.turning([*from, *to], rim.convex, radius)?;
             return Some((laid, [None, None]));
@@ -608,7 +608,7 @@ impl Reader<'_> {
                 continue;
             };
             let found = &strip.stations[which * last].contacts;
-            if (0..2).any(|side| (found[side] - ball.contacts[side]).norm() > slack) {
+            if (0..2).any(|side| (found[side] - ball.contacts[side]).norm() > near) {
                 return None;
             }
         }

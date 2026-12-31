@@ -2,11 +2,14 @@
 //!
 //! A face over a closed spline cannot run past the spline's ends, so a wall
 //! that goes over them without going all the way round comes as two faces.
-//! Begun elsewhere, the spline carries both as one.
+//! Begun elsewhere, the spline carries both as one, and so does a cylinder
+//! whose angles are.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::f64::consts::TAU;
 
 use ocad_brep::{Body, Curve3, ExtrusionSurface, Surface};
+use ocad_geom::Cylinder;
 use ocad_topo::{EdgeId, FaceId};
 
 /// Samples along an edge to find the part of the profile its face covers, and
@@ -20,7 +23,8 @@ pub(crate) fn begun_elsewhere(body: &Body) -> Option<(Body, BTreeSet<FaceId>)> {
     let topo = body.topo();
     let mut users: BTreeMap<EdgeId, Vec<FaceId>> = BTreeMap::new();
     for face in (0..topo.len_faces() as u32).map(FaceId) {
-        if !matches!(body.face(face).ok()?.surface, Surface::Extrusion(_)) {
+        let surface = &body.face(face).ok()?.surface;
+        if !matches!(surface, Surface::Extrusion(_) | Surface::Cylinder(_)) {
             continue;
         }
         for use_ in topo.iter_face_edge_uses(face) {
@@ -61,13 +65,14 @@ fn joined(body: &Body, faces: [FaceId; 2]) -> Option<Surface> {
     if a.surface != b.surface || a.sense != b.sense || a.window.is_some() || b.window.is_some() {
         return None;
     }
-    let Surface::Extrusion(wall) = &a.surface else {
-        return None;
+    let (lo, hi) = match &a.surface {
+        Surface::Extrusion(wall) => match &wall.basis {
+            Curve3::Spline(profile) => profile.domain(),
+            _ => return None,
+        },
+        Surface::Cylinder(_) => (0.0, TAU),
+        _ => return None,
     };
-    let Curve3::Spline(profile) = &wall.basis else {
-        return None;
-    };
-    let (lo, hi) = profile.domain();
     let mut covered = vec![lo, hi];
     for face in faces {
         for use_ in body.topo().iter_face_edge_uses(face) {
@@ -88,8 +93,24 @@ fn joined(body: &Body, faces: [FaceId; 2]) -> Option<Surface> {
     if to - from <= CLEAR * (hi - lo) {
         return None;
     }
-    Some(Surface::Extrusion(ExtrusionSurface {
-        basis: Curve3::Spline(profile.restarted(0.5 * (from + to))?),
-        dir: wall.dir,
-    }))
+    let start = 0.5 * (from + to);
+    match &a.surface {
+        Surface::Extrusion(wall) => {
+            let Curve3::Spline(profile) = &wall.basis else {
+                return None;
+            };
+            Some(Surface::Extrusion(ExtrusionSurface {
+                basis: Curve3::Spline(profile.restarted(start)?),
+                dir: wall.dir,
+            }))
+        }
+        Surface::Cylinder(wall) => {
+            let x = wall.x_dir() * start.cos() + wall.y_dir() * start.sin();
+            let y = wall.y_dir() * start.cos() - wall.x_dir() * start.sin();
+            Cylinder::try_new(wall.origin(), wall.axis(), x, y, wall.radius())
+                .ok()
+                .map(Surface::Cylinder)
+        }
+        _ => None,
+    }
 }

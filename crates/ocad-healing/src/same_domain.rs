@@ -200,6 +200,7 @@ fn unify(
 ) -> Result<SameDomainRepair, HealError> {
     let planar = walls.is_some();
     validate_options(options)?;
+    let straight_but_at = walls.map(|walls| seam_ends(body, walls));
     let t = options.tolerances;
     let defects = analyze(body, options).defects;
     let recognized = if planar {
@@ -645,7 +646,7 @@ fn unify(
     }
     out.orientation = body.orientation;
 
-    let (out, edge_stats) = merge_redundant_edges(&out, options, planar)?;
+    let (out, edge_stats) = merge_redundant_edges(&out, options, straight_but_at.as_deref())?;
     max_deviation = max_deviation.max(edge_stats.max_deviation);
     let residual = analyze(&out, options).defects;
     let mut actions = Vec::new();
@@ -1119,10 +1120,28 @@ fn oriented_use_ends(
     })
 }
 
+/// Where the seams between two of the walls end: the edges that go on past
+/// them there were parted by nothing else.
+fn seam_ends(body: &Body, walls: &BTreeSet<FaceId>) -> Vec<Point3<f64>> {
+    let topo = body.topo();
+    edge_face_uses(body)
+        .iter()
+        .filter(|(_, uses)| match uses.as_slice() {
+            [(a, _), (b, _)] => a != b && walls.contains(a) && walls.contains(b),
+            _ => false,
+        })
+        .flat_map(|(&edge, _)| [topo.edge_start(edge), topo.edge_end(edge)])
+        .flatten()
+        .filter_map(|vertex| body.point(vertex).ok())
+        .collect()
+}
+
+/// Joins edges that go on as one curve at a vertex nothing else meets: all of
+/// them, or straight ones only but for the vertices at the points given.
 fn merge_redundant_edges(
     body: &Body,
     options: &HealingOptions,
-    straight: bool,
+    straight_but_at: Option<&[Point3<f64>]>,
 ) -> Result<(Body, EdgeMergeStats), HealError> {
     let mut current = body.clone();
     let mut stats = EdgeMergeStats {
@@ -1140,7 +1159,14 @@ fn merge_redundant_edges(
                 let geometry = current.edge(edge);
                 !geometry.is_ok_and(|g| matches!(g.curve, Curve3::Line(_)))
             };
-            if straight
+            let excepted = |points: &[Point3<f64>]| {
+                current.point(vertex).is_ok_and(|at| {
+                    points
+                        .iter()
+                        .any(|p| (p - at).norm() <= options.tolerances.linear)
+                })
+            };
+            if straight_but_at.is_some_and(|points| !excepted(points))
                 && current
                     .topo()
                     .vertex_edges(vertex)
@@ -1512,7 +1538,7 @@ fn merged_circle_spec(
         return None;
     }
     let span2 = g2.range.1 - g2.range.0;
-    if (delta.abs() - span2).abs() > angular {
+    if (delta.abs() - span2).abs() > angular.max(allowed / circle.radius()) {
         return None;
     }
     let t_far2 = tv1 + delta;
@@ -1630,7 +1656,7 @@ fn merged_ellipse_spec(
         return None;
     }
     let span2 = g2.range.1 - g2.range.0;
-    if (delta.abs() - span2).abs() > angular {
+    if (delta.abs() - span2).abs() > angular.max(allowed / ellipse.major_radius()) {
         return None;
     }
     let t_far2 = tv1 + delta;

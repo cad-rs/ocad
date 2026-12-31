@@ -393,7 +393,7 @@ impl Chain {
                 let line = |side: usize| {
                     let length = (to[side] - from[side]).dot(&along);
                     let line = ocad_geom::Line3::try_new(from[side], along).ok()?;
-                    (length > 10.0 * t.linear).then_some((Curve3::Line(line), (0.0, length)))
+                    (length > slack(t)).then_some((Curve3::Line(line), (0.0, length)))
                 };
                 let x = -middle(*out);
                 let origin = from[0] - self.up * r;

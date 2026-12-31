@@ -2104,8 +2104,15 @@ struct DirectedSeg {
     to: VertexKey,
 }
 
+/// How far apart rounding may leave two makings of one point: a few times a
+/// tight tolerance, and no more than the tolerance itself where that is wider.
+pub(crate) fn slack(t: &Tolerances) -> f64 {
+    const ROUNDING: f64 = 1.0e-8;
+    (10.0 * t.linear).min(t.linear.max(ROUNDING))
+}
+
 pub(crate) fn match_tol(t: &Tolerances, scale: f64) -> f64 {
-    (t.linear * 10.0).max(scale * 1.0e-9).max(1.0e-12)
+    slack(t).max(scale * 1.0e-9).max(1.0e-12)
 }
 
 pub(crate) fn scale_of(body: &Body) -> f64 {
@@ -2485,14 +2492,18 @@ fn blend_in_turn(body: &Body, edges: [EdgeId; 2], spec: BlendSpec, t: &Tolerance
     }
     let [a, b] = edges;
     [(a, b), (b, a)].into_iter().find_map(|(first, second)| {
+        eprintln!("TURN {first:?} {second:?}");
         let one = blend_dispatch(body, &[first], spec, t).ok()?;
+        eprintln!("TURN one done");
         let geometry = body.edge(second).ok()?;
         let (from, to) = geometry.range;
         let left = [0.5, 0.3, 0.7].into_iter().find_map(|part| {
             let point = geometry.curve.point(from + part * (to - from)).ok()?;
             ocad_topoalgo::edge_at(&one, point, 10.0 * t.linear).ok()?
         })?;
-        pipeline::try_open(&one, &[left], spec, None, t).ok()?
+        let r = pipeline::try_open(&one, &[left], spec, None, t);
+        eprintln!("TURN two {:?}", r.as_ref().map(|r| r.is_some()));
+        r.ok()?
     })
 }
 
@@ -2519,6 +2530,7 @@ fn blend_planar_or_edge_cut(
         Err(error) => {
             // The cutters stop square at the edge's ends.
             let square = ends_square(body, edges);
+            eprintln!("SQUARE {square}");
             if !square && let Ok(Some(result)) = pipeline::try_open(body, edges, spec, plan, t) {
                 return Ok(result);
             }
@@ -37342,10 +37354,12 @@ fn point_in_face_2d(face: &FaceRec, point: Point3<f64>, tol: f64) -> bool {
     }
     inside
 }
+/// The segment between two vertices good to `tol` each. One no longer than the
+/// two together does not tell its ends apart.
 fn line_curve(a: Point3<f64>, b: Point3<f64>, tol: f64) -> Result<(Curve3, f64), BlendError> {
     let delta = b - a;
     let len = delta.norm();
-    if !len.is_finite() || len <= tol {
+    if !len.is_finite() || len <= 2.0 * tol {
         return Err(BlendError::Degenerate(
             "a blend edge collapsed to zero length".to_string(),
         ));

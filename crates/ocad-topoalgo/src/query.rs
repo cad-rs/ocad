@@ -450,7 +450,9 @@ pub fn interference(
 /// Each closed shell's genus follows from its Euler characteristic
 /// `V - E + F - R` (collapsed pole edges left out, `R` the inner loops), and
 /// for a solid in space the tunnels number the genera of all its shells
-/// together. Pieces that touch count as one piece; separate solids are
+/// together. A shell that touches itself along an edge is counted from the
+/// space outside, so a void that touches the skin along a curve is a void
+/// still. Pieces that touch count as one piece; separate solids are
 /// counted apart only when their bounds keep them apart by more than the
 /// linear tolerance, and the query refuses solids it cannot tell apart.
 pub fn betti(body: &Body, tolerances: &Tolerances) -> Result<[u64; 3], QueryError> {
@@ -471,7 +473,13 @@ pub fn betti(body: &Body, tolerances: &Tolerances) -> Result<[u64; 3], QueryErro
         let mut vertices = Vec::new();
         for shell in std::iter::once(data.shell).chain(data.voids.iter().copied()) {
             let count = shell_counts(body, shell)?;
-            tunnels += count.genus;
+            match crate::contact::seen_from_outside(body, shell, tolerances.linear) {
+                Some(outside) => {
+                    tunnels += outside.genus;
+                    voids += outside.surfaces - 1;
+                }
+                None => tunnels += count.genus,
+            }
             faces.extend(count.faces);
             vertices.extend(count.vertices);
         }

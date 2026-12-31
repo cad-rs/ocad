@@ -175,7 +175,7 @@ fn section(
     let joint = seen_touch(&hub, step);
     // Tangent to the plane, and past the edge's own ball's reach.
     let foot = hub.center - joint;
-    if (foot.norm() - hub.radius).abs() > 10.0 * t.linear {
+    if (foot.norm() - hub.radius).abs() > slack(t) {
         return None;
     }
     let side = step.y.signum();
@@ -192,7 +192,7 @@ fn section(
     let first = Point2::new(x, 0.0);
     let last = center + (hub.center - center) * (radius / reach);
     // Where the rounds just meet, nothing is left between them.
-    let meets = (last - joint).norm() <= 10.0 * t.linear;
+    let meets = (last - joint).norm() <= slack(t);
     let arc = |middle: Point2<f64>, from: Point2<f64>, to: Point2<f64>| {
         let (a, b) = (from - middle, to - middle);
         let turn = (a.x * b.y - a.y * b.x).atan2(a.dot(&b));

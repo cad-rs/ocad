@@ -59,7 +59,7 @@ fn found_on(
         let geometry = body.edge(edge).ok()?;
         let middle = 0.5 * (geometry.range.0 + geometry.range.1);
         let point = geometry.curve.point(middle).ok()?;
-        ocad_topoalgo::edge_at(other, point, 10.0 * t.linear).ok()?
+        ocad_topoalgo::edge_at(other, point, slack(t)).ok()?
     };
     let found = edges.iter().map(|&edge| to(edge)).collect::<Option<_>>()?;
     let Some(plan) = plan else {
