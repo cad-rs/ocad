@@ -231,8 +231,9 @@ fn project_on_curve(curve: &Curve3, range: (f64, f64), p: Point3<f64>) -> Option
 
 /// The foot of `p` on the curve a hair from its place at `t`, on either side
 /// of it: a section's ends are found less exactly than the vertices it runs
-/// to. `t` itself where the curve does not go on or comes no nearer.
-fn foot_near(curve: &Curve3, t: f64, p: Point3<f64>) -> f64 {
+/// to. `t` itself where that is within `tolerance` already, being the truer of
+/// the two then, or where the curve does not go on or comes no nearer.
+fn foot_near(curve: &Curve3, t: f64, p: Point3<f64>, tolerance: f64) -> f64 {
     const STEPS: usize = 4;
     let (lo, hi) = match curve {
         Curve3::Spline(spline) => spline.domain(),
@@ -240,6 +241,9 @@ fn foot_near(curve: &Curve3, t: f64, p: Point3<f64>) -> f64 {
     };
     let off = |t: f64| curve.point(t).map_or(f64::INFINITY, |q| (q - p).norm());
     let mut best = (off(t), t);
+    if best.0 <= tolerance {
+        return t;
+    }
     let mut at = t;
     for _ in 0..STEPS {
         let (Ok(q), Ok(d)) = (curve.point(at), curve.derivative(at)) else {
@@ -281,12 +285,7 @@ fn is_vertex_on_curve(
     let d1 = (v_pt - p1).norm();
     if d0 < sum || d1 < sum {
         let t = if d0 <= d1 { range.0 } else { range.1 };
-        // Within tolerance the section's own end is the truer of the two.
-        return Some(if d0.min(d1) <= tol_v.min(tol_c) {
-            t
-        } else {
-            foot_near(curve, t, v_pt)
-        });
+        return Some(t);
     }
     let (t, dist) = project_on_curve(curve, range, v_pt)?;
     if dist < sum { Some(t) } else { None }
@@ -1436,6 +1435,13 @@ fn process_contact(
                 continue;
             }
             // New section edge.
+            let ends = [(t1, v1), (t2, v2)]
+                .map(|(t, v)| foot_near(&curve, t, engine.table.vertex_point(v), tol_r3d));
+            let range = if ends[0] < ends[1] {
+                (ends[0], ends[1])
+            } else {
+                (t1, t2)
+            };
             make_edge_tolerances(engine, v1, v2, tol_r3d);
             mv_tol.remove(&v1);
             mv_tol.remove(&v2);
@@ -1447,7 +1453,7 @@ fn process_contact(
                 f1: contact.f1,
                 f2: contact.f2,
                 curve: curve.clone(),
-                range: (t1, t2),
+                range,
                 v1,
                 v2,
                 tol_r3d,

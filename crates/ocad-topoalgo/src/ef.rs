@@ -1145,6 +1145,15 @@ enum Quadric {
 }
 
 impl Quadric {
+    /// The point the surface is placed by.
+    fn place(&self) -> Point3<f64> {
+        match self {
+            Quadric::Cylinder(c) => c.origin(),
+            Quadric::Cone(c) => c.apex(),
+            Quadric::Sphere(s) => s.center(),
+        }
+    }
+
     /// The implicit distance signed value at a point: zero on the
     /// surface.
     fn value(&self, p: &Point3<f64>) -> f64 {
@@ -1272,16 +1281,21 @@ fn line_quadric(
     let band = (8.0 * f64::EPSILON * b.abs() * b.abs())
         .max(8.0 * f64::EPSILON * (4.0 * a * c).abs())
         .max(4.0 * a.abs() * 2.0 * tol * (2.0 * tol + tol));
+    // Far from the origin the rounding of the coordinates alone opens the one
+    // meeting into two, as far apart as its root.
+    let middle = line.point(-b / (2.0 * a));
+    let rounding = 8.0 * f64::EPSILON * (middle.coords.norm() + quadric.place().coords.norm());
+    let touches = || quadric.value(&middle).abs() <= rounding;
     let roots: Vec<f64> = if a.abs() <= 1.0e-14 * scale {
         if b.abs() <= 1.0e-14 * scale {
             Vec::new()
         } else {
             vec![-c / b]
         }
-    } else if disc < -band {
-        Vec::new()
-    } else if disc <= band {
+    } else if disc.abs() <= band || touches() {
         vec![-b / (2.0 * a)]
+    } else if disc < 0.0 {
+        Vec::new()
     } else {
         let sq = disc.sqrt();
         vec![(-b - sq) / (2.0 * a), (-b + sq) / (2.0 * a)]
@@ -1419,6 +1433,62 @@ fn line_torus(
     out
 }
 
+/// `f` at `steps` even steps over `range`, and where it turns back between
+/// them having passed zero by more than `band`: two roots within one step
+/// change no sign from sample to sample.
+fn samples_with_turns(
+    f: impl Fn(f64) -> f64,
+    range: (f64, f64),
+    steps: usize,
+    band: f64,
+) -> Vec<(f64, f64)> {
+    let span = range.1 - range.0;
+    let even: Vec<(f64, f64)> = (0..=steps)
+        .map(|i| range.0 + span * i as f64 / steps as f64)
+        .map(|t| (t, f(t)))
+        .collect();
+    let mut out = Vec::with_capacity(even.len());
+    for (i, &(t, v)) in even.iter().enumerate() {
+        let (before, after) = (even[i.saturating_sub(1)], even[(i + 1).min(steps)]);
+        let side = v.signum();
+        let nearest = v != 0.0
+            && [before, after]
+                .iter()
+                .all(|near| near.1 * side > 0.0 && near.1.abs() >= v.abs());
+        let turn = nearest
+            .then(|| least(|t| side * f(t), before.0, after.0))
+            .filter(|&(_, least)| least < -band)
+            .map(|(at, least)| (at, side * least));
+        out.extend(turn.filter(|turn| turn.0 < t));
+        out.push((t, v));
+        out.extend(turn.filter(|turn| turn.0 > t));
+    }
+    out
+}
+
+/// Where `f` is least between `lo` and `hi`, by golden section, and its value
+/// there.
+fn least(f: impl Fn(f64) -> f64, mut lo: f64, mut hi: f64) -> (f64, f64) {
+    const PHI: f64 = 0.618_033_988_749_894_9;
+    const STEPS: usize = 40;
+    let (mut m1, mut m2) = (hi - PHI * (hi - lo), lo + PHI * (hi - lo));
+    let (mut f1, mut f2) = (f(m1), f(m2));
+    for _ in 0..STEPS {
+        if f1 < f2 {
+            hi = m2;
+            (m2, f2) = (m1, f1);
+            m1 = hi - PHI * (hi - lo);
+            f1 = f(m1);
+        } else {
+            lo = m1;
+            (m1, f1) = (m2, f2);
+            m2 = lo + PHI * (hi - lo);
+            f2 = f(m2);
+        }
+    }
+    if f1 < f2 { (m1, f1) } else { (m2, f2) }
+}
+
 /// Circle vs torus: sample the circle parameter over the window, bracket
 /// sign changes of the torus implicit and refine each root by bisection;
 /// a sample whose value sits inside the tolerance band reports a tangent
@@ -1432,15 +1502,12 @@ fn circle_torus(
 ) -> Vec<EfPart> {
     let surface = Surface::Torus(torus.clone());
     const STEPS: usize = 256;
-    let span = range.1 - range.0;
     let value = |t: f64| -> f64 { torus_value_gradient(torus, &circle.point(t)).0 };
     let mut roots: Vec<(f64, bool)> = Vec::new();
-    let mut prev_t = range.0;
-    let mut prev_v = value(prev_t);
     let band = 4.0 * torus.minor_radius().max(1.0) * tol;
-    for i in 1..=STEPS {
-        let t = range.0 + span * i as f64 / STEPS as f64;
-        let v = value(t);
+    let samples = samples_with_turns(value, range, STEPS, band);
+    for pair in samples.windows(2) {
+        let ((prev_t, prev_v), (t, v)) = (pair[0], pair[1]);
         if prev_v.abs() <= band && prev_v * v <= 0.0 {
             roots.push((prev_t, true));
         } else if prev_v * v < 0.0 {
@@ -1465,8 +1532,6 @@ fn circle_torus(
             let _ = vb;
             roots.push((0.5 * (a + b), false));
         }
-        prev_t = t;
-        prev_v = v;
     }
     let mut out = Vec::new();
     for (t, _) in roots {
@@ -1642,16 +1707,12 @@ fn circle_quadric(
     }
     let f = |t: f64| quadric.value(&circle.point(t));
     let mut out = Vec::new();
-    let steps = 128;
-    let mut samples: Vec<(f64, f64)> = Vec::with_capacity(steps + 1);
-    samples.push((range.0, f(range.0)));
-    let mut prev_t = range.0;
-    let mut prev_v = f(prev_t);
+    const STEPS: usize = 128;
+    let samples = samples_with_turns(f, range, STEPS, tol);
     let mut in_band = false;
     let span = range.1 - range.0;
-    for i in 1..=steps {
-        let t = range.0 + span * (i as f64) / steps as f64;
-        let v = f(t);
+    for pair in samples.windows(2) {
+        let ((prev_t, prev_v), (t, v)) = (pair[0], pair[1]);
         if prev_v.abs() <= tol && !in_band {
             in_band = true;
             let p = circle.point(prev_t);
@@ -1691,9 +1752,6 @@ fn circle_quadric(
         } else {
             in_band = false;
         }
-        samples.push((t, v));
-        prev_t = t;
-        prev_v = v;
     }
     // Tangential contacts touch zero without a sign change: refine every
     // local minimum of |f| and keep touches within the tolerance band
@@ -1776,6 +1834,63 @@ mod tests {
 
     fn inside_none(_: f64, _: f64) -> bool {
         false
+    }
+
+    #[test]
+    fn a_line_touches_a_far_cylinder_once() {
+        // A turned frame, so that every coordinate is rounded.
+        let turn = nalgebra::Rotation3::from_euler_angles(0.4, 0.7, 0.3);
+        let [x, y, z] = [Vector3::x(), Vector3::y(), Vector3::z()].map(|axis| turn * axis);
+        let radius = 5.9;
+        for k in 0..20 {
+            let origin = Point3::new(-76609.3 + f64::from(k), -40985.7, 130388.1);
+            let wall = Cylinder::try_new(origin, z, x, y, radius).unwrap();
+            let from = origin + x * radius - y * 9.0 + z * 3.0;
+            let parts = line_quadric(
+                &Line3::try_new(from, y).unwrap(),
+                (0.0, 20.0),
+                2.0e-9,
+                &Quadric::Cylinder(wall),
+                &inside_all,
+            );
+            let [EfPart::Point { t, .. }] = parts[..] else {
+                panic!("{k}: {parts:?}");
+            };
+            assert!((t - 9.0).abs() < 1.0e-8, "{k}: {t}");
+        }
+    }
+
+    #[test]
+    fn a_circle_barely_into_a_cylinder_crosses_it_twice() {
+        let circle = Circle3::try_new(ORIGIN, Vector3::x(), Vector3::y(), 1.0).unwrap();
+        for reach in [1.0e-6, 1.0e-4, 1.0e-2] {
+            let at = vector![0.6, 0.8, 0.0] * (2.0 - reach);
+            let wall = ocad_geom::Cylinder::try_new(
+                ORIGIN + at,
+                Vector3::z(),
+                Vector3::x(),
+                Vector3::y(),
+                1.0,
+            )
+            .unwrap();
+            let half = (1.0 - 0.5 * reach).acos();
+            let middle = 0.8_f64.atan2(0.6);
+            for range in [(0.0, 6.2), (-1.5, 3.1), (middle - 0.01 - half, 4.0)] {
+                let quadric = Quadric::Cylinder(wall.clone());
+                let mut found: Vec<f64> =
+                    circle_quadric(&circle, range, 2.0e-9, &quadric, &inside_all)
+                        .iter()
+                        .map(|part| match part {
+                            EfPart::Point { t, .. } => *t,
+                            EfPart::Ride { .. } => f64::NAN,
+                        })
+                        .collect();
+                found.sort_by(f64::total_cmp);
+                assert_eq!(found.len(), 2, "{reach} {range:?}: {found:?}");
+                assert!((found[0] - (middle - half)).abs() < 1.0e-8, "{found:?}");
+                assert!((found[1] - (middle + half)).abs() < 1.0e-8, "{found:?}");
+            }
+        }
     }
 
     #[test]
