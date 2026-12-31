@@ -35924,7 +35924,12 @@ fn blend_planar(
                         )
                     })?;
                 let parameter = (point - other.p0).dot(&other.dir);
-                if parameter < -tol || parameter > other.length + tol {
+                let (short, long) = (parameter < -tol, parameter > other.length + tol);
+                // Round an outer corner of the face the strip runs on, flush
+                // with the next wall, and the edge there grows to meet it.
+                let grows = if other.start == vertex { short } else { long };
+                let frec = faces.get(&face).ok_or(BlendError::Missing)?;
+                if (short || long) && !(grows && point_in_face_2d(frec, point, tol)) {
                     return Err(BlendError::InvalidInput(
                         "the blend size runs past an adjacent edge".to_string(),
                     ));
