@@ -7,6 +7,7 @@
 use super::classify::{End, Rim, Wall};
 use super::sections::Strip;
 use super::*;
+use nalgebra::Matrix3;
 use nalgebra::Vector4;
 use ocad_geom::BSplineCurve;
 
@@ -17,43 +18,237 @@ pub(super) struct Cut {
     pub curve: Option<Curve3>,
     /// Where along the strip it leaves each rail.
     pub rails: [f64; 2],
+    /// The end of an earlier rim whose edge this is, and whether that runs
+    /// between the rails the other way.
+    pub shared: Option<((usize, usize), bool)>,
 }
 
 /// Points an end edge may take.
 const LIMIT: usize = 1025;
 const DEGREE: usize = 5;
 
-/// Both cuts of an open rim's strip, none for a closed one. `None` where an
-/// end face does not cut the strip across.
+/// Both cuts of every open rim's strip, none for a closed one. `None` where
+/// an end face or another strip does not cut a strip across.
 pub(super) fn cuts(
-    rim: &Rim,
-    strip: &Strip,
+    rims: &[Rim],
+    strips: &[Strip],
     t: &Tolerances,
-) -> Result<Option<Vec<Cut>>, BlendError> {
-    let Some(ends) = &rim.ends else {
-        return Ok(Some(Vec::new()));
+) -> Result<Option<Vec<Vec<Cut>>>, BlendError> {
+    let mut all: Vec<Vec<Cut>> = Vec::with_capacity(rims.len());
+    let mut turned: BTreeMap<(usize, usize), Cut> = BTreeMap::new();
+    for (r, (rim, strip)) in rims.iter().zip(strips).enumerate() {
+        let mut cuts = Vec::with_capacity(2);
+        for (k, end) in rim.ends.iter().flatten().enumerate() {
+            let made = match end.meets {
+                Some(_) if turned.contains_key(&(r, k)) => turned.remove(&(r, k)),
+                Some(other) => {
+                    let Some((mine, theirs)) = mitre((rims, strips), (r, k), other, t)? else {
+                        return Ok(None);
+                    };
+                    turned.insert(other, theirs);
+                    Some(mine)
+                }
+                None => cut(strip, end, k == 1, t)?,
+            };
+            let Some(made) = made else {
+                return Ok(None);
+            };
+            cuts.push(made);
+        }
+        if let [a, b] = &cuts[..]
+            && !(0..2).all(|side| a.rails[side] < b.rails[side])
+        {
+            return Ok(None);
+        }
+        all.push(cuts);
+    }
+    Ok(Some(all))
+}
+
+/// Where two strips' surfaces cross: a place along and across each.
+#[derive(Clone, Copy)]
+struct Crossing {
+    a: [f64; 2],
+    b: [f64; 2],
+    point: Point3<f64>,
+}
+
+/// The edge two strips meet in at a corner their rims share, as each one's
+/// cut. `None` where they do not meet from the face both rims bound to the
+/// edge between their other faces.
+fn mitre(
+    (rims, strips): (&[Rim], &[Strip]),
+    (r, k): (usize, usize),
+    (s, l): (usize, usize),
+    t: &Tolerances,
+) -> Result<Option<(Cut, Cut)>, BlendError> {
+    const PLACES: usize = 64;
+    let (a, b) = (&strips[r], &strips[s]);
+    let common = |side: usize| {
+        let face = rims[r].sides[side].face;
+        let other = (0..2).find(|&o| rims[s].sides[o].face == face)?;
+        Some((side, other))
     };
-    let mut cuts = Vec::with_capacity(2);
-    for (k, end) in ends.iter().enumerate() {
-        let Some(cut) = cut(strip, end, k == 1, t)? else {
+    let Some((side, other)) = (0..2).find_map(common) else {
+        return Ok(None);
+    };
+    let (v, w) = (side as f64, other as f64);
+    // The rails' stations nearest each other in the halves by the corner.
+    let near = |strip: &Strip, end: usize, side: usize| -> Vec<(f64, Point3<f64>)> {
+        let half = |x: f64| (x > 0.5) == (end == 1);
+        let stations = strip.stations.iter().filter(|station| half(station.x));
+        stations.map(|q| (q.x, q.contacts[side])).collect()
+    };
+    // Rounds touch the common face, and so each other, where they meet on it:
+    // the way there starts from the other end.
+    let theirs = near(b, l, 1 - other);
+    let seed = near(a, k, 1 - side)
+        .iter()
+        .flat_map(|&(x, p)| theirs.iter().map(move |&(y, q)| ((p - q).norm(), x, y)))
+        .min_by(|a, b| a.0.total_cmp(&b.0));
+    let Some((_, x, y)) = seed else {
+        return Ok(None);
+    };
+    let spread = spread(a, k as f64);
+    let place = |n: usize| {
+        let part = n as f64 / PLACES as f64;
+        if side == 1 { part } else { 1.0 - part }
+    };
+    let find = |x: f64, v_: f64, there: [f64; 2]| {
+        if v_ == v {
+            rails_cross(a, b, [x, v], [there[0], w])
+        } else {
+            meeting(a, b, x, v_, there)
+        }
+    };
+    let mut track: Vec<Crossing> = Vec::with_capacity(PLACES + 1);
+    for n in 0..=PLACES {
+        let (x, [y, z]) = match track[..] {
+            [] => (x, [y, 1.0 - w]),
+            [one] => (one.a[0], one.b),
+            [.., p, q] => (
+                2.0 * q.a[0] - p.a[0],
+                [2.0 * q.b[0] - p.b[0], 2.0 * q.b[1] - p.b[1]],
+            ),
+        };
+        let Some(found) = find(x, spread(place(n)), [y, z]) else {
             return Ok(None);
         };
-        cuts.push(cut);
+        track.push(found);
     }
-    let runs = (0..2).all(|side| cuts[0].rails[side] < cuts[1].rails[side]);
-    Ok(runs.then_some(cuts))
+    let (first, last) = (track[0], track[PLACES]);
+    let on_rail = |at: &Crossing, side: f64| {
+        let rail = b.surface.point(at.b[0], side);
+        rail.is_ok_and(|p| (p - at.point).norm() <= t.linear)
+    };
+    if !on_rail(&first, 1.0 - w) || !on_rail(&last, w) {
+        return Ok(None);
+    }
+    let at = |s: f64| {
+        let along = if side == 1 { s } else { 1.0 - s } * PLACES as f64;
+        let n = (along as usize).min(PLACES - 1);
+        let f = along - n as f64;
+        let mix = |p: f64, q: f64| p + (q - p) * f;
+        let (p, q) = (&track[n], &track[n + 1]);
+        let there = [mix(p.b[0], q.b[0]), mix(p.b[1], q.b[1])];
+        let found = find(mix(p.a[0], q.a[0]), spread(s), there)?;
+        Some((found.a[0], found.point))
+    };
+    let Some((curve, rails)) = through(at, t)? else {
+        return Ok(None);
+    };
+    let mut rails_b = [0.0; 2];
+    rails_b[other] = last.b[0];
+    rails_b[1 - other] = first.b[0];
+    let mine = Cut {
+        curve: Some(curve),
+        rails,
+        shared: None,
+    };
+    let theirs = Cut {
+        curve: None,
+        rails: rails_b,
+        shared: Some(((r, k), side != other)),
+    };
+    Ok(Some((mine, theirs)))
+}
+
+/// Where two rails on one face cross, by Newton in their plane.
+fn rails_cross(a: &Strip, b: &Strip, mut at: [f64; 2], mut there: [f64; 2]) -> Option<Crossing> {
+    let mut best = f64::INFINITY;
+    for _ in 0..40 {
+        let (p, da, _) = surface_partials_extended(&a.surface, at[0], at[1]).ok()?;
+        let (q, db, _) = surface_partials_extended(&b.surface, there[0], there[1]).ok()?;
+        let gap = q - p;
+        let miss = gap.norm();
+        if miss >= best || miss == 0.0 {
+            return (miss <= 1.0e-9 * (1.0 + p.coords.norm())).then_some(Crossing {
+                a: at,
+                b: there,
+                point: p,
+            });
+        }
+        best = miss;
+        let (aa, ab, bb) = (da.dot(&da), da.dot(&db), db.dot(&db));
+        let det = aa * bb - ab * ab;
+        if det <= 1.0e-12 * aa * bb {
+            return None;
+        }
+        let (ga, gb) = (gap.dot(&da), gap.dot(&db));
+        at[0] += (ga * bb - gb * ab) / det;
+        there[0] += (ga * ab - gb * aa) / det;
+    }
+    None
+}
+
+/// Where the first strip's line at `v` goes through the second strip, by
+/// Newton.
+fn meeting(a: &Strip, b: &Strip, mut x: f64, v: f64, mut there: [f64; 2]) -> Option<Crossing> {
+    let mut best = f64::INFINITY;
+    for _ in 0..40 {
+        let (p, along, _) = surface_partials_extended(&a.surface, x, v).ok()?;
+        let (q, du, dv) = surface_partials_extended(&b.surface, there[0], there[1]).ok()?;
+        let gap = p - q;
+        let miss = gap.norm();
+        let found = Crossing {
+            a: [x, v],
+            b: there,
+            point: p,
+        };
+        let size = 1.0 + p.coords.norm();
+        if miss <= 1.0e-15 * size || (miss >= best && miss <= 1.0e-12 * size) {
+            return Some(found);
+        }
+        best = best.min(miss);
+        let step = Matrix3::from_columns(&[along, -du, -dv])
+            .lu()
+            .solve(&-gap)?;
+        // Never more than a part of the strip at once.
+        let f = (0.1 / step.amax()).min(1.0);
+        x += step[0] * f;
+        there = [there[0] + step[1] * f, there[1] + step[2] * f];
+        if !(-0.5..=1.5).contains(&x) || !(-0.5..=1.5).contains(&there[0]) {
+            return None;
+        }
+    }
+    None
 }
 
 fn cut(strip: &Strip, end: &End, last: bool, t: &Tolerances) -> Result<Option<Cut>, BlendError> {
     let Some(wall) = &end.wall else {
         let rails = [if last { 1.0 } else { 0.0 }; 2];
-        return Ok(Some(Cut { curve: None, rails }));
+        return Ok(Some(Cut {
+            curve: None,
+            rails,
+            shared: None,
+        }));
     };
     let spread = spread(strip, if last { 1.0 } else { 0.0 });
     let cut = through(|s| crossing(strip, wall, last, spread(s)), t)?;
     Ok(cut.map(|(curve, rails)| Cut {
         curve: Some(curve),
         rails,
+        shared: None,
     }))
 }
 

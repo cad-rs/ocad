@@ -1218,7 +1218,9 @@ impl<'a> Carrier<'a> {
         };
         let across_v = closed_v
             && net_u == 0
-            && self.periodic() == (false, false)
+            && closed_u
+            && self.period_v.is_none()
+            && !crosses_pole
             && walks.iter().all(|w| w.poles.is_empty())
             && !jumps(|node| node.du)
             && (self.knots_v.len() < self.knots_u.len() || jumps(|node| node.dv));

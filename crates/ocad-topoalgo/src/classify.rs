@@ -143,6 +143,9 @@ pub struct RayFaceHits {
     /// A tangent/degenerate hit or a boundary/carrier-domain graze; callers
     /// needing a clean decision must not decide from this result.
     pub grazing: bool,
+    /// The ray runs along a free-form face so closely that it may cross it
+    /// twice where one crossing was found, or none.
+    pub skims: bool,
 }
 
 /// Casts a ray against one face's carrier and classifies every hit in the
@@ -424,7 +427,9 @@ fn ray_face_hits_with_swept(
                             }
                         }
                     };
-                    let (hits, grazing) = spline_ray_hits(spline, grid, origin, direction, t);
+                    let (hits, grazing, skims) =
+                        spline_ray_hits(spline, grid, origin, direction, t);
+                    out.skims |= skims;
                     if grazing {
                         out.grazing = true;
                     }
@@ -486,7 +491,8 @@ fn ray_face_hits_with_swept(
 /// (tangent-level plane hit, ray along a ruling) marks the *ray*
 /// degenerate — the reference classifier
 /// discards such rays and retries the next direction — so it comes back
-/// as `Err(())`, not as a hard error.
+/// as `Err(())`, not as a hard error. With the count comes whether the ray
+/// skims the face.
 fn ray_face_crossings(
     body: &Body,
     face: ocad_topo::FaceId,
@@ -494,7 +500,7 @@ fn ray_face_crossings(
     direction: Vector3<f64>,
     t: &Tolerances,
     (swept, spline_grid): (Option<&SweptFaceDomain>, Option<&SplineRayGrid>),
-) -> Result<Result<usize, ()>, ClassifyError> {
+) -> Result<Result<(usize, bool), ()>, ClassifyError> {
     let result = ray_face_hits_with_swept(body, face, origin, direction, t, swept, spline_grid)?;
     if result.grazing {
         return Ok(Err(()));
@@ -507,7 +513,7 @@ fn ray_face_crossings(
             DomainSide::OnBoundary => return Ok(Err(())),
         }
     }
-    Ok(Ok(count))
+    Ok(Ok((count, result.skims)))
 }
 
 /// A reusable sample grid over a spline surface's parameter domain for ray
@@ -517,7 +523,8 @@ fn ray_face_crossings(
 pub struct SplineRayGrid {
     u_range: (f64, f64),
     v_range: (f64, f64),
-    g: usize,
+    /// Cells along each parameter.
+    cells: [usize; 2],
     points: Vec<Point3<f64>>,
     lo: Point3<f64>,
     hi: Point3<f64>,
@@ -534,14 +541,22 @@ impl SplineRayGrid {
         {
             return None;
         }
-        let g = (4 * spline.n_u().max(spline.n_v())).clamp(16, 64);
-        let mut points = Vec::with_capacity((g + 1) * (g + 1));
+        // A long strip of many pieces takes the cells its width has no use for.
+        const LEAST: usize = 16;
+        const MOST: usize = 64;
+        let wanted = [spline.n_u(), spline.n_v()].map(|n| (4 * n).max(LEAST));
+        let spare = |other: usize| MOST * MOST / other.min(MOST);
+        let cells = [
+            wanted[0].min(spare(wanted[1])),
+            wanted[1].min(spare(wanted[0])),
+        ];
+        let mut points = Vec::with_capacity((cells[0] + 1) * (cells[1] + 1));
         let mut lo = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
         let mut hi = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-        for i in 0..=g {
-            let u = u0 + (u1 - u0) * i as f64 / g as f64;
-            for j in 0..=g {
-                let v = v0 + (v1 - v0) * j as f64 / g as f64;
+        for i in 0..=cells[0] {
+            let u = u0 + (u1 - u0) * i as f64 / cells[0] as f64;
+            for j in 0..=cells[1] {
+                let v = v0 + (v1 - v0) * j as f64 / cells[1] as f64;
                 let p = spline.point(u, v).ok()?;
                 if !p.coords.iter().all(|x| x.is_finite()) {
                     return None;
@@ -554,7 +569,7 @@ impl SplineRayGrid {
         Some(Self {
             u_range: (u0, u1),
             v_range: (v0, v1),
-            g,
+            cells,
             points,
             lo,
             hi,
@@ -562,8 +577,10 @@ impl SplineRayGrid {
     }
 
     fn uv(&self, i: usize, j: usize) -> (f64, f64) {
-        let u = self.u_range.0 + (self.u_range.1 - self.u_range.0) * i as f64 / self.g as f64;
-        let v = self.v_range.0 + (self.v_range.1 - self.v_range.0) * j as f64 / self.g as f64;
+        let u =
+            self.u_range.0 + (self.u_range.1 - self.u_range.0) * i as f64 / self.cells[0] as f64;
+        let v =
+            self.v_range.0 + (self.v_range.1 - self.v_range.0) * j as f64 / self.cells[1] as f64;
         (u, v)
     }
 }
@@ -605,20 +622,20 @@ fn line_meets_box(
 
 /// Ray intersections with a general spline surface, seeded from a grid of
 /// surface points and refined by Newton on the two coordinates perpendicular
-/// to the ray. Returns the carrier `(u, v)` pairs and whether any near-tangent
-/// contact was detected.
+/// to the ray. Returns the carrier `(u, v)` pairs, whether any near-tangent
+/// contact was detected, and whether the ray skims the surface.
 fn spline_ray_hits(
     spline: &ocad_geom::BSplineSurface,
     grid: &SplineRayGrid,
     origin: Point3<f64>,
     direction: Vector3<f64>,
     t: &Tolerances,
-) -> (Vec<(f64, f64)>, bool) {
+) -> (Vec<(f64, f64)>, bool, bool) {
     let mut out: Vec<(f64, f64)> = Vec::new();
     if !line_meets_box(origin, direction, grid.lo, grid.hi, t.linear + 1.0e-7) {
-        return (out, false);
+        return (out, false, false);
     }
-    let g = grid.g;
+    let row = grid.cells[1] + 1;
     let ep = perpendicular_unit(direction);
     let eq = direction.cross(&ep);
     let q2 = |p: Point3<f64>| {
@@ -688,13 +705,13 @@ fn spline_ray_hits(
         let pad = 0.25 * cell + tol_res;
         lo[0] - pad <= 0.0 && hi[0] + pad >= 0.0 && lo[1] - pad <= 0.0 && hi[1] + pad >= 0.0
     };
-    for i in 0..g {
-        for j in 0..g {
+    for i in 0..grid.cells[0] {
+        for j in 0..grid.cells[1] {
             let shadows = [
-                shadow[i * (g + 1) + j],
-                shadow[(i + 1) * (g + 1) + j],
-                shadow[(i + 1) * (g + 1) + j + 1],
-                shadow[i * (g + 1) + j + 1],
+                shadow[i * row + j],
+                shadow[(i + 1) * row + j],
+                shadow[(i + 1) * row + j + 1],
+                shadow[i * row + j + 1],
             ];
             if meets(&shadows) {
                 cells.push(([grid.uv(i, j), grid.uv(i + 1, j + 1)], shadows, 0));
@@ -710,6 +727,7 @@ fn spline_ray_hits(
             .into_iter()
             .all(|corner| lean(corner) == here)
     };
+    let mut skims = false;
     while let Some(([a, b], shadows, depth)) = cells.pop() {
         let middle = (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1));
         let slack_u = (b.0 - a.0) * 1.0e-6;
@@ -720,7 +738,9 @@ fn spline_ray_hits(
                 && uv.1 >= a.1 - slack_v
                 && uv.1 <= b.1 + slack_v
         });
-        let twice = own.is_some_and(|uv| depth < RAY_CELL_DEPTH && !leans([a, b], uv));
+        let both_ways = !leans([a, b], own.unwrap_or(middle));
+        skims |= both_ways && depth == RAY_CELL_DEPTH;
+        let twice = both_ways && depth < RAY_CELL_DEPTH;
         let Some(uv) = own.filter(|_| !twice) else {
             // From the middle of a cell the ray all but skims, Newton can
             // leave it with the crossing still inside, or find one of two:
@@ -767,7 +787,7 @@ fn spline_ray_hits(
             out.push(uv);
         }
     }
-    (out, grazing)
+    (out, grazing, skims)
 }
 
 fn perpendicular_unit(v: Vector3<f64>) -> Vector3<f64> {
@@ -1248,9 +1268,12 @@ pub fn classify_point_cached(
         vector![1.0, -1.0, 0.0],
         vector![1.0, 2.0, 3.0],
     ];
+    // What a ray that skims a face says stands only if no other says more.
+    let mut doubtful = None;
     for dir in directions {
         let dir = dir.normalize();
         let mut parity = 0usize;
+        let mut skims = false;
         let mut clean = true;
         for (index, use_) in faces.iter().enumerate() {
             if reach[index].is_some_and(|reach| !reach.meets(p, dir, t.linear)) {
@@ -1268,8 +1291,9 @@ pub fn classify_point_cached(
                 .get(&use_.face)
                 .and_then(|tables| tables.grid.as_ref());
             match ray_face_crossings(body, use_.face, p, dir, t, (swept, grid)) {
-                Ok(Ok(count)) => {
+                Ok(Ok((count, skimmed))) => {
                     parity += count;
+                    skims |= skimmed;
                 }
                 Ok(Err(())) => {
                     clean = false;
@@ -1279,14 +1303,18 @@ pub fn classify_point_cached(
             }
         }
         if clean {
-            return Ok(if parity % 2 == 1 {
+            let class = if parity % 2 == 1 {
                 PointClass::Inside
             } else {
                 PointClass::Outside
-            });
+            };
+            if !skims {
+                return Ok(class);
+            }
+            doubtful.get_or_insert(class);
         }
     }
-    Err(ClassifyError::Undecidable)
+    doubtful.ok_or(ClassifyError::Undecidable)
 }
 
 #[cfg(test)]

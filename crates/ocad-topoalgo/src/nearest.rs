@@ -520,7 +520,7 @@ pub(crate) fn outward_normal(
 /// offsets read it: the primitive cone that narrows upward carries its
 /// axis down on an unchanged `x, y`, so `Du x Dv` there points inward
 /// while its forward sense means outward.
-fn frame_sign(surface: &Surface) -> f64 {
+pub fn frame_sign(surface: &Surface) -> f64 {
     let (x, y, z) = match surface {
         Surface::Cylinder(c) => (c.x_dir(), c.y_dir(), c.axis()),
         Surface::Cone(c) => (c.x_dir(), c.y_dir(), c.axis()),

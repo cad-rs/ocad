@@ -126,29 +126,86 @@ impl BSplineCurve {
         if to <= self.knots[n] {
             return Some(self.clone());
         }
-        let lifted = |c: &Vector4<f64>| Vector4::new(c.x * c.w, c.y * c.w, c.z * c.w, c.w);
-        let span = n - 1;
         let mut knots = self.knots.clone();
         knots[n..].fill(to);
         let mut controls = self.controls.clone();
         for (i, control) in controls.iter_mut().enumerate().skip(n - p) {
-            // The piece's blossom at the knots the control point stands for.
-            let mut d: Vec<_> = self.controls[span - p..=span].iter().map(lifted).collect();
-            for r in 1..=p {
-                let x = knots[i + r];
-                for j in (r..=p).rev() {
-                    let (a, b) = (self.knots[span - p + j], self.knots[span + 1 + j - r]);
-                    let f = (x - a) / (b - a);
-                    d[j] = d[j - 1] * (1.0 - f) + d[j] * f;
-                }
-            }
-            let q = d[p];
-            if q.w <= 1.0e-6 {
-                return None;
-            }
-            *control = Vector4::new(q.x / q.w, q.y / q.w, q.z / q.w, q.w);
+            *control = self.blossom(n - 1, &knots[i + 1..=i + p])?;
         }
         Self::try_new(p, knots, controls).ok()
+    }
+
+    /// The closed curve begun at `at` instead: the same points and pieces over
+    /// `[at, at + period]`, where the old ends meet inside as smoothly as the
+    /// curve is there. `None` where it is open or has a corner there.
+    pub fn restarted(&self, at: f64) -> Option<Self> {
+        let p = self.degree;
+        let (lo, hi) = self.domain();
+        let period = hi - lo;
+        if !(lo < at && at < hi) {
+            return None;
+        }
+        let size = self
+            .controls
+            .iter()
+            .map(|c| c.xyz().amax())
+            .fold(1.0, f64::max);
+        let n = self.controls.len();
+        let inner = &self.knots[p + 1..n];
+        let close = |other: &Self| {
+            const SAMPLES: usize = 7;
+            let pieces = [lo].into_iter().chain(inner.iter().copied());
+            let ends = inner.iter().copied().chain([hi]);
+            pieces.zip(ends).all(|(a, b)| {
+                (0..=SAMPLES).all(|k| {
+                    let t = a + (b - a) * k as f64 / SAMPLES as f64;
+                    let there = if t < at { t + period } else { t };
+                    self.point(t)
+                        .ok()
+                        .zip(other.point(there).ok())
+                        .is_some_and(|(p, q)| (p - q).norm() <= 1.0e-13 * size)
+                })
+            })
+        };
+        (1..p).find_map(|joint| {
+            let mut knots = vec![at; p + 1];
+            knots.extend(inner.iter().copied().filter(|&k| k > at));
+            knots.extend(std::iter::repeat_n(hi, joint));
+            knots.extend(inner.iter().filter(|&&k| k < at).map(|k| k + period));
+            knots.extend(vec![at + period; p + 1]);
+            let controls = (0..knots.len() - p - 1)
+                .map(|i| {
+                    // The widest piece the control point has a say in.
+                    let (a, b) = knots[i..=i + p + 1]
+                        .windows(2)
+                        .map(|w| (w[0], w[1]))
+                        .max_by(|x, y| (x.1 - x.0).total_cmp(&(y.1 - y.0)))?;
+                    let middle = 0.5 * (a + b);
+                    let back = if middle > hi { period } else { 0.0 };
+                    let span = self.knots.partition_point(|&k| k <= middle - back) - 1;
+                    let along: Vec<f64> = knots[i + 1..=i + p].iter().map(|k| k - back).collect();
+                    self.blossom(span, &along)
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Self::try_new(p, knots, controls).ok().filter(close)
+        })
+    }
+
+    /// The control point the piece over `knots[span..=span + 1]` has for the
+    /// `degree` knots `along`. `None` where its weight is not positive.
+    fn blossom(&self, span: usize, along: &[f64]) -> Option<Vector4<f64>> {
+        let p = self.degree;
+        let lifted = |c: &Vector4<f64>| Vector4::new(c.x * c.w, c.y * c.w, c.z * c.w, c.w);
+        let mut d: Vec<_> = self.controls[span - p..=span].iter().map(lifted).collect();
+        for (r, x) in (1..=p).zip(along) {
+            for j in (r..=p).rev() {
+                let (a, b) = (self.knots[span - p + j], self.knots[span + 1 + j - r]);
+                let f = (x - a) / (b - a);
+                d[j] = d[j - 1] * (1.0 - f) + d[j] * f;
+            }
+        }
+        let q = d[p];
+        (q.w > 1.0e-6).then(|| Vector4::new(q.x / q.w, q.y / q.w, q.z / q.w, q.w))
     }
 
     /// Degree of the polynomial pieces.
@@ -3391,5 +3448,89 @@ mod tests {
             let ran = longer.point(end + step).unwrap() - longer.point(end).unwrap();
             assert!((ran / step - slope).norm() < 1.0e-3);
         }
+    }
+
+    #[test]
+    fn a_closed_spline_begins_anywhere() {
+        // A periodic cubic, clamped where it was closed.
+        let ring: Vec<_> = (0..7)
+            .map(|k| {
+                let turn = std::f64::consts::TAU * f64::from(k % 7) / 7.0;
+                let (x, y) = (3.0 * turn.cos(), 2.0 * turn.sin());
+                Vector4::new(x, y, 0.1 * f64::from(k), 1.0 + 0.1 * f64::from(k % 3))
+            })
+            .collect();
+        let loose: Vec<f64> = (-3..=10).map(f64::from).collect();
+        let point = |i: i32, t: f64| {
+            let f = t - f64::from(i);
+            let g = 1.0 - f;
+            let w = [
+                g * g * g / 6.0,
+                (3.0 * f * f * f - 6.0 * f * f + 4.0) / 6.0,
+                (3.0 * g * g * g - 6.0 * g * g + 4.0) / 6.0,
+                f * f * f / 6.0,
+            ];
+            let mut q = Vector4::zeros();
+            for (j, w) in w.into_iter().enumerate() {
+                let c = ring[(i as usize + j) % 7];
+                q += Vector4::new(c.x * c.w, c.y * c.w, c.z * c.w, c.w) * w;
+            }
+            Point3::new(q.x / q.w, q.y / q.w, q.z / q.w)
+        };
+        assert_eq!(loose.len(), 14);
+        // Clamped by reading each piece's Bezier points off its blossom.
+        let clamped = {
+            let mut knots = vec![0.0; 4];
+            knots.extend((1..7).map(f64::from));
+            knots.extend([7.0; 4]);
+            let controls = (0..10)
+                .map(|i: usize| {
+                    let piece = i.saturating_sub(3).min(6);
+                    let mut d: Vec<Vector4<f64>> = (0..4)
+                        .map(|j| {
+                            let c = ring[(piece + j) % 7];
+                            Vector4::new(c.x * c.w, c.y * c.w, c.z * c.w, c.w)
+                        })
+                        .collect();
+                    for r in 1..=3 {
+                        let x = knots[i + r];
+                        for j in (r..=3).rev() {
+                            let a = (piece + j) as f64 - 3.0;
+                            let f = (x - a) / (4.0 - r as f64);
+                            d[j] = d[j - 1] * (1.0 - f) + d[j] * f;
+                        }
+                    }
+                    let q = d[3];
+                    Vector4::new(q.x / q.w, q.y / q.w, q.z / q.w, q.w)
+                })
+                .collect();
+            BSplineCurve::try_new(3, knots, controls).unwrap()
+        };
+        for k in 0..70 {
+            let t = f64::from(k) * 0.1 + 0.03;
+            assert!((clamped.point(t).unwrap() - point(t as i32, t)).norm() < 1.0e-13);
+        }
+        for at in [0.4, 3.0, 6.7] {
+            let turned = clamped.restarted(at).unwrap();
+            assert_eq!(turned.domain(), (at, at + 7.0));
+            // The old ends meet as smoothly as any other knot.
+            assert_eq!(turned.knots().iter().filter(|&&k| k == 7.0).count(), 1);
+            for k in 0..70 {
+                let t = at + 7.0 * f64::from(k) / 70.0;
+                let there = point((t as i32) % 7, t.rem_euclid(7.0));
+                assert!((turned.point(t).unwrap() - there).norm() < 1.0e-13);
+            }
+        }
+        // A corner where the ends meet stays the start.
+        let open = BSplineCurve::try_new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![
+                Vector4::new(0.0, 0.0, 0.0, 1.0),
+                Vector4::new(1.0, 1.0, 0.0, 1.0),
+                Vector4::new(0.0, 2.0, 0.0, 1.0),
+            ],
+        );
+        assert!(open.unwrap().restarted(0.5).is_none());
     }
 }

@@ -554,7 +554,8 @@ fn ruled_wall(frames: [&Frame; 2], pieces: [&Piece; 2]) -> Result<Surface, Opera
         .map_err(|_| invalid("two profile segments make no wall"))
 }
 
-/// Pieces cut so that no free-form wall closes on itself.
+/// Circles off each other's axis cut in two, for no wall between them to
+/// close on itself.
 fn opened(sections: &mut [Vec<Piece>]) -> Result<(), OperationError> {
     let alone = sections.iter().all(|pieces| pieces.len() == 1);
     if !alone {
@@ -588,21 +589,11 @@ fn opened(sections: &mut [Vec<Piece>]) -> Result<(), OperationError> {
         }
         return Ok(());
     }
-    for pieces in sections {
-        let Piece::Spline(curve) = &pieces[0] else {
-            return Err(unsupported(
-                "a loft from a circle to a free-form loop is not built yet",
-            ));
-        };
-        let (lo, hi) = curve.domain();
-        let half = 0.5 * (lo + hi);
-        let cut = |from, to| {
-            curve
-                .segment(from, to)
-                .map(Piece::Spline)
-                .map_err(|_| invalid("a profile spline cannot be cut"))
-        };
-        *pieces = vec![cut(lo, half)?, cut(half, hi)?];
+    let splines = |s: &Vec<Piece>| matches!(s[0], Piece::Spline(_));
+    if !sections.iter().all(splines) {
+        return Err(unsupported(
+            "a loft from a circle to a free-form loop is not built yet",
+        ));
     }
     Ok(())
 }

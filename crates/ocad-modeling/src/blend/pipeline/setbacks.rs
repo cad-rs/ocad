@@ -73,13 +73,20 @@ pub(super) fn clear(
                     }
                 }
             }
-            let mut others = other_edge_points(body, face, rim, &bites[index])?;
-            for (other, other_strip) in rims.iter().zip(strips).skip(index + 1) {
+            let others = other_edge_points(body, face, rim, &bites[index])?;
+            let mut contacts = Vec::new();
+            for ((other, strip), cuts) in rims.iter().zip(strips).zip(cuts).skip(index + 1) {
                 for s in (0..2).filter(|&s| other.sides[s].face == face) {
-                    others.extend(other_strip.stations.iter().map(|q| q.contacts[s]));
+                    let kept = strip.stations.iter().filter(|q| match &cuts[..] {
+                        [a, b] => q.x > a.rails[s] && q.x < b.rails[s],
+                        _ => true,
+                    });
+                    contacts.extend(kept.map(|q| q.contacts[s]));
                 }
             }
-            if others.iter().any(|&q| strip.covers(side, q)) {
+            // Rails that touch leave nothing of the face between them.
+            let met = |&q: &Point3<f64>| strip.reaches(side, q, 10.0 * t.linear);
+            if others.iter().any(|&q| strip.covers(side, q)) || contacts.iter().any(met) {
                 return Ok(false);
             }
         }

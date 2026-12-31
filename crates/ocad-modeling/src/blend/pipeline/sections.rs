@@ -189,12 +189,17 @@ impl Strip {
 
     /// Whether `q`, a point of the side's face, lies between edge and rail.
     pub fn covers(&self, side: usize, q: Point3<f64>) -> bool {
+        self.reaches(side, q, 0.0)
+    }
+
+    /// [`Self::covers`], a rail as good as at `q` included.
+    pub fn reaches(&self, side: usize, q: Point3<f64>, slack: f64) -> bool {
         self.stations
             .iter()
             .map(|station| ((q - station.edge_point).norm(), station))
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .is_some_and(|(distance, station)| {
-                distance < (station.contacts[side] - station.edge_point).norm()
+                distance < (station.contacts[side] - station.edge_point).norm() + slack
             })
     }
 }
@@ -321,6 +326,20 @@ fn closed(rim: &Rim, size: Size, x: f64, near: [(f64, f64); 2]) -> Option<Statio
     })
 }
 
+/// Whether both contacts stand off the edge into their faces: a distance from
+/// the edge is kept on its other side as well.
+fn goes_in(rim: &Rim, size: Size, start: f64, station: &Station) -> bool {
+    if !matches!(size, Size::Setbacks(_) | Size::Conic { .. }) {
+        return true;
+    }
+    rim.at(start + station.x).is_some_and(|(point, tangent)| {
+        (0..2).all(|side| {
+            let into = rim.toward_face(side, point, tangent);
+            into.is_some_and(|into| (station.contacts[side] - point).dot(&into) > 0.0)
+        })
+    })
+}
+
 /// Stations once round the rim from `start`, the last on the first.
 fn march(rim: &Rim, size: Size, start: f64) -> Result<Option<Vec<Station>>, BlendError> {
     if rim.dies().contains(&true) {
@@ -345,8 +364,10 @@ fn march(rim: &Rim, size: Size, start: f64) -> Result<Option<Vec<Station>>, Blen
                 [on(before.uv[0], last.uv[0]), on(before.uv[1], last.uv[1])]
             }
         };
-        let Some(station) =
-            solve(rim, size, start, x, seed).or_else(|| solve(rim, size, start, x, last.uv))
+        let at = |seed| solve(rim, size, start, x, seed).filter(|q| goes_in(rim, size, start, q));
+        let Some(station) = at(seed)
+            .or_else(|| at(last.uv))
+            .or_else(|| at(opening(rim, size, start + x)?))
         else {
             return Ok(None);
         };

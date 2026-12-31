@@ -1,16 +1,16 @@
 //! Before the stages: a ball whose seam or pole stands where a blend may
-//! run gets its poles and seam turned to the side away from its loops.
+//! run gets its poles and seam turned away from its loops.
 
 use super::assemble::{close, head, tail};
 use super::seams::{Moved, rings};
 use super::*;
+use ocad_math::deterministic;
 
-/// The cosine of the widest angle from the middle of a ball's loops at which
-/// they still stand clear of the seam behind them and of the poles.
+/// The sine of the least angle a ball's loops stand off its seam and its poles.
 const CLEAR: f64 = 0.26;
 
-/// A ball with loops on one side only, and the frame that puts its seam on
-/// the other.
+/// A ball with loops, and the frame that keeps its seam and its poles clear of
+/// them.
 pub(super) struct Ball {
     face: FaceId,
     sphere: ocad_geom::Sphere,
@@ -71,33 +71,37 @@ impl Ball {
             }
             paths.push(path);
         }
-        let all = || paths.iter().flatten();
-        let middle: Vector3<f64> = all().sum::<Vector3<f64>>().try_normalize(1.0e-6)?;
-        let clear = |from: Vector3<f64>| all().all(|p| p.dot(&from) > CLEAR);
-        if clear(-sphere.x_dir()) || !clear(middle) {
-            return None;
-        }
-        let circulation = |path: &Vec<Vector3<f64>>| -> f64 {
-            let next = path.iter().cycle().skip(1);
-            path.iter()
-                .zip(next)
-                .map(|(p, q)| p.cross(q).dot(&middle))
-                .sum()
+        let clearance = |frame: [Vector3<f64>; 2]| {
+            let off = paths.iter().flatten().map(|p| off_seam(p, frame));
+            off.fold(f64::INFINITY, f64::min)
         };
-        let forward = circulation(&paths[0]) < 0.0;
-        if paths
-            .iter()
-            .any(|path| (circulation(path) < 0.0) != forward)
-        {
+        if clearance([sphere.x_dir(), sphere.z_dir()]) > CLEAR {
             return None;
         }
-        let up = [Vector3::x(), Vector3::y(), Vector3::z()]
-            .into_iter()
-            .min_by(|a, b| a.dot(&middle).abs().total_cmp(&b.dot(&middle).abs()))?;
-        let up = (up - middle * up.dot(&middle)).try_normalize(1.0e-6)?;
+        let circulation = |path: &Vec<Vector3<f64>>| -> Option<f64> {
+            let middle = path.iter().sum::<Vector3<f64>>().try_normalize(1.0e-6)?;
+            let next = path.iter().cycle().skip(1);
+            Some(
+                path.iter()
+                    .zip(next)
+                    .map(|(p, q)| p.cross(q).dot(&middle))
+                    .sum(),
+            )
+        };
+        let forward = circulation(&paths[0])? < 0.0;
+        for path in &paths {
+            if (circulation(path)? < 0.0) != forward {
+                return None;
+            }
+        }
+        let [seam, up] = behind(&paths)
+            .filter(|&frame| clearance(frame) > CLEAR)
+            .or_else(|| {
+                let best = frames().max_by(|&a, &b| clearance(a).total_cmp(&clearance(b)));
+                best.filter(|&frame| clearance(frame) > CLEAR)
+            })?;
         let sphere =
-            ocad_geom::Sphere::try_new(center, -middle, up.cross(&-middle), up, sphere.radius())
-                .ok()?;
+            ocad_geom::Sphere::try_new(center, seam, up.cross(&seam), up, sphere.radius()).ok()?;
         let joints = joints(body, &rings, &old, t)?;
         Some(Ball {
             face,
@@ -251,6 +255,66 @@ impl Ball {
         }
         Ok(Loop { uses })
     }
+}
+
+/// The sine of the angle from a direction to the seam that runs from one pole
+/// to the other through `seam`.
+fn off_seam(p: &Vector3<f64>, [seam, up]: [Vector3<f64>; 2]) -> f64 {
+    if p.dot(&seam) >= 0.0 {
+        p.dot(&seam.cross(&up)).abs()
+    } else {
+        (1.0 - p.dot(&up).powi(2)).max(0.0).sqrt()
+    }
+}
+
+/// The seam opposite the middle of all the loops.
+fn behind(paths: &[Vec<Vector3<f64>>]) -> Option<[Vector3<f64>; 2]> {
+    let middle = paths
+        .iter()
+        .flatten()
+        .sum::<Vector3<f64>>()
+        .try_normalize(1.0e-6)?;
+    let up = [Vector3::x(), Vector3::y(), Vector3::z()]
+        .into_iter()
+        .min_by(|a, b| a.dot(&middle).abs().total_cmp(&b.dot(&middle).abs()))?;
+    let up = (up - middle * up.dot(&middle)).try_normalize(1.0e-6)?;
+    Some([-middle, up])
+}
+
+/// Frames all round: the axes' own directions first, then a spiral of poles
+/// with a turn of seams about each.
+fn frames() -> impl Iterator<Item = [Vector3<f64>; 2]> {
+    /// The turn between neighbours of a golden spiral, radians.
+    const GOLDEN: f64 = 2.399_963_229_728_653;
+    const POLES: usize = 64;
+    const SEAMS: usize = 16;
+    let axes = [Vector3::z(), Vector3::y(), Vector3::x()];
+    let spiral = (0..POLES).map(|k| {
+        let height = (k as f64 + 0.5) / POLES as f64;
+        let around = (1.0 - height * height).sqrt();
+        let turn = GOLDEN * k as f64;
+        Vector3::new(
+            around * deterministic::cos(turn),
+            around * deterministic::sin(turn),
+            height,
+        )
+    });
+    axes.into_iter().chain(spiral).flat_map(|up| {
+        let across = if up.x.abs() < 0.9 {
+            Vector3::x()
+        } else {
+            Vector3::y()
+        };
+        let x = (across - up * up.dot(&across)).normalize();
+        let y = up.cross(&x);
+        (0..SEAMS).map(move |k| {
+            let turn = std::f64::consts::TAU * k as f64 / SEAMS as f64;
+            [
+                x * deterministic::cos(turn) + y * deterministic::sin(turn),
+                up,
+            ]
+        })
+    })
 }
 
 /// The places where the old seam alone parts a circle in two. `None` where

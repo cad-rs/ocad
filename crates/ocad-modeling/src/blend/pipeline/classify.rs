@@ -25,6 +25,8 @@ pub(super) struct End {
     /// What cuts a strip off there; nothing where the rim's own faces come to
     /// touch, and the ball between them closes on the vertex.
     pub wall: Option<Wall>,
+    /// The rim, and its end, whose strip cuts this one off instead.
+    pub meets: Option<(usize, usize)>,
 }
 
 /// One face across a rim's end, meeting each of the rim's two faces in one
@@ -119,6 +121,10 @@ impl Side {
 const PANELS: usize = 64;
 
 impl Piece {
+    pub fn is_free(&self) -> bool {
+        matches!(self.curve, Curve3::Spline(_))
+    }
+
     fn new(
         edge: EdgeId,
         curve: Curve3,
@@ -271,6 +277,39 @@ impl Rim {
         })
     }
 
+    /// Whether this rim's end `k` and the other's end `l`, both at `vertex`,
+    /// are the two like edges of a corner whose third is of their kind too.
+    fn corners_with(&self, k: usize, other: &Rim, l: usize, vertex: VertexId) -> bool {
+        let walls = [(self, k), (other, l)].map(|(rim, k)| {
+            let end = &rim.ends.as_ref()?[k];
+            end.wall.as_ref().filter(|_| end.vertex == vertex)
+        });
+        let [Some(mine), Some(theirs)] = walls else {
+            return false;
+        };
+        let third = |wall: &Wall, met: &Rim| {
+            let [a, b] = wall.edges;
+            match (met.has(a), met.has(b)) {
+                (true, false) => Some(b),
+                (false, true) => Some(a),
+                _ => None,
+            }
+        };
+        let (a, b) = (third(mine, other), third(theirs, self));
+        if self.convex != other.convex || a.is_none() || a != b {
+            return false;
+        }
+        // Along this rim from the corner, off the other's face at the third.
+        let side = other.sides.iter().find(|side| side.face == mine.face);
+        let off = || {
+            let (point, tangent) = self.at([0.0, 1.0][k])?;
+            let into = if k == 0 { tangent } else { -tangent };
+            let uv = ocad_topoalgo::surface_to_uv(&side?.surface, point).ok()?;
+            Some(side?.normal(uv)?.dot(&into))
+        };
+        off().is_some_and(|off| off.abs() > 1.0e-3 && (off < 0.0) == self.convex)
+    }
+
     /// Whether the edge is one of the rim's, or ends on it.
     pub fn touches(&self, edge: EdgeId) -> bool {
         self.has(edge) || self.spokes.iter().any(|spoke| spoke.edge == edge) || self.ends_on(edge)
@@ -287,6 +326,11 @@ impl Rim {
             .iter()
             .flatten()
             .filter_map(|end| end.wall.as_ref())
+    }
+
+    /// Whether another rim's strip cuts this one's off at an end.
+    pub fn meets(&self) -> bool {
+        self.ends.iter().flatten().any(|end| end.meets.is_some())
     }
 
     /// Whether the rim's faces come to touch at its start and at its end.
@@ -381,6 +425,34 @@ impl Rim {
     }
 }
 
+/// Finds the ends at which two of the rims meet, so that their strips cut
+/// each other short there instead of running to a face. Says no where they
+/// share a corner in any other way.
+pub(super) fn meet(rims: &mut [Rim]) -> bool {
+    let mut at: BTreeMap<VertexId, Vec<(usize, usize)>> = BTreeMap::new();
+    for (r, rim) in rims.iter().enumerate() {
+        for (k, end) in rim.ends.iter().flatten().enumerate() {
+            at.entry(end.vertex).or_default().push((r, k));
+        }
+    }
+    for (vertex, ends) in at {
+        let (a, b) = match ends[..] {
+            [_] => continue,
+            [a, b] if a.0 != b.0 => (a, b),
+            _ => return false,
+        };
+        if !rims[a.0].corners_with(a.1, &rims[b.0], b.1, vertex) {
+            return false;
+        }
+        for ((r, k), other) in [(a, b), (b, a)] {
+            if let Some(ends) = &mut rims[r].ends {
+                ends[k].meets = Some(other);
+            }
+        }
+    }
+    true
+}
+
 /// Where an edge is used: a face, a loop of it, a place in the loop.
 type Use = (FaceId, usize, usize);
 
@@ -455,7 +527,11 @@ fn end_at(
     let [a, b] =
         pair.map(|face| ocad_topoalgo::face_normal_at(body, face, point)?.try_normalize(1.0e-12));
     if a.zip(b).is_some_and(|(a, b)| a.angle(&b) < 1.0e-6) {
-        return Ok(Some(End { vertex, wall: None }));
+        return Ok(Some(End {
+            vertex,
+            wall: None,
+            meets: None,
+        }));
     }
     let others: Vec<EdgeId> = around
         .get(&vertex)
@@ -495,7 +571,11 @@ fn end_at(
         past: 1.0,
         edges: [a, b],
     });
-    Ok(Some(End { vertex, wall }))
+    Ok(Some(End {
+        vertex,
+        wall,
+        meets: None,
+    }))
 }
 
 fn rim_from(
@@ -524,7 +604,8 @@ fn rim_from(
         sides.push(Side {
             face,
             surface: geometry.surface.clone(),
-            outward: body.face_outward_normal(face, raw).dot(&raw).signum(),
+            outward: body.face_outward_normal(face, raw).dot(&raw).signum()
+                * ocad_topoalgo::frame_sign(&geometry.surface),
             sense: if ahead {
                 loops[l].uses[k].sense
             } else {

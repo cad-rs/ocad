@@ -650,7 +650,7 @@ impl VisibilityOracle for ExactOracle<'_, '_> {
             && let Ok((u, v)) = ocad_topoalgo::domain::surface_to_uv(&geometry.surface, p)
             && let Ok((du, dv)) = geometry.surface.derivatives(u, v)
         {
-            let n = du.cross(&dv);
+            let n = du.cross(&dv) * ocad_topoalgo::frame_sign(&geometry.surface);
             let norm = n.norm();
             if norm > 1.0e-30 {
                 let outward = placed.body.face_outward_normal(face, n / norm);

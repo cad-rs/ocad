@@ -176,23 +176,29 @@ pub fn unify_same_domain(
     body: &Body,
     options: &HealingOptions,
 ) -> Result<SameDomainRepair, HealError> {
-    unify(body, options, false)
+    unify(body, options, None)
 }
 
 /// [`unify_same_domain`] for planes and straight edges alone: nothing is
-/// recognized, and curved faces and edges stay as they are.
+/// recognized, and curved faces and edges stay as they are. Only a wall that
+/// the start of its closed profile cuts in two is made one again.
 pub fn unify_planar_faces(
     body: &Body,
     options: &HealingOptions,
 ) -> Result<SameDomainRepair, HealError> {
-    unify(body, options, true)
+    match crate::seams::begun_elsewhere(body) {
+        Some((body, walls)) => unify(&body, options, Some(&walls)),
+        None => unify(body, options, Some(&BTreeSet::new())),
+    }
 }
 
+/// Merges every kind of face, or only planes and `walls`.
 fn unify(
     body: &Body,
     options: &HealingOptions,
-    planar: bool,
+    walls: Option<&BTreeSet<FaceId>>,
 ) -> Result<SameDomainRepair, HealError> {
+    let planar = walls.is_some();
     validate_options(options)?;
     let t = options.tolerances;
     let defects = analyze(body, options).defects;
@@ -232,7 +238,9 @@ fn unify(
         let mut eligible = geometry.is_ok() && loops.is_some_and(|lp| !lp.is_empty());
         if let (Ok(geometry), Some(loops)) = (geometry, loops) {
             if geometry.window.is_some()
-                || (planar && !matches!(geometry.surface, Surface::Plane(_)))
+                || walls.is_some_and(|walls| {
+                    !matches!(geometry.surface, Surface::Plane(_)) && !walls.contains(&face)
+                })
             {
                 eligible = false;
             }
@@ -2212,7 +2220,7 @@ fn outward_normal_at(body: &Body, face: FaceId, point: Point3<f64>) -> Option<Ve
     let geometry = body.face(face).ok()?;
     let (u, v) = project_point_to_surface(&geometry.surface, point)?;
     let (du, dv) = geometry.surface.derivatives(u, v).ok()?;
-    let normal = du.cross(&dv);
+    let normal = du.cross(&dv) * ocad_topoalgo::frame_sign(&geometry.surface);
     let length = normal.norm();
     if !(length.is_finite() && length > 1.0e-12) {
         return None;

@@ -17978,7 +17978,7 @@ fn edge_convexity(body: &Body, edge: EdgeId, tol: f64) -> Option<bool> {
         let uv = ocad_topoalgo::surface_to_uv(&surface, sample).ok()?;
         let (_, du, dv) = surface.point_and_derivatives(uv.0, uv.1).ok()?;
         let raw = du.cross(&dv).try_normalize(1.0e-9)?;
-        let out = body.face_outward_normal(face, raw).try_normalize(1.0e-9)?;
+        let out = outward_along(body, face, raw).try_normalize(1.0e-9)?;
         adjacent.push((face, out, sense));
     }
     if adjacent.len() != 2 || adjacent[0].0 == adjacent[1].0 {
@@ -18238,8 +18238,7 @@ fn try_blend_patch_network(
             let raw = du.cross(&dv).try_normalize(1.0e-9).ok_or_else(|| {
                 BlendError::Degenerate("degenerate network face normal".to_string())
             })?;
-            let out = body
-                .face_outward_normal(face, raw)
+            let out = outward_along(body, face, raw)
                 .try_normalize(1.0e-9)
                 .ok_or_else(|| {
                     BlendError::Degenerate("degenerate network face normal".to_string())
@@ -19648,9 +19647,7 @@ fn try_blend_patch_network(
             let Some(face_raw) = face_du.cross(&face_dv).try_normalize(1.0e-9) else {
                 return Ok(None);
             };
-            let desired = body
-                .face_outward_normal(outer_face, face_raw)
-                .try_normalize(1.0e-9);
+            let desired = outward_along(body, outer_face, face_raw).try_normalize(1.0e-9);
             let Some(desired) = desired else {
                 return Ok(None);
             };
@@ -20797,8 +20794,7 @@ fn try_blend_patch_corner(
             let raw = du.cross(&dv).try_normalize(1.0e-9).ok_or_else(|| {
                 BlendError::Degenerate("degenerate patch face normal".to_string())
             })?;
-            let out = body
-                .face_outward_normal(face, raw)
+            let out = outward_along(body, face, raw)
                 .try_normalize(1.0e-9)
                 .ok_or_else(|| {
                     BlendError::Degenerate("degenerate patch face normal".to_string())
@@ -23115,8 +23111,7 @@ fn try_blend_trihedral_corner(
                 let raw = du.cross(&dv).try_normalize(1.0e-9).ok_or_else(|| {
                     BlendError::Degenerate("degenerate curved corner face normal".to_string())
                 })?;
-                let out = body
-                    .face_outward_normal(face, raw)
+                let out = outward_along(body, face, raw)
                     .try_normalize(1.0e-9)
                     .ok_or_else(|| {
                         BlendError::Degenerate("degenerate curved corner face normal".to_string())
@@ -23331,8 +23326,7 @@ fn try_blend_trihedral_corner(
                     let raw = du.cross(&dv).try_normalize(1.0e-9).ok_or_else(|| {
                         BlendError::Degenerate("degenerate adjacent face normal".to_string())
                     })?;
-                    let out = body
-                        .face_outward_normal(face, raw)
+                    let out = outward_along(body, face, raw)
                         .try_normalize(1.0e-9)
                         .ok_or_else(|| {
                             BlendError::Degenerate("degenerate adjacent face normal".to_string())
@@ -25686,8 +25680,7 @@ fn try_blend_open_circle_torus(
             .cross(&dv)
             .try_normalize(1.0e-9)
             .ok_or_else(|| BlendError::Degenerate("degenerate adjacent face normal".to_string()))?;
-        let out = body
-            .face_outward_normal(face, raw)
+        let out = outward_along(body, face, raw)
             .try_normalize(1.0e-9)
             .ok_or_else(|| BlendError::Degenerate("degenerate adjacent face normal".to_string()))?;
         orient_sign[side] = if out.dot(&raw) >= 0.0 { 1.0 } else { -1.0 };
@@ -26588,12 +26581,20 @@ fn blend_edge_face_map(body: &Body) -> BTreeMap<EdgeId, Vec<FaceId>> {
     map
 }
 
+/// The face's outward normal where its surface's `du × dv` points along `raw`.
+fn outward_along(body: &Body, face: FaceId, raw: Vector3<f64>) -> Vector3<f64> {
+    let sign = body
+        .face(face)
+        .map_or(1.0, |geometry| ocad_topoalgo::frame_sign(&geometry.surface));
+    body.face_outward_normal(face, raw * sign)
+}
+
 fn blend_face_normal_at(body: &Body, face: FaceId, point: Point3<f64>) -> Option<Vector3<f64>> {
     let geometry = body.face(face).ok()?;
     let uv = ocad_topoalgo::surface_to_uv(&geometry.surface, point).ok()?;
     let (_, du, dv) = geometry.surface.point_and_derivatives(uv.0, uv.1).ok()?;
     let raw = du.cross(&dv).try_normalize(1.0e-9)?;
-    body.face_outward_normal(face, raw).try_normalize(1.0e-9)
+    outward_along(body, face, raw).try_normalize(1.0e-9)
 }
 
 fn blend_faces_tangent_along(body: &Body, edge: EdgeId, face_a: FaceId, face_b: FaceId) -> bool {
@@ -26999,7 +27000,7 @@ fn try_blend_smooth_chain(
         let uv = ocad_topoalgo::surface_to_uv(surface, point).ok()?;
         let (_, du, dv) = surface.point_and_derivatives(uv.0, uv.1).ok()?;
         let raw = du.cross(&dv).try_normalize(1.0e-9)?;
-        let out = body.face_outward_normal(face, raw).try_normalize(1.0e-9)?;
+        let out = outward_along(body, face, raw).try_normalize(1.0e-9)?;
         Some(if out.dot(&raw) >= 0.0 { 1.0 } else { -1.0 })
     };
     let mut groups: Vec<SmoothChainGroup> = Vec::new();
@@ -28223,8 +28224,7 @@ fn try_blend_open_curved_edge(
             .cross(&dv)
             .try_normalize(1.0e-9)
             .ok_or_else(|| BlendError::Degenerate("degenerate curved edge face".to_string()))?;
-        let out = body
-            .face_outward_normal(face, raw)
+        let out = outward_along(body, face, raw)
             .try_normalize(1.0e-9)
             .ok_or_else(|| BlendError::Degenerate("degenerate curved edge normal".to_string()))?;
         orient_sign[side] = if out.dot(&raw) >= 0.0 { 1.0 } else { -1.0 };
@@ -29557,8 +29557,7 @@ fn try_blend_open_curved_general(
             .cross(&dv)
             .try_normalize(1.0e-9)
             .ok_or_else(|| BlendError::Degenerate("degenerate curved edge face".to_string()))?;
-        let out = body
-            .face_outward_normal(face, raw)
+        let out = outward_along(body, face, raw)
             .try_normalize(1.0e-9)
             .ok_or_else(|| BlendError::Degenerate("degenerate curved edge normal".to_string()))?;
         orient_sign[side] = if out.dot(&raw) >= 0.0 { 1.0 } else { -1.0 };
@@ -32576,8 +32575,7 @@ fn try_blend_closed_curved_rim_impl(
             .cross(&dv)
             .try_normalize(1.0e-9)
             .ok_or_else(|| BlendError::Degenerate("degenerate rim face normal".to_string()))?;
-        let out = body
-            .face_outward_normal(face, raw)
+        let out = outward_along(body, face, raw)
             .try_normalize(1.0e-9)
             .ok_or_else(|| BlendError::Degenerate("degenerate rim face normal".to_string()))?;
         orient_sign[side] = if out.dot(&raw) >= 0.0 { 1.0 } else { -1.0 };

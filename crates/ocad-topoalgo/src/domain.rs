@@ -2512,11 +2512,15 @@ impl SweptFaceDomain {
 
                 // The reference 2D classifier samples each wire at its
                 // default 20 points per edge, quadrupled, and uses the
-                // resulting polygon deflection as its boundary tolerance.
-                let samples = if matches!(surface, Surface::Sphere(_)) {
-                    512usize
-                } else {
-                    80usize
+                // resulting polygon deflection as its boundary tolerance. A
+                // curve of many pieces can turn within each of them.
+                const PER_PIECE: usize = 4;
+                let samples = match (&surface, &edge_geometry.curve) {
+                    (Surface::Sphere(_), _) => 512usize,
+                    (_, Curve3::Spline(curve)) => {
+                        (PER_PIECE * curve.controls().len()).clamp(80, 512)
+                    }
+                    _ => 80usize,
                 };
                 let own_curve = closed_spline
                     .then(|| body.face_pcurve_for_use(face, use_.edge, use_.sense))
@@ -2533,8 +2537,11 @@ impl SweptFaceDomain {
                     };
                     if !is_seam_cut {
                         if let Some((prev_t, prev_p)) = prev_sample {
-                            let mid_t = 0.5 * (prev_t + tt);
-                            if let Ok(mid_p) = edge_geometry.curve.point(mid_t) {
+                            for part in [0.25, 0.5, 0.75] {
+                                let between = prev_t + part * (tt - prev_t);
+                                let Ok(mid_p) = edge_geometry.curve.point(between) else {
+                                    continue;
+                                };
                                 let ab = sp - prev_p;
                                 let len2 = ab.norm_squared();
                                 let dev = if len2 <= 1.0e-30 {

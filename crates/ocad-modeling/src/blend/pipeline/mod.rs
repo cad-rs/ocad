@@ -59,13 +59,22 @@ pub(super) fn try_blend(
     {
         return Ok(Some(result));
     }
-    let Some(rims) = classify::rims(body, edges, t)? else {
+    let Some(mut rims) = classify::rims(body, edges, t)? else {
         return Ok(None);
     };
     // Rims with ends come to [`try_open`] once the older constructions, which
     // know more kinds of ends, have declined them.
     if rims.iter().any(|rim| rim.ends.is_some()) {
-        return Ok(None);
+        // They fit corners between free-form edges more coarsely.
+        let free = |rim: &classify::Rim| rim.pieces.iter().any(classify::Piece::is_free);
+        let corners = classify::meet(&mut rims)
+            && rims.iter().any(classify::Rim::meets)
+            && rims.iter().any(free)
+            && stand_apart(&rims);
+        let Some(sizes) = asked(&rims, spec, plan).filter(|_| corners) else {
+            return Ok(None);
+        };
+        return Ok(build(body, rims, &sizes, t).ok().flatten());
     }
     // Stage 2 has no exact surfaces yet; the older constructions do, but round
     // a free-form wall they fit more coarsely.
@@ -216,10 +225,10 @@ pub(super) fn try_open(
     plan: Option<&ChamferPlan>,
     t: &Tolerances,
 ) -> Result<Option<Body>, BlendError> {
-    let Some(rims) = classify::rims(body, edges, t)? else {
+    let Some(mut rims) = classify::rims(body, edges, t)? else {
         return Ok(None);
     };
-    if !stand_apart(&rims) {
+    if !classify::meet(&mut rims) || !stand_apart(&rims) {
         return Ok(None);
     }
     let Some(sizes) = asked(&rims, spec, plan) else {
@@ -229,9 +238,12 @@ pub(super) fn try_open(
 }
 
 /// Whether every rim that ends does so on a face across it, clear of the
-/// other rims.
+/// other rims but where they are known to meet.
 fn stand_apart(rims: &[classify::Rim]) -> bool {
-    let ends = || rims.iter().flat_map(|rim| rim.ends.iter().flatten());
+    let ends = || {
+        let ends = rims.iter().flat_map(|rim| rim.ends.iter().flatten());
+        ends.filter(|end| end.meets.is_none())
+    };
     let corners: BTreeSet<VertexId> = ends().map(|end| end.vertex).collect();
     corners.len() == ends().count()
         && !ends()
@@ -265,7 +277,6 @@ fn build(
     t: &Tolerances,
 ) -> Result<Option<Body>, BlendError> {
     let mut strips = Vec::with_capacity(rims.len());
-    let mut cuts = Vec::with_capacity(rims.len());
     let mut bites = Vec::with_capacity(rims.len());
     for (rim, &size) in rims.iter_mut().zip(sizes) {
         if sections::run_past_ends(rim, size).is_none() {
@@ -274,13 +285,12 @@ fn build(
         let Some(strip) = sections::strip(rim, size, t)? else {
             return Ok(None);
         };
-        let Some(cut) = vertices::cuts(rim, &strip, t)? else {
-            return Ok(None);
-        };
         bites.push(bites::bites(body, rim, &strip, size, t)?);
-        cuts.push(cut);
         strips.push(strip);
     }
+    let Some(cuts) = vertices::cuts(&rims, &strips, t)? else {
+        return Ok(None);
+    };
     if !setbacks::clear(body, &rims, &strips, &cuts, &bites, t)? {
         return Ok(None);
     }

@@ -8290,7 +8290,7 @@ fn region_kept(
                     .surface
                     .derivatives(u, v)
                     .map_err(|_| BoolError::UnsupportedGeometry("frame of face".into()))?;
-                let n = du.cross(&dv);
+                let n = du.cross(&dv) * ocad_topoalgo::frame_sign(&geometry.surface);
                 if n.norm() <= 1.0e-300 {
                     return Err(BoolError::UnsupportedGeometry("degenerate frame".into()));
                 }

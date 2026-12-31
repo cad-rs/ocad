@@ -34,6 +34,7 @@ use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, ShellId, SolidId,
 mod meet;
 mod recognize;
 mod same_domain;
+mod seams;
 pub use same_domain::{SameDomainRepair, unify_planar_faces, unify_same_domain};
 
 /// Thresholds and tolerances for healing passes.
