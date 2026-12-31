@@ -29,6 +29,7 @@ pub mod port;
 mod push;
 mod reshape;
 pub(crate) mod revolve;
+pub mod section;
 pub(crate) mod skin;
 pub mod slice;
 mod solids;
@@ -55,5 +56,6 @@ pub use operations::{
     ExtrudeOptions, LoftOptions, OperationError, Profile, SweepOptions, delete_faces, draft,
     extrude, height_field_block, loft, move_faces, revolve, screw, sweep,
 };
+pub use section::{PlaneSection, plane_section};
 pub use slice::{Keep, SliceError, SliceResult, SliceTool, slice};
 pub use solids::solids_of;

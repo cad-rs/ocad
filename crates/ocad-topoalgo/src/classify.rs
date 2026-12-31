@@ -1123,6 +1123,17 @@ pub fn classify_point_in_body(
     })
 }
 
+fn at_a_vertex(body: &Body, face: FaceId, p: Point3<f64>, reach: f64) -> bool {
+    let topo = body.topo();
+    topo.iter_face_edge_uses(face)
+        .filter_map(|use_| topo.edge_start(use_.edge))
+        .chain(
+            topo.iter_face_edge_uses(face)
+                .filter_map(|use_| topo.edge_end(use_.edge)),
+        )
+        .any(|vertex| body.point(vertex).is_ok_and(|q| (q - p).norm() <= reach))
+}
+
 /// Whether `face` alone bounds a volume: it has edges, and each that is not
 /// a pole is run along twice.
 fn closes_on_itself(body: &Body, face: FaceId) -> bool {
@@ -1221,6 +1232,10 @@ pub fn classify_point_cached(
             .is_some_and(|tables| tables.beyond(p, t.linear))
         {
             continue;
+        }
+        // At a pole the parameters cannot tell that the point is on the face.
+        if at_a_vertex(body, use_.face, p, t.linear) {
+            return Ok(PointClass::OnBoundary);
         }
         let geometry = body.face(use_.face).map_err(|_| ClassifyError::Missing)?;
         let dist = surface_distance(&geometry.surface, p)?;

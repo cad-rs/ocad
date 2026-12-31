@@ -23,6 +23,7 @@
 //! closed and against the grown section's volume. Any solid this does not
 //! hold for is left to the general offset.
 
+use std::collections::BTreeMap;
 use std::f64::consts::TAU;
 
 use nalgebra::{Point2, Point3, Vector2, Vector3};
@@ -906,13 +907,198 @@ fn profile(
     Ok(crate::operations::Profile::new(plane, vec![curves]))
 }
 
-fn build(
+/// `body` with its faces moved out by `moves` and run on to meet at sharp
+/// corners, where it is a solid of revolution whose section keeps all its
+/// pieces so; `None` for any other.
+pub(super) fn sharp_revolved(
     body: &Body,
-    meridian: &Meridian,
-    grown: &[(Piece, Origin)],
-    d: f64,
+    moves: &BTreeMap<FaceId, f64>,
     t: &Tolerances,
-) -> Read<(Body, Vec<OffsetSheetRecord>)> {
+) -> Option<Body> {
+    let meridian = read_meridian(body, t).ok()?;
+    let moved = match run_on(&meridian, moves, t) {
+        Ok(moved) => moved,
+        Err(reason) => {
+            crate::trace!("offset-revolved", "refused: {reason}");
+            return None;
+        }
+    };
+    turned(&meridian, &moved, t).ok()
+}
+
+/// What a piece lies on, moved out by `d`.
+#[derive(Debug, Clone, Copy)]
+enum Carrier {
+    Line(Point2<f64>, Vector2<f64>),
+    Circle(Point2<f64>, f64),
+}
+
+impl Carrier {
+    fn moved(piece: &Piece, d: f64, t: &Tolerances) -> Read<Self> {
+        Ok(match *piece {
+            Piece::Segment { from, to } => {
+                let u = (to - from).normalize();
+                Self::Line(from + outward(u) * d, u)
+            }
+            Piece::Arc {
+                centre,
+                radius,
+                span,
+                ..
+            } => {
+                let radius = radius + d * span.signum();
+                if radius <= room(t) {
+                    return Err("an arc that closes up");
+                }
+                Self::Circle(centre, radius)
+            }
+        })
+    }
+
+    /// The common point of two carriers nearest `near`.
+    fn meets(self, other: Self, near: Point2<f64>) -> Read<Point2<f64>> {
+        let apart = "moved pieces that no longer meet";
+        let both = |foot: Point2<f64>, along: Vector2<f64>, squared: f64| {
+            if squared < 0.0 {
+                return Err(apart);
+            }
+            let reach = along * squared.sqrt();
+            let (a, b) = (foot + reach, foot - reach);
+            Ok(if (a - near).norm() <= (b - near).norm() {
+                a
+            } else {
+                b
+            })
+        };
+        match (self, other) {
+            (Self::Line(p, u), Self::Line(q, v)) => meet(p, u, q, v),
+            (Self::Line(p, u), Self::Circle(c, r)) | (Self::Circle(c, r), Self::Line(p, u)) => {
+                let foot = p + u * (c - p).dot(&u);
+                both(foot, u, r * r - (foot - c).norm_squared())
+            }
+            (Self::Circle(a, r), Self::Circle(b, s)) => {
+                let between = b - a;
+                let gap = between.norm();
+                if gap <= f64::EPSILON * (r + s) {
+                    return Err(apart);
+                }
+                let to = 0.5 * (gap + (r * r - s * s) / gap);
+                let way = between / gap;
+                both(a + way * to, outward(way), r * r - to * to)
+            }
+        }
+    }
+}
+
+/// The section with each piece moved out by its face's distance and run on, or
+/// cut back, to where it meets the next.
+fn run_on(
+    meridian: &Meridian,
+    moves: &BTreeMap<FaceId, f64>,
+    t: &Tolerances,
+) -> Read<Vec<(Piece, Origin)>> {
+    let mut left: Vec<usize> = (0..meridian.pieces.len()).collect();
+    loop {
+        match run_on_all(meridian, &left, moves, t)? {
+            Kept::All(moved) => return Ok(moved),
+            Kept::Not(k) if left.len() > 2 => {
+                left.remove(k);
+            }
+            Kept::Not(_) => return Err("no two pieces are left"),
+        }
+    }
+}
+
+/// The pieces moved, or the first that closes on the way.
+enum Kept {
+    All(Vec<(Piece, Origin)>),
+    Not(usize),
+}
+
+fn run_on_all(
+    meridian: &Meridian,
+    left: &[usize],
+    moves: &BTreeMap<FaceId, f64>,
+    t: &Tolerances,
+) -> Read<Kept> {
+    let pieces: Vec<(Piece, FaceId)> = left.iter().map(|&k| meridian.pieces[k]).collect();
+    let by = |k: usize| moves.get(&pieces[k].1).copied().unwrap_or(0.0);
+    let closes = |piece: &Piece, d: f64| matches!(*piece, Piece::Arc { radius, span, .. } if radius + d * span.signum() <= room(t));
+    if let Some(k) = (0..pieces.len()).find(|&k| closes(&pieces[k].0, by(k))) {
+        return Ok(Kept::Not(k));
+    }
+    let carriers: Vec<Carrier> = (0..pieces.len())
+        .map(|k| Carrier::moved(&pieces[k].0, by(k), t))
+        .collect::<Read<_>>()?;
+    let axis = Carrier::Line(Point2::origin(), Vector2::new(0.0, 1.0));
+    // Where piece `k` ends and the next begins.
+    let after = |k: usize| -> Read<Point2<f64>> {
+        let next = (k + 1) % pieces.len();
+        let at = pieces[k].0.end();
+        // Where a piece between them went, they do not touch yet.
+        if (pieces[next].0.start() - at).norm() > room(t) {
+            let middle = nalgebra::center(&at, &pieces[next].0.start());
+            return carriers[k].meets(carriers[next], middle);
+        }
+        let (u, v) = (pieces[k].0.tangent(at), pieces[next].0.tangent(at));
+        if cross(u, v).abs() <= TANGENT && u.dot(&v) > 0.0 {
+            return if by(k) == by(next) {
+                Ok(at + outward(u) * by(k))
+            } else {
+                Err("tangent pieces moved apart")
+            };
+        }
+        carriers[k].meets(carriers[next], at)
+    };
+    let last = pieces.len() - 1;
+    let mut out = Vec::new();
+    for (k, (piece, _)) in pieces.iter().enumerate() {
+        let from = match k {
+            0 if !meridian.closed => carriers[0].meets(axis, piece.start())?,
+            _ => after((k + last) % pieces.len())?,
+        };
+        let to = if k == last && !meridian.closed {
+            carriers[last].meets(axis, piece.end())?
+        } else {
+            after(k)?
+        };
+        let moved = match (*piece, carriers[k]) {
+            (Piece::Arc { span, .. }, Carrier::Circle(centre, radius)) => {
+                let (a, b) = (from - centre, to - centre);
+                let turn = atan2(cross(a, b), a.dot(&b));
+                let turn = turn + TAU * ((span - turn) / TAU).round();
+                if turn * span <= 0.0 || (to - from).norm() <= room(t) {
+                    return Ok(Kept::Not(k));
+                }
+                Piece::Arc {
+                    centre,
+                    radius,
+                    from,
+                    to,
+                    span: turn,
+                }
+            }
+            (Piece::Segment { .. }, Carrier::Line(_, u)) => {
+                if (to - from).dot(&u) <= room(t) {
+                    return Ok(Kept::Not(k));
+                }
+                Piece::Segment { from, to }
+            }
+            _ => return Err("a piece off its carrier"),
+        };
+        out.push((moved, Origin::Piece(left[k])));
+    }
+    if out
+        .iter()
+        .any(|(p, _)| p.start().x < -room(t) || p.end().x < -room(t))
+    {
+        return Err("a piece across the axis");
+    }
+    Ok(Kept::All(out))
+}
+
+/// The section turned into a solid, checked closed and by its volume.
+fn turned(meridian: &Meridian, grown: &[(Piece, Origin)], t: &Tolerances) -> Read<Body> {
     let profile = profile(meridian, grown, t)?;
     let result = crate::revolve::revolve_profile_with(
         &profile,
@@ -934,6 +1120,17 @@ fn build(
         crate::trace!("offset-revolved", "volume {got} against {want}");
         return Err("the result's volume is not the grown section's");
     }
+    Ok(result)
+}
+
+fn build(
+    body: &Body,
+    meridian: &Meridian,
+    grown: &[(Piece, Origin)],
+    d: f64,
+    t: &Tolerances,
+) -> Read<(Body, Vec<OffsetSheetRecord>)> {
+    let result = turned(meridian, grown, t)?;
     // Each face from the piece of the grown section whose middle it holds.
     let middles: Vec<Point3<f64>> = grown
         .iter()

@@ -466,6 +466,15 @@ const CORPUS: &[Case] = &[
         truth: Some(octahedron_truth),
     },
     Case {
+        name: "rounds-offset-past-closing",
+        quick: true,
+        run: rounds_offset_past_closing,
+        truth: Some(|| Truth::Measures {
+            volume: 7.0 * 5.0 * 3.0,
+            area: Some(2.0 * (35.0 + 21.0 + 15.0)),
+        }),
+    },
+    Case {
         name: "box-fillet-edges",
         quick: true,
         run: box_fillet_edges,
@@ -1205,6 +1214,19 @@ fn cone_offset(t: &Tolerances) -> Result<Answer, String> {
 
 fn box_offset(t: &Tolerances) -> Result<Answer, String> {
     round_offset(&block([0.0; 3], [4.0, 3.0, 2.0])?, 0.5, t)
+}
+
+/// A plate whose upright rounds have just the radius it shrinks by.
+fn rounds_offset_past_closing(t: &Tolerances) -> Result<Answer, String> {
+    let body = rounded_box(9.0, 7.0, 1.0, 5.0, t)?;
+    let moves = (0..body.topo().len_faces() as u32)
+        .map(|face| (FaceId(face), -1.0))
+        .collect();
+    let options = OffsetOptions {
+        join: OffsetJoin::Sharp,
+        certify: false,
+    };
+    built(ocad_modeling::offset_per_face(&body, &moves, &options, t)).map(Answer::Body)
 }
 
 fn shell_through_step(t: &Tolerances) -> Result<Answer, String> {

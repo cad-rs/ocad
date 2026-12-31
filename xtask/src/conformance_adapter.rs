@@ -1305,6 +1305,9 @@ fn cmd_section_area(adapter: &mut Adapter, request: &Value) -> Reply {
         Err(error) => return Reply::err(error),
     };
     let t = adapter.tolerances;
+    if let Ok(Some(cut)) = ocad_modeling::plane_section(&body, origin, unit, &t) {
+        return Reply::Ok(json!(cut.area));
+    }
     let area = plane_cut(&body, origin, unit, &t).and_then(|cuts| {
         cuts.iter()
             .map(|(piece, faces)| faces_area(piece, faces, &t))
@@ -1342,7 +1345,12 @@ fn polyline(
     let (t0, t1) = range;
     let mut points = vec![at(t0)?];
     // Each pending stretch: (start, end, end point, depth).
-    let mut pending = vec![(t0, t1, at(t1)?, 0u32)];
+    let (first, mut last) = (points[0], at(t1)?);
+    // A closed curve ends in the very point it starts from.
+    if t0 != t1 && (last - first).norm() <= 1.0e-12 * (1.0 + first.coords.norm()) {
+        last = first;
+    }
+    let mut pending = vec![(t0, t1, last, 0u32)];
     while let Some((a, b, pb, depth)) = pending.pop() {
         let pa = *points
             .last()
@@ -1375,6 +1383,17 @@ fn cmd_section(adapter: &mut Adapter, request: &Value) -> Reply {
         Err(error) => return Reply::err(error),
     };
     let t = adapter.tolerances;
+    if let Ok(Some(cut)) = ocad_modeling::plane_section(&body, origin, unit, &t) {
+        let outlines: Result<Vec<_>, Refusal> = cut
+            .curves
+            .iter()
+            .map(|(curve, range)| polyline(curve, *range, tolerance))
+            .collect();
+        return match outlines {
+            Ok(outlines) => Reply::Ok(json!(outlines)),
+            Err(error) => Reply::err(error),
+        };
+    }
     let outlines = plane_cut(&body, origin, unit, &t).and_then(|cuts| {
         let mut outlines = Vec::new();
         for (piece, faces) in &cuts {

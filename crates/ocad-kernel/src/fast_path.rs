@@ -263,6 +263,10 @@ registry! {
     /// `ocad-modeling` `offset::revolved`: a solid of revolution grown by
     /// its meridian where the general round offset fails (§192).
     RevolvedOffset = "revolved-offset", Construction, on;
+    /// `ocad-modeling` `offset::closing`: faces moved until some close, those
+    /// deleted first, or groups moved apart, where the general offset fails
+    /// (§228).
+    ClosingOffset = "closing-offset", Construction, on;
     /// `ocad-modeling` `offset::revolved`: a closed round shell's cavity
     /// shrunk by its meridian (§192).
     RevolvedCavity = "revolved-cavity", Construction, on;

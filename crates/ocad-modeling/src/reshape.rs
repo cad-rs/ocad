@@ -35,7 +35,7 @@ pub(crate) fn move_faces(body: &Body, faces: &[FaceId], by: &Rigid3, t: &Toleran
     for &face in named(body, faces)? {
         moved.insert(face, surface_of(body, face)?.transformed(by));
     }
-    Reshape::new(body, &moved, by, t)
+    Reshape::new(body, &moved, Some(by), t)
         .and_then(|reshape| reshape.build())
         .map_err(|refused| {
             if runs_through(body, &moved) {
@@ -44,6 +44,12 @@ pub(crate) fn move_faces(body: &Body, faces: &[FaceId], by: &Rigid3, t: &Toleran
                 refused
             }
         })
+}
+
+/// `body` with faces put on the surfaces `anew`, the faces round them run on,
+/// or cut back, to meet them.
+pub(crate) fn put_on(body: &Body, anew: &BTreeMap<FaceId, Surface>, t: &Tolerances) -> Made<Body> {
+    Reshape::new(body, anew, None, t)?.build()
 }
 
 /// Whether one planar face alone is moved so far in that all of `body` lies
@@ -107,7 +113,7 @@ pub(crate) fn draft(
         tilted.insert(face, Surface::Plane(plane));
         outward.insert(face, (hinge, normal));
     }
-    let kept = Reshape::new(body, &tilted, &Rigid3::identity(), t)?.build();
+    let kept = Reshape::new(body, &tilted, None, t)?.build();
     kept.or_else(|refused| {
         let above = |face: FaceId| {
             samples_of(body, face, t)
@@ -187,7 +193,8 @@ fn surface_of(body: &Body, face: FaceId) -> Made<&Surface> {
 struct Reshape<'a> {
     body: &'a Body,
     moved: &'a BTreeMap<FaceId, Surface>,
-    by: &'a Rigid3,
+    /// The motion that carries all the moved faces, if it is one.
+    by: Option<&'a Rigid3>,
     t: &'a Tolerances,
     size: f64,
     /// Each edge's faces, one twice for a seam.
@@ -199,7 +206,7 @@ impl<'a> Reshape<'a> {
     fn new(
         body: &'a Body,
         moved: &'a BTreeMap<FaceId, Surface>,
-        by: &'a Rigid3,
+        by: Option<&'a Rigid3>,
         t: &'a Tolerances,
     ) -> Made<Self> {
         let topo = body.topo();
@@ -275,8 +282,8 @@ impl<'a> Reshape<'a> {
         if touched == 0 {
             return Ok(old);
         }
-        let carried = self.by.apply_point(old);
-        if touched == faces.len() {
+        let carried = self.by.map_or(old, |by| by.apply_point(old));
+        if self.by.is_some() && touched == faces.len() {
             return Ok(carried);
         }
         if let Some((edge, wall)) = seam {
@@ -286,7 +293,27 @@ impl<'a> Reshape<'a> {
             .iter()
             .map(|&f| self.surface(f))
             .collect::<Made<_>>()?;
+        // A face the motion slides along itself holds the moved corner too,
+        // tangent to a moved one or not.
+        let holds =
+            |s: &&Surface| height(s, carried).is_some_and(|h| h.abs() <= 0.01 * self.near());
+        if surfaces.iter().all(holds) {
+            return Ok(carried);
+        }
         self.meeting(&surfaces, old)
+    }
+
+    /// The point of the wall's surface square off `p`.
+    fn onto(&self, wall: FaceId, p: Point3<f64>) -> Made<Point3<f64>> {
+        let Surface::Cylinder(cylinder) = self.surface(wall)? else {
+            return Ok(p);
+        };
+        let off = p - cylinder.origin();
+        let flat = off - cylinder.axis() * off.dot(&cylinder.axis());
+        let out = flat
+            .try_normalize(self.near())
+            .ok_or_else(|| unsupported("a seam on the axis of its wall"))?;
+        Ok(p + out * (cylinder.radius() - flat.norm()))
     }
 
     /// The end of a straight seam of `wall`: the one other surface there
@@ -307,7 +334,7 @@ impl<'a> Reshape<'a> {
         let on = |u: f64| {
             let p = geometry.curve.point(u).map_err(|_| refused())?;
             Ok(if self.moved.contains_key(&wall) {
-                self.by.apply_point(p)
+                self.onto(wall, self.by.map_or(p, |by| by.apply_point(p)))?
             } else {
                 p
             })
@@ -411,7 +438,9 @@ impl<'a> Reshape<'a> {
         let users = &self.users[edge.0 as usize];
         let (start, end) = self.ends(edge)?;
         let (from, to) = (self.points[start.0 as usize], self.points[end.0 as usize]);
-        let carried = users.iter().all(|f| self.moved.contains_key(f));
+        let carried = self
+            .by
+            .filter(|_| users.iter().all(|f| self.moved.contains_key(f)));
         let closing =
             || unsupported("an edge shrinks away or turns round: a face closes on the way");
         let made = if let Some(old) = line_of(&geometry.curve) {
@@ -420,8 +449,8 @@ impl<'a> Reshape<'a> {
                 .derivative(geometry.range.0)
                 .is_ok_and(|d| d.dot(&old.derivative()) < 0.0);
             let mut way = old.derivative() * if reversed { -1.0 } else { 1.0 };
-            if carried {
-                way = self.by.apply_vector(way);
+            if let Some(by) = carried {
+                way = by.apply_vector(way);
             }
             let run = to - from;
             let length = run.norm();
@@ -430,8 +459,8 @@ impl<'a> Reshape<'a> {
             }
             let line = Line3::try_new(from, run / length).map_err(|_| closing())?;
             (Curve3::Line(line), (0.0, length))
-        } else if carried {
-            (geometry.curve.transformed(self.by), geometry.range)
+        } else if let Some(by) = carried {
+            (geometry.curve.transformed(by), geometry.range)
         } else {
             self.arc(edge, geometry, users, (from, to))?
         };
@@ -442,7 +471,8 @@ impl<'a> Reshape<'a> {
                 .point(u)
                 .map_err(|_| unsupported("a rebuilt edge has no point"))?;
             for &face in users {
-                if !carried && height(self.surface(face)?, p).is_none_or(|h| h.abs() > self.near())
+                if carried.is_none()
+                    && height(self.surface(face)?, p).is_none_or(|h| h.abs() > self.near())
                 {
                     return Err(unsupported(
                         "an edge between the moved faces and those round them is neither straight nor a circle",
@@ -495,8 +525,8 @@ impl<'a> Reshape<'a> {
         let centre =
             cylinder.origin() + axis * ((plane.origin() - cylinder.origin()).dot(&n) / rate);
         let (mut x, mut y) = (circle.x_dir(), circle.y_dir());
-        if self.moved.contains_key(&wall) {
-            (x, y) = (self.by.apply_vector(x), self.by.apply_vector(y));
+        if let Some(by) = self.by.filter(|_| self.moved.contains_key(&wall)) {
+            (x, y) = (by.apply_vector(x), by.apply_vector(y));
         }
         let made = Circle3::try_new(centre, x, y, cylinder.radius()).map_err(|_| refused())?;
         let (mut lo, mut hi) = geometry.range;

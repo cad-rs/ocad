@@ -598,35 +598,23 @@ fn shell_counts(body: &Body, shell: ShellId) -> Result<ShellCounts, QueryError> 
     })
 }
 
-/// Area of the solid cut by the plane through `origin` with normal `normal`.
-///
-/// API placeholder: returns [`QueryError::NotImplemented`] until the section
-/// area lands.
-pub fn section_area(
+/// The outward unit normals of the faces that come nearest to `point`: one
+/// inside a face, one a face on an edge.
+pub fn outward_normals_at(
     body: &Body,
-    origin: Point3<f64>,
-    normal: Vector3<f64>,
+    point: Point3<f64>,
     tolerances: &Tolerances,
-) -> Result<f64, QueryError> {
-    let _ = (body, origin, normal, tolerances);
-    Err(QueryError::NotImplemented {
-        query: "section_area",
-    })
-}
-
-/// Boundary curves of the plane cut, each as a polyline within `tolerance`.
-///
-/// API placeholder: returns [`QueryError::NotImplemented`] until the plane
-/// section curve extraction lands.
-pub fn section(
-    body: &Body,
-    origin: Point3<f64>,
-    normal: Vector3<f64>,
-    tolerance: f64,
-    tolerances: &Tolerances,
-) -> Result<Vec<Vec<Point3<f64>>>, QueryError> {
-    let _ = (body, origin, normal, tolerance, tolerances);
-    Err(QueryError::NotImplemented { query: "section" })
+) -> Result<Vec<Vector3<f64>>, QueryError> {
+    let reach = 10.0 * tolerances.linear;
+    let feet = nearest_feet(body, point, tolerances)?;
+    let least = feet.first().map_or(0.0, |foot| foot.distance);
+    let mut normals = Vec::new();
+    for foot in feet.iter().filter(|foot| foot.distance <= least + reach) {
+        normals.extend(crate::nearest::outward_normal(
+            body, foot.face, foot.point, foot.uv,
+        )?);
+    }
+    Ok(normals)
 }
 
 /// Outward unit normal at a boundary point: `None` at a crease, where the
@@ -1026,23 +1014,11 @@ mod tests {
     fn query_stubs_return_not_implemented() -> Result<(), String> {
         let body = sample_box()?;
         let tolerances = Tolerances::spike();
-        let point = Point3::new(5.0, 5.0, 5.0);
-        let direction = Vector3::z();
         assert!(matches!(
             interference(&body, &body, &tolerances),
             Err(QueryError::NotImplemented {
                 query: "interference"
             })
-        ));
-        assert!(matches!(
-            section_area(&body, point, direction, &tolerances),
-            Err(QueryError::NotImplemented {
-                query: "section_area"
-            })
-        ));
-        assert!(matches!(
-            section(&body, point, direction, 0.01, &tolerances),
-            Err(QueryError::NotImplemented { query: "section" })
         ));
         Ok(())
     }

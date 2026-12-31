@@ -28,6 +28,7 @@ use ocad_math::deterministic::{atan2, cos, sin};
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, ShellId, SolidId, VertexId};
 use thiserror::Error;
 
+mod closing;
 mod drilled;
 mod pipeline;
 mod prism_shell;
@@ -401,6 +402,14 @@ pub fn offset_per_face(
         && let Some(pushed) = crate::push::pushed(body, **face, **distance, tolerances)
     {
         return Ok(pushed);
+    }
+    if made.is_err()
+        && options.join == OffsetJoin::Sharp
+        && let Some(closed) = fast_path::attempt(PathId::ClosingOffset, || {
+            closing::offset_closing(body, displacements, options, tolerances)
+        })
+    {
+        return Ok(closed);
     }
     made.map(|(body, _)| body)
 }

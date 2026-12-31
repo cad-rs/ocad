@@ -199,7 +199,8 @@ pub fn boolean_with_builder(
     }
     let turned = (
         crate::ball_frame::turned_clear_of(a, b),
-        crate::ball_frame::turned_clear_of(b, a),
+        crate::ball_frame::turned_clear_of(b, a)
+            .or_else(|| crate::ball_frame::turned_to_meridian_of(b, a)),
     );
     let (a, b) = (
         turned.0.as_ref().unwrap_or(a),
@@ -462,9 +463,9 @@ fn wrap_open_shells(mut body: Body, t: &Tolerances) -> Body {
 }
 
 /// One candidate edge of the section body.
-struct SectionEdge {
-    curve: Curve3,
-    range: (f64, f64),
+pub(crate) struct SectionEdge {
+    pub curve: Curve3,
+    pub range: (f64, f64),
     tolerance: f64,
     ends: Option<(Point3<f64>, Point3<f64>)>,
 }
@@ -536,6 +537,19 @@ pub fn section_with_builder_ff(
     b: &Body,
     t: &Tolerances,
 ) -> Result<(Body, bool), BoolError> {
+    let (edges, from_ff) = section_edges(a, b, t.linear.max(1.0e-6), t)?;
+    Ok((section_body(edges, t)?, from_ff))
+}
+
+/// The section curves of two bodies with their ranges, and whether any came
+/// from the face/face intersection stage. Curves within `apart` of each other
+/// all along count as one.
+pub(crate) fn section_edges(
+    a: &Body,
+    b: &Body,
+    apart: f64,
+    t: &Tolerances,
+) -> Result<(Vec<SectionEdge>, bool), BoolError> {
     let mut engine = SplitEngine::load(
         a,
         b,
@@ -556,7 +570,6 @@ pub fn section_with_builder_ff(
     }
     let table = &engine.table;
     let mut candidates: Vec<SectionEdge> = Vec::new();
-    let dedup_tol = t.linear.max(1.0e-6);
     let mut seen_segments: BTreeSet<ocad_topoalgo::SegmentId> = BTreeSet::new();
     let mut add_segment = |sid: ocad_topoalgo::SegmentId, candidates: &mut Vec<SectionEdge>| {
         if !seen_segments.insert(sid) {
@@ -653,7 +666,7 @@ pub fn section_with_builder_ff(
             tolerance: table.tolerance_of(row_id).max(t.linear).max(1.0e-9),
             ends: None,
         };
-        push_section_candidate(&mut candidates, edge, dedup_tol);
+        push_section_candidate(&mut candidates, edge, apart);
     }
     let from_ff = table.contacts_ff().iter().any(|contact| {
         contact.curves.iter().any(|&ci| {
@@ -663,10 +676,14 @@ pub fn section_with_builder_ff(
                 .is_some_and(|sc| !sc.segments.is_empty())
         })
     });
+    Ok((candidates, from_ff))
+}
+
+fn section_body(edges: Vec<SectionEdge>, t: &Tolerances) -> Result<Body, BoolError> {
     let mut builder = BodyBuilder::new();
     let weld_tol = t.linear.max(1.0e-6);
     let mut vertices: Vec<(Point3<f64>, VertexId)> = Vec::new();
-    for edge in candidates {
+    for edge in edges {
         let (p0, p1) = match edge.ends {
             Some(ends) => ends,
             None => {
@@ -696,7 +713,7 @@ pub fn section_with_builder_ff(
             .add_edge_unchecked(edge.curve, edge.range, start, end, tolerance)
             .map_err(|e| BoolError::InvalidResult(format!("section edge: {e}")))?;
     }
-    Ok((builder.build(), from_ff))
+    Ok(builder.build())
 }
 
 /// The result's topology counts `(vertices, edges, faces, shells, solids)`.

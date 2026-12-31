@@ -253,6 +253,14 @@ pub(super) fn offset_solid_direct(
     }
     let mut plans = Vec::with_capacity(entries.len());
     for &(face, distance) in entries {
+        // The walls built here face away from their axis; a hole's does not.
+        // A sense is read against the normal away from the axis.
+        let round = body
+            .face(face)
+            .is_ok_and(|g| matches!(g.surface, Surface::Cylinder(_) | Surface::Cone(_)));
+        if round && !crate::boolean::effective_face_sense(body, face) {
+            return Ok(None);
+        }
         plans.push(revolved_face_plan(
             body, face, distance, options, tolerances,
         )?);

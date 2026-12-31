@@ -1,17 +1,24 @@
-//! Turning a whole ball so that its poles keep clear of the other operand.
+//! Turning a solid that a turn does not change, for its frame to suit the
+//! other operand.
 //!
 //! A ball turned about its centre is the same solid. Its poles and its seam
 //! are only where its parameters meet, and a section that passes one of them
-//! by a hair is hard for no reason of its geometry.
+//! by a hair is hard for no reason of its geometry. A solid of revolution
+//! turned about its axis is the same one too, and two that share a free-form
+//! carrier share its parameters only once they start at one meridian.
 
 use nalgebra::{Point3, Rotation3, Unit, Vector3};
-use ocad_brep::{Body, Surface};
+use ocad_brep::{Body, Curve3, RevolutionSurface, Surface};
 use ocad_geom::Sphere;
 use ocad_math::{Rigid3, deterministic};
 use ocad_topo::{FaceId, SolidId};
 
 /// The clearance, against the radius, a pole has to have to be left alone.
 const CLEAR: f64 = 0.05;
+
+/// How far two axes may part, as a sine or against the size of the body, and
+/// be one.
+const ALIGNED: f64 = 1.0e-9;
 
 /// How many directions are tried for the pole.
 const TRIED: usize = 96;
@@ -71,6 +78,66 @@ pub(crate) fn turned_clear_of(body: &Body, other: &Body) -> Option<Body> {
     let center = ball.center().coords;
     let motion = Rigid3::new(turn.into_inner(), center - turn * center);
     Some(ocad_build::transformed_body(body, &motion))
+}
+
+/// `body` turned about its own axis to start at the meridian a free-form
+/// revolution of `other` about the same axis starts at; `None` when no turn is
+/// due or a turn would change the body.
+pub(crate) fn turned_to_meridian_of(body: &Body, other: &Body) -> Option<Body> {
+    let turned = |of: &Body| -> Vec<RevolutionSurface> {
+        (0..of.topo().len_faces() as u32)
+            .filter_map(|face| match &of.face(FaceId(face)).ok()?.surface {
+                Surface::Revolution(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let (own, theirs) = (turned(body), turned(other));
+    let axis = own.first()?;
+    let (origin, dir) = (axis.origin, axis.dir);
+    let reach = ocad_topoalgo::body_bounds(body).map(|b| (b.max - b.min).norm())?;
+    let model = theirs.iter().find(|s| {
+        let across = s.origin - origin;
+        s.dir.cross(&dir).norm() <= ALIGNED && across.cross(&dir).norm() <= ALIGNED * reach.max(1.0)
+    })?;
+    let outward = |s: &RevolutionSurface| -> Option<Vector3<f64>> {
+        let (lo, hi) = s.basis.domain();
+        let d = s.basis.point(0.5 * (lo + hi)).ok()? - origin;
+        (d - dir * d.dot(&dir)).try_normalize(ALIGNED * reach)
+    };
+    let (from, to) = (outward(axis)?, outward(model)?);
+    let angle = deterministic::atan2(from.cross(&to).dot(&dir), from.dot(&to));
+    if angle.abs() <= ALIGNED || !goes_all_round(body, origin, dir, reach) {
+        return None;
+    }
+    let turn = Rotation3::from_axis_angle(&Unit::try_new(dir, 0.0)?, angle);
+    let motion = Rigid3::new(turn.into_inner(), origin.coords - turn * origin.coords);
+    Some(ocad_build::transformed_body(body, &motion))
+}
+
+/// Whether a turn about the axis leaves the solid what it is: each edge is a
+/// circle round the axis, or a seam its one face runs along both ways.
+fn goes_all_round(body: &Body, origin: Point3<f64>, dir: Vector3<f64>, reach: f64) -> bool {
+    let topo = body.topo();
+    let mut uses = std::collections::BTreeMap::new();
+    for face in 0..topo.len_faces() as u32 {
+        for use_ in topo.iter_face_edge_uses(FaceId(face)) {
+            uses.entry(use_.edge).or_insert_with(Vec::new).push(face);
+        }
+    }
+    topo.len_solids() == 1
+        && uses.iter().all(|(&edge, faces)| {
+            let Ok(geometry) = body.edge(edge) else {
+                return false;
+            };
+            let round = |circle: &ocad_geom::Circle3| {
+                circle.normal().cross(&dir).norm() <= ALIGNED
+                    && (circle.center() - origin).cross(&dir).norm() <= ALIGNED * reach.max(1.0)
+            };
+            geometry.degenerated
+                || matches!(faces[..], [a, b] if a == b)
+                || matches!(&geometry.curve, Curve3::Circle(circle) if round(circle))
+        })
 }
 
 /// The ball a body is, when it is nothing but one whole ball.
