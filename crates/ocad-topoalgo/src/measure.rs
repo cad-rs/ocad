@@ -1058,6 +1058,11 @@ fn spline_boundary_integral(
                 .edge(edge_use.edge)
                 .map_err(|_| MeasureError::Missing)?;
             if edge.degenerated {
+                // A side of the domain drawn together to a point: nothing in
+                // space, but the potential is not nothing along it.
+                if u_period.is_none() && v_period.is_none() {
+                    integral += collapsed_side(body, face, edge_use, &potential_u)?;
+                }
                 continue;
             }
             let forward = edge_use.sense.is_forward();
@@ -1129,6 +1134,44 @@ fn spline_boundary_integral(
         }
     }
     Ok(integral)
+}
+
+/// The boundary integral of a potential along a degenerated edge, over its
+/// image in the face's parameters; nothing where it has none.
+fn collapsed_side(
+    body: &Body,
+    face: ocad_topo::FaceId,
+    use_: &EdgeUse,
+    potential: &dyn Fn(f64, f64) -> Result<f64, MeasureError>,
+) -> Result<f64, MeasureError> {
+    const PANELS: usize = 4;
+    let geometry = body.face(face).map_err(|_| MeasureError::Missing)?;
+    let image = geometry.pcurves.iter().find(|image| {
+        image.edge == use_.edge && image.sense.is_none_or(|sense| sense == use_.sense)
+    });
+    let Some(image) = image else {
+        return Ok(0.0);
+    };
+    let (from, to) = image.range;
+    let step = (to - from) / PANELS as f64;
+    let order = 8usize;
+    let xs = ocad_math::gauss_points::gauss_points(order);
+    let ws = ocad_math::gauss_points::gauss_weights(order);
+    let mut total = 0.0;
+    for panel in 0..PANELS {
+        let middle = from + (panel as f64 + 0.5) * step;
+        for (x, w) in xs.iter().zip(ws.iter()) {
+            let s = middle + 0.5 * step * x;
+            let at = image.curve.point(s);
+            let along = image.curve.derivative(s);
+            total += 0.5 * step * w * potential(at.x, at.y)? * along.y;
+        }
+    }
+    Ok(if use_.sense.is_forward() {
+        total
+    } else {
+        -total
+    })
 }
 
 /// Whether the patch is a non-rational bilinear patch: degree one in

@@ -103,6 +103,9 @@ pub(super) struct Station {
     /// The ball's centre; the chord's middle for a chamfer; the corner of the
     /// two contacts' tangents for a conic.
     pub center: Point3<f64>,
+    /// How the faces curve away from their tangents in the section's plane at
+    /// the contacts, which only a smooth section takes up.
+    pub bends: [Vector3<f64>; 2],
 }
 
 /// A rim's strip: `u` runs once round the rim, or over an open one's reach,
@@ -359,6 +362,7 @@ fn closed(rim: &Rim, size: Size, x: f64, near: [(f64, f64); 2]) -> Option<Statio
         uv: [uv(0)?, uv(1)?],
         contacts: [point; 2],
         center: point + out * reach,
+        bends: [Vector3::zeros(); 2],
     })
 }
 
@@ -575,6 +579,7 @@ fn solve(rim: &Rim, size: Size, start: f64, x: f64, seed: [(f64, f64); 2]) -> Op
     let mut uv = seed;
     let sides = &rim.sides;
     let size = size.here(rim, start + x)?;
+    let mut bends = [Vector3::zeros(); 2];
     let (contacts, center) = match size {
         Size::Tapered(_) => return None,
         Size::Ball(radius) | Size::Smooth { offset: radius, .. } => {
@@ -635,6 +640,12 @@ fn solve(rim: &Rim, size: Size, start: f64, x: f64, seed: [(f64, f64); 2]) -> Op
             } else {
                 nalgebra::center(&a, &b)
             };
+            if matches!(size, Size::Smooth { .. }) {
+                bends = [
+                    bend(&sides[0], uv[0], tangent)?,
+                    bend(&sides[1], uv[1], tangent)?,
+                ];
+            }
             (contacts, hub)
         }
         Size::Setbacks(_) | Size::Conic { .. } => {
@@ -686,6 +697,7 @@ fn solve(rim: &Rim, size: Size, start: f64, x: f64, seed: [(f64, f64); 2]) -> Op
         uv,
         contacts,
         center,
+        bends,
     })
 }
 
@@ -723,7 +735,14 @@ fn thumbweight(apex: Point3<f64>, a: Point3<f64>, b: Point3<f64>, center: f64) -
 /// The smooth section `apex + f (1 - p)(a - apex) + (1 - f) q (b - apex)`
 /// with `f = (1-t)^3 / ((1-t)^3 + t^3)`, `p = t / (1 - w + w t)` and
 /// `q = t (1 - w) / (1 - w t)`, over its common denominator.
-fn smooth_section(apex: Point3<f64>, a: Point3<f64>, b: Point3<f64>, w: f64) -> Vec<Vector4<f64>> {
+/// Its third control from either end is moved off the leg for the section to
+/// start with the curvature `bends` gives there.
+fn smooth_section(
+    apex: Point3<f64>,
+    [a, b]: [Point3<f64>; 2],
+    bends: [Vector3<f64>; 2],
+    w: f64,
+) -> Vec<Vector4<f64>> {
     let rest = 1.0 - w;
     let middle = 0.2 * (1.0 + rest * rest);
     let weights = [rest, middle, 0.1 * rest, 0.1 * rest, middle, rest];
@@ -738,6 +757,12 @@ fn smooth_section(apex: Point3<f64>, a: Point3<f64>, b: Point3<f64>, w: f64) -> 
         rows[k] += (toward_a * share).push(0.0);
         rows[5 - k] += (toward_b * share).push(0.0);
     }
+    // A degree five curve bends at its end by `4/5 w0 w2 / w1²` times its
+    // third control's height over the square of its first leg.
+    let first_leg = 1.0 - near[1] / middle;
+    let lift = 1.25 * middle * middle / rest * first_leg * first_leg;
+    rows[2] += (bends[0] * (lift * toward_a.norm_squared())).push(0.0);
+    rows[3] += (bends[1] * (lift * toward_b.norm_squared())).push(0.0);
     rows
 }
 
@@ -760,6 +785,32 @@ fn tangents_corner(
     }
     let s = (contacts[1] - contacts[0]).cross(&b).dot(&tangent) / turn;
     Some(contacts[0] + a * s)
+}
+
+/// The curvature, square to the way there, of the line in which the plane
+/// square to `tangent` cuts a side's surface. `None` where the surface's normal
+/// leans out of that plane.
+fn bend(side: &classify::Side, uv: (f64, f64), tangent: Vector3<f64>) -> Option<Vector3<f64>> {
+    if matches!(side.surface, Surface::Plane(_)) {
+        return Some(Vector3::zeros());
+    }
+    let normal = side.normal(uv)?;
+    if normal.dot(&tangent).abs() > 1.0e-9 {
+        return None;
+    }
+    let way = normal.cross(&tangent).try_normalize(1.0e-9)?;
+    let (point, du, dv) = side.partials(uv)?;
+    let moved = offset_partials(side, uv, 1.0)?;
+    debug_assert!((moved.0 - point - normal).norm() < 1.0e-9);
+    let (aa, ab, bb) = (du.dot(&du), du.dot(&dv), dv.dot(&dv));
+    let det = aa * bb - ab * ab;
+    if det <= 1.0e-14 * aa * bb {
+        return None;
+    }
+    let (wu, wv) = (way.dot(&du), way.dot(&dv));
+    let (s, t) = ((wu * bb - wv * ab) / det, (wv * aa - wu * ab) / det);
+    let turn = (moved.1 - du) * s + (moved.2 - dv) * t;
+    Some(normal * -turn.dot(&way))
 }
 
 /// Point and partials of a side's surface offset by `reach` along its
@@ -913,6 +964,7 @@ pub(super) fn ridden(
             uv: [uv; 2],
             contacts,
             center,
+            bends: [Vector3::zeros(); 2],
         })
     };
     let mut stations = vec![solve(0.0, seed)?];
@@ -960,6 +1012,7 @@ pub(super) fn arcs_strip(
             uv: [(0.0, 0.0); 2],
             contacts: arc.contacts,
             center: arc.center,
+            bends: [Vector3::zeros(); 2],
         })
     };
     let stations = (0..=COARSE)
@@ -999,7 +1052,7 @@ fn across(station: &Station, size: Size, arcs: usize) -> Option<Vec<Vector4<f64>
         Size::Setbacks(_) => return Some(vec![lift(a, 1.0), lift(b, 1.0)]),
         Size::Smooth { center, .. } => {
             let w = thumbweight(station.center, a, b, center)?;
-            return Some(smooth_section(station.center, a, b, w));
+            return Some(smooth_section(station.center, [a, b], station.bends, w));
         }
         Size::Conic { rho, .. } => {
             let w = rho / (1.0 - rho);

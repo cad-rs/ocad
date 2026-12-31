@@ -508,6 +508,16 @@ const CORPUS: &[Case] = &[
         }),
     },
     Case {
+        name: "fillet-turns-over",
+        quick: false,
+        run: fillet_turns_over,
+        // Half a turn about the x axis at z = 10 swaps solid and air.
+        truth: Some(|| Truth::Measures {
+            volume: 4000.0,
+            area: None,
+        }),
+    },
+    Case {
         name: "rounded-box-rim",
         quick: true,
         run: rounded_box_rim,
@@ -1090,6 +1100,39 @@ fn fillet_swallows_a_hole(t: &Tolerances) -> Result<Answer, String> {
         t,
     ))?;
     round_at(&drilled, [0.0, 0.0, 4.0], 2.0, t).map(Answer::Body)
+}
+
+/// The edge between a level top and a saddle, convex to where they touch and
+/// concave from there.
+fn fillet_turns_over(t: &Tolerances) -> Result<Answer, String> {
+    let base = built(Plane::try_new(
+        Point3::new(0.0, -10.0, 0.0),
+        Vector3::x(),
+        Vector3::y(),
+    ))?;
+    let knots = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let third = |k: u8, size: f64| f64::from(k) * size / 3.0;
+    let height = |i, j| 10.0 + third(i, 10.0) * (third(j, 20.0) - 10.0) / 50.0;
+    let heights: Vec<Vec<f64>> = (0..4)
+        .map(|i| (0..4).map(|j| height(i, j)).collect())
+        .collect();
+    let saddle = built(ocad_modeling::height_field_block(
+        &base,
+        [10.0, 20.0],
+        [&knots, &knots],
+        &heights,
+        t,
+    ))?;
+    let level = block([-10.0, -10.0, 0.0], [10.0, 20.0, 10.0])?;
+    let body = built(ocad_modeling::boolean_with_builder(
+        BoolOp::Fuse,
+        &level,
+        &saddle,
+        t,
+    ))?;
+    let options = ocad_healing::HealingOptions::new(*t);
+    let body = built(ocad_healing::unify_planar_faces(&body, &options))?.body;
+    round_at(&body, [0.0, 3.0, 10.0], 1.0, t).map(Answer::Body)
 }
 
 fn box_fillet_edges(t: &Tolerances) -> Result<Answer, String> {

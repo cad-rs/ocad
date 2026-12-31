@@ -34,6 +34,7 @@ mod balls;
 mod bites;
 mod chains;
 mod classify;
+pub(super) mod flips;
 mod seams;
 mod sections;
 mod setbacks;
@@ -129,9 +130,9 @@ pub(super) fn conic(
     build(body, rims, &sizes, t)
 }
 
-/// Rounds `edges` between planes by sections that start as straight as the
-/// planes where a ball of `offset` touches them, and curve by a radius of
-/// `center` at their middle.
+/// Rounds `edges` by sections that start with the curvature of the faces
+/// where a ball of `offset` touches them, and curve by a radius of `center` at
+/// their middle, or near it where a face is curved.
 pub(super) fn smooth(
     body: &Body,
     edges: &[EdgeId],
@@ -139,11 +140,7 @@ pub(super) fn smooth(
     center: f64,
     t: &Tolerances,
 ) -> Result<Option<Body>, BlendError> {
-    let flat = |rims: &Vec<classify::Rim>| {
-        let mut sides = rims.iter().flat_map(|rim| &rim.sides);
-        stand_apart(rims) && sides.all(|side| matches!(side.surface, Surface::Plane(_)))
-    };
-    let Some(rims) = classify::rims(body, edges, t)?.filter(flat) else {
+    let Some(rims) = classify::rims(body, edges, t)?.filter(|rims| stand_apart(rims)) else {
         return Ok(None);
     };
     let sizes = vec![sections::Size::Smooth { offset, center }; rims.len()];

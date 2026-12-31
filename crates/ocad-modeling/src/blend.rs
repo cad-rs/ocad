@@ -1339,7 +1339,8 @@ pub fn fillet_conic(
 
 /// A curvature-continuous round sized by its tangent offset and center radius.
 ///
-/// Built between planes only.
+/// Where a face is curved the round takes up its curvature too; the faces'
+/// normals have to stay square to the edge there.
 pub fn fillet_g2(
     body: &Body,
     edges: &[EdgeId],
@@ -2266,6 +2267,11 @@ fn blend_dispatch_with_plan(
             })
             .transpose()?;
         return blend_dispatch_with_plan(&body, &edges, spec, plan.as_ref(), t);
+    }
+    if let Some(halves) = fast_path::attempt(PathId::TurningEdge, || {
+        pipeline::flips::halves(body, edges, spec, t)
+    }) {
+        return Ok(halves);
     }
     if let Some(result) = pipeline::try_blend(body, edges, spec, plan, t)? {
         return Ok(result);

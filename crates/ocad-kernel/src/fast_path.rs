@@ -292,6 +292,10 @@ registry! {
     /// voids, which are cut out again, or without the holes the blend takes
     /// off whole (§233).
     FeaturesSetAside = "features-set-aside", Construction, on;
+    /// `ocad-modeling` `blend::pipeline::flips`: an edge that turns from
+    /// convex to concave where its faces touch, as two edges that end there
+    /// (§234).
+    TurningEdge = "turning-edge", Construction, on;
     /// `ocad-modeling` `offset::solid`: a cylinder shelled open at one cap
     /// or both.
     OpenCylinderShell = "open-cylinder-shell", Construction, on;
