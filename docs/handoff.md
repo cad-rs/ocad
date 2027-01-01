@@ -51,8 +51,14 @@
 - 滚球绕立柱尖棱 (`chains/ridden.rs`), 折痕上更宽的圆角 (`rolled.rs`), 自交环面的射线 (`classify.rs`), 合并顶点间的碎段 (`boolean.rs`), 三个不等半径的转角 (`chains.rs`).
 - 门禁已通过. 全部 4575 例在 §242 中途重跑过一次: 未通过的由 161 降到 152, 无退步. 之后又修好 14 例, 圆角与倒角 1768 例重跑, 未通过的由 76 降到 62, 无退步. 合计 138 例.
 - 套件自身的错误: `fillet-down-the-crease-wider` 的 `0b5d404494fde704` 与 `479459c24ee00bac`, 块的体积 8064 写成 4064, 任何正确的内核都过不了 (见 §242). 不要迁就它.
-- **下一步, 也是默默出错的**: `box-faces-a-hair-apart`. 一个盒子与自己绕一般方向的轴转过 1e-6 至 1e-4 弧度的副本, 并集与交集得 0. 棱以很小的夹角擦过平面时, 相距 3e-4 的两个点被并成一个顶点 (引擎 `make_blocks.rs`, 还没有查到是哪一步). 另一原因是 `boolean.rs` 的 `drop_redundant_sections` 逐面用 10 倍容差判重复, 面恰好错开 1e-6 时各面判法不一.
 - **仍然默默出错**: 转角的两个较粗半径相差很小时, 条带仍有折叠, 套件看不到 (§243 的未做).
+
+## 已推送 (§244)
+
+- 几乎平行的平面与细条区域的交线 (`ff.rs`, `boolean.rs`), 超过曲率半径的倒角如实拒绝 (`sections.rs`), 球恰好滚到边缘为止 (`riding.rs`).
+- 门禁已通过. 全部 4575 例重跑, 未通过的由 138 降到 126, 无退步.
+- **仍然默默出错**: 两个盒子相差约 4e-7 至 3e-5 弧度时, 布尔仍可能得 0 (见 `tolerance-cases.md`).
+- 下一步: `slight-chain-kinks` (14 例). 折角很小时两条条带都在角平分面上切断, 探针已全部正确.
 
 ## 剩下的功能缺口 (圆角与倒角)
 
@@ -62,11 +68,9 @@
 | `crowned-bar-on-a-hub` | 2 | 只宽一丝 (1e-5), 见 `tolerance-cases.md` |
 | `posts-on-a-ball` | 3 + 2 | 2 例是后来的切割漏交, 1 例半径须在转角前就缩小; 冠面上的叶片倒角 2 例 |
 | `onto-an-earlier-round/prism`, `eave-askew-over-a-rounded-rim` | 3 + 3 | 另一条棱穿过圆角 |
-| `chamfers/elliptic-and-spline-rims` | 3 | 超过曲率半径的倒角应当拒绝, 现在接受了 |
 | `post-sunk-into-a-leaning-wall`, `post-hole-in-a-leaning-wall` | 2 + 2 | 斜墙: 两条带在折痕上高度不同, 斜接只会收于同一点 (`vertices.rs` 的 `mitre`) |
-| `rides-a-rim-along-its-edge` | 3 | 另一条棱穿过圆角 |
 
-其余多为缝隙类: `slight-chain-kinks` 18, `spline-walls-at-a-sharp-corner`, `rim-round-ending-at-a-cusp`, 以及 `helical-sweep`, `revolve`, `long-chains`.
+其余多为缝隙类: `slight-chain-kinks` 14, `spline-walls-at-a-sharp-corner`, `rim-round-ending-at-a-cusp`, 以及 `helical-sweep`, `revolve`, `long-chains`.
 
 ## 怎样重跑
 

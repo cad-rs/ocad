@@ -284,6 +284,7 @@ pub(super) fn strip(rim: &Rim, size: Size, t: &Tolerances) -> Result<Option<Stri
         }
         crossings.push(x);
     }
+    check_bends(rim, size, start, &stations)?;
     check_advance(rim, start, &stations)?;
     let mut strip = fit(size, rim.ends.is_none(), stations, t, |a, b, x| {
         solve(rim, size, start, x, between(a, b, x))
@@ -1033,6 +1034,72 @@ fn check_advance(rim: &Rim, start: f64, stations: &[Station]) -> Result<(), Blen
         for side in 0..2 {
             if (pair[1].contacts[side] - pair[0].contacts[side]).dot(&tangent) <= 0.0 {
                 return Err(BlendError::Unsupported(
+                    "a blend whose edge turns more tightly than its section reaches".to_string(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a strip that folds between two stations, where the edge turns most:
+/// a stretch too short to show in their chords.
+fn check_bends(rim: &Rim, size: Size, start: f64, stations: &[Station]) -> Result<(), BlendError> {
+    const STEP: f64 = 1.0e-5;
+    let ends = (stations[0].x, stations[stations.len() - 1].x);
+    for (k, station) in stations.iter().enumerate() {
+        let (before, after) = (
+            &stations[k.saturating_sub(1)],
+            &stations[(k + 1).min(stations.len() - 1)],
+        );
+        // How fast each contact runs along the edge, in parts of the edge's
+        // own way.
+        let advance = |x: f64, step: f64| -> Option<[f64; 2]> {
+            let x = x.clamp(ends.0 + step, ends.1 - step);
+            let near = |x: f64| {
+                let pair = if x < station.x {
+                    [before, station]
+                } else {
+                    [station, after]
+                };
+                let seed = if pair[0].x < pair[1].x {
+                    between(pair[0], pair[1], x)
+                } else {
+                    station.uv
+                };
+                solve(rim, size, start, x, seed)
+            };
+            let (low, high) = (near(x - step)?, near(x + step)?);
+            let (_, tangent) = rim.at(start + x)?;
+            let run = (high.edge_point - low.edge_point).dot(&tangent);
+            Some([0, 1].map(|side| (high.contacts[side] - low.contacts[side]).dot(&tangent) / run))
+        };
+        let Some(here) = advance(station.x, STEP) else {
+            continue;
+        };
+        for side in 0..2 {
+            if here[side] > 0.5 {
+                continue;
+            }
+            let at = |x: f64| advance(x, STEP).map_or(f64::INFINITY, |rates| rates[side]);
+            let (mut low, mut high) = (before.x, after.x);
+            if at(low) < here[side] || at(high) < here[side] {
+                continue;
+            }
+            for _ in 0..40 {
+                let third = (high - low) / 3.0;
+                if at(low + third) < at(high - third) {
+                    high -= third;
+                } else {
+                    low += third;
+                }
+            }
+            let x = 0.5 * (low + high);
+            // At a slight kink the contacts step back whatever the size: there
+            // the rate has no limit.
+            let finer = advance(x, 0.25 * STEP).map_or(f64::INFINITY, |rates| rates[side]);
+            if at(x) < 0.0 && finer < 0.0 && finer > 2.0 * at(x) - 0.5 {
+                return Err(BlendError::InvalidInput(
                     "a blend whose edge turns more tightly than its section reaches".to_string(),
                 ));
             }

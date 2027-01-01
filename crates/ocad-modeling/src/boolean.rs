@@ -5387,7 +5387,7 @@ fn drop_redundant_sections(pieces: Vec<UvPiece>, split: &Split, t: &Tolerances) 
             curve_span_box(&p.curve, lo, hi)
         })
         .collect();
-    let covers = |j: usize, p: Point3<f64>| -> bool {
+    let covers_within = |j: usize, p: Point3<f64>, tol: f64| -> bool {
         if let Some((low, high)) = boxes[j]
             && (0..3).any(|axis| p[axis] < low[axis] - tol || p[axis] > high[axis] + tol)
         {
@@ -5396,6 +5396,7 @@ fn drop_redundant_sections(pieces: Vec<UvPiece>, split: &Split, t: &Tolerances) 
         ocad_geom::project::curve_closest_point(&pieces[j].curve, ordered(&pieces[j]), p)
             .is_ok_and(|(_, dist)| dist <= tol)
     };
+    let covers = |j: usize, p: Point3<f64>| covers_within(j, p, tol);
     let sample_sets: Vec<Vec<Point3<f64>>> = pieces.iter().map(samples).collect();
     let piece_covers = |i: usize, j: usize| -> bool {
         !sample_sets[i].is_empty() && sample_sets[i].iter().all(|&p| covers(j, p))
@@ -5409,9 +5410,27 @@ fn drop_redundant_sections(pieces: Vec<UvPiece>, split: &Split, t: &Tolerances) 
         if samples_i.is_empty() {
             continue;
         }
-        let boundary_cover = samples_i
-            .iter()
-            .all(|&p| (0..pieces.len()).any(|j| pieces[j].piece >= ns && covers(j, p)));
+        let borders = || (0..pieces.len()).filter(|&j| pieces[j].piece >= ns);
+        let boundary_cover = samples_i.iter().all(|&p| borders().any(|j| covers(j, p)));
+        // Between two vertices of the boundary that the edges beside it do not
+        // join, a section parts a sliver off: those vertices were found apart.
+        let parts_sliver = || {
+            let inner = &samples_i[1..samples_i.len() - 1];
+            let meets = |j: usize, end: usize| pieces[j].ends.0 == end || pieces[j].ends.1 == end;
+            let ends = pieces[ci].ends;
+            let strict = t.linear.max(1.0e-7);
+            ends.0 != ends.1
+                && [ends.0, ends.1]
+                    .iter()
+                    .all(|&end| borders().any(|j| meets(j, end)))
+                && [ends.0, ends.1].iter().any(|&end| {
+                    !borders().any(|j| meets(j, end) && inner.iter().any(|&p| covers(j, p)))
+                })
+                && !(inner.iter()).all(|&p| borders().any(|j| covers_within(j, p, strict)))
+        };
+        if boundary_cover && samples_i.len() > 2 && parts_sliver() {
+            continue;
+        }
         if boundary_cover {
             drop[ci] = true;
             continue;

@@ -2363,7 +2363,10 @@ pub(crate) fn run_ff(engine: &mut SplitEngine) {
                 unreachable!("plane pair carries plane analytic surfaces")
             };
             let angle = p1.normal().dot(&p2.normal()).clamp(-1.0, 1.0).acos();
-            let a_dt = intersection_range(tol_f1, tol_f2, angle);
+            // Two planes meet in an exact line, however flat the angle: the
+            // band where they are within tolerance of each other must not
+            // swallow the vertices beside the line.
+            let a_dt = intersection_range(tol_f1, tol_f2, angle).min(my_tol);
             (tol_f1.max(tol_f2), (a_dt * a_dt + tol_f1 * tol_f1).sqrt())
         } else {
             (tol1.max(tol2), tol_f1.max(tol_f2))

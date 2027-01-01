@@ -241,8 +241,14 @@ struct Roll {
 }
 
 impl Roll {
-    fn is_past_a_face(&self) -> bool {
-        self.rests.iter().any(|rest| rest.piece > 0 || rest.on_rim)
+    /// Whether the ball rests past a face beside the edge, or just where one
+    /// ends in a rim, which leaves nothing of it.
+    fn is_past_a_face(&self, tol: f64) -> bool {
+        self.rests.iter().zip(&self.sides).any(|(rest, pieces)| {
+            let piece = &pieces[rest.piece];
+            let at_rim = piece.rim && (rest.point - piece.end).norm() <= tol;
+            rest.piece > 0 || rest.on_rim || at_rim
+        })
     }
 }
 
@@ -491,7 +497,7 @@ pub(super) fn try_riding(
         .map(|&edge| Some((edge, roll(body, &beside, edge, radius, tol)?)))
         .collect::<Option<Vec<_>>>()?;
     let convex = rolls.first()?.1.convex;
-    if !rolls.iter().any(|(_, roll)| roll.is_past_a_face())
+    if !rolls.iter().any(|(_, roll)| roll.is_past_a_face(tol))
         || rolls.iter().any(|(_, roll)| roll.convex != convex)
     {
         return None;
