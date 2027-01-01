@@ -53,6 +53,9 @@ pub(super) fn try_blend(
     plan: Option<&ChamferPlan>,
     t: &Tolerances,
 ) -> Result<Option<Body>, BlendError> {
+    if let Some(result) = over_kinks(body, edges, spec, plan, t) {
+        return Ok(Some(result));
+    }
     if let BlendSpec::Fillet { radius } = spec
         && let Some(result) = fast_path::attempt_result(PathId::SmoothChainRound, || {
             chains::try_chains(body, edges, radius, t)
@@ -91,6 +94,43 @@ pub(super) fn try_blend(
         Err(_) if turned => Ok(None),
         result => result,
     }
+}
+
+/// Blends a chain of edges that turns slightly at some of its corners, so
+/// slightly that ending both strips on the plane halving the turn is exact to
+/// the tolerance. `None` where there is no such turn.
+fn over_kinks(
+    body: &Body,
+    edges: &[EdgeId],
+    spec: BlendSpec,
+    plan: Option<&ChamferPlan>,
+    t: &Tolerances,
+) -> Option<Body> {
+    let reach = match spec {
+        BlendSpec::Fillet { radius } => radius,
+        BlendSpec::Chamfer(ChamferSpec::Symmetric(distance)) => distance,
+        BlendSpec::Chamfer(_) => return None,
+    };
+    // The section swings off the plane by an eighth of its reach times the
+    // turn's square.
+    let slight = (4.0 * t.linear / reach).sqrt();
+    let mut edges = edges.to_vec();
+    let mut rims = loop {
+        let rims = classify::rims_over(body, &edges, slight, t).ok()??;
+        let walls = rims.iter().flat_map(classify::Rim::walls);
+        let nexts: Vec<EdgeId> = walls.filter_map(|wall| wall.halves).collect();
+        let named = |&&edge: &&EdgeId| !rims.iter().any(|rim| rim.has(edge));
+        match nexts.iter().find(named) {
+            Some(&next) => edges.push(next),
+            None if nexts.is_empty() => return None,
+            None => break rims,
+        }
+    };
+    if !classify::meet(&mut rims) || !stand_apart(&rims) {
+        return None;
+    }
+    let sizes = asked(&rims, spec, plan)?;
+    build(body, rims, &sizes, t).ok().flatten()
 }
 
 /// What is asked for along each rim.

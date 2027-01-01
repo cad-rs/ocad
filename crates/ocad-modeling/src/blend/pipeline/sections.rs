@@ -47,7 +47,7 @@ impl Size {
     }
 
     /// The farthest a contact can stand off, roughly.
-    fn reach(self) -> f64 {
+    pub fn reach(self) -> f64 {
         match self {
             Size::Ball(r) => r,
             Size::Tapered(ends) | Size::Setbacks(ends) => ends[0].max(ends[1]),

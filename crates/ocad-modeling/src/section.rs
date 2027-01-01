@@ -124,7 +124,7 @@ pub fn plane_section(
     let chord = to - from;
     let on_boundary = [0.25, 0.5, 0.75].into_iter().all(|part| {
         let p = from + chord * part;
-        ocad_topoalgo::query::closest_point(body, p, t).is_ok_and(|q| (q - p).norm() <= MERGED)
+        ocad_topoalgo::query::distance_to_boundary(body, p, t).is_ok_and(|off| off <= MERGED)
     });
     if !on_boundary {
         return Ok(None);

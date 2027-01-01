@@ -156,11 +156,7 @@ fn flat_span(knots: &[f64], u: f64) -> usize {
     if u >= knots[last] {
         return last - 1;
     }
-    let mut k = 0usize;
-    while k + 1 < last && knots[k + 1] <= u {
-        k += 1;
-    }
-    k
+    knots[1..last].partition_point(|&knot| knot <= u)
 }
 
 /// One Boehm step: insert a single copy of `u`

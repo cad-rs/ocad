@@ -42,7 +42,12 @@ pub(super) fn cuts(
             let made = match end.meets {
                 Some(_) if turned.contains_key(&(r, k)) => turned.remove(&(r, k)),
                 Some(other) => {
-                    let Some((mine, theirs)) = mitre((rims, strips), (r, k), other, t)? else {
+                    let made = if end.wall.as_ref().is_some_and(|wall| wall.halves.is_some()) {
+                        halved((rims, strips), (r, k), other, t)?
+                    } else {
+                        mitre((rims, strips), (r, k), other, t)?
+                    };
+                    let Some((mine, theirs)) = made else {
                         return Ok(None);
                     };
                     turned.insert(other, theirs);
@@ -71,6 +76,34 @@ struct Crossing {
     a: [f64; 2],
     b: [f64; 2],
     point: Point3<f64>,
+}
+
+/// The edge two strips meet in on the plane that halves a slight turn between
+/// their rims. Their crossing itself is too shallow to follow, and lies off
+/// that plane by no more than the square of the turn.
+fn halved(
+    (rims, strips): (&[Rim], &[Strip]),
+    (r, k): (usize, usize),
+    (s, l): (usize, usize),
+    t: &Tolerances,
+) -> Result<Option<(Cut, Cut)>, BlendError> {
+    let of = |r: usize, k: usize| {
+        let end = rims[r].ends.as_ref().map(|ends| &ends[k]);
+        end.map_or(Ok(None), |end| cut(&strips[r], end, k == 1, t))
+    };
+    let (Some(mine), Some(theirs)) = (of(r, k)?, of(s, l)?) else {
+        return Ok(None);
+    };
+    let common = |side: usize| {
+        let face = rims[r].sides[side].face;
+        (0..2).any(|other| other != side && rims[s].sides[other].face == face)
+    };
+    let theirs = Cut {
+        curve: None,
+        rails: theirs.rails,
+        shared: Some(((r, k), (0..2).any(common))),
+    };
+    Ok(Some((mine, theirs)))
 }
 
 /// The edge two strips meet in at a corner their rims share, as each one's

@@ -257,11 +257,7 @@ fn find_span(knots: &[f64], n: usize, degree: usize, t: f64) -> usize {
     if t >= knots[n] {
         return n - 1;
     }
-    let mut k = degree;
-    while k + 1 < n && knots[k + 1] <= t {
-        k += 1;
-    }
-    k
+    degree + knots[degree + 1..n].partition_point(|&knot| knot <= t)
 }
 
 fn basis_values(degree: usize, knots: &[f64], t: f64, k: usize) -> Vec<f64> {

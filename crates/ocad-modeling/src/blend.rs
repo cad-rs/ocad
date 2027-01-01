@@ -19291,7 +19291,7 @@ fn try_blend_patch_network(
             let corner_b = if end_b == 0 { 0.0 } else { 1.0 };
             let tangent_a = blend_edge_tangent_at_vertex(body, edge_data[edge_a].edge, vertex)?;
             let tangent_b = blend_edge_tangent_at_vertex(body, edge_data[edge_b].edge, vertex)?;
-            if tangent_a.dot(&tangent_b) > -0.99995 {
+            if !blend_runs_on(tangent_a, tangent_b) {
                 return None;
             }
             let points_a = [
@@ -26789,6 +26789,13 @@ fn blend_edge_tangent_at_vertex(
     d.try_normalize(1.0e-9)
 }
 
+/// Whether an edge that leaves a vertex along the unit `a` runs smoothly on
+/// into one that leaves it along the unit `b`. Any wider turn opens a gap
+/// between their strips as wide as the turn times the blend.
+fn blend_runs_on(a: Vector3<f64>, b: Vector3<f64>) -> bool {
+    a.dot(&b) < 0.0 && a.cross(&b).norm() <= 1.0e-6
+}
+
 fn blend_vertex_face_tangency(
     body: &Body,
     edge_faces: &BTreeMap<EdgeId, Vec<FaceId>>,
@@ -26857,7 +26864,6 @@ fn blend_smooth_chain(
     edge_faces: &BTreeMap<EdgeId, Vec<FaceId>>,
     selected: EdgeId,
 ) -> (Vec<BlendChainSegment>, bool) {
-    let angular_cos = 0.99995f64;
     let Some(faces) = edge_faces.get(&selected).cloned() else {
         return (Vec::new(), false);
     };
@@ -26898,7 +26904,7 @@ fn blend_smooth_chain(
             let Some(t_cand) = blend_edge_tangent_at_vertex(body, cand, at) else {
                 continue;
             };
-            if t_cur.dot(&t_cand) > -angular_cos {
+            if !blend_runs_on(t_cur, t_cand) {
                 continue;
             }
             if !blend_vertex_face_tangency(body, edge_faces, current, cand, at) {

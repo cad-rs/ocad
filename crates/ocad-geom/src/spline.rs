@@ -1013,11 +1013,7 @@ pub(crate) fn span(knots: &[f64], n: usize, degree: usize, t: f64) -> usize {
     if t >= knots[n] {
         return n - 1;
     }
-    let mut k = degree;
-    while k + 1 < n && knots[k + 1] <= t {
-        k += 1;
-    }
-    k
+    degree + knots[degree + 1..n].partition_point(|&knot| knot <= t)
 }
 
 /// Homogeneous lift of a control point: `(w*x, w*y, w*z, w)`.

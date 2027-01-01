@@ -115,6 +115,11 @@ pub trait ParamSurface {
         let _ = window;
         (10, 10)
     }
+    /// The parameters at which one patch of the surface gives way to the
+    /// next, along `u` and along `v`, where it is made of patches.
+    fn patch_lines(&self) -> Option<[Vec<f64>; 2]> {
+        None
+    }
     /// UV polylines of the face's trimmed boundary loops, when the carrier
     /// carries them. The seed search samples these arcs for boundary
     /// zeroes instead of only the rectangular window borders.
@@ -1197,6 +1202,81 @@ pub fn march_imp_param(
     march_imp_param_in(imp, ps, t, None)
 }
 
+/// Lines across the window along `u` and `v`, a few to each patch, of a
+/// surface with more patches than the sample ladder has steps.
+fn fine_lines(ps: &dyn ParamSurface, win: Window) -> Option<[Vec<f64>; 2]> {
+    const LADDER: usize = 25;
+    const PER_PATCH: usize = 3;
+    let lines = ps.patch_lines()?;
+    if lines.iter().all(|lines| lines.len() <= LADDER) {
+        return None;
+    }
+    let [along_u, along_v] = &lines;
+    let fill = |(lo, hi): (f64, f64), lines: &[f64]| {
+        let inside = lines.iter().copied().filter(|&x| x > lo && x < hi);
+        let breaks: Vec<f64> = [lo].into_iter().chain(inside).chain([hi]).collect();
+        let parts = (0..PER_PATCH).map(|k| k as f64 / PER_PATCH as f64);
+        let steps = breaks.windows(2);
+        let mut fine: Vec<f64> = steps
+            .flat_map(|step| {
+                parts
+                    .clone()
+                    .map(|part| step[0] + (step[1] - step[0]) * part)
+            })
+            .collect();
+        fine.push(hi);
+        fine
+    };
+    Some([fill(win.0, along_u), fill(win.1, along_v)])
+}
+
+/// The steps between neighbours on a grid of lines over which the surface
+/// changes sides of the implicit one.
+fn sign_changes(
+    view: &ImplicitView<'_>,
+    ps: &dyn ParamSurface,
+    [along_u, along_v]: &[Vec<f64>; 2],
+) -> Vec<[[f64; 2]; 2]> {
+    let side = |at: [f64; 2]| implicit_value_at(view, ps, at[0], at[1]).map(|(f, _)| f > 0.0);
+    let mut found = Vec::new();
+    let mut last: Vec<Option<bool>> = Vec::new();
+    for (k, &v) in along_v.iter().enumerate() {
+        let row: Vec<Option<bool>> = along_u.iter().map(|&u| side([u, v])).collect();
+        let differ = |a: Option<bool>, b: Option<bool>| a.zip(b).is_some_and(|(a, b)| a != b);
+        for (i, &u) in along_u.iter().enumerate() {
+            if i > 0 && differ(row[i - 1], row[i]) {
+                found.push([[along_u[i - 1], v], [u, v]]);
+            }
+            if k > 0 && differ(last[i], row[i]) {
+                found.push([[u, along_v[k - 1]], [u, v]]);
+            }
+        }
+        last = row;
+    }
+    found
+}
+
+/// The crossing between two places on either side of the implicit surface.
+fn between(
+    view: &ImplicitView<'_>,
+    ps: &dyn ParamSurface,
+    mut a: [f64; 2],
+    mut b: [f64; 2],
+) -> [f64; 2] {
+    let side = |at: [f64; 2]| implicit_value_at(view, ps, at[0], at[1]).map(|(f, _)| f > 0.0);
+    let start = side(a);
+    let middle = |a: [f64; 2], b: [f64; 2]| [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])];
+    for _ in 0..40 {
+        let m = middle(a, b);
+        if side(m) == start {
+            a = m;
+        } else {
+            b = m;
+        }
+    }
+    middle(a, b)
+}
+
 /// The samples of a polyline, and between them the places where `value` turns
 /// back having passed zero: a section that dips over the line and returns
 /// within one step changes no sign from sample to sample.
@@ -1455,11 +1535,13 @@ pub fn march_imp_param_in(
             arcs.push(vec![corners[i], corners[(i + 1) % 4]]);
         }
     }
+    let lines = fine_lines(ps, sample_win);
+    let most = lines.iter().flatten().map(Vec::len).max().unwrap_or(0);
     let resample_arc = |arc: &[(f64, f64)]| -> Vec<(f64, f64)> {
         if arc.len() < 2 {
             return arc.to_vec();
         }
-        let samples = arc.len().max(100);
+        let samples = arc.len().max(100).max(most);
         let mut lengths = Vec::with_capacity(arc.len() - 1);
         let mut total = 0.0;
         for w in arc.windows(2) {
@@ -1638,6 +1720,18 @@ pub fn march_imp_param_in(
             continue;
         }
         if level_normal_sine(&view, ps, m[0], m[1]).is_none_or(|sine| sine >= TANGENT_SIN) {
+            push_seed(m);
+        }
+    }
+    for [a, b] in lines
+        .iter()
+        .flat_map(|lines| sign_changes(&view, ps, lines))
+    {
+        let mut m = between(&view, ps, a, b);
+        if level_correct(&view, ps, &mut m, &win, tol_root, false)
+            && ps.contains_domain_uv(m[0], m[1], class_tol)
+            && level_normal_sine(&view, ps, m[0], m[1]).is_none_or(|sine| sine >= TANGENT_SIN)
+        {
             push_seed(m);
         }
     }

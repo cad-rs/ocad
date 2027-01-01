@@ -1510,7 +1510,7 @@ fn mesh_face_inner(
     let boundaries = region.loops;
     // Parameter-space scale for the constrained triangulation.
     let (mut builder, constraints, boundary_edges, boundary_count) =
-        build_boundary_cdt(face, &boundaries, &eval)?;
+        build_boundary_cdt(face, &boundaries, &eval, params)?;
     for &(a, b) in &constraints {
         if let Err(err) = builder.cdt.insert_segment(a, b) {
             face_debug(
@@ -1658,6 +1658,7 @@ fn build_boundary_cdt(
     face: FaceId,
     boundaries: &[Vec<FaceNode>],
     eval: &SurfaceEval<'_>,
+    params: &TessellationParams,
 ) -> Result<BoundaryStage, TessError> {
     let (lo, hi) = boundaries.iter().map(|b| uv_bbox(b)).fold(
         (
@@ -1676,7 +1677,8 @@ fn build_boundary_cdt(
     }
     let span_u = (hi.x - lo.x).max(1e-9);
     let span_v = (hi.y - lo.y).max(1e-9);
-    let scale = metric_scale(eval, boundaries, span_u, span_v);
+    let scale = metric_scale(eval, boundaries, span_u, span_v)
+        .component_mul(&along_rulings(eval, span_u, span_v, params));
     let scaled_lo = Vec2::new(lo.x * scale.x, lo.y * scale.y);
     let scaled_hi = Vec2::new(hi.x * scale.x, hi.y * scale.y);
     let mut builder = CdtBuilder::new(scaled_lo, scaled_hi, scale);
@@ -1760,7 +1762,7 @@ pub(crate) fn moved_face_attempt(
     };
     let boundaries = region.loops;
     let (builder, _constraints, boundary_edges, boundary_count) =
-        match build_boundary_cdt(face, &boundaries, &eval) {
+        match build_boundary_cdt(face, &boundaries, &eval, params) {
             Ok(stage) => stage,
             Err(TessError::Canceled) => return Err(TessError::Canceled),
             Err(_) => return Ok(None),
@@ -2076,6 +2078,35 @@ pub(crate) fn uncross_loop(
         return Ok(UncrossOutcome::Split(a, b));
     }
     Ok(UncrossOutcome::Clean(std::mem::take(nodes)))
+}
+
+/// How much further to draw a cylinder's plane together along its rulings,
+/// on a face that well-shaped triangles would take very many points to cover:
+/// the surface is straight that way, so triangles may be as long as they like.
+fn along_rulings(
+    eval: &SurfaceEval<'_>,
+    span_u: f64,
+    span_v: f64,
+    params: &TessellationParams,
+) -> Vec2 {
+    /// Points of a face whose triangles keep their shape.
+    const MANY: f64 = 2.0e5;
+    let Some(radius) = eval.cylinder_radius() else {
+        return Vec2::new(1.0, 1.0);
+    };
+    let (around, tall) = if eval.is_transposed() {
+        (span_v, span_u)
+    } else {
+        (span_u, span_v)
+    };
+    let step = (8.0 * radius * params.linear_deflection).sqrt();
+    let points = around * radius / step * (tall / step);
+    let squeeze = (MANY / points).min(1.0);
+    if eval.is_transposed() {
+        Vec2::new(squeeze, 1.0)
+    } else {
+        Vec2::new(1.0, squeeze)
+    }
 }
 
 fn metric_scale(

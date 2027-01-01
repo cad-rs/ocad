@@ -43,6 +43,9 @@ pub(super) struct Wall {
     /// The end face's edges with the rim's faces, in the order of its sides.
     pub edges: [EdgeId; 2],
     pub graze: Option<Graze>,
+    /// The edge the rim turns slightly into there: the surface is then not the
+    /// face's but the plane halving the turn.
+    pub halves: Option<EdgeId>,
 }
 
 /// An end face that touches one of the rim's faces where the rim ends, as the
@@ -57,6 +60,23 @@ pub(super) struct Graze {
 }
 
 impl Wall {
+    /// Puts the plane halving the turn in the face's place where the rim, on
+    /// its `edge`, turns into one of the face's edges by less than `slight`.
+    fn halve(&mut self, body: &Body, edge: EdgeId, vertex: VertexId, slight: f64) -> Option<()> {
+        let from = |edge| blend_edge_tangent_at_vertex(body, edge, vertex);
+        let mine = from(edge)?;
+        let (next, way) = self.edges.into_iter().find_map(|next| {
+            let way = from(next)?;
+            let turn = way.cross(&mine).norm();
+            let slight = way.dot(&mine) < 0.0 && (SMOOTH..slight).contains(&turn);
+            slight.then(|| (next, (way - mine).normalize()))
+        })?;
+        let x = way.cross(&crate::reshape::least_axis(way)).normalize();
+        let plane = Plane::try_new(body.point(vertex).ok()?, x, way.cross(&x)).ok()?;
+        (self.surface, self.halves) = (Surface::Plane(plane), Some(next));
+        Some(())
+    }
+
     /// The face across an end at `point`, past which the rim would go on along
     /// `way`.
     pub fn across(
@@ -73,6 +93,7 @@ impl Wall {
             past: 1.0,
             edges,
             graze: None,
+            halves: None,
         };
         let step = 1.0e-4 * way.norm();
         let rise = (wall.beyond(point + way * 1.0e-4)? - wall.beyond(point)?) / step;
@@ -407,12 +428,22 @@ impl Rim {
     /// Whether this rim's end `k` and the other's end `l`, both at `vertex`,
     /// are the two like edges of a corner whose third is of their kind too.
     fn corners_with(&self, k: usize, other: &Rim, l: usize, vertex: VertexId) -> bool {
+        let halved = [(self, k), (other, l)].iter().all(|&(rim, k)| {
+            let wall = rim.ends.as_ref().and_then(|ends| ends[k].wall.as_ref());
+            wall.is_some_and(|wall| wall.halves.is_some())
+        });
+        self.third_with(k, other, l, vertex).is_some() && (halved || self.turns_in(k, other))
+    }
+
+    /// The third edge of a corner where this rim's end `k` and the other's end
+    /// `l`, of the same convexity, meet at `vertex`.
+    fn third_with(&self, k: usize, other: &Rim, l: usize, vertex: VertexId) -> Option<EdgeId> {
         let walls = [(self, k), (other, l)].map(|(rim, k)| {
             let end = &rim.ends.as_ref()?[k];
             end.wall.as_ref().filter(|_| end.vertex == vertex)
         });
         let [Some(mine), Some(theirs)] = walls else {
-            return false;
+            return None;
         };
         let third = |wall: &Wall, met: &Rim| {
             let [a, b] = wall.edges;
@@ -423,9 +454,15 @@ impl Rim {
             }
         };
         let (a, b) = (third(mine, other), third(theirs, self));
-        if self.convex != other.convex || a.is_none() || a != b {
+        a.filter(|_| self.convex == other.convex && a == b)
+    }
+
+    /// Whether this rim comes to its end `k` from the side of the other's face
+    /// there on which the third edge is of their kind.
+    fn turns_in(&self, k: usize, other: &Rim) -> bool {
+        let Some(mine) = self.ends.as_ref().and_then(|ends| ends[k].wall.as_ref()) else {
             return false;
-        }
+        };
         // Along this rim from the corner, off the other's face at the third.
         let side = other.sides.iter().find(|side| side.face == mine.face);
         let off = || {
@@ -591,8 +628,18 @@ pub(super) fn meet(rims: &mut [Rim]) -> bool {
     true
 }
 
+/// Turns less than this are taken for smooth ones: over any blend's width they
+/// open no gap of the linear tolerance.
+const SMOOTH: f64 = 3.0e-8;
+
 /// Where an edge is used: a face, a loop of it, a place in the loop.
 type Use = (FaceId, usize, usize);
+
+/// The uses of every edge.
+type Uses = BTreeMap<EdgeId, Vec<Use>>;
+
+/// The edges at every vertex.
+type Around = BTreeMap<VertexId, BTreeSet<EdgeId>>;
 
 /// The named edges as rims, each named edge run on through the edges that
 /// carry it smoothly between the same two faces. `None` when a chain ends
@@ -601,6 +648,17 @@ type Use = (FaceId, usize, usize);
 pub(super) fn rims(
     body: &Body,
     edges: &[EdgeId],
+    t: &Tolerances,
+) -> Result<Option<Vec<Rim>>, BlendError> {
+    rims_over(body, edges, 0.0, t)
+}
+
+/// [`rims`], with those that turn by less than `slight` into the next ending
+/// on the plane that halves the turn.
+pub(super) fn rims_over(
+    body: &Body,
+    edges: &[EdgeId],
+    slight: f64,
     t: &Tolerances,
 ) -> Result<Option<Vec<Rim>>, BlendError> {
     let mut uses: BTreeMap<EdgeId, Vec<Use>> = BTreeMap::new();
@@ -626,10 +684,10 @@ pub(super) fn rims(
     let mut left: BTreeSet<EdgeId> = edges.iter().copied().collect();
     let mut rims = Vec::new();
     while let Some(edge) = left.first().copied() {
-        let rim = match rim_from(body, edge, true, &uses, &around, t)? {
+        let rim = match rim_from(body, edge, true, slight, (&uses, &around), t)? {
             // A chain that stops is walked again, from there to its other end.
             Walk::Stopped(last, forward) => {
-                match rim_from(body, last, !forward, &uses, &around, t)? {
+                match rim_from(body, last, !forward, slight, (&uses, &around), t)? {
                     Walk::Whole(rim) => *rim,
                     _ => return Ok(None),
                 }
@@ -709,6 +767,7 @@ fn end_at(
         past: 1.0,
         edges: [a, b],
         graze: None,
+        halves: None,
     });
     Ok(Some(End {
         vertex,
@@ -721,8 +780,8 @@ fn rim_from(
     body: &Body,
     first: EdgeId,
     ahead: bool,
-    uses: &BTreeMap<EdgeId, Vec<Use>>,
-    around: &BTreeMap<VertexId, BTreeSet<EdgeId>>,
+    slight: f64,
+    (uses, around): (&Uses, &Around),
     t: &Tolerances,
 ) -> Result<Walk, BlendError> {
     let faces_of = |edge: EdgeId| -> Option<[Use; 2]> {
@@ -883,6 +942,12 @@ fn rim_from(
         return Ok(Walk::Unread);
     };
     rim.convex = convex;
+    let last = [0, rim.pieces.len() - 1].map(|k| rim.pieces[k].edge);
+    for (end, edge) in rim.ends.iter_mut().flatten().zip(last) {
+        if let Some(wall) = &mut end.wall {
+            let _ = wall.halve(body, edge, end.vertex, slight);
+        }
+    }
     let ways = [(0.0, -1.0), (1.0, 1.0)].map(|(x, ahead)| {
         rim.at(x)
             .map(|(point, tangent)| (point, tangent * (ahead * 1.0e-4 * length)))

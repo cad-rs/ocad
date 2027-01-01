@@ -10,6 +10,8 @@
 //! sampling — which is what makes the boolean spike's volume identities
 //! checkable to machine precision.
 
+use std::collections::BTreeMap;
+
 use ocad_brep::{Body, Curve3, Surface};
 use ocad_kernel::fast_path::{self, PathId};
 use ocad_math::Tolerances;
@@ -765,56 +767,96 @@ fn cancelled_loops_ignoring_degenerate(
 
 /// Full-domain divergence volume of a closed spline surface (an ellipsoid
 /// or converted sphere): `(1/3) int p . (Su x Sv) du dv` over the natural
-/// domain with tensor-product Gauss quadrature.
+/// domain.
 fn spline_full_face_volume(
     spline: &ocad_geom::BSplineSurface,
     sense: bool,
 ) -> Result<f64, MeasureError> {
+    let total = spline_whole_integral(spline, |point, du, dv| point.coords.dot(&du.cross(&dv)))?;
+    let sign = if sense { 1.0 } else { -1.0 };
+    Ok(sign * total / 3.0)
+}
+
+/// The integral over a spline's whole domain of a density of its point and
+/// partials, by tensor-product Gauss quadrature on each of its patches. The
+/// order rises in each direction until that changes next to nothing, so that a
+/// patch costs what its own shape asks for.
+fn spline_whole_integral(
+    spline: &ocad_geom::BSplineSurface,
+    density: impl Fn(nalgebra::Point3<f64>, nalgebra::Vector3<f64>, nalgebra::Vector3<f64>) -> f64,
+) -> Result<f64, MeasureError> {
+    const ORDERS: [usize; 5] = [6, 12, 24, 40, ocad_math::gauss_points::GAUSS_POINTS_MAX];
+    const AGREE: f64 = 1.0e-12;
     let ((u0, u1), (v0, v1)) = spline.domain();
     if !(u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite() && u1 > u0 && v1 > v0)
     {
         return Err(MeasureError::Unsupported);
     }
-    let order = 24usize;
-    let xs = ocad_math::gauss_points::gauss_points(order);
-    let ws = ocad_math::gauss_points::gauss_weights(order);
+    let rules = ORDERS.map(|order| {
+        let points = ocad_math::gauss_points::gauss_points(order);
+        let weights = ocad_math::gauss_points::gauss_weights(order);
+        let pairs = points.iter().copied().zip(weights.iter().copied());
+        pairs.collect::<Vec<_>>()
+    });
     let spans = |knots: &[f64], lo: f64, hi: f64| -> Vec<(f64, f64)> {
-        let mut out = Vec::new();
-        for pair in knots.windows(2) {
-            if pair[1] > pair[0] && pair[0] >= lo && pair[1] <= hi {
-                out.push((pair[0], pair[1]));
+        let inside = |pair: &&[f64]| pair[1] > pair[0] && pair[0] >= lo && pair[1] <= hi;
+        let pairs = knots.windows(2).filter(inside);
+        let found: Vec<(f64, f64)> = pairs.map(|pair| (pair[0], pair[1])).collect();
+        if found.is_empty() {
+            return vec![(lo, hi)];
+        }
+        found
+    };
+    // One patch by the rules numbered `at`: the integral, and that of the
+    // density's size.
+    let patch = |(ua, ub): (f64, f64), (va, vb): (f64, f64), at: [usize; 2]| {
+        let (half_u, half_v) = (0.5 * (ub - ua), 0.5 * (vb - va));
+        let (mut sum, mut size) = (0.0, 0.0);
+        for &(xu, wu) in &rules[at[0]] {
+            let u = ua + half_u * (xu + 1.0);
+            for &(xv, wv) in &rules[at[1]] {
+                let v = va + half_v * (xv + 1.0);
+                let (point, du, dv) = spline
+                    .point_and_derivatives(u, v)
+                    .map_err(|_| MeasureError::Unsupported)?;
+                let part = wu * wv * density(point, du, dv);
+                sum += part;
+                size += part.abs();
             }
         }
-        if out.is_empty() {
-            out.push((lo, hi));
-        }
-        out
+        Ok::<_, MeasureError>((sum * half_u * half_v, size * half_u * half_v))
     };
     let u_spans = spans(spline.knots_u(), u0, u1);
     let v_spans = spans(spline.knots_v(), v0, v1);
     let mut total = 0.0;
-    for &(ua, ub) in &u_spans {
-        let half_u = 0.5 * (ub - ua);
-        let mut inner = 0.0;
-        for &(va, vb) in &v_spans {
-            let half_v = 0.5 * (vb - va);
-            let mut span_sum = 0.0;
-            for (iu, &xu) in xs.iter().enumerate() {
-                let u = ua + half_u * (xu + 1.0);
-                for (iv, &xv) in xs.iter().enumerate() {
-                    let v = va + half_v * (xv + 1.0);
-                    let (point, du, dv) = spline
-                        .point_and_derivatives(u, v)
-                        .map_err(|_| MeasureError::Unsupported)?;
-                    span_sum += ws[iu] * ws[iv] * point.coords.dot(&du.cross(&dv));
+    for &along_u in &u_spans {
+        // Patches beside each other ask for much the same orders.
+        let mut from = [0, 0];
+        for &along_v in &v_spans {
+            let mut at = from;
+            let (mut sum, _) = patch(along_u, along_v, at)?;
+            let mut settled = [false; 2];
+            while let Some(way) = (0..2).find(|&way| !settled[way]) {
+                if at[way] + 1 == ORDERS.len() {
+                    settled[way] = true;
+                    continue;
                 }
+                let mut next = at;
+                next[way] += 1;
+                let (finer, size) = patch(along_u, along_v, next)?;
+                settled[way] = (finer - sum).abs() <= AGREE * size;
+                if settled[way] {
+                    from[way] = at[way];
+                } else {
+                    // What was enough the other way may not be any more.
+                    settled[1 - way] = false;
+                }
+                (at, sum) = (next, finer);
             }
-            inner += span_sum * half_v;
+            total += sum;
         }
-        total += inner * half_u;
     }
-    let sign = if sense { 1.0 } else { -1.0 };
-    Ok(sign * total / 3.0)
+    Ok(total)
 }
 
 /// Whether every boundary edge of a spline face runs along the natural
@@ -889,50 +931,7 @@ fn spline_face_covers_domain_rule(
 /// Full-domain area of a spline face spanning the natural domain:
 /// tensor-product Gauss quadrature over the knot spans of `|Su x Sv|`.
 fn spline_full_face_area(spline: &ocad_geom::BSplineSurface) -> Result<f64, MeasureError> {
-    let ((u0, u1), (v0, v1)) = spline.domain();
-    if !(u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite() && u1 > u0 && v1 > v0)
-    {
-        return Err(MeasureError::Unsupported);
-    }
-    let order = ocad_math::gauss_points::GAUSS_POINTS_MAX;
-    let xs = ocad_math::gauss_points::gauss_points(order);
-    let ws = ocad_math::gauss_points::gauss_weights(order);
-    let spans = |knots: &[f64], lo: f64, hi: f64| -> Vec<(f64, f64)> {
-        let mut out = Vec::new();
-        for pair in knots.windows(2) {
-            if pair[1] > pair[0] && pair[0] >= lo && pair[1] <= hi {
-                out.push((pair[0], pair[1]));
-            }
-        }
-        if out.is_empty() {
-            out.push((lo, hi));
-        }
-        out
-    };
-    let u_spans = spans(spline.knots_u(), u0, u1);
-    let v_spans = spans(spline.knots_v(), v0, v1);
-    let mut total = 0.0;
-    for &(ua, ub) in &u_spans {
-        let half_u = 0.5 * (ub - ua);
-        let mut inner = 0.0;
-        for &(va, vb) in &v_spans {
-            let half_v = 0.5 * (vb - va);
-            let mut span_sum = 0.0;
-            for (iu, &xu) in xs.iter().enumerate() {
-                let u = ua + half_u * (xu + 1.0);
-                for (iv, &xv) in xs.iter().enumerate() {
-                    let v = va + half_v * (xv + 1.0);
-                    let (_, du, dv) = spline
-                        .point_and_derivatives(u, v)
-                        .map_err(|_| MeasureError::Unsupported)?;
-                    span_sum += ws[iu] * ws[iv] * du.cross(&dv).norm();
-                }
-            }
-            inner += span_sum * half_v;
-        }
-        total += inner * half_u;
-    }
-    Ok(total.abs())
+    Ok(spline_whole_integral(spline, |_, du, dv| du.cross(&dv).norm())?.abs())
 }
 
 /// Divergence volume of a trimmed non-planar B-spline face: the boundary
@@ -1018,6 +1017,13 @@ fn spline_boundary_integral(
         spline_gauss_1d(spline.knots_v(), a, b, &xs, &ws, |v| density(u, v))
     };
     let surface = Surface::Spline(spline.clone());
+    // Borders that coincide in space are told apart by nothing but the
+    // parameter along which the primitive runs.
+    let open_v = (0..3).any(|k| {
+        let u = u0 + (u1 - u0) * (0.2 + 0.3 * f64::from(k));
+        let ends = spline.point(u, v0).ok().zip(spline.point(u, v1).ok());
+        ends.is_some_and(|(a, b)| (a - b).norm() > 1.0e-6)
+    });
     let use_v_primitive = u_period.is_some() && v_period.is_none();
     let potential_u = |u: f64, v: f64| -> Result<f64, MeasureError> {
         if let Some(period) = u_period {
@@ -1050,6 +1056,13 @@ fn spline_boundary_integral(
         Some(p) if p > 0.0 => x + ((anchor - x) / p).round() * p,
         _ => x.clamp(lo, hi),
     };
+    // A seam run both ways adds nothing where the primitive is the same on
+    // either side of it.
+    let seams_cancel = use_v_primitive && u_period.is_some() && open_v;
+    let mut runs: BTreeMap<ocad_topo::EdgeId, i32> = BTreeMap::new();
+    for use_ in loops.iter().flat_map(|loop_| &loop_.uses) {
+        *runs.entry(use_.edge).or_default() += if use_.sense.is_forward() { 1 } else { -1 };
+    }
     let mut integral = 0.0;
     for loop_ in loops {
         let mut cursor: Option<(f64, f64)> = None;
@@ -1057,6 +1070,10 @@ fn spline_boundary_integral(
             let edge = body
                 .edge(edge_use.edge)
                 .map_err(|_| MeasureError::Missing)?;
+            if seams_cancel && !edge.degenerated && runs.get(&edge_use.edge) == Some(&0) {
+                cursor = None;
+                continue;
+            }
             if edge.degenerated {
                 // A side of the domain drawn together to a point: nothing in
                 // space, but the potential is not nothing along it.

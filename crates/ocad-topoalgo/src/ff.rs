@@ -273,6 +273,17 @@ impl ocad_geomalgo::ParamSurface for FfPort<'_> {
         self.surface.domain_sample_counts(window)
     }
 
+    fn patch_lines(&self) -> Option<[Vec<f64>; 2]> {
+        let ocad_brep::Surface::Spline(spline) = self.surface else {
+            return None;
+        };
+        Some([spline.knots_u(), spline.knots_v()].map(|knots| {
+            let mut lines = knots.to_vec();
+            lines.dedup();
+            lines
+        }))
+    }
+
     fn boundary_arcs(&self) -> Vec<Vec<(f64, f64)>> {
         self.boundary_arcs.clone()
     }
@@ -389,6 +400,24 @@ fn add_plane_curve_bounds(
     true
 }
 
+/// The whole run of a turned surface's meridian, where that closes on itself
+/// and the face's outline passes the place it does: the samples on either side
+/// stop short of it, or come back as its beginning.
+fn meridian_passed(surface: &ocad_brep::Surface, arcs: &[Vec<(f64, f64)>]) -> Option<(f64, f64)> {
+    let ocad_brep::Surface::Revolution(turned) = surface else {
+        return None;
+    };
+    let (lo, hi) = turned.v_domain();
+    let half = 0.5 * (hi - lo);
+    let jumps = |w: &[(f64, f64)]| (w[1].1 - w[0].1).abs() > half;
+    if !half.is_finite() || !arcs.iter().any(|arc| arc.windows(2).any(jumps)) {
+        return None;
+    }
+    let ends = turned.basis.point(lo).ok().zip(turned.basis.point(hi).ok());
+    ends.filter(|(a, b)| (a - b).norm() <= ocad_kernel::precision::LINEAR)?;
+    Some((lo, hi))
+}
+
 /// The raw parameter domain of a face (before the reference solver's
 /// domain adjustments).
 fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
@@ -491,6 +520,9 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
             if !vmin.is_finite() {
                 return None;
             }
+            if let Some(whole) = meridian_passed(&geo.surface, &boundary_arcs) {
+                (vmin, vmax) = whole;
+            }
             Some(Domain {
                 surface: geo.surface.clone(),
                 kind,
@@ -577,6 +609,9 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
             let (u0, u1, v0, v1) = if u_periodic_surface {
                 if us.is_empty() || !vmin.is_finite() {
                     return None;
+                }
+                if let Some(whole) = meridian_passed(&geo.surface, &boundary_arcs) {
+                    (vmin, vmax) = whole;
                 }
                 us.sort_by(f64::total_cmp);
                 us.dedup_by(|a, b| (*a - *b).abs() <= 1.0e-12);

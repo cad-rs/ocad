@@ -148,6 +148,19 @@ impl<'a> SurfaceEval<'a> {
         }
     }
 
+    /// Whether the parameters are swapped.
+    pub(crate) fn is_transposed(&self) -> bool {
+        self.transposed
+    }
+
+    /// The radius, when the surface is a cylinder.
+    pub(crate) fn cylinder_radius(&self) -> Option<f64> {
+        match self.surface {
+            Surface::Cylinder(cylinder) => Some(cylinder.radius()),
+            _ => None,
+        }
+    }
+
     /// Whether a carrier's surface is curved (planes need no interior
     /// refinement).
     pub(crate) fn is_plane(&self) -> bool {

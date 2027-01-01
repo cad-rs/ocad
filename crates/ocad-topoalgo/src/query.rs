@@ -327,6 +327,16 @@ pub fn closest_point(
         })
 }
 
+/// How far `point` is from the boundary of `body`, on whichever side.
+pub fn distance_to_boundary(
+    body: &Body,
+    point: Point3<f64>,
+    tolerances: &Tolerances,
+) -> Result<f64, QueryError> {
+    let feet = nearest_feet(body, point, tolerances)?;
+    Ok(feet.first().map_or(f64::INFINITY, |foot| foot.distance))
+}
+
 /// The edge of `body` nearest `point`, when it passes within `reach` of it:
 /// how a caller names an edge by a point on it. Ties go to the lower id.
 pub fn edge_at(

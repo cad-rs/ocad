@@ -162,7 +162,7 @@ fn cut_by(
     Ok(out)
 }
 
-fn least_axis(n: Vector3<f64>) -> Vector3<f64> {
+pub(crate) fn least_axis(n: Vector3<f64>) -> Vector3<f64> {
     if n.x.abs() < 0.6 {
         Vector3::x()
     } else {

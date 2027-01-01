@@ -165,6 +165,38 @@ pub(crate) fn face_foot(
         }
     }
     if let Some(bounds) = face_parameter_box(body, face, &carrier)? {
+        if let Surface::Spline(spline) = &surface {
+            // No point of a patch is nearer than the box of its controls, so
+            // the patches are taken from the nearest box on until the best
+            // foot so far beats the rest.
+            for patch in patches(spline, p) {
+                if patch.gap > best.distance {
+                    break;
+                }
+                for seed in patch.seeds(&carrier, bounds) {
+                    let Some((u, v)) = descend(&carrier, p, seed, bounds) else {
+                        continue;
+                    };
+                    let (point, _, _) = carrier.partials(u, v)?;
+                    let distance = (point - p).norm();
+                    if distance >= best.distance {
+                        continue;
+                    }
+                    let side = point_in_domain(body, face, u, v, tolerances).map_err(|_| {
+                        MomentError::Unsupported("a foot cannot be placed in its face".into())
+                    })?;
+                    if side != DomainSide::Outside {
+                        best = FaceFoot {
+                            face,
+                            point,
+                            distance,
+                            uv: Some((u, v)),
+                        };
+                    }
+                }
+            }
+            return Ok(best);
+        }
         for (u, v) in interior_feet(&carrier, p, bounds) {
             let side = point_in_domain(body, face, u, v, tolerances).map_err(|_| {
                 MomentError::Unsupported("a foot cannot be placed in its face".into())
@@ -176,6 +208,78 @@ pub(crate) fn face_foot(
         }
     }
     Ok(best)
+}
+
+/// One polynomial patch of a spline surface.
+struct Patch {
+    /// A lower bound of its distance from the query point.
+    gap: f64,
+    u: (f64, f64),
+    v: (f64, f64),
+    /// Seeds along `u` and along `v`.
+    counts: [usize; 2],
+}
+
+impl Patch {
+    /// Its seeds, those of a periodic direction brought round to where the
+    /// face's own parameters lie.
+    fn seeds(&self, carrier: &Carrier, bounds: (f64, f64, f64, f64)) -> Vec<(f64, f64)> {
+        let (period_u, period_v) = carrier.periods();
+        let round = |x: f64, lo: f64, period: Option<f64>| match period {
+            Some(period) => x + ((lo - x) / period).ceil() * period,
+            None => x,
+        };
+        let along = |(a, b): (f64, f64), count: usize| {
+            (0..count).map(move |k| a + (b - a) * (k as f64 + 0.5) / count as f64)
+        };
+        let mut seeds = Vec::with_capacity(self.counts[0] * self.counts[1]);
+        for u in along(self.u, self.counts[0]) {
+            for v in along(self.v, self.counts[1]) {
+                seeds.push((round(u, bounds.0, period_u), round(v, bounds.2, period_v)));
+            }
+        }
+        seeds
+    }
+}
+
+/// The patches of a spline surface, those whose controls' box lies nearest
+/// `p` first.
+fn patches(spline: &ocad_geom::BSplineSurface, p: Point3<f64>) -> Vec<Patch> {
+    /// Seeds a patch gets each way, however many patches there are.
+    const LEAST: usize = 2;
+    let spans = |knots: &[f64], degree: usize, n: usize| -> Vec<usize> {
+        (degree..n).filter(|&k| knots[k + 1] > knots[k]).collect()
+    };
+    let (knots_u, knots_v) = (spline.knots_u(), spline.knots_v());
+    let along_u = spans(knots_u, spline.degree_u(), spline.n_u());
+    let along_v = spans(knots_v, spline.degree_v(), spline.n_v());
+    let count = |spans: usize| SEEDS.div_ceil(spans.max(1)).max(LEAST);
+    let counts = [count(along_u.len()), count(along_v.len())];
+    let mut found = Vec::with_capacity(along_u.len() * along_v.len());
+    for &kv in &along_v {
+        for &ku in &along_u {
+            let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+            for j in kv - spline.degree_v()..=kv {
+                for i in ku - spline.degree_u()..=ku {
+                    let control = &spline.controls()[j * spline.n_u() + i];
+                    for axis in 0..3 {
+                        lo[axis] = lo[axis].min(control[axis]);
+                        hi[axis] = hi[axis].max(control[axis]);
+                    }
+                }
+            }
+            let out =
+                Vector3::from_fn(|axis, _| (lo[axis] - p[axis]).max(p[axis] - hi[axis]).max(0.0));
+            found.push(Patch {
+                gap: out.norm(),
+                u: (knots_u[ku], knots_u[ku + 1]),
+                v: (knots_v[kv], knots_v[kv + 1]),
+                counts,
+            });
+        }
+    }
+    found.sort_by(|a, b| a.gap.total_cmp(&b.gap));
+    found
 }
 
 /// The local minima of the distance from `p` to the carrier that a grid of
@@ -192,7 +296,7 @@ fn interior_feet(
         let su = u0 + (u1 - u0) * (i as f64 + 0.5) / SEEDS as f64;
         for j in 0..SEEDS {
             let sv = v0 + (v1 - v0) * (j as f64 + 0.5) / SEEDS as f64;
-            let Some((u, v)) = descend(carrier, p, su, sv, bounds) else {
+            let Some((u, v)) = descend(carrier, p, (su, sv), bounds) else {
                 continue;
             };
             let known = feet
@@ -214,8 +318,7 @@ fn interior_feet(
 fn descend(
     carrier: &Carrier,
     p: Point3<f64>,
-    mut u: f64,
-    mut v: f64,
+    (mut u, mut v): (f64, f64),
     bounds: (f64, f64, f64, f64),
 ) -> Option<(f64, f64)> {
     let (u0, u1, v0, v1) = bounds;

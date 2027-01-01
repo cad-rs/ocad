@@ -58,7 +58,12 @@
 - 几乎平行的平面与细条区域的交线 (`ff.rs`, `boolean.rs`), 超过曲率半径的倒角如实拒绝 (`sections.rs`), 球恰好滚到边缘为止 (`riding.rs`).
 - 门禁已通过. 全部 4575 例重跑, 未通过的由 138 降到 126, 无退步.
 - **仍然默默出错**: 两个盒子相差约 4e-7 至 3e-5 弧度时, 布尔仍可能得 0 (见 `tolerance-cases.md`).
-- 下一步: `slight-chain-kinks` (14 例). 折角很小时两条条带都在角平分面上切断, 探针已全部正确.
+
+## 已推送 (§245 至 §247)
+
+- 微小折角处的圆角与倒角 (`slight-chain-kinks` 14 例全过), 节点很多的样条面的积分, 最近点与截面, 大半径圆柱面的网格, 首尾相接的母线被切时丢失的一段 (`ff.rs`).
+- 全部 4575 例重跑, 未通过的由 126 降到 108. 变差的只有 `deleted-dome-rounds` 的 `9a16f051159a7779`: 删面要 40 至 60 秒, 满载时超过 60 秒的上限. 不是这一批造成的.
+- 下一步: 查清 `delete_faces` 删圆顶边圆角为何这么慢; "an intersection was missed" 一类的漏交 (`random-chains`, `sphere-clusters`, `paraboloid-tips`, `thread-runout`, `chamfered-threaded-rod`, `post-feet-on-a-ball`, `sweeps-twisted`, 约 8 例); 然后是下表.
 
 ## 剩下的功能缺口 (圆角与倒角)
 
@@ -70,7 +75,7 @@
 | `onto-an-earlier-round/prism`, `eave-askew-over-a-rounded-rim` | 3 + 3 | 另一条棱穿过圆角 |
 | `post-sunk-into-a-leaning-wall`, `post-hole-in-a-leaning-wall` | 2 + 2 | 斜墙: 两条带在折痕上高度不同, 斜接只会收于同一点 (`vertices.rs` 的 `mitre`) |
 
-其余多为缝隙类: `slight-chain-kinks` 14, `spline-walls-at-a-sharp-corner`, `rim-round-ending-at-a-cusp`, 以及 `helical-sweep`, `revolve`, `long-chains`.
+其余多为缝隙类: `spline-walls-at-a-sharp-corner`, `rim-round-ending-at-a-cusp`, 以及 `helical-sweep`, `revolve`, `long-chains`.
 
 ## 怎样重跑
 
