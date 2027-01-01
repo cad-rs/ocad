@@ -17,14 +17,16 @@
 //! its size along an arc between them, evenly at both ends of it, and leaves
 //! the envelope of the balls on the way.
 
+mod ridden;
 mod rolled;
 
 pub(in crate::blend) use rolled::{Narrower, narrower};
 
-use super::assemble::{close, head, tail};
+use super::assemble::{close, head, run_on, tail};
 use super::sections::{Arc, Size, arcs_strip};
 use super::*;
 use ocad_geom::{Curve2, Line2};
+use ridden::{Rides, ridden_all};
 use std::f64::consts::FRAC_PI_2;
 
 /// An edge of the chain, in the direction of the floor's loop.
@@ -47,10 +49,21 @@ impl Piece {
     }
 
     /// The ball's radius a part `x` of the way along, and how fast it changes.
+    /// Round an arc it is in proportion to how far the centre is from the
+    /// axis: one that grows faster than it moves leaves a strip that folds.
     fn radius_at(&self, x: f64) -> (f64, f64) {
         let [from, to] = self.radii;
-        let grown = x * x * x * (10.0 - x * (15.0 - 6.0 * x));
-        let rate = 30.0 * x * x * (1.0 - x) * (1.0 - x);
+        let grown = x * x * (3.0 - 2.0 * x);
+        let rate = 6.0 * x * (1.0 - x);
+        if let Path::Round { radius, side, .. } = &self.path {
+            let inset = side * Chain::inset(self.lean, 1.0);
+            let [a, b] = self.radii.map(|ball| radius - inset * ball);
+            if a > 0.0 && b > 0.0 {
+                let ratio = (b / a).ln();
+                let arm = a * (ratio * grown).exp();
+                return ((radius - arm) / inset, -arm * ratio * rate / inset);
+            }
+        }
         (from + (to - from) * grown, (to - from) * rate)
     }
 }
@@ -1084,7 +1097,8 @@ pub(in crate::blend) fn try_sized(
     if matches!(on_a_plane, Ok(Some(_))) {
         return on_a_plane;
     }
-    match rolled_all(&reader, radii, t) {
+    let works = rolled_all(&reader, radii, t).or_else(|| ridden_all(&reader, radii, t));
+    match works {
         Some(works) => finished(body, &works, t),
         None => on_a_plane,
     }
@@ -1156,6 +1170,7 @@ fn along_planes(
             laid,
             joints,
             cut,
+            rides: Rides::default(),
         });
     }
     if works
@@ -1227,6 +1242,7 @@ struct Work {
     joints: Vec<Joint>,
     /// Edges cut short: the edge, its old end, and the joint's contact.
     cut: Vec<(EdgeId, VertexId, usize, usize)>,
+    rides: Rides,
 }
 
 /// A chain's new edges.
@@ -1236,7 +1252,9 @@ struct Added {
     /// None where a strip closes on a point.
     sections: Vec<Option<EdgeId>>,
     /// Along the floor, where there is a stretch of it, and along the wall.
-    rails: Vec<(Option<EdgeId>, EdgeId)>,
+    rails: Vec<(Option<EdgeId>, Vec<EdgeUse>)>,
+    /// Bits of upright edges the ball rides.
+    segments: Vec<EdgeId>,
 }
 
 fn rebuilt(body: &Body, works: &[Work], t: &Tolerances) -> Result<Option<Body>, BlendError> {
@@ -1270,6 +1288,7 @@ fn rebuilt(body: &Body, works: &[Work], t: &Tolerances) -> Result<Option<Body>, 
         .enumerate()
         .flat_map(|(w, work)| {
             let pieces = work.chain.pieces.iter().enumerate();
+            let pieces = pieces.filter(|(k, _)| !work.rides.rails.contains_key(k));
             pieces.map(move |(k, piece)| (piece.edge, (w, k)))
         })
         .collect();
@@ -1300,15 +1319,16 @@ fn rebuilt(body: &Body, works: &[Work], t: &Tolerances) -> Result<Option<Body>, 
             let Some((target, vertex)) = found else {
                 return Ok(None);
             };
-            let (at, off) = ocad_geom::project::curve_closest_point(
-                &geometry.curve,
-                (
-                    geometry.range.0.min(geometry.range.1),
-                    geometry.range.0.max(geometry.range.1),
-                ),
-                target,
-            )
-            .map_err(|_| BlendError::Missing)?;
+            let nearest = |(a, b): (f64, f64)| {
+                let range = (a.min(b), a.max(b));
+                ocad_geom::project::curve_closest_point(&geometry.curve, range, target)
+                    .map_err(|_| BlendError::Missing)
+            };
+            let (mut at, mut off) = nearest(geometry.range)?;
+            if off > match_tol(t, 1.0) {
+                // A strip that fills a corner ends past the vertex.
+                (at, off) = nearest(run_on(&geometry.curve, geometry.range, which))?;
+            }
             if off > match_tol(t, 1.0) {
                 return Ok(None);
             }
@@ -1342,17 +1362,29 @@ fn rebuilt(body: &Body, works: &[Work], t: &Tolerances) -> Result<Option<Body>, 
             let mut uses = Vec::with_capacity(loop_.uses.len());
             for use_ in &loop_.uses {
                 if let Some(&(w, k)) = chained.get(&use_.edge) {
-                    let (floor, wall) = added[w].rails[k];
+                    let (floor, wall) = &added[w].rails[k];
                     if works[w].chain.pieces[k].floor == face {
-                        uses.extend(floor.map(|edge| EdgeUse {
+                        let rides = &works[w].rides.rails;
+                        let after = (k + 1..).take_while(|next| rides.contains_key(next));
+                        let floors = after.filter_map(|next| added[w].rails[next].0);
+                        uses.extend(floor.iter().copied().chain(floors).map(|edge| EdgeUse {
                             edge,
                             sense: Sense::Forward,
                         }));
                     } else {
-                        uses.push(EdgeUse {
-                            edge: wall,
-                            sense: Sense::Reversed,
-                        });
+                        let beside = |last: bool| {
+                            let segment = works[w].rides.beside.get(&(k, last))?;
+                            Some(EdgeUse {
+                                edge: added[w].segments[*segment],
+                                sense: Sense::Reversed,
+                            })
+                        };
+                        uses.extend(beside(true));
+                        uses.extend(wall.iter().rev().map(|use_| EdgeUse {
+                            sense: use_.sense.flipped(),
+                            ..*use_
+                        }));
+                        uses.extend(beside(false));
                     }
                     continue;
                 }
@@ -1458,7 +1490,9 @@ fn add_edges(
         let mut add =
             |side: usize| builder.add_vertex_with_tolerance(joint.contacts[side], t.linear);
         let floor = twin.unwrap_or_else(|| add(0));
-        vertices.push([floor, add(1)]);
+        let met = work.rides.twins.get(&index);
+        let wall = met.map_or_else(|| add(1), |&known| vertices[known][1]);
+        vertices.push([floor, wall]);
     }
     let edge = |builder: &mut BodyBuilder, bit: &Bit, from: VertexId, to: VertexId| {
         builder
@@ -1473,6 +1507,15 @@ fn add_edges(
             Some(edge(builder, &joint.section, ends[0], ends[1])?)
         });
     }
+    let segments = work
+        .rides
+        .segments
+        .iter()
+        .map(|segment| {
+            let [from, to] = segment.joints.map(|joint| vertices[joint][1]);
+            edge(builder, &segment.bit, from, to)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let mut rails = Vec::with_capacity(work.laid.len());
     for (k, laid) in work.laid.iter().enumerate() {
         let [from, to] = [false, true].map(|last| vertices[chain.joint_of(k, last)]);
@@ -1480,12 +1523,26 @@ fn add_edges(
             Some(bit) => Some(edge(builder, bit, from[0], to[0])?),
             None => None,
         };
-        rails.push((floor, edge(builder, &laid.wall, from[1], to[1])?));
+        let wall = match work.rides.rails.get(&k) {
+            Some(run) => run
+                .iter()
+                .map(|&(segment, sense)| EdgeUse {
+                    edge: segments[segment],
+                    sense,
+                })
+                .collect(),
+            None => vec![EdgeUse {
+                edge: edge(builder, &laid.wall, from[1], to[1])?,
+                sense: Sense::Forward,
+            }],
+        };
+        rails.push((floor, wall));
     }
     Ok(Added {
         vertices,
         sections,
         rails,
+        segments,
     })
 }
 
@@ -1499,7 +1556,8 @@ fn add_faces(
     let mut faces = Vec::with_capacity(work.laid.len());
     for (k, laid) in work.laid.iter().enumerate() {
         let [start, end] = [false, true].map(|last| chain.joint_of(k, last));
-        let (floor, wall) = added.rails[k];
+        let (floor, ref walls) = added.rails[k];
+        let wall = walls.first().ok_or(BlendError::Missing)?.edge;
         let use_ = |edge, sense| EdgeUse { edge, sense };
         // A ball that only turns leaves a part of itself, with nothing of a
         // seam where it closes on a point.
@@ -1524,15 +1582,11 @@ fn add_faces(
             }
         }
         let [from, to] = [0, 1].map(|which: usize| across[which].or(tips[which]));
-        let uses: Vec<EdgeUse> = [
-            (from, Sense::Forward),
-            (Some(wall), Sense::Forward),
-            (to, Sense::Reversed),
-            (back, Sense::Reversed),
-        ]
-        .into_iter()
-        .filter_map(|(edge, sense)| Some(use_(edge?, sense)))
-        .collect();
+        let mut uses: Vec<EdgeUse> = Vec::with_capacity(5);
+        uses.extend(from.map(|edge| use_(edge, Sense::Forward)));
+        uses.extend(walls);
+        uses.extend(to.map(|edge| use_(edge, Sense::Reversed)));
+        uses.extend(back.map(|edge| use_(edge, Sense::Reversed)));
         let face = builder
             .add_face(laid.surface.clone(), laid.sense, vec![Loop { uses }], t)
             .map_err(map_build_error)?;

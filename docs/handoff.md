@@ -44,17 +44,25 @@
 
 - 宽圆角越过窄圆角: 半径相等时滚球原地转向, 更大时窄圆角删去后最后重做 (`narrow_last.rs`). 等高不等的转角处, 求交迭代不再停在 1e-4. 分步倒圆逐对尝试上下底.
 - 门禁已通过. 圆角与倒角 1768 例, 未通过的由 96 降到 84, 无退步; 连同其余三类 (未重跑, 上次 77 例) 约 161 例.
-- 下一步: `posts-on-a-ball`. 两面墙脚同半径倒圆, 滚球贴着立柱的尖棱转过去, 接触点沿棱先降后升; 现在用近似曲面片, 体积偏 4e-4. 应照 `rolled.rs` 的做法加一段 "贴棱" 的条带 (`arcs_strip`), 尖棱按接触高度分段. 不等半径可让半径沿这一段渐变.
+- 当时的下一步 (已在 §241 完成): `posts-on-a-ball`. 两面墙脚同半径倒圆, 滚球贴着立柱的尖棱转过去, 接触点沿棱先降后升; 现在用近似曲面片, 体积偏 4e-4. 应照 `rolled.rs` 的做法加一段 "贴棱" 的条带 (`arcs_strip`), 尖棱按接触高度分段. 不等半径可让半径沿这一段渐变.
+
+## 已推送 (§241 至 §243)
+
+- 滚球绕立柱尖棱 (`chains/ridden.rs`), 折痕上更宽的圆角 (`rolled.rs`), 自交环面的射线 (`classify.rs`), 合并顶点间的碎段 (`boolean.rs`), 三个不等半径的转角 (`chains.rs`).
+- 门禁已通过. 全部 4575 例在 §242 中途重跑过一次: 未通过的由 161 降到 152, 无退步. 之后又修好 14 例, 圆角与倒角 1768 例重跑, 未通过的由 76 降到 62, 无退步. 合计 138 例.
+- 套件自身的错误: `fillet-down-the-crease-wider` 的 `0b5d404494fde704` 与 `479459c24ee00bac`, 块的体积 8064 写成 4064, 任何正确的内核都过不了 (见 §242). 不要迁就它.
+- **下一步, 也是默默出错的**: `box-faces-a-hair-apart`. 一个盒子与自己绕一般方向的轴转过 1e-6 至 1e-4 弧度的副本, 并集与交集得 0. 棱以很小的夹角擦过平面时, 相距 3e-4 的两个点被并成一个顶点 (引擎 `make_blocks.rs`, 还没有查到是哪一步). 另一原因是 `boolean.rs` 的 `drop_redundant_sections` 逐面用 10 倍容差判重复, 面恰好错开 1e-6 时各面判法不一.
+- **仍然默默出错**: 转角的两个较粗半径相差很小时, 条带仍有折叠, 套件看不到 (§243 的未做).
 
 ## 剩下的功能缺口 (圆角与倒角)
 
 | 测试 | 例数 | 现象 |
 |---|---|---|
-| `down-the-crease-of-two-earlier-rounds` | 7 | 折痕圆角半径等于或大于旧圆角 |
-| `three-radii-at-a-corner` | 5 | 转角面内有折痕 |
+| `down-the-crease-of-two-earlier-rounds` | 2 | 套件自身的错误, 见上 |
 | `crowned-bar-on-a-hub` | 2 | 只宽一丝 (1e-5), 见 `tolerance-cases.md` |
-| `posts-on-a-ball` | 9 + 2 | 同半径 6 例与不等半径 3 例在立柱转角相遇, 见上; 冠面上的叶片倒角 2 例 |
-| `foot-through-a-valley-round` | 3 | 少数采样点位置不符 |
+| `posts-on-a-ball` | 3 + 2 | 2 例是后来的切割漏交, 1 例半径须在转角前就缩小; 冠面上的叶片倒角 2 例 |
+| `onto-an-earlier-round/prism`, `eave-askew-over-a-rounded-rim` | 3 + 3 | 另一条棱穿过圆角 |
+| `chamfers/elliptic-and-spline-rims` | 3 | 超过曲率半径的倒角应当拒绝, 现在接受了 |
 | `post-sunk-into-a-leaning-wall`, `post-hole-in-a-leaning-wall` | 2 + 2 | 斜墙: 两条带在折痕上高度不同, 斜接只会收于同一点 (`vertices.rs` 的 `mitre`) |
 | `rides-a-rim-along-its-edge` | 3 | 另一条棱穿过圆角 |
 

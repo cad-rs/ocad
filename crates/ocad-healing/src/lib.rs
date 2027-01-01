@@ -631,11 +631,32 @@ fn project_on_grid(
         .iter()
         .map(|node| node.2)
         .fold(f64::INFINITY, f64::min);
-    nodes
-        .into_iter()
+    let off = |foot: &((f64, f64), Point3<f64>)| (foot.1 - point).norm();
+    let nearer = |a: &_, b: &_| off(a).total_cmp(&off(b));
+    let reached = nodes
+        .iter()
         .filter(|node| node.2 <= nearest * (1.0 + 1.0e-9))
-        .filter_map(|node| descend(surface, point, domain_u, domain_v, node))
-        .min_by(|a, b| (a.1 - point).norm().total_cmp(&(b.1 - point).norm()))
+        .filter_map(|&node| descend(surface, point, domain_u, domain_v, node))
+        .min_by(nearer);
+    if reached.as_ref().is_some_and(|foot| off(foot) <= 1.0e-9) {
+        return reached;
+    }
+    // In a sharp corner the nearest node may be on the wrong one of two borders.
+    let along = |on: &dyn Fn(&(f64, f64, f64)) -> bool| {
+        let nodes = nodes.iter().copied().filter(|node| on(node));
+        let node = nodes.min_by(|a, b| a.2.total_cmp(&b.2))?;
+        descend(surface, point, domain_u, domain_v, node)
+    };
+    let others = [
+        along(&|node| node.0 == domain_u.0),
+        along(&|node| node.0 == domain_u.1),
+        along(&|node| node.1 == domain_v.0),
+        along(&|node| node.1 == domain_v.1),
+    ];
+    reached
+        .into_iter()
+        .chain(others.into_iter().flatten())
+        .min_by(nearer)
 }
 
 /// Gauss-Newton with backtracking on the squared distance, from a parameter
@@ -658,7 +679,18 @@ fn descend(
         let gu = du.dot(&r);
         let gv = dv.dot(&r);
         let det = a * c - b * b;
-        let (step_u, step_v) = if det.abs() > 1e-18 * (a * c).max(1e-30) {
+        // At a border the point lies past, only the way along it is left.
+        let held = |x: f64, slope: f64, (low, high): (f64, f64)| {
+            (x <= low && slope > 0.0) || (x >= high && slope < 0.0)
+        };
+        let held = (held(u, gu, domain_u), held(v, gv, domain_v));
+        let alone = |slope: f64, square: f64| -slope / square.max(1e-30);
+        let (step_u, step_v) = if held != (false, false) {
+            (
+                if held.0 { 0.0 } else { alone(gu, a) },
+                if held.1 { 0.0 } else { alone(gv, c) },
+            )
+        } else if det.abs() > 1e-18 * (a * c).max(1e-30) {
             ((-gu * c + gv * b) / det, (-gv * a + gu * b) / det)
         } else {
             let scale = a.max(c).max(1e-30);

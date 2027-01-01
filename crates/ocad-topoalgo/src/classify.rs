@@ -239,6 +239,93 @@ fn push_domain_uv_hit(
     Ok(())
 }
 
+/// Where a line meets a torus whose tube reaches past its axis, each sheet on
+/// its own: the distance, and the parameters there. A narrow ring has the two
+/// so near each other that their common quartic has all but double roots.
+/// `None` where the line touches a sheet.
+fn spindle_hits(
+    torus: &ocad_geom::Torus,
+    origin: Point3<f64>,
+    direction: Vector3<f64>,
+    t: &Tolerances,
+) -> Option<Vec<(f64, (f64, f64))>> {
+    let (major, minor) = (torus.major_radius(), torus.minor_radius());
+    let axes = [torus.x_dir(), torus.y_dir(), torus.z_dir()];
+    let arm = origin - torus.center();
+    let [ox, oy, oz] = axes.map(|axis| arm.dot(&axis));
+    let [dx, dy, dz] = axes.map(|axis| direction.dot(&axis));
+    // The squares of the distances from the centre and from the axis.
+    let square = direction.norm_squared();
+    let (half, rest) = (ox * dx + oy * dy + oz * dz, arm.norm_squared());
+    let (wa, wb, wc) = (dx * dx + dy * dy, ox * dx + oy * dy, ox * ox + oy * oy);
+    let spread = half * half - square * (rest - (major + minor).powi(2));
+    if spread <= 0.0 {
+        return Some(Vec::new());
+    }
+    let whole = [-1.0, 1.0].map(|sign| (sign * spread.sqrt() - half) / square);
+    let level = |s: f64| (wa * s * s + 2.0 * wb * s + wc).max(0.0).sqrt();
+    let between = |f: &dyn Fn(f64) -> f64, mut from: f64, mut to: f64| {
+        let rising = f(to) > 0.0;
+        for _ in 0..200 {
+            let middle = 0.5 * (from + to);
+            if middle <= from || middle >= to {
+                break;
+            }
+            if (f(middle) > 0.0) == rising {
+                to = middle;
+            } else {
+                from = middle;
+            }
+        }
+        0.5 * (from + to)
+    };
+    let mut hits = Vec::new();
+    // The outer sheet, where the ring's radius is taken off, and the inner.
+    for sheet in [-1.0, 1.0] {
+        let off = |s: f64| {
+            square * s * s + 2.0 * half * s + rest + major * major - minor * minor
+                + sheet * 2.0 * major * level(s)
+        };
+        let slope = |s: f64| {
+            let level = level(s).max(f64::MIN_POSITIVE);
+            2.0 * (square * s + half) + sheet * 2.0 * major * (wa * s + wb) / level
+        };
+        // Parted where the slope stops growing or falling, and then where it
+        // is level, each part crosses the sheet once at most.
+        let mut parts = vec![whole[0]];
+        let bend = (major * (wa * wc - wb * wb).max(0.0) / square).cbrt();
+        let reach = wb * wb - wa * (wc - bend * bend);
+        if sheet < 0.0 && wa > 0.0 && reach > 0.0 {
+            parts.extend([-1.0, 1.0].map(|sign| (sign * reach.sqrt() - wb) / wa));
+        }
+        parts.retain(|s| (whole[0]..whole[1]).contains(s));
+        parts.push(whole[1]);
+        let mut stops = vec![whole[0]];
+        for pair in parts.windows(2) {
+            if slope(pair[0]) * slope(pair[1]) < 0.0 {
+                let level = between(&slope, pair[0], pair[1]);
+                if off(level).abs() <= 2.0 * minor * t.linear {
+                    return None;
+                }
+                stops.push(level);
+            }
+            stops.push(pair[1]);
+        }
+        for pair in stops.windows(2) {
+            if (off(pair[0]) > 0.0) == (off(pair[1]) > 0.0) {
+                continue;
+            }
+            let s = between(&off, pair[0], pair[1]);
+            let atan2 = ocad_math::deterministic::atan2;
+            let angle = |y: f64, x: f64| atan2(y, x).rem_euclid(std::f64::consts::TAU);
+            let (x, y, z) = (ox + s * dx, oy + s * dy, oz + s * dz);
+            let u = angle(-sheet * y, -sheet * x);
+            hits.push((s, (u, angle(z, -sheet * level(s) - major))));
+        }
+    }
+    Some(hits)
+}
+
 fn ray_face_hits_with_swept(
     body: &Body,
     face: ocad_topo::FaceId,
@@ -353,6 +440,18 @@ fn ray_face_hits_with_swept(
                 }
                 let q = origin + s_star * direction;
                 push_domain_hit(&mut out, body, face, &geometry.surface, swept, q, s_star, t)?;
+            }
+        }
+        ocad_brep::Surface::Torus(s) if s.minor_radius() > s.major_radius() => {
+            let Some(hits) = spindle_hits(s, origin, direction, t) else {
+                out.grazing = true;
+                return Ok(out);
+            };
+            for (distance, uv) in hits {
+                if distance > t.linear {
+                    let q = origin + distance * direction;
+                    push_domain_uv_hit(&mut out, body, face, swept, uv, q, distance, t)?;
+                }
             }
         }
         ocad_brep::Surface::Torus(s) => {

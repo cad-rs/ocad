@@ -443,7 +443,7 @@ pub(super) fn close(
 
 /// An edge's range with its end `which` run on along the edge's own curve: a
 /// strip that fills a corner ends past the vertex, not before it.
-fn run_on(curve: &Curve3, range: (f64, f64), which: usize) -> (f64, f64) {
+pub(super) fn run_on(curve: &Curve3, range: (f64, f64), which: usize) -> (f64, f64) {
     let span = range.1 - range.0;
     let more = match curve {
         Curve3::Line(_) => span,

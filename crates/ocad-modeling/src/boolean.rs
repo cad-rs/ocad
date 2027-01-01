@@ -10548,6 +10548,18 @@ mod table_split {
         }
     }
 
+    /// Whether a stretch of a curve whose ends went into one vertex is only
+    /// what lay between them, and not a loop: its middle is no further off
+    /// than its other end.
+    fn is_crumb(curve: &Curve3, range: (f64, f64)) -> bool {
+        let at = |s: f64| curve.point(s).ok();
+        let (Some(a), Some(b)) = (at(range.0), at(range.1)) else {
+            return false;
+        };
+        let middle = at(0.5 * (range.0 + range.1));
+        middle.is_some_and(|m| a != b && (m - a).norm() <= (b - a).norm())
+    }
+
     pub(super) fn split_from_engine(
         engine: &SplitEngine,
         t: &Tolerances,
@@ -10622,6 +10634,9 @@ mod table_split {
                 }
                 let p0 = point_of(&mut split, table, vs.0);
                 let p1 = point_of(&mut split, table, vs.1);
+                if p0 == p1 && sr.flag.is_none() && is_crumb(&curve, range) {
+                    continue;
+                }
                 let edge_tol = table
                     .tolerance_of(seg.edge.unwrap_or(row))
                     .max(table.tolerance_of(row))
@@ -10674,6 +10689,9 @@ mod table_split {
             }
             let p0 = point_of(&mut split, table, vs.0);
             let p1 = point_of(&mut split, table, vs.1);
+            if p0 == p1 && is_crumb(&curve, range) {
+                continue;
+            }
             // Section intervals inherit the domain expansion's tolerance
             // overhang; trim them back to the endpoint vertices when both
             // sit on the carrier so coincident section curves from adjacent

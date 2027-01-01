@@ -17,16 +17,16 @@ const SMOOTH: f64 = 1.0e-6;
 
 /// An edge of the chain, and the faces on its two sides.
 #[derive(Clone, Copy)]
-struct Step {
-    use_: EdgeUse,
-    sides: [FaceId; 2],
+pub(super) struct Step {
+    pub(super) use_: EdgeUse,
+    pub(super) sides: [FaceId; 2],
 }
 
 /// An edge cut short at a vertex, and the side of the chain it is on.
-type Cut = (EdgeId, usize);
+pub(super) type Cut = (EdgeId, usize);
 
 /// What is at a joint of the chain.
-enum Place {
+pub(super) enum Place {
     /// Edges cut short where the contacts cross them.
     Cuts(Vec<Cut>),
     /// A face across the end, and the edges it meets the two sides in.
@@ -52,7 +52,7 @@ impl Course {
 }
 
 /// Where a strip starts or ends.
-enum Stop {
+pub(super) enum Stop {
     /// At this ball, where another strip goes on.
     Ball(Resting),
     /// On a point the faces touch in, with the ball that touches it.
@@ -72,9 +72,9 @@ impl Stop {
 
 /// The ball where its contact on one side passes from face to face.
 #[derive(Clone, Copy)]
-struct Resting {
-    center: Point3<f64>,
-    contacts: [Point3<f64>; 2],
+pub(super) struct Resting {
+    pub(super) center: Point3<f64>,
+    pub(super) contacts: [Point3<f64>; 2],
 }
 
 impl Reader<'_> {
@@ -213,6 +213,7 @@ impl Reader<'_> {
             laid,
             joints: met,
             cut,
+            rides: Rides::default(),
         })
     }
 
@@ -276,7 +277,7 @@ impl Reader<'_> {
 
     /// The end of an open chain: a point its faces touch in, or a face that
     /// both of them meet.
-    fn end(&self, step: &Step, vertex: VertexId, others: &[EdgeId]) -> Option<Place> {
+    pub(super) fn end(&self, step: &Step, vertex: VertexId, others: &[EdgeId]) -> Option<Place> {
         let point = self.body.point(vertex).ok()?;
         let [a, b] = step.sides.map(|face| self.outward(face, point));
         if a?.angle(&b?) < SMOOTH {
@@ -375,7 +376,7 @@ impl Reader<'_> {
         (next.sides[0] != next.sides[1]).then_some((Some(next), Place::Cuts(cuts)))
     }
 
-    fn side(&self, face: FaceId, sense: Sense) -> Option<Side> {
+    pub(super) fn side(&self, face: FaceId, sense: Sense) -> Option<Side> {
         let geometry = self.body.face(face).ok()?;
         let raw = Vector3::x();
         Some(Side {
@@ -388,7 +389,7 @@ impl Reader<'_> {
     }
 
     /// One step as a rim of its own that a strip runs along.
-    fn stretch(&self, step: &Step, touch: [bool; 2], t: &Tolerances) -> Option<Rim> {
+    pub(super) fn stretch(&self, step: &Step, touch: [bool; 2], t: &Tolerances) -> Option<Rim> {
         let edge = self.body.edge(step.use_.edge).ok()?;
         let sides = [
             self.side(step.sides[0], Sense::Forward)?,
@@ -431,7 +432,7 @@ impl Reader<'_> {
 
     /// The ball that touches `edge`, on one side of the chain, and the face on
     /// the other side.
-    fn touching(
+    pub(super) fn touching(
         &self,
         edge: EdgeId,
         vertex: VertexId,
@@ -627,7 +628,7 @@ impl Reader<'_> {
 
     /// The strip along one step, from one stop to the next, and what an end
     /// face cuts it off in.
-    fn roll(
+    pub(super) fn roll(
         &self,
         rim: Rim,
         ends: [&Stop; 2],
@@ -752,7 +753,11 @@ pub(in crate::blend) fn narrower(
             let geometry = body.edge(step.use_.edge).ok()?;
             let middle = 0.5 * (geometry.range.0 + geometry.range.1);
             let point = geometry.curve.point(middle).ok()?;
-            let inner = course.closed || (k > 0 && k + 1 < course.steps.len());
+            // A chain that dies out on a point ends on its last round.
+            let dies = |place: Option<&Place>| matches!(place, Some(Place::Tip));
+            let inner = course.closed
+                || ((k > 0 || dies(course.places.first()))
+                    && (k + 1 < course.steps.len() || dies(course.places.last())));
             let along = geometry.curve.derivative(middle).ok()?;
             let along = if step.use_.sense.is_forward() {
                 along
@@ -763,21 +768,25 @@ pub(in crate::blend) fn narrower(
             let outs = [a?, b?];
             let convex = outs[0].cross(&along).dot(&outs[1]) < 0.0;
             let inward = if convex { -1.0 } else { 1.0 };
-            let tight = (0..2).filter(|_| inner).find_map(|side| {
+            let tight = (0..2).filter(|_| inner).filter_map(|side| {
                 let face = step.sides[side];
                 let own = round_at(body, face, point, outs[side] * inward, t)?;
                 (own + slack(t) < radius).then_some((face, own))
             });
-            let Some((face, own)) = tight else {
+            let tight: Vec<(FaceId, f64)> = tight.collect();
+            if tight.is_empty() {
                 wide.push(point);
                 continue;
-            };
-            let same =
-                |&(known, way): &(f64, bool)| way == convex && (known - own).abs() <= slack(t);
-            if !same(found.get_or_insert((own, convex))) {
-                return None;
             }
-            faces.insert(face);
+            let same = |&(known, way): &(f64, bool), own: f64| {
+                way == convex && (known - own).abs() <= slack(t)
+            };
+            for (face, own) in tight {
+                if !same(found.get_or_insert((own, convex)), own) {
+                    return None;
+                }
+                faces.insert(face);
+            }
         }
     }
     let (radius, convex) = found?;
@@ -838,7 +847,7 @@ fn through(points: &[Point3<f64>]) -> Option<Curve3> {
 }
 
 /// The ball's arc from its first contact to its second.
-fn arc_of(ball: &Resting, radius: f64) -> Option<Joint> {
+pub(super) fn arc_of(ball: &Resting, radius: f64) -> Option<Joint> {
     let [a, b] = ball
         .contacts
         .map(|contact| (contact - ball.center).normalize());
