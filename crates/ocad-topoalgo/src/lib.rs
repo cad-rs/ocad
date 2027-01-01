@@ -21,6 +21,7 @@ mod paired;
 mod pairscan;
 mod pcurves;
 mod phases;
+mod pierce;
 mod process_de;
 pub mod projection;
 pub mod query;
@@ -38,7 +39,7 @@ pub use crate::domain::{
 };
 pub use bounds::{BodyBounds, body_bounds, body_bounds_tight, curve_bounds};
 pub use classify::{
-    ClassifyCache, ClassifyError, PointClass, RayFaceHit, RayFaceHits, SplineRayGrid,
+    ClassifyCache, ClassifyError, PointClass, RayFaceHit, RayFaceHits, boundaries_apart,
     classify_point, classify_point_cached, classify_point_in_body, ray_face_hits,
     ray_face_hits_prepared,
 };
@@ -57,6 +58,7 @@ pub use measure::{
 };
 pub use nearest::{face_normal_at, face_samples, frame_sign};
 pub use ocad_topo;
+pub use pierce::SplineRayPatches;
 pub use projection::{
     CurveImage, adjust_to_window, boundary_turns, fit_target, image_deviation, point_to_uv,
     project_curve, surface_periods,

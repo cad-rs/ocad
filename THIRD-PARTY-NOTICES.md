@@ -11,7 +11,9 @@ names its source in its header.
 - Adapted: `src/edit/delete.rs` (closing the gap that deleted faces leave) in
   `crates/ocad-modeling/src/delete.rs`; `src/blend/shaped/corner.rs` and the
   section weights of `src/blend/shaped.rs` (the curvature-continuous set-back
-  corner) in `crates/ocad-modeling/src/blend/smooth_corner.rs`
+  corner) in `crates/ocad-modeling/src/blend/smooth_corner.rs`;
+  `src/boolean/csi.rs` (a line against a spline surface) and the Bézier patch of
+  `src/geom/nurbs.rs` in `crates/ocad-topoalgo/src/pierce.rs`
 
 ```text
 MIT License

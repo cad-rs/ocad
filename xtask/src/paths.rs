@@ -410,6 +410,16 @@ const CORPUS: &[Case] = &[
         }),
     },
     Case {
+        name: "thread-within-a-block",
+        quick: true,
+        run: thread_within_a_block,
+        // The profile's moment about the axis, by the angle.
+        truth: Some(|| Truth::Measures {
+            volume: 2.0 * TAU * 28.0 / 15.0,
+            area: None,
+        }),
+    },
+    Case {
         name: "boxes-apart-fuse",
         quick: true,
         run: boxes_apart_fuse,
@@ -887,23 +897,34 @@ fn barrel_cross_bore(t: &Tolerances) -> Result<Answer, String> {
     boolean(BoolOp::Common, &barrel, &tool, t)
 }
 
-/// What a cylinder about its axis takes of two turns of a thread.
-fn thread_core(t: &Tolerances) -> Result<Answer, String> {
+/// Two turns of a thread.
+fn thread_of_two_turns(t: &Tolerances) -> Result<Body, String> {
     let corners = [[3.0, 0.0], [4.0, 0.35], [4.0, 0.55], [3.0, 0.9]];
     let outline = (0..4)
         .map(|k| segment(corners[k], corners[(k + 1) % 4]))
         .collect::<Result<Vec<_>, _>>()?;
     let plane = built(Plane::try_new(Point3::origin(), Vector3::x(), Vector3::z()))?;
-    let thread = built(ocad_modeling::screw(
+    built(ocad_modeling::screw(
         &Profile::new(plane, vec![outline]),
         Point3::origin(),
         Vector3::z(),
         1.25 / TAU,
         2.0 * TAU,
         t,
-    ))?;
+    ))
+}
+
+/// What a cylinder about its axis takes of two turns of a thread.
+fn thread_core(t: &Tolerances) -> Result<Answer, String> {
+    let thread = thread_of_two_turns(t)?;
     let core = built(ocad_build::prim::cylinder_solid(3.5, 6.0))?;
     boolean(BoolOp::Common, &thread, &placed(&core, [0.0, 0.0, -1.0]), t)
+}
+
+/// What a block that holds a thread whole has in common with it.
+fn thread_within_a_block(t: &Tolerances) -> Result<Answer, String> {
+    let around = block([-5.0, -5.0, -1.0], [10.0, 10.0, 6.0])?;
+    boolean(BoolOp::Common, &around, &thread_of_two_turns(t)?, t)
 }
 
 fn boxes_apart_fuse(t: &Tolerances) -> Result<Answer, String> {

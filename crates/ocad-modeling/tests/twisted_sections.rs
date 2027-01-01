@@ -8,7 +8,7 @@ use nalgebra::{Point2, Point3, Vector2, Vector3, Vector4};
 use ocad_brep::{Body, Curve3};
 use ocad_geom::{BSplineCurve, Circle2, Curve2, Plane};
 use ocad_math::Tolerances;
-use ocad_modeling::{Profile, SweepOptions, plane_section, sweep};
+use ocad_modeling::{BoolOp, Profile, SweepOptions, boolean_with_builder, plane_section, sweep};
 use ocad_topo::SolidId;
 use ocad_topoalgo::query::distance_to_boundary;
 use ocad_topoalgo::{face_area, solid_volume};
@@ -104,4 +104,35 @@ fn its_measures_are_those_of_the_stacked_discs() {
         .sum();
     let found = all - 2.0 * FRAC_PI_4;
     assert!((found - want).abs() < 1.0e-6, "{found}, not {want}");
+}
+
+fn placed(body: &Body) -> Body {
+    let turn = nalgebra::Rotation3::from_euler_angles(0.4, 0.3, 0.2);
+    let place = ocad_math::Rigid3::new(*turn.matrix(), Vector3::new(3.0, -1.0, 2.0));
+    ocad_build::transformed_body(body, &place)
+}
+
+/// The volume of a body's shells, cavities counted against it.
+fn volume(body: &Body) -> f64 {
+    (0..body.topo().len_solids())
+        .map(|k| solid_volume(body, SolidId(k as u32), &T).unwrap())
+        .sum()
+}
+
+#[test]
+fn a_tilted_block_round_it_takes_it_whole_or_keeps_its_hollow() {
+    let origin = [-3.0, -3.0, -1.0];
+    let block = ocad_build::prim::box_solid(origin, 6.0, 6.0, TALL + 2.0).unwrap();
+    let (block, rod) = (placed(&block), placed(&wound()));
+    let (whole, held) = (36.0 * (TALL + 2.0), FRAC_PI_4 * TALL);
+    for (op, first, second, want) in [
+        (BoolOp::Fuse, &block, &rod, whole),
+        (BoolOp::Common, &rod, &block, held),
+        (BoolOp::Cut, &rod, &block, 0.0),
+        (BoolOp::Cut, &block, &rod, whole - held),
+    ] {
+        let made = boolean_with_builder(op, first, second, &T).unwrap();
+        let found = volume(&made);
+        assert!((found - want).abs() < 1.0e-6, "{op:?}: {found}, not {want}");
+    }
 }

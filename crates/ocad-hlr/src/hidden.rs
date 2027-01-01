@@ -19,7 +19,8 @@ use ocad_brep::Body;
 use ocad_math::{Rigid3, Tolerances};
 use ocad_topo::{EdgeId, FaceId};
 
-use ocad_topoalgo::classify::{ClassifyError, SplineRayGrid, ray_face_hits_prepared};
+use ocad_topoalgo::SplineRayPatches;
+use ocad_topoalgo::classify::{ClassifyError, ray_face_hits_prepared};
 use ocad_topoalgo::domain::{DomainSide, SweptFaceDomain};
 
 /// A hidden-line failure.
@@ -520,7 +521,7 @@ pub fn hidden_lines_scene_with_stats(
         validate_placement(&placed.placement, params)?;
     }
     let body_refs: Vec<&Body> = bodies.iter().map(|placed| placed.body).collect();
-    let spline_grids: Vec<Vec<Option<SplineRayGrid>>> = bodies
+    let spline_patches: Vec<Vec<Option<SplineRayPatches>>> = bodies
         .iter()
         .map(|placed| {
             (0..placed.body.topo().len_faces())
@@ -528,7 +529,7 @@ pub fn hidden_lines_scene_with_stats(
                     let face = FaceId(index as u32);
                     let geometry = placed.body.face(face).ok()?;
                     match &geometry.surface {
-                        ocad_brep::Surface::Spline(spline) => SplineRayGrid::new(spline),
+                        ocad_brep::Surface::Spline(spline) => SplineRayPatches::new(spline),
                         _ => None,
                     }
                 })
@@ -550,7 +551,7 @@ pub fn hidden_lines_scene_with_stats(
         .collect();
     let oracle = ExactOracle {
         bodies,
-        spline_grids,
+        spline_patches,
         swept_domains,
     };
     let mut stats = HlrStats::default();
@@ -619,7 +620,7 @@ pub(crate) fn placement_local_dir(placement: &Rigid3, v: Vector3<f64>) -> Vector
 /// placed scene's trimmed B-rep faces.
 struct ExactOracle<'a, 'b> {
     bodies: &'a [HlrPlacedBody<'b>],
-    spline_grids: Vec<Vec<Option<SplineRayGrid>>>,
+    spline_patches: Vec<Vec<Option<SplineRayPatches>>>,
     swept_domains: Vec<Vec<Option<SweptFaceDomain>>>,
 }
 
@@ -665,7 +666,7 @@ impl VisibilityOracle for ExactOracle<'_, '_> {
                 let face = FaceId(fi as u32);
                 stats.surface_tests += 1;
                 let grid = self
-                    .spline_grids
+                    .spline_patches
                     .get(bi)
                     .and_then(|grids| grids.get(fi))
                     .and_then(Option::as_ref);

@@ -238,6 +238,10 @@ registry! {
     /// `ocad-modeling` `boolean::boolean` stage 0: operands proved apart
     /// or one inside the other settle the operation without sections.
     BooleanRelation = "boolean-relation", Shortcut, on;
+    /// `ocad-modeling` `builder::boolean_with_builder`: a solid whose faces
+    /// all keep clear of the other's, and which lies inside it, settles by
+    /// one point of each, without sections.
+    SolidWithin = "solid-within", Shortcut, on;
     /// `ocad-modeling` `boolean::boolean`: sheets on one carrier, one
     /// inside the other, settle without sections.
     SheetSameCarrier = "sheet-same-carrier", Shortcut, on;

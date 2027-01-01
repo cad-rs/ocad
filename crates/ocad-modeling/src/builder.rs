@@ -254,6 +254,42 @@ fn without_bare_edges(body: Body, t: &Tolerances) -> Body {
     }
 }
 
+/// The boolean of two solids one of which lies inside the other, their faces
+/// nowhere near each other, where it is one of them or nothing: then one
+/// holds the other whole as soon as it holds one point of it. Left to the
+/// general fuse are solids apart and a cavity the size of the whole tool.
+fn solid_within(op: BoolOp, a: &Body, b: &Body, t: &Tolerances) -> Option<Body> {
+    let whole = |body: &Body| {
+        let held = body
+            .solid_all_faces(SolidId(0))
+            .map_or(0, |faces| faces.len());
+        body.topo().len_solids() == 1 && held == body.topo().len_faces()
+    };
+    if !(whole(a) && whole(b) && ocad_topoalgo::boundaries_apart(a, b, t)) {
+        return None;
+    }
+    let holds = |outer: &Body, inner: &Body| {
+        let first = (0..inner.topo().len_edges() as u32)
+            .find_map(|edge| inner.topo().edge_start(EdgeId(edge)))?;
+        let point = inner.point(first).ok()?;
+        let class = classify_point_cached(outer, SolidId(0), point, t, &mut ClassifyCache::new());
+        Some(class.ok()? == PointClass::Inside)
+    };
+    if holds(b, a)? {
+        return Some(match op {
+            BoolOp::Fuse => b.clone(),
+            BoolOp::Common => a.clone(),
+            BoolOp::Cut => Body::new(),
+        });
+    }
+    match op {
+        BoolOp::Cut => None,
+        _ if !holds(a, b)? => None,
+        BoolOp::Fuse => Some(a.clone()),
+        BoolOp::Common => Some(b.clone()),
+    }
+}
+
 /// The fast paths of a boolean of two solids, in the order they are tried
 /// before the general fuse. Each declines with `None`, leaving the case to
 /// the next and at last to the general fuse; an error is a real failure.
@@ -261,6 +297,9 @@ fn fast_boolean(op: BoolOp, a: &Body, b: &Body, t: &Tolerances) -> Result<Option
     if let Some(body) =
         fast_path::attempt_result(PathId::HalfSpaceClip, || half_space_clip(op, a, b, t))?
     {
+        return Ok(Some(body));
+    }
+    if let Some(body) = fast_path::attempt(PathId::SolidWithin, || solid_within(op, a, b, t)) {
         return Ok(Some(body));
     }
     if let Some(body) = fast_path::attempt(PathId::SolidSameCarrier, || {
@@ -833,17 +872,23 @@ struct FuseBuild {
     cells: Vec<CellData>,
 }
 
-/// Edge weld key: endpoint point identities plus quantized interior
-/// samples, orientation-independent.
-type EdgeKey = Vec<(i64, i64, i64)>;
-
-fn quantize(p: Point3<f64>) -> (i64, i64, i64) {
-    const GRID: f64 = 1.0e7;
-    (
-        (p.x * GRID).round() as i64,
-        (p.y * GRID).round() as i64,
-        (p.z * GRID).round() as i64,
-    )
+/// Whether the stretch of one curve runs along the other's all the way,
+/// given that both end at the same two vertices: three places inside the
+/// first lie on the second within `within`. Measured, not looked up by
+/// rounded coordinates, which tell two edges a rounding apart from each
+/// other wherever they lie on both sides of a step of the rounding.
+fn runs_along(first: (&Curve3, (f64, f64)), second: (&Curve3, (f64, f64)), within: f64) -> bool {
+    let (curve, (from, to)) = first;
+    let (other, (a, b)) = second;
+    [0.25, 0.5, 0.75].iter().all(|place| {
+        curve
+            .point(from + place * (to - from))
+            .ok()
+            .and_then(|p| {
+                ocad_geom::project::curve_closest_point(other, (a.min(b), a.max(b)), p).ok()
+            })
+            .is_some_and(|(_, distance)| distance <= within)
+    })
 }
 
 /// Geometric outward normal of one face occurrence at its stored sample
@@ -2376,7 +2421,7 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
 
     // Weld sub-pieces into result edges. A sub-piece maps to (edge, flipped).
     let mut sub_edges: Vec<(EdgeId, bool)> = vec![(EdgeId(0), false); sub_pieces.len()];
-    let mut edge_keys: BTreeMap<EdgeKey, (EdgeId, (usize, usize))> = BTreeMap::new();
+    let mut between_ends: BTreeMap<(usize, usize), Vec<EdgeId>> = BTreeMap::new();
     let mut degenerate_edges: BTreeSet<EdgeId> = BTreeSet::new();
     let mut edge_defs: BTreeMap<EdgeId, EdgeDef> = BTreeMap::new();
     for (si, sp) in sub_pieces.iter().enumerate() {
@@ -2385,26 +2430,25 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
         let curve = &sp.curve;
         let range = sp.range;
         let degenerate = sp.degenerate;
-        let key: EdgeKey = if degenerate {
-            // Degenerate pole edges are distinct per result piece: keeping
-            // them per use matches the reference's wire topology rather
-            // than collapsing same-pole occurrences into one edge.
-            Vec::new()
-        } else {
-            let span = range.1 - range.0;
-            let mut samples = Vec::new();
-            for frac in [0.0, 0.25, 0.5, 0.75, 1.0] {
-                let param = range.0 + frac * span;
-                if let Ok(p) = curve.point(param) {
-                    samples.push(quantize(p));
-                }
-            }
-            samples.sort();
-            samples
-        };
-        if !key.is_empty()
-            && let Some(&(edge, master_ends)) = edge_keys.get(&key)
-        {
+        // Degenerate pole edges are distinct per result piece: keeping them
+        // per use matches the reference's wire topology rather than
+        // collapsing same-pole occurrences into one edge.
+        let ends = (p0.min(p1), p0.max(p1));
+        let welded = between_ends
+            .get(&ends)
+            .filter(|_| !degenerate)
+            .and_then(|edges| {
+                edges.iter().copied().find(|edge| {
+                    edge_defs.get(edge).is_some_and(|def| {
+                        let within = (def.tolerance + sp.tolerance - t.linear).max(t.linear);
+                        runs_along((curve, range), (&def.curve, def.range), within)
+                    })
+                })
+            });
+        if let Some(edge) = welded {
+            let master_ends = edge_defs
+                .get(&edge)
+                .map_or((p0, p1), |def| (def.p0, def.p1));
             if sp.tolerance > edge_defs.get(&edge).map_or(0.0, |def| def.tolerance) {
                 if let Some(def) = edge_defs.get_mut(&edge) {
                     def.tolerance = sp.tolerance;
@@ -2474,7 +2518,9 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
                 tolerance: edge_tolerance,
             },
         );
-        edge_keys.insert(key, (edge, (p0, p1)));
+        if !degenerate {
+            between_ends.entry(ends).or_default().push(edge);
+        }
         sub_edges[si] = (edge, false);
     }
 
@@ -2770,6 +2816,7 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
         .map(|(&edge, _)| edge)
         .collect();
     let mut cells_map: BTreeMap<Vec<u32>, CellData> = BTreeMap::new();
+    let mut face_volumes: BTreeMap<FaceId, Option<f64>> = BTreeMap::new();
     for side in (0..engine.bodies.len() as u8).map(Side) {
         let mut occurrence_set: BTreeSet<(FaceId, bool)> = BTreeSet::new();
         let mut occurrences: Vec<(FaceId, bool)> = Vec::new();
@@ -2912,38 +2959,62 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
                 }
             }
             let extent = (hi - lo).norm();
-            let eps = (extent * 1.0e-3).max(t.linear * 100.0);
-            let p_out = sample + eps * normal;
-            let solid = add_probe_solid(&mut probe_body, &shell, t.linear);
-            let mut point_in_faces = |_: &[(FaceId, bool)], p: Point3<f64>| -> bool {
-                solid.is_some_and(|solid| {
-                    matches!(
-                        classify_point_cached(&probe_body, solid, p, t, &mut geometry_cache),
-                        Ok(PointClass::Inside)
-                    )
+            // A shell whose faces enclose negative volume bounds a cavity.
+            // What the loops' gaps leave open can turn the sign of a volume
+            // small against them, and there points beside the faces tell.
+            let reach = extent + 0.5 * (lo.coords + hi.coords).norm();
+            let doubt = 10.0 * t.linear * extent * reach;
+            let enclosed: Option<f64> = shell
+                .iter()
+                .map(|&(face, flip)| {
+                    let volume = *face_volumes.entry(face).or_insert_with(|| {
+                        let use_ = FaceUse {
+                            face,
+                            sense: Sense::Forward,
+                        };
+                        ocad_topoalgo::face_volume(&face_geometry, &use_, t).ok()
+                    });
+                    volume.map(|volume| if flip { -volume } else { volume })
                 })
-            };
-            let first_inward = point_in_faces(&shell, p_out);
-            let mut votes_in = 0usize;
-            let mut votes_out = 0usize;
-            for &(ff, fflip) in &shell {
-                let Some(df) = rep_faces.get(&ff) else {
-                    continue;
+                .sum();
+            let by_volume = enclosed
+                .filter(|volume| volume.abs() > doubt)
+                .map(|volume| volume < 0.0);
+            let by_points = || {
+                let eps = (extent * 1.0e-3).max(t.linear * 100.0);
+                let p_out = sample + eps * normal;
+                let solid = add_probe_solid(&mut probe_body, &shell, t.linear);
+                let mut point_in_faces = |_: &[(FaceId, bool)], p: Point3<f64>| -> bool {
+                    solid.is_some_and(|solid| {
+                        matches!(
+                            classify_point_cached(&probe_body, solid, p, t, &mut geometry_cache),
+                            Ok(PointClass::Inside)
+                        )
+                    })
                 };
-                let Some(n) = face_sample_normal(df, fflip) else {
-                    continue;
-                };
-                if point_in_faces(&shell, df.sample + eps * n) {
-                    votes_in += 1;
-                } else {
-                    votes_out += 1;
+                let first_inward = point_in_faces(&shell, p_out);
+                let mut votes_in = 0usize;
+                let mut votes_out = 0usize;
+                for &(ff, fflip) in &shell {
+                    let Some(df) = rep_faces.get(&ff) else {
+                        continue;
+                    };
+                    let Some(n) = face_sample_normal(df, fflip) else {
+                        continue;
+                    };
+                    if point_in_faces(&shell, df.sample + eps * n) {
+                        votes_in += 1;
+                    } else {
+                        votes_out += 1;
+                    }
                 }
-            }
-            let inward = match votes_in.cmp(&votes_out) {
-                std::cmp::Ordering::Greater => true,
-                std::cmp::Ordering::Less => false,
-                std::cmp::Ordering::Equal => first_inward,
+                match votes_in.cmp(&votes_out) {
+                    std::cmp::Ordering::Greater => true,
+                    std::cmp::Ordering::Less => false,
+                    std::cmp::Ordering::Equal => first_inward,
+                }
             };
+            let inward = by_volume.unwrap_or_else(by_points);
             crate::trace!(
                 "cells",
                 "{side:?} shell faces={} inward={inward}",
@@ -4218,6 +4289,24 @@ fn assemble_shells(
 mod tests {
     use super::*;
     use ocad_build::prim::box_solid;
+
+    #[test]
+    fn edges_a_rounding_apart_run_along_each_other() {
+        let arc = |radius: f64| {
+            let center = Point3::origin();
+            let (x, y) = (Vector3::x(), Vector3::y());
+            Curve3::Circle(ocad_geom::Circle3::try_new(center, x, y, radius).unwrap())
+        };
+        // Whatever the rounding step, some of these lie on both sides of one.
+        let range = (0.0, 1.0);
+        for k in 0..200 {
+            let radius = 3.0 + 1.0e-9 * f64::from(k);
+            let (one, other) = (arc(radius), arc(radius + 1.0e-9));
+            assert!(runs_along((&one, range), (&other, range), 1.0e-7));
+        }
+        let (one, apart) = (arc(3.0), arc(3.000_001));
+        assert!(!runs_along((&one, range), (&apart, range), 1.0e-7));
+    }
 
     #[test]
     fn solids_share_material_only_where_they_overlap() {

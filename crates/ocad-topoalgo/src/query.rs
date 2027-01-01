@@ -707,7 +707,7 @@ pub fn raycast(
 }
 
 /// [`raycast`] backed by a per-body cache of the faces' ray tables, for a
-/// caller casting many rays at one body: each spline face's seed grid and
+/// caller casting many rays at one body: each spline face's patches and
 /// each swept face's domain are built once, not once per ray (a filleted
 /// part took some 60 ms a ray).
 pub fn raycast_cached(
@@ -743,7 +743,7 @@ pub fn raycast_cached(
         let unsupported = |error: crate::classify::ClassifyError| QueryError::UnsupportedGeometry {
             reason: format!("ray against face {face}: {error}"),
         };
-        let (swept, grid) = cache.ray_tables(body, FaceId(face)).map_err(unsupported)?;
+        let (swept, patches) = cache.ray_tables(body, FaceId(face)).map_err(unsupported)?;
         let hits = crate::classify::ray_face_hits_prepared(
             body,
             FaceId(face),
@@ -751,7 +751,7 @@ pub fn raycast_cached(
             unit,
             tolerances,
             swept,
-            grid,
+            patches,
         )
         .map_err(unsupported)?;
         for hit in hits.hits {

@@ -17,6 +17,7 @@ use crate::domain::{
     DomainError, DomainSide, SweptFaceDomain, point_in_domain, surface_to_uv,
     swept_ray_carrier_hits_in, swept_surface_distance, uv_to_surface_point,
 };
+use crate::pierce::SplineRayPatches;
 
 /// Classification result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,8 +144,9 @@ pub struct RayFaceHits {
     /// A tangent/degenerate hit or a boundary/carrier-domain graze; callers
     /// needing a clean decision must not decide from this result.
     pub grazing: bool,
-    /// The ray runs along a free-form face so closely that it may cross it
-    /// twice where one crossing was found, or none.
+    /// The ray touches a free-form face, or crosses it twice within the
+    /// tolerance, so that its crossings there are read from the sides it lies
+    /// on before and after.
     pub skims: bool,
 }
 
@@ -161,8 +163,8 @@ pub fn ray_face_hits(
     ray_face_hits_prepared(body, face, origin, direction, t, None, None)
 }
 
-/// [`ray_face_hits`] with caller-cached swept-face domain and spline seed
-/// grid tables. A `None` table is built on demand for the face when its
+/// [`ray_face_hits`] with caller-cached swept-face domain and spline
+/// patch tables. A `None` table is built on demand for the face when its
 /// carrier needs one.
 pub fn ray_face_hits_prepared(
     body: &Body,
@@ -171,7 +173,7 @@ pub fn ray_face_hits_prepared(
     direction: Vector3<f64>,
     t: &Tolerances,
     swept: Option<&SweptFaceDomain>,
-    spline_grid: Option<&SplineRayGrid>,
+    spline_patches: Option<&SplineRayPatches>,
 ) -> Result<RayFaceHits, ClassifyError> {
     let owned;
     let swept = match swept {
@@ -181,7 +183,7 @@ pub fn ray_face_hits_prepared(
             owned.as_ref()
         }
     };
-    ray_face_hits_with_swept(body, face, origin, direction, t, swept, spline_grid)
+    ray_face_hits_with_swept(body, face, origin, direction, t, swept, spline_patches)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -333,7 +335,7 @@ fn ray_face_hits_with_swept(
     direction: Vector3<f64>,
     t: &Tolerances,
     swept: Option<&SweptFaceDomain>,
-    spline_grid: Option<&SplineRayGrid>,
+    spline_patches: Option<&SplineRayPatches>,
 ) -> Result<RayFaceHits, ClassifyError> {
     let geometry = body.face(face).map_err(|_| ClassifyError::Missing)?;
     let mut out = RayFaceHits::default();
@@ -516,23 +518,23 @@ fn ray_face_hits_with_swept(
                 }
                 None => {
                     let built;
-                    let grid = match spline_grid {
-                        Some(grid) => grid,
+                    let patches = match spline_patches {
+                        Some(patches) => patches,
                         None => {
-                            built = SplineRayGrid::new(spline);
+                            built = SplineRayPatches::new(spline);
                             match &built {
-                                Some(grid) => grid,
+                                Some(patches) => patches,
                                 None => return Err(ClassifyError::Unsupported),
                             }
                         }
                     };
-                    let (hits, grazing, skims) =
-                        spline_ray_hits(spline, grid, origin, direction, t);
-                    out.skims |= skims;
-                    if grazing {
+                    let found = patches.pierced(spline, origin, direction, t.linear);
+                    out.skims |= found.skims;
+                    if found.runs_along {
                         out.grazing = true;
+                        return Ok(out);
                     }
-                    hits
+                    found.at
                 }
             };
             for (u, v) in hits {
@@ -598,9 +600,9 @@ fn ray_face_crossings(
     origin: Point3<f64>,
     direction: Vector3<f64>,
     t: &Tolerances,
-    (swept, spline_grid): (Option<&SweptFaceDomain>, Option<&SplineRayGrid>),
+    (swept, spline_patches): (Option<&SweptFaceDomain>, Option<&SplineRayPatches>),
 ) -> Result<Result<(usize, bool), ()>, ClassifyError> {
-    let result = ray_face_hits_with_swept(body, face, origin, direction, t, swept, spline_grid)?;
+    let result = ray_face_hits_with_swept(body, face, origin, direction, t, swept, spline_patches)?;
     if result.grazing {
         return Ok(Err(()));
     }
@@ -613,366 +615,6 @@ fn ray_face_crossings(
         }
     }
     Ok(Ok((count, result.skims)))
-}
-
-/// A reusable sample grid over a spline surface's parameter domain for ray
-/// intersection seeding. Built once per face and passed to
-/// [`ray_face_hits_prepared`].
-#[derive(Debug, Clone)]
-pub struct SplineRayGrid {
-    u_range: (f64, f64),
-    v_range: (f64, f64),
-    /// Cells along each parameter.
-    cells: [usize; 2],
-    points: Vec<Point3<f64>>,
-    lo: Point3<f64>,
-    hi: Point3<f64>,
-    /// The boxes of the rows of cells at each step of the first parameter,
-    /// or of the second where `strips_along_v`.
-    strips: Vec<(Point3<f64>, Point3<f64>)>,
-    strips_along_v: bool,
-}
-
-impl SplineRayGrid {
-    /// Samples the spline surface on a deterministic grid over its full
-    /// domain; returns `None` if the surface cannot be evaluated.
-    pub fn new(spline: &ocad_geom::BSplineSurface) -> Option<Self> {
-        let ((u0, u1), (v0, v1)) = spline.domain();
-        if !(u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite())
-            || u1 <= u0
-            || v1 <= v0
-        {
-            return None;
-        }
-        // A long strip of many pieces takes the cells its width has no use for.
-        const LEAST: usize = 16;
-        const MOST: usize = 64;
-        let wanted = [spline.n_u(), spline.n_v()].map(|n| (4 * n).max(LEAST));
-        let spare = |other: usize| MOST * MOST / other.min(MOST);
-        let mut cells = [
-            wanted[0].min(spare(wanted[1])),
-            wanted[1].min(spare(wanted[0])),
-        ];
-        // One straight across that turns too far within a cell, as a thread's
-        // flank does, needs few cells there, and the rest along its turns.
-        const TURN: f64 = 0.25;
-        const ACROSS: usize = 4;
-        const LONGEST: usize = MOST * MOST / ACROSS;
-        let straight = [
-            spline.n_u() == 2 && spline.degree_u() == 1,
-            spline.n_v() == 2 && spline.degree_v() == 1,
-        ];
-        for along in 0..2 {
-            let turns = || (turning(spline, along) / TURN).ceil() as usize;
-            if straight[1 - along] && wanted[along] > cells[along] && turns() > cells[along] {
-                cells[along] = wanted[along].min(LONGEST);
-                cells[1 - along] = ACROSS;
-            }
-        }
-        let mut points = Vec::with_capacity((cells[0] + 1) * (cells[1] + 1));
-        let mut lo = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
-        let mut hi = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-        for i in 0..=cells[0] {
-            let u = u0 + (u1 - u0) * i as f64 / cells[0] as f64;
-            for j in 0..=cells[1] {
-                let v = v0 + (v1 - v0) * j as f64 / cells[1] as f64;
-                let p = spline.point(u, v).ok()?;
-                if !p.coords.iter().all(|x| x.is_finite()) {
-                    return None;
-                }
-                lo = Point3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
-                hi = Point3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
-                points.push(p);
-            }
-        }
-        let strips_along_v = cells[1] > cells[0];
-        let row = cells[1] + 1;
-        let (long, across) = if strips_along_v {
-            (cells[1], cells[0])
-        } else {
-            (cells[0], cells[1])
-        };
-        let strips = (0..long)
-            .map(|k| {
-                let corners = (0..=across).flat_map(|m| [(k, m), (k + 1, m)]);
-                corners
-                    .map(|(k, m)| {
-                        if strips_along_v {
-                            points[m * row + k]
-                        } else {
-                            points[k * row + m]
-                        }
-                    })
-                    .fold(
-                        (
-                            Point3::from([f64::INFINITY; 3]),
-                            Point3::from([f64::NEG_INFINITY; 3]),
-                        ),
-                        |(lo, hi), p| (lo.inf(&p), hi.sup(&p)),
-                    )
-            })
-            .collect();
-        Some(Self {
-            u_range: (u0, u1),
-            v_range: (v0, v1),
-            cells,
-            points,
-            lo,
-            hi,
-            strips,
-            strips_along_v,
-        })
-    }
-
-    fn uv(&self, i: usize, j: usize) -> (f64, f64) {
-        let u =
-            self.u_range.0 + (self.u_range.1 - self.u_range.0) * i as f64 / self.cells[0] as f64;
-        let v =
-            self.v_range.0 + (self.v_range.1 - self.v_range.0) * j as f64 / self.cells[1] as f64;
-        (u, v)
-    }
-}
-
-/// How far the first row of a surface's controls turns in all, one way or the
-/// other.
-fn turning(spline: &ocad_geom::BSplineSurface, way: usize) -> f64 {
-    let (count, stride) = [(spline.n_u(), 1), (spline.n_v(), spline.n_u())][way];
-    let row = spline.controls().iter().step_by(stride).take(count);
-    let places: Vec<_> = row.map(|c| c.xyz()).collect();
-    let steps: Vec<_> = places
-        .windows(2)
-        .map(|pair| pair[1] - pair[0])
-        .filter(|step| step.norm() > 1.0e-12)
-        .collect();
-    steps.windows(2).map(|pair| pair[0].angle(&pair[1])).sum()
-}
-
-/// How often a cell the ray meets is quartered when its crossing is not found.
-const RAY_CELL_DEPTH: u32 = 4;
-
-fn line_meets_box(
-    origin: Point3<f64>,
-    direction: Vector3<f64>,
-    lo: Point3<f64>,
-    hi: Point3<f64>,
-    tol: f64,
-) -> bool {
-    let mut tmin = f64::NEG_INFINITY;
-    let mut tmax = f64::INFINITY;
-    for axis in 0..3 {
-        let o = origin[axis];
-        let d = direction[axis];
-        let a = lo[axis] - tol;
-        let b = hi[axis] + tol;
-        if d.abs() <= 1.0e-15 {
-            if o < a || o > b {
-                return false;
-            }
-        } else {
-            let t1 = (a - o) / d;
-            let t2 = (b - o) / d;
-            let (lo_t, hi_t) = if t1 <= t2 { (t1, t2) } else { (t2, t1) };
-            tmin = tmin.max(lo_t);
-            tmax = tmax.min(hi_t);
-            if tmin > tmax {
-                return false;
-            }
-        }
-    }
-    tmax >= -tol
-}
-
-/// Ray intersections with a general spline surface, seeded from a grid of
-/// surface points and refined by Newton on the two coordinates perpendicular
-/// to the ray. Returns the carrier `(u, v)` pairs, whether any near-tangent
-/// contact was detected, and whether the ray skims the surface.
-fn spline_ray_hits(
-    spline: &ocad_geom::BSplineSurface,
-    grid: &SplineRayGrid,
-    origin: Point3<f64>,
-    direction: Vector3<f64>,
-    t: &Tolerances,
-) -> (Vec<(f64, f64)>, bool, bool) {
-    let mut out: Vec<(f64, f64)> = Vec::new();
-    if !line_meets_box(origin, direction, grid.lo, grid.hi, t.linear + 1.0e-7) {
-        return (out, false, false);
-    }
-    let row = grid.cells[1] + 1;
-    let ep = perpendicular_unit(direction);
-    let eq = direction.cross(&ep);
-    let q2 = |p: Point3<f64>| {
-        let w = p - origin;
-        [w.dot(&ep), w.dot(&eq)]
-    };
-    let size_hint = (grid.hi - grid.lo).norm().max(1.0);
-    let tol_res = (1.0e-7 * size_hint).max(t.linear);
-    let mut grazing = false;
-    let ((u0, u1), (v0, v1)) = (grid.u_range, grid.v_range);
-    let clamp = |uv: (f64, f64)| -> (f64, f64) { (uv.0.clamp(u0, u1), uv.1.clamp(v0, v1)) };
-    let eval = |uv: (f64, f64)| -> Option<(Point3<f64>, Vector3<f64>, Vector3<f64>)> {
-        let p = spline.point(uv.0, uv.1).ok()?;
-        let su = spline.u_derivative(uv.0, uv.1).ok()?;
-        let sv = spline.v_derivative(uv.0, uv.1).ok()?;
-        if !p.coords.iter().all(|x| x.is_finite())
-            || !su.iter().all(|x| x.is_finite())
-            || !sv.iter().all(|x| x.is_finite())
-        {
-            return None;
-        }
-        Some((p, su, sv))
-    };
-    let newton = |from: (f64, f64)| -> Option<(f64, f64)> {
-        let mut uv = from;
-        let mut best: Option<((f64, f64), f64)> = None;
-        for _ in 0..24 {
-            let (p, su, sv) = eval(uv)?;
-            let f = q2(p);
-            let res = f[0].hypot(f[1]);
-            // On to rounding once it is close: which cell a crossing by a
-            // cell's edge belongs to is told by its last digits, and
-            // stopping short both cells can disown it.
-            if best.is_some_and(|(_, least)| res >= least) {
-                break;
-            }
-            best = Some((uv, res));
-            if res <= 1.0e-14 * size_hint {
-                break;
-            }
-            let (j11, j12) = (su.dot(&ep), sv.dot(&ep));
-            let (j21, j22) = (su.dot(&eq), sv.dot(&eq));
-            let det = j11 * j22 - j12 * j21;
-            if det.abs() <= 1.0e-300 {
-                break;
-            }
-            let du = (f[0] * j22 - f[1] * j12) / det;
-            let dv = (f[1] * j11 - f[0] * j21) / det;
-            uv = clamp((uv.0 - du, uv.1 - dv));
-        }
-        best.and_then(|(uv, res)| (res <= tol_res).then_some(uv))
-    };
-    // Cells to search: their corners' parameters and shadows, and how often
-    // they were quartered.
-    type Cell = ([(f64, f64); 2], [[f64; 2]; 4], u32);
-    let mut cells: Vec<Cell> = Vec::new();
-    let meets = |shadows: &[[f64; 2]; 4]| {
-        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
-        for shadow in shadows {
-            for a in 0..2 {
-                lo[a] = lo[a].min(shadow[a]);
-                hi[a] = hi[a].max(shadow[a]);
-            }
-        }
-        let cell = ((hi[0] - lo[0]).max(hi[1] - lo[1])).max(tol_res);
-        let pad = 0.25 * cell + tol_res;
-        lo[0] - pad <= 0.0 && hi[0] + pad >= 0.0 && lo[1] - pad <= 0.0 && hi[1] + pad >= 0.0
-    };
-    let shadow = |i: usize, j: usize| q2(grid.points[i * row + j]);
-    for (k, &(lo, hi)) in grid.strips.iter().enumerate() {
-        // No cell of the strip reaches farther than this beyond its corners.
-        let pad = 0.25 * (hi - lo).norm() + 2.0 * tol_res;
-        if !line_meets_box(origin, direction, lo, hi, pad) {
-            continue;
-        }
-        let across = if grid.strips_along_v {
-            grid.cells[0]
-        } else {
-            grid.cells[1]
-        };
-        for m in 0..across {
-            let (i, j) = if grid.strips_along_v { (m, k) } else { (k, m) };
-            let shadows = [
-                shadow(i, j),
-                shadow(i + 1, j),
-                shadow(i + 1, j + 1),
-                shadow(i, j + 1),
-            ];
-            if meets(&shadows) {
-                cells.push(([grid.uv(i, j), grid.uv(i + 1, j + 1)], shadows, 0));
-            }
-        }
-    }
-    // Whether the surface leans to one side of the ray all over a cell, as far
-    // as its corners tell: only then can the ray cross it just once.
-    let leans = |[a, b]: [(f64, f64); 2], at: (f64, f64)| -> bool {
-        let lean = |uv| eval(uv).map(|(_, su, sv)| su.cross(&sv).dot(&direction) > 0.0);
-        let here = lean(at);
-        [a, (b.0, a.1), b, (a.0, b.1)]
-            .into_iter()
-            .all(|corner| lean(corner) == here)
-    };
-    let mut skims = false;
-    while let Some(([a, b], shadows, depth)) = cells.pop() {
-        let middle = (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1));
-        let slack_u = (b.0 - a.0) * 1.0e-6;
-        let slack_v = (b.1 - a.1) * 1.0e-6;
-        let own = newton(middle).filter(|uv| {
-            uv.0 >= a.0 - slack_u
-                && uv.0 <= b.0 + slack_u
-                && uv.1 >= a.1 - slack_v
-                && uv.1 <= b.1 + slack_v
-        });
-        let both_ways = !leans([a, b], own.unwrap_or(middle));
-        skims |= both_ways && depth == RAY_CELL_DEPTH;
-        let twice = both_ways && depth < RAY_CELL_DEPTH;
-        let Some(uv) = own.filter(|_| !twice) else {
-            // From the middle of a cell the ray all but skims, Newton can
-            // leave it with the crossing still inside, or find one of two:
-            // look closer.
-            if depth < RAY_CELL_DEPTH {
-                let at = |u: f64, v: f64| spline.point(u, v).ok().map(q2);
-                let (u, v) = middle;
-                let around = (at(u, a.1), at(b.0, v), at(u, b.1), at(a.0, v), at(u, v));
-                if let (Some(south), Some(east), Some(north), Some(west), Some(centre)) = around {
-                    let quarters = [
-                        ([a, middle], [shadows[0], south, centre, west]),
-                        ([(u, a.1), (b.0, v)], [south, shadows[1], east, centre]),
-                        ([middle, b], [centre, east, shadows[2], north]),
-                        ([(a.0, v), (u, b.1)], [west, centre, north, shadows[3]]),
-                    ];
-                    for (corners, shadows) in quarters {
-                        if meets(&shadows) {
-                            cells.push((corners, shadows, depth + 1));
-                        }
-                    }
-                }
-            }
-            continue;
-        };
-        let Some((p, su, sv)) = eval(uv) else {
-            continue;
-        };
-        let normal = su.cross(&sv);
-        let nlen = normal.norm();
-        if nlen <= 1.0e-15 {
-            continue;
-        }
-        if (normal.dot(&direction).abs() / nlen) <= 1.0e-6 {
-            grazing = true;
-            continue;
-        }
-        // One crossing on the seam of a carrier closed on itself comes from
-        // both its sides.
-        let known = out.iter().any(|q| {
-            (q.0 - uv.0).abs() + (q.1 - uv.1).abs() <= 1.0e-6
-                || eval(*q).is_some_and(|(other, _, _)| (other - p).norm() <= 1.0e-9 * size_hint)
-        });
-        if !known {
-            out.push(uv);
-        }
-    }
-    (out, grazing, skims)
-}
-
-fn perpendicular_unit(v: Vector3<f64>) -> Vector3<f64> {
-    let n = v.norm();
-    let v = if n > 1.0e-15 { v / n } else { Vector3::z() };
-    let axis = if v.x.abs() < 0.9 {
-        Vector3::x()
-    } else {
-        Vector3::y()
-    };
-    let r = v.cross(&axis);
-    r / r.norm().max(1.0e-15)
 }
 
 /// Ray intersections with a non-rational bilinear spline patch: the
@@ -1100,10 +742,10 @@ fn domain_map(e: DomainError) -> ClassifyError {
 #[derive(Default)]
 pub struct ClassifyCache {
     swept: BTreeMap<FaceId, Option<SweptFaceDomain>>,
-    /// Each spline face's ray-seeding grid (`None` where the patch cannot
+    /// Each spline face's patches for rays (`None` where they cannot
     /// be sampled) and the box of its control net, built once: every ray of
     /// every query reuses them instead of sampling the patch again.
-    splines: BTreeMap<FaceId, SplineFaceTables>,
+    splines: BTreeMap<FaceId, Option<SplineRayPatches>>,
     /// Each face's conservative box (`None` where no box is known).
     reach: BTreeMap<FaceId, Option<FaceReach>>,
 }
@@ -1185,32 +827,77 @@ impl FaceReach {
     }
 }
 
-/// The tables a spline face's queries reuse.
-struct SplineFaceTables {
-    grid: Option<SplineRayGrid>,
-    /// The boxes of the patches' control points: positive weights keep each
-    /// patch in their convex hull, so a point farther than the tolerance from
-    /// every box is farther than that from the face.
-    hulls: Vec<(Point3<f64>, Point3<f64>)>,
+/// Boxes that hold a face together, each grown well beyond the face's own
+/// tolerance, and its plane where it lies in one.
+struct FaceHold {
+    whole: (Point3<f64>, Point3<f64>),
+    parts: Vec<(Point3<f64>, Point3<f64>)>,
+    plane: Option<(Point3<f64>, Vector3<f64>)>,
 }
 
-impl SplineFaceTables {
-    fn new(spline: &ocad_geom::BSplineSurface) -> Self {
-        Self {
-            grid: SplineRayGrid::new(spline),
-            hulls: spline.patch_boxes(),
-        }
-    }
-
-    /// Whether `p` lies farther than `reach` from every patch's box (a box
-    /// that is not finite rules nothing out).
-    fn beyond(&self, p: Point3<f64>, reach: f64) -> bool {
-        self.hulls.iter().all(|(lo, hi)| {
-            let gap = (lo - p).sup(&(p - hi)).sup(&Vector3::zeros());
-            let gap_squared = gap.norm_squared();
-            gap_squared.is_finite() && gap_squared > reach * reach
+impl FaceHold {
+    fn of(body: &Body, face: FaceId, t: &Tolerances) -> Option<Self> {
+        let reach = FaceReach::of(body, face)?;
+        let margin = Vector3::repeat(reach.margin(t.linear));
+        let grown = |(lo, hi): (Point3<f64>, Point3<f64>)| (lo - margin, hi + margin);
+        let whole = grown((reach.lo, reach.hi));
+        let surface = &body.face(face).ok()?.surface;
+        Some(Self {
+            whole,
+            parts: match surface {
+                ocad_brep::Surface::Spline(spline) => {
+                    spline.patch_boxes().into_iter().map(grown).collect()
+                }
+                _ => vec![whole],
+            },
+            plane: match surface {
+                ocad_brep::Surface::Plane(plane) => Some((plane.origin(), plane.normal())),
+                _ => None,
+            },
         })
     }
+
+    /// Whether all of this lies on one side of the plane `other` lies in.
+    fn beside(&self, other: &Self) -> bool {
+        let Some((origin, normal)) = other.plane else {
+            return false;
+        };
+        let (mut above, mut below) = (true, true);
+        for (lo, hi) in &self.parts {
+            let half = 0.5 * (hi - lo);
+            let height = (nalgebra::center(lo, hi) - origin).dot(&normal);
+            let spread = half.dot(&normal.abs());
+            above &= height > spread;
+            below &= height < -spread;
+            if !above && !below {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn clear_of(&self, other: &Self) -> bool {
+        let ((lo, hi), (from, to)) = (self.whole, other.whole);
+        (0..3).any(|axis| lo[axis] > to[axis] || from[axis] > hi[axis])
+            || self.beside(other)
+            || other.beside(self)
+    }
+}
+
+/// Whether every face of `a` is shown to keep clear of every face of `b`, by
+/// the boxes that hold them and the planes they lie in. `false` where those
+/// cannot tell.
+pub fn boundaries_apart(a: &Body, b: &Body, t: &Tolerances) -> bool {
+    let holds = |body: &Body| -> Option<Vec<FaceHold>> {
+        (0..body.topo().len_faces() as u32)
+            .map(|face| FaceHold::of(body, FaceId(face), t))
+            .collect()
+    };
+    let (Some(of_a), Some(of_b)) = (holds(a), holds(b)) else {
+        return false;
+    };
+    of_a.iter()
+        .all(|face| of_b.iter().all(|other| face.clear_of(other)))
 }
 
 impl ClassifyCache {
@@ -1219,13 +906,13 @@ impl ClassifyCache {
         Self::default()
     }
 
-    /// The face's ray tables (its swept-face domain and spline seed grid,
+    /// The face's ray tables (its swept-face domain and spline patches,
     /// where its carrier takes one), built on first use.
     pub(crate) fn ray_tables(
         &mut self,
         body: &Body,
         face: FaceId,
-    ) -> Result<(Option<&SweptFaceDomain>, Option<&SplineRayGrid>), ClassifyError> {
+    ) -> Result<(Option<&SweptFaceDomain>, Option<&SplineRayPatches>), ClassifyError> {
         if let std::collections::btree_map::Entry::Vacant(slot) = self.swept.entry(face) {
             slot.insert(SweptFaceDomain::prepare_for_face(body, face).map_err(domain_map)?);
         }
@@ -1233,13 +920,11 @@ impl ClassifyCache {
             && let Ok(geometry) = body.face(face)
             && let ocad_brep::Surface::Spline(spline) = &geometry.surface
         {
-            self.splines.insert(face, SplineFaceTables::new(spline));
+            self.splines.insert(face, SplineRayPatches::new(spline));
         }
         Ok((
             self.swept.get(&face).and_then(Option::as_ref),
-            self.splines
-                .get(&face)
-                .and_then(|tables| tables.grid.as_ref()),
+            self.splines.get(&face).and_then(Option::as_ref),
         ))
     }
 }
@@ -1375,7 +1060,7 @@ pub fn classify_point_cached(
         if let ocad_brep::Surface::Spline(spline) = &geometry.surface {
             cache
                 .splines
-                .insert(use_.face, SplineFaceTables::new(spline));
+                .insert(use_.face, SplineRayPatches::new(spline));
         }
     }
     // Boundary proximity: on a face surface and inside its domain, or on
@@ -1394,7 +1079,8 @@ pub fn classify_point_cached(
         if cache
             .splines
             .get(&use_.face)
-            .is_some_and(|tables| tables.beyond(p, t.linear))
+            .and_then(Option::as_ref)
+            .is_some_and(|patches| patches.beyond(p, t.linear))
         {
             continue;
         }
@@ -1466,11 +1152,8 @@ pub fn classify_point_cached(
                 );
             }
             let swept = cache.swept.get(&use_.face).and_then(|entry| entry.as_ref());
-            let grid = cache
-                .splines
-                .get(&use_.face)
-                .and_then(|tables| tables.grid.as_ref());
-            match ray_face_crossings(body, use_.face, p, dir, t, (swept, grid)) {
+            let patches = cache.splines.get(&use_.face).and_then(Option::as_ref);
+            match ray_face_crossings(body, use_.face, p, dir, t, (swept, patches)) {
                 Ok(Ok((count, skimmed))) => {
                     parity += count;
                     skims |= skimmed;
@@ -1668,7 +1351,7 @@ mod tests {
     }
 
     /// A cube whose top bulges as a biquadratic patch: one cache serves
-    /// every query, its rays meeting the patch through the grid built once,
+    /// every query, its rays meeting the patch through the patches cut once,
     /// and the control-net box ruling the patch out below the cube's middle;
     /// each answer follows the bump's height.
     #[test]
