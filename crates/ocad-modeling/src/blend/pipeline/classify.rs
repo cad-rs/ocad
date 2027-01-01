@@ -151,6 +151,10 @@ impl Wall {
         Some(())
     }
 
+    pub fn surface(&self) -> &Surface {
+        &self.surface
+    }
+
     /// How far a point stands past the end face.
     pub fn beyond(&self, p: Point3<f64>) -> Option<f64> {
         beyond(&self.surface, self.past, p)
@@ -262,6 +266,16 @@ impl Piece {
             piece.lengths.push(length);
         }
         Some(piece)
+    }
+
+    /// The edge's curve and range.
+    pub fn run(&self) -> (Curve3, (f64, f64)) {
+        (self.curve.clone(), self.range)
+    }
+
+    /// Whether the rim runs along the edge's own direction.
+    pub fn ahead(&self) -> bool {
+        self.forward
     }
 
     /// The edge's parameter at the start of panel `k` in the rim's direction.

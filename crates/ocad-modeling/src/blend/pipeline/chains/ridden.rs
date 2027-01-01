@@ -288,13 +288,15 @@ impl Reader<'_> {
             joints: Vec::new(),
             cut: Vec::new(),
             rides: Rides::default(),
+            covered: None,
         };
         // The corners' joints, by the corner: where it starts, and ends.
         let mut places = Vec::with_capacity(corners.len());
         for (k, rim) in rims.into_iter().enumerate() {
             let (step, radius) = (steps[k], row.edges[k].1);
             let ends = [stop(k, false)?, stop(k, true)?];
-            let (laid, met) = self.roll(rim, [&ends[0], &ends[1]], step, &steps, radius, t)?;
+            let (laid, met) =
+                self.roll(rim, [&ends[0], &ends[1]], step, (&steps, None), radius, t)?;
             let joint = |which: usize, met: Option<Joint>| match &ends[which] {
                 Stop::Ball(ball) => arc_of(ball, radius),
                 _ => met,

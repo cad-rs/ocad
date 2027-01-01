@@ -388,11 +388,11 @@ pub(super) fn assemble(
 }
 
 /// Adds the shells and solids of `body` anew: `faces` stand for its faces, in
-/// their order, and each new face joins the shell of the old one it is beside.
+/// their order, where there is any left of them, and each new face joins the shell of the old one it is beside.
 pub(super) fn close(
     builder: &mut BodyBuilder,
     body: &Body,
-    faces: &[FaceId],
+    faces: &[impl Copy + Into<Option<FaceId>>],
     beside: &[(FaceId, &[FaceId])],
     t: &Tolerances,
 ) -> Result<(), BlendError> {
@@ -404,9 +404,11 @@ pub(super) fn close(
             .ok_or(BlendError::Missing)?;
         let mut uses: Vec<FaceUse> = old
             .iter()
-            .map(|use_| FaceUse {
-                face: faces[use_.face.0 as usize],
-                sense: use_.sense,
+            .filter_map(|use_| {
+                Some(FaceUse {
+                    face: faces[use_.face.0 as usize].into()?,
+                    sense: use_.sense,
+                })
             })
             .collect();
         for (home, added) in beside {

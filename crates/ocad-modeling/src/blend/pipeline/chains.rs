@@ -20,9 +20,13 @@
 mod bevelled;
 mod ridden;
 mod rolled;
+mod slid;
+mod sunk;
 
 pub(in crate::blend) use bevelled::try_bevelled;
 pub(in crate::blend) use rolled::{Narrower, narrower};
+pub(in crate::blend) use slid::{try_covering, try_slid};
+pub(in crate::blend) use sunk::try_sunk;
 
 use super::assemble::{close, head, run_on, tail};
 use super::sections::{Arc, Size, arcs_strip};
@@ -1159,10 +1163,14 @@ fn along_planes(
             .chain(cut.iter().map(|cut| cut.0))
             .collect();
         for edge in (0..body.topo().len_edges() as u32).map(EdgeId) {
-            if !own.contains(&edge)
-                && setbacks::edge_points(body, edge)?
-                    .iter()
-                    .any(|&q| chain.takes(q, tol))
+            if own.contains(&edge) {
+                continue;
+            }
+            let on_floor = (reader.faces.get(&edge)).is_some_and(|f| f.contains(&chain.floor));
+            let under = |q| (0..chain.pieces.len()).any(|k| chain.covers(k, q, tol));
+            if setbacks::edge_points(body, edge)?
+                .iter()
+                .any(|&q| chain.takes(q, tol) || (on_floor && under(q)))
             {
                 return Ok(None);
             }
@@ -1173,6 +1181,7 @@ fn along_planes(
             joints,
             cut,
             rides: Rides::default(),
+            covered: None,
         });
     }
     if works
@@ -1238,6 +1247,15 @@ fn overlap(work: &Work, by: &Work, slack: f64) -> bool {
         })
 }
 
+/// A face the strips of a closed chain take away whole.
+struct Covered {
+    face: FaceId,
+    /// Its edges past the chain, by the piece whose strip ends on the face
+    /// beyond.
+    edges: BTreeMap<EdgeId, usize>,
+    vertices: BTreeSet<VertexId>,
+}
+
 struct Work {
     chain: Chain,
     laid: Vec<Laid>,
@@ -1245,6 +1263,7 @@ struct Work {
     /// Edges cut short: the edge, its old end, and the joint's contact.
     cut: Vec<(EdgeId, VertexId, usize, usize)>,
     rides: Rides,
+    covered: Option<Covered>,
 }
 
 /// A chain's new edges.
@@ -1261,6 +1280,12 @@ struct Added {
 
 fn rebuilt(body: &Body, works: &[Work], t: &Tolerances) -> Result<Option<Body>, BlendError> {
     let mut builder = BodyBuilder::new();
+    let covered: Vec<(usize, &Covered)> = (works.iter().enumerate())
+        .filter_map(|(w, work)| Some((w, work.covered.as_ref()?)))
+        .collect();
+    let beyond = |edge: EdgeId| {
+        (covered.iter()).find_map(|(w, covered)| Some((*w, *covered.edges.get(&edge)?)))
+    };
     let tips: BTreeSet<VertexId> = works
         .iter()
         .flat_map(|work| &work.joints)
@@ -1271,6 +1296,7 @@ fn rebuilt(body: &Body, works: &[Work], t: &Tolerances) -> Result<Option<Body>, 
         .flat_map(|work| &work.chain.pieces)
         .flat_map(|piece| piece.ends)
         .filter(|vertex| !tips.contains(vertex))
+        .chain((covered.iter()).flat_map(|(_, covered)| covered.vertices.iter().copied()))
         .collect();
     let mut vertices = BTreeMap::new();
     for vertex in (0..body.topo().len_vertices() as u32).map(VertexId) {
@@ -1297,7 +1323,7 @@ fn rebuilt(body: &Body, works: &[Work], t: &Tolerances) -> Result<Option<Body>, 
     let mut edges = BTreeMap::new();
     let mut shortened = BTreeSet::new();
     for edge in (0..body.topo().len_edges() as u32).map(EdgeId) {
-        if chained.contains_key(&edge) {
+        if chained.contains_key(&edge) || beyond(edge).is_some() {
             continue;
         }
         let geometry = body.edge(edge).map_err(|_| BlendError::Missing)?;
@@ -1358,11 +1384,22 @@ fn rebuilt(body: &Body, works: &[Work], t: &Tolerances) -> Result<Option<Body>, 
     let mut faces = Vec::with_capacity(body.topo().len_faces());
     let mut tolerances = Vec::new();
     for face in (0..body.topo().len_faces() as u32).map(FaceId) {
+        if covered.iter().any(|(_, covered)| covered.face == face) {
+            faces.push(None);
+            continue;
+        }
         let geometry = body.face(face).map_err(|_| BlendError::Missing)?;
         let mut loops = Vec::new();
         for loop_ in body.topo().face_loops(face).ok_or(BlendError::Missing)? {
             let mut uses = Vec::with_capacity(loop_.uses.len());
             for use_ in &loop_.uses {
+                if let Some((w, k)) = beyond(use_.edge) {
+                    uses.push(EdgeUse {
+                        edge: added[w].rails[k].0.ok_or(BlendError::Missing)?,
+                        sense: Sense::Forward,
+                    });
+                    continue;
+                }
                 if let Some(&(w, k)) = chained.get(&use_.edge) {
                     let (floor, wall) = &added[w].rails[k];
                     if works[w].chain.pieces[k].floor == face {
@@ -1450,7 +1487,7 @@ fn rebuilt(body: &Body, works: &[Work], t: &Tolerances) -> Result<Option<Body>, 
             }
         }
         tolerances.push((new, geometry.tolerance));
-        faces.push(new);
+        faces.push(Some(new));
     }
     let mut bands = Vec::with_capacity(works.len());
     for (work, added) in works.iter().zip(&added) {

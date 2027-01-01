@@ -10,7 +10,7 @@
 |---|---|---|
 | 圆锥与圆锥的拟合截线偏离圆锥面, 超过该边自己的容差 (9.2e-7) | 1.4e-6 | `tech-selection.md` §211.7 |
 | 宽圆角只比它越过的旧圆角大 1e-5: 收尖处曲率半径 8e-6, 条带拟合失败, 退回漏掉后半条链的旧结果 | 体积差 1.3 | `fillets/crowned-bar-on-a-hub` 的 2 例, 如 `356b41449a80faf0`; 见 §240 |
-| 不等半径倒圆的立柱脚, 切去竖棱与立柱尖棱完全重合的箱子: 箱面几乎贴着条带的端截面, 漏交. 错开 1e-3 即正常. §250 后第一次切割已对, 第三次仍漏交: 先前的交线边与箱子竖棱端点相同, 只在容差附近重合, 没有合并 | 如实报错 | `fillets/posts-on-a-ball` 的 `1d9bf37776dac4f7`, `0e323662d73d479e`; 见 §241, §250 |
+| 不等半径倒圆的立柱脚, 切去竖棱与立柱尖棱完全重合的箱子: 箱面几乎贴着条带的端截面, 漏交. 错开 1e-3 即正常. §250 后第一次切割已对, 第三次仍漏交: 先前的交线边与箱子竖棱端点相同, 只在容差附近重合, 没有合并 | 如实报错 | `fillets/posts-on-a-ball` 的 `0e323662d73d479e` (`1d9bf37776dac4f7` 在 §253 后通过); 见 §241, §250 |
 | 三个不等半径的转角, 较粗的两个相差很小: 角上的条带折叠自交 (不报错) | 深 0.04 (半径 1.47 与 1.5), 0.11 (1.495 与 1.5) | 7×8×9 的箱子一角, 半径 1.2, 1.47, 1.5; 见 §243 |
 | 盒子与自己转过约 4e-7 至 3e-5 弧度的副本: 并集或交集得 0 (不报错). 几个 1e-6 的固定下限互相冲突, 其一是 `phases.rs` 里棱与面的交点离面的边界不足 2e-6 时被拒 | 整个体积 | `booleans/tolerance/box-faces-a-hair-apart` 余下的 4 例, 如 `5151dfb5f8554325`; 见 §244 |
 | 高度场板的并集, 样条面的边界偏离曲面 | 1e-9..1.3e-6 | `constructions/height-field-slab` 的 6 例, 如 `slabs-4d2fbdf067f6d133` |
@@ -53,7 +53,6 @@
 | `booleans/tolerance/shaft-a-hair-off-its-bore-axis` | 1 | `shaft-off-bore-f6d2a4afa8d713bb` |
 | `fillets/two-calls-at-a-sharp-corner` | 1 | `fillet-two-calls-at-a-sharp-corner-f34fe0051e24c276` |
 | `chamfers/beside-a-fillet-at-a-sharp-corner` | 1 | `chamfer-beside-a-fillet-at-a-sharp-corner-506520c8ac0dee54` |
-| `fillets/onto-an-earlier-round/prism` | 1 | `fillet-eaves-under-a-rolled-rim-02d78bcf6cb9fb30` |
 
 ### 差一丝的姿态: 63 例
 

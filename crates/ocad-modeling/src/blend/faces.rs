@@ -199,6 +199,26 @@ fn trimmed(
     joined(&crate::delete::run(op, body, &round, t).ok()?, t)
 }
 
+/// The round made where the pieces of each surface are one face, if any is in
+/// pieces: a strip may cross from one to the next.
+pub(super) fn on_joined(
+    body: &Body,
+    edges: &[EdgeId],
+    radius: f64,
+    t: &Tolerances,
+) -> Option<Body> {
+    let options = ocad_healing::HealingOptions::new(*t);
+    let whole = ocad_healing::unify_same_domain(body, &options).ok()?.body;
+    if whole.topo().len_faces() >= body.topo().len_faces() {
+        return None;
+    }
+    let named = edges
+        .iter()
+        .map(|&edge| found_at(&whole, middle_of(body, edge).ok()?, t))
+        .collect::<Option<BTreeSet<_>>>()?;
+    fillet(&whole, &Vec::from_iter(named), radius, t).ok()
+}
+
 /// The solid with the pieces of each plane made one face again.
 fn joined(body: &Body, t: &Tolerances) -> Option<Body> {
     let options = ocad_healing::HealingOptions::new(*t);

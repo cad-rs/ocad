@@ -10,6 +10,7 @@ use super::super::assemble::{head, tail};
 use super::super::classify::{End, Rim, Side, Wall};
 use super::super::sections::{Size, Strip, strip};
 use super::super::vertices::cut as cut_at;
+use super::slid::ball_beside;
 use super::*;
 
 /// Angle within which faces touch, and edges run on.
@@ -22,8 +23,8 @@ pub(super) struct Step {
     pub(super) sides: [FaceId; 2],
 }
 
-/// An edge cut short at a vertex, and the side of the chain it is on.
-pub(super) type Cut = (EdgeId, usize);
+/// An edge cut short, the side of the chain it is on, and its end there.
+pub(super) type Cut = (EdgeId, usize, VertexId);
 
 /// What is at a joint of the chain.
 pub(super) enum Place {
@@ -40,6 +41,8 @@ pub(super) struct Course {
     pub(super) steps: Vec<Step>,
     pub(super) places: Vec<Place>,
     pub(super) closed: bool,
+    /// The face the edges lie on, where the first sides are faces past it.
+    pub(super) covers: Option<FaceId>,
 }
 
 impl Course {
@@ -88,7 +91,7 @@ impl Reader<'_> {
             .find_map(|swapped| self.rolled_along(self.course(edge, swapped)?, radius, t))
     }
 
-    fn rolled_along(&self, course: Course, radius: f64, t: &Tolerances) -> Option<Work> {
+    pub(super) fn rolled_along(&self, course: Course, radius: f64, t: &Tolerances) -> Option<Work> {
         let (steps, places) = (&course.steps, &course.places);
         let n = steps.len();
         let joints = places.len();
@@ -99,7 +102,16 @@ impl Reader<'_> {
         let rims = steps
             .iter()
             .enumerate()
-            .map(|(k, step)| self.stretch(step, [tip(k), tip((k + 1) % joints)], t))
+            .map(|(k, step)| {
+                let touch = [tip(k), tip((k + 1) % joints)];
+                let Some(face) = course.covers else {
+                    return self.stretch(step, touch, t);
+                };
+                let sides = [face, step.sides[1]];
+                let mut rim = self.stretch(&Step { sides, ..*step }, touch, t)?;
+                rim.sides[0] = self.side(step.sides[0], Sense::Forward)?;
+                Some(rim)
+            })
             .collect::<Option<Vec<Rim>>>()?;
         let convex = rims[0].convex;
         if rims.iter().any(|rim| rim.convex != convex) {
@@ -122,7 +134,7 @@ impl Reader<'_> {
                         };
                         [&steps[before], step]
                             .into_iter()
-                            .find_map(|step| self.resting(vertex, step, cuts, reach, t))
+                            .find_map(|step| self.resting(step, cuts, reach, t))
                             .map(Stop::Ball)
                     }
                     Place::Tip => {
@@ -153,7 +165,7 @@ impl Reader<'_> {
                 rim,
                 ends.map(|joint| &resting[joint]),
                 steps[k],
-                steps,
+                (steps, None),
                 radius,
                 t,
             )?;
@@ -189,7 +201,7 @@ impl Reader<'_> {
             match (place, stop) {
                 (Place::Cuts(cuts), Stop::Ball(ball)) => {
                     met[k] = Some(section(ball)?);
-                    cut.extend(cuts.iter().map(|&(edge, side)| (edge, vertex, k, side)));
+                    cut.extend(cuts.iter().map(|&(edge, side, end)| (edge, end, k, side)));
                 }
                 (Place::End(_, edges), _) => {
                     cut.extend((0..2).map(|side| (edges[side], vertex, k, side)));
@@ -233,6 +245,7 @@ impl Reader<'_> {
             joints: met,
             cut,
             rides: Rides::default(),
+            covered: None,
         })
     }
 
@@ -261,6 +274,7 @@ impl Reader<'_> {
                     steps,
                     places,
                     closed: true,
+                    covers: None,
                 });
             }
             if steps.iter().any(|step| step.use_.edge == next.use_.edge) {
@@ -285,6 +299,7 @@ impl Reader<'_> {
                     steps,
                     places,
                     closed: false,
+                    covers: None,
                 });
             };
             if steps.iter().any(|step| step.use_.edge == before.use_.edge) {
@@ -376,7 +391,7 @@ impl Reader<'_> {
                 return None;
             }
             next.sides[side] = beyond;
-            cuts.push((edge, side));
+            cuts.push((edge, side, vertex));
         }
         for edge in others {
             if cuts.iter().any(|cut| cut.0 == edge) {
@@ -390,7 +405,7 @@ impl Reader<'_> {
             if cuts.iter().any(|cut| cut.1 == side) {
                 return None;
             }
-            cuts.push((edge, side));
+            cuts.push((edge, side, vertex));
         }
         (next.sides[0] != next.sides[1]).then_some((Some(next), Place::Cuts(cuts)))
     }
@@ -425,17 +440,10 @@ impl Reader<'_> {
 
     /// The ball where the chain passes a vertex, touching what it cuts short
     /// there.
-    fn resting(
-        &self,
-        vertex: VertexId,
-        step: &Step,
-        cuts: &[Cut],
-        reach: f64,
-        t: &Tolerances,
-    ) -> Option<Resting> {
+    fn resting(&self, step: &Step, cuts: &[Cut], reach: f64, t: &Tolerances) -> Option<Resting> {
         let mut found: Option<Resting> = None;
-        for &(edge, side) in cuts {
-            let ball = self.touching(edge, vertex, side, step, reach)?;
+        for &(edge, side, end) in cuts {
+            let ball = self.touching(edge, end, side, step, reach)?;
             let Some(known) = &mut found else {
                 found = Some(ball);
                 continue;
@@ -447,6 +455,26 @@ impl Reader<'_> {
             known.contacts[side] = ball.contacts[side];
         }
         found
+    }
+
+    /// The ball that touches one side in a point of it, and how far it is from
+    /// touching the other.
+    pub(super) fn ball_on(
+        &self,
+        point: Point3<f64>,
+        sides: &[Side; 2],
+        side: usize,
+        reach: f64,
+    ) -> Option<(f64, Resting)> {
+        let (own, other) = (&sides[side], &sides[1 - side]);
+        let uv = ocad_topoalgo::surface_to_uv(&own.surface, point).ok()?;
+        let center = point + own.normal(uv)? * reach;
+        let uv = ocad_topoalgo::surface_to_uv(&other.surface, center).ok()?;
+        let (foot, _, _) = other.partials(uv)?;
+        let gap = (center - foot).dot(&other.normal(uv)?) - reach;
+        let mut contacts = [point; 2];
+        contacts[1 - side] = foot;
+        Some((gap, Resting { center, contacts }))
     }
 
     /// The ball that touches `edge`, on one side of the chain, and the face on
@@ -468,18 +496,19 @@ impl Reader<'_> {
         } else {
             (geometry.range.1, geometry.range.0)
         };
+        let sides = if side == 0 {
+            [own, other]
+        } else {
+            [other, own]
+        };
         let at = |x: f64| {
             let point = geometry.curve.point(from + (to - from) * x).ok()?;
-            let uv = ocad_topoalgo::surface_to_uv(&own.surface, point).ok()?;
-            let center = point + own.normal(uv)? * reach;
-            let uv = ocad_topoalgo::surface_to_uv(&other.surface, center).ok()?;
-            let (foot, _, _) = other.partials(uv)?;
-            let gap = (center - foot).dot(&other.normal(uv)?) - reach;
-            let mut contacts = [point; 2];
-            contacts[1 - side] = foot;
-            Some((gap, Resting { center, contacts }))
+            self.ball_on(point, &sides, side, reach)
         };
         let (mut low, mut below) = (0.0, at(0.0)?.0);
+        if below.abs() <= 1.0e-12 * (1.0 + reach.abs()) {
+            return Some(at(0.0)?.1);
+        }
         let (mut nearest, sign) = ((0.0, below.abs()), below.signum());
         let passed = (1..=PARTS).find_map(|k| {
             let x = f64::from(k) / f64::from(PARTS);
@@ -568,26 +597,35 @@ impl Reader<'_> {
     /// section is.
     fn centres(&self, rim: &Rim, ends: [&Stop; 2], reach: f64) -> Option<Curve3> {
         // It starts from a ball between faces that cross.
-        if matches!(ends[0], Stop::Ball(_)) {
-            return through(&self.traced(rim, ends, reach, true)?);
+        if let Stop::Ball(ball) = ends[0] {
+            return through(&self.traced(rim, ball.center, ends[1], reach, true)?);
         }
-        let mut way = self.traced(rim, [ends[1], ends[0]], reach, false)?;
+        let between = || {
+            let (point, along) = rim.at(0.5)?;
+            ball_beside(&rim.sides, point, along, reach)
+        };
+        let (from, ahead) = match ends[1] {
+            Stop::Ball(ball) => (ball.center, None),
+            _ => {
+                let from = between()?;
+                (from, Some(self.traced(rim, from, ends[1], reach, true)?))
+            }
+        };
+        let mut way = self.traced(rim, from, ends[0], reach, false)?;
         way.reverse();
+        way.extend(ahead.into_iter().flatten().skip(1));
         through(&way)
     }
 
     fn traced(
         &self,
         rim: &Rim,
-        ends: [&Stop; 2],
+        from: Point3<f64>,
+        end: &Stop,
         reach: f64,
         ahead: bool,
     ) -> Option<Vec<Point3<f64>>> {
         const LIMIT: usize = 4096;
-        let Stop::Ball(start) = ends[0] else {
-            return None;
-        };
-        let from = start.center;
         let off = |q: Point3<f64>, side: usize| {
             let side = &rim.sides[side];
             let uv = ocad_topoalgo::surface_to_uv(&side.surface, q).ok()?;
@@ -598,12 +636,12 @@ impl Reader<'_> {
         let (_, along) = rim.at(if ahead { 0.0 } else { 1.0 })?;
         let mut way = if ahead { along } else { -along };
         let mut step = rim.length() / 64.0;
-        let to = ends[1].ball().map(|ball| ball.center);
+        let to = end.ball().map(|ball| ball.center);
         step = step.min(to.map_or(0.25 * reach.abs(), |to| (to - from).norm() / 16.0));
         let (mut q, mut passed) = (from, vec![from]);
         loop {
             let (a, b) = (off(q, 0)?.1, off(q, 1)?.1);
-            let there = match ends[1] {
+            let there = match end {
                 Stop::End(end) => {
                     let wall = end.wall.as_ref()?;
                     let middle = (a + b).try_normalize(1.0e-9)?;
@@ -652,7 +690,7 @@ impl Reader<'_> {
         rim: Rim,
         ends: [&Stop; 2],
         step: Step,
-        steps: &[Step],
+        (steps, slid): (&[Step], Option<EdgeId>),
         radius: f64,
         t: &Tolerances,
     ) -> Option<(Laid, [Option<Joint>; 2])> {
@@ -667,18 +705,19 @@ impl Reader<'_> {
         let rim = rim.led_by(centres)?;
         let mut strip = strip(&rim, Size::Ball(radius), t).ok()??;
         strip.on_tangents();
-        self.settled(strip, &rim, ends, step, steps, t)
+        self.settled(strip, &rim, ends, step, (steps, slid), t)
     }
 
     /// The strip of one step between its stops, and what an end face cuts it
-    /// off in. `None` where it leaves the step's faces or runs into an edge.
+    /// off in. `None` where it leaves the step's faces or runs into an edge
+    /// other than the one its ball has `slid` over.
     pub(super) fn settled(
         &self,
         strip: Strip,
         rim: &Rim,
         ends: [&Stop; 2],
         step: Step,
-        steps: &[Step],
+        (steps, slid): (&[Step], Option<EdgeId>),
         t: &Tolerances,
     ) -> Option<(Laid, [Option<Joint>; 2])> {
         // Of the ends, to the strip's own first and last contacts.
@@ -732,6 +771,7 @@ impl Reader<'_> {
                     .any(|vertex| ends.contains(vertex))
             });
             if !on_chain
+                && slid != Some(edge)
                 && setbacks::edge_points(self.body, edge)
                     .ok()?
                     .iter()

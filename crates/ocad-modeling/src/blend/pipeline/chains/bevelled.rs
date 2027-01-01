@@ -79,10 +79,7 @@ impl Reader<'_> {
             .map(|joint| match &places[joint] {
                 // Between stretches of one pair of faces any place serves.
                 Place::Cuts(cuts) if cuts.is_empty() => Some(0.0),
-                Place::Cuts(cuts) => {
-                    let vertex = course.vertex(self.body, joint)?;
-                    self.passed(&chain, joint, vertex, cuts, distances, t)
-                }
+                Place::Cuts(cuts) => self.passed(&chain, joint, cuts, distances, t),
                 Place::End(..) => Some(0.0),
                 Place::Tip => None,
             })
@@ -137,7 +134,7 @@ impl Reader<'_> {
             let ends = [k, (k + 1) % joints];
             let strip = strip(rim, size, t).ok()??;
             let between = ends.map(|joint| &stops[joint]);
-            let (made, cut) = self.settled(strip, rim, between, steps[k], steps, t)?;
+            let (made, cut) = self.settled(strip, rim, between, steps[k], (steps, None), t)?;
             laid.push(made);
             for (joint, cut) in ends.into_iter().zip(cut) {
                 if cut.is_some() {
@@ -170,14 +167,13 @@ impl Reader<'_> {
         &self,
         chain: &Chained,
         joint: usize,
-        vertex: VertexId,
         cuts: &[Cut],
         distances: [f64; 2],
         t: &Tolerances,
     ) -> Option<f64> {
         const PARTS: u32 = 256;
         let mut found: Option<f64> = None;
-        for &(edge, side) in cuts {
+        for &(edge, side, vertex) in cuts {
             let geometry = self.body.edge(edge).ok()?;
             let (from, to) = if self.body.topo().edge_start(edge) == Some(vertex) {
                 geometry.range

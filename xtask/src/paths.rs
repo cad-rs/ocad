@@ -525,6 +525,18 @@ const CORPUS: &[Case] = &[
         truth: Some(|| held(&OBROUND_POST_POINTS)),
     },
     Case {
+        name: "eave-onto-a-rim",
+        quick: true,
+        run: eave_onto_a_rim,
+        truth: Some(|| held(&EAVE_POINTS)),
+    },
+    Case {
+        name: "rounds-at-a-leaning-wall",
+        quick: false,
+        run: rounds_at_a_leaning_wall,
+        truth: Some(|| held(&leaning_wall_points())),
+    },
+    Case {
         name: "l-prism-all-edges",
         quick: true,
         run: l_prism_all_edges,
@@ -1193,6 +1205,90 @@ fn obround_post_chamfer(t: &Tolerances) -> Result<Answer, String> {
     let size = ocad_modeling::ChamferSpec::Symmetric(0.6);
     let made = built(ocad_modeling::chamfer(&solid, &[edge], size, t))?;
     classes(&made, &OBROUND_POST_POINTS, t)
+}
+
+/// A few hundredths on either side of the middle of the eave's round, under
+/// the slab's long side and at its outer end.
+const EAVE_POINTS: [([f64; 3], bool); 6] = [
+    ([4.0, -2.18, 2.84], true),
+    ([4.0, -2.23, 2.79], false),
+    ([4.0, 2.18, 2.84], true),
+    ([4.0, 2.23, 2.79], false),
+    ([10.18, 0.0, 2.84], true),
+    ([10.23, 0.0, 2.79], false),
+];
+
+/// An obround post under a slab that stands 0.9 past it, the slab's rim
+/// rounded by 0.4 and then the eave by 0.7, which reaches onto that.
+fn eave_onto_a_rim(t: &Tolerances) -> Result<Answer, String> {
+    let obround = |half: f64, z: f64, height: f64| {
+        let outline = vec![
+            segment([0.0, -half], [8.0, -half])?,
+            arc([8.0, 0.0], half, -FRAC_PI_2, PI)?,
+            segment([8.0, half], [0.0, half])?,
+            arc([0.0, 0.0], half, FRAC_PI_2, PI)?,
+        ];
+        Ok::<_, String>(placed(&extruded(vec![outline], height, t)?, [0.0, 0.0, z]))
+    };
+    let (post, slab) = (obround(2.0, 0.0, 4.0)?, obround(2.9, 3.0, 2.0)?);
+    let solid = ocad_modeling::boolean_with_builder(BoolOp::Fuse, &post, &slab, t);
+    let rimmed = round_at(&built(solid)?, [4.0, -2.9, 3.0], 0.4, t)?;
+    let made = round_at(&rimmed, [4.0, -2.0, 3.0], 0.7, t)?;
+    classes(&made, &EAVE_POINTS, t)
+}
+
+/// The slope, back from its foot, of a wall with a hole of radius 2 half sunk
+/// in it. The hole runs along the wall, its axis 1 before it.
+const LEANING: f64 = 0.14;
+
+/// The ways along that wall and out of it.
+fn leaning_ways() -> [Vector3<f64>; 2] {
+    [[0.0, LEANING, 1.0], [0.0, -1.0, LEANING]].map(|way| Vector3::from(way).normalize())
+}
+
+/// A few hundredths on either side of the middle of each round of 0.8, by the
+/// ball that touches the floor and the wall or the hole.
+fn leaning_wall_points() -> Vec<([f64; 3], bool)> {
+    let [up, out] = leaning_ways();
+    let ball = |foot: Vector3<f64>, way: Vector3<f64>| {
+        let center = foot + up * ((0.8 - foot.z) / up.z);
+        let past = (way - Vector3::z()).normalize();
+        [(0.77, true), (0.83, false)].map(|(far, solid)| ((center + past * far).into(), solid))
+    };
+    let mut points = Vec::new();
+    points.extend(ball(out * 3.8, -out));
+    for x in [-6.0, 6.0] {
+        points.extend(ball(Vector3::x() * x + out * 0.8, -out));
+    }
+    points
+}
+
+/// Both the wall's and the hole's edges on the floor rounded by 0.8.
+fn rounds_at_a_leaning_wall(t: &Tolerances) -> Result<Answer, String> {
+    let drawn = |plane: Plane, outline: Vec<Curve2>, height: f64| {
+        let way = plane.normal();
+        let profile = Profile::new(plane, vec![outline]);
+        let options = ocad_modeling::ExtrudeOptions::default();
+        built(ocad_modeling::extrude(&profile, way, height, &options, t))
+    };
+    let corners = [[-10.0, 0.0], [0.0, 0.0], [6.0 * LEANING, 6.0], [-10.0, 6.0]];
+    let outline = (0..4)
+        .map(|k| segment(corners[k], corners[(k + 1) % 4]))
+        .collect::<Result<Vec<_>, _>>()?;
+    let side = Plane::try_new(Point3::new(-10.0, 0.0, 0.0), Vector3::y(), Vector3::z());
+    let wall = drawn(built(side)?, outline, 20.0)?;
+    let [up, out] = leaning_ways();
+    let end = Plane::try_new(Point3::from(out - up), Vector3::x(), -out);
+    let hole = drawn(built(end)?, vec![arc([0.0, 0.0], 2.0, 0.0, TAU)?], 9.0)?;
+    let body = ocad_modeling::boolean_with_builder(BoolOp::Cut, &wall, &hole, t);
+    let body = built(body)?;
+    let mut edges = Vec::new();
+    for foot in [out * 3.0, Vector3::x() * -6.0, Vector3::x() * 6.0] {
+        let at = Point3::from(foot - up * (foot.z / up.z));
+        edges.push(built(ocad_topoalgo::edge_at(&body, at, 1.0e-6))?.ok_or("no edge there")?);
+    }
+    let made = built(ocad_modeling::fillet(&body, &edges, 0.8, t))?;
+    classes(&made, &leaning_wall_points(), t)
 }
 
 /// Beside the crowned bar's rounds of 1, the side edges' and, where they run on

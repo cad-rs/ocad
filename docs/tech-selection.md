@@ -4846,3 +4846,16 @@ solidcore, cadrs, scx, Workpiece, brepkit, vcad 因网络中断没有下载到, 
 - **光滑链上的倒角** (`chains/bevelled.rs`, 快路径 `smooth-chain-bevel`): 链从一张面走到相切的下一张面时, 每个截面取在与棱垂直的平面内, 两端各自落在当时所在的面上; 触点越过两面相切的线时, 条带在那里断开. 链上不切断任何面的顶点 (如球面的接缝端点) 照常取截面. 分段的做法照 springrep `blend/rolling.rs` 的 `Shape::Bevel`; 缝合与圆角链 (`chains/rolled.rs`) 共用.
 - **核对**: `seated_sections.rs` (环在喉部切开, 含 STEP 往返; 螺旋杆被直杆切, 体积恒等式), `folded_edges.rs` (零度棱的圆角与倒角对闭式), `chained_chamfers.rs` (球上长圆柱脚与长圆孔口, 截面端点由曲面方程独立求出, 97 处都落在实体表面上), `closing_offsets.rs`. 语料新增 `obround-post-chamfer`.
 - 全部 4575 例重跑, 通过 4507 (此前 4483), 24 例变好, 无退步.
+
+## 253. 球滑到相邻面上的圆角, 埋进墙里的圆角, 擦着样条面的棱 (2027-01-02)
+
+起因: 屋檐斜交圆边, 圆边下的屋檐, 斜墙旁的立柱与孔. 参考版本同 §251.
+
+- **半途滑到相切的下一张面** (`chains/slid.rs` 的 `try_slid`, 快路径 `sliding-round`): 球的触点越过两面相切的棱时, 条带在球正落在那条棱上的位置断开, 后一段在下一张面上滚; 端面沿被越过的棱续接, 面的回路重新首尾相接. 照 springrep `blend/rolling.rs` 的 `Slide`, `Cap`, `beyond`, `foot_at`.
+- **整圈落在更外面的面上** (`try_covering`, 同一快路径): 闭合链的球全程不碰旁边的平面, 那张平面整个消失, 条带直接接到再外一圈的面上. 以前 `along_planes` 把条带盖过整个外环而不报错, 现在退让.
+- **先并面再倒圆** (`blend/faces.rs` 的 `on_joined`): 早先的圆角留下共面共圆的碎片时, 先合并同域的面再试. 照 springrep `boolean/sew.rs` 的 `merge_same_domain` 与 `boolean/simplify.rs` 的 `merge_edges`.
+- **各自成实体的圆角** (`chains/sunk.rs`, 快路径 `sunk-rounds`): 棱端的其余各棱与它同向转折时, 每条棱的圆角单独做成闭合实体, 越过端点埋进墙里 (凸棱则伸到空中), 再逐个并入或切去. 照 springrep `blend/rolled_into.rs` 的 `blend`. 它的两道检查也照做: 触点要在实体的面上, 只有靠近埋入端处例外; 越过端点的每个球都要被墙挡住. 第一版漏了这两道检查, 又排在别的构造之前, 全套重跑时约 80 例退步 (接受了放不下的半径); 现在排在最后, 并且只在一般路径答 "不支持" 或给出的棱离开了面时才用. 差别: 它把整条光滑链作一段, 这里每条棱一段; 它另把埋入段切到墙的平面以内, 这里没有做, 墙比埋入段薄时退让与否全凭上述检查.
+- **结果的检查取到端点** (`blend.rs` 的 `leaves_its_faces`): 以前每条棱只查中间三点. 斜墙处旧的斜接在端点离开圆柱 1.4e-4 而不报错.
+- **棱擦着样条面** (`ef.rs` 的 `settled`): 棱与样条面相切时, 距离最小处很平, 靠比较距离定位会偏 4e-6. 现在由斜率为零定位, 凹陷深度在容差内的两个交点合为一个切点, 落在棱段外一点的夹回棱段. 照 springrep `boolean/csi.rs` 的 `settle`, `stationary` 与 `TOUCH`.
+- **核对**: `sliding_rounds.rs` (球由墙, 底面与圆边直接求出, 弧落在实体表面上; 整圈的体积对 Pappus 闭式), `sunk_rounds.rs` (直立圆柱: 每个水平截面是半平面与圆, 体积对积分; 斜圆柱: 由平面与圆柱求出的球, 弧落在实体表面上). 语料新增 `eave-onto-a-rim`, `rounds-at-a-leaning-wall`.
+- 代价: 斜墙一例要 11 至 20 秒 (12 例并行时), 慢在哪一步还没有查.

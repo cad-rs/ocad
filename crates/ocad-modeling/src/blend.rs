@@ -1251,6 +1251,9 @@ pub fn fillet(
     if result.as_ref().is_ok_and(|made| !leaves_its_faces(made)) {
         return result;
     }
+    // No other construction makes room for a ball that does not fit, or only
+    // just does.
+    let fits = matches!(result, Ok(_) | Err(BlendError::Unsupported(_)));
     let other = || {
         faces::swallowing(body, edges, radius, tolerances)
             .or_else(|| faces::over_rounds(body, edges, radius, tolerances))
@@ -1267,6 +1270,14 @@ pub fn fillet(
             .or_else(|| {
                 fast_path::attempt(PathId::PrismInStages, || {
                     stages::in_stages(body, edges, radius, tolerances)
+                })
+            })
+            .or_else(|| faces::on_joined(body, edges, radius, tolerances))
+            .or_else(|| {
+                fast_path::attempt(PathId::SunkRounds, || {
+                    fits.then(|| pipeline::try_sunk(body, edges, radius, tolerances))
+                        .flatten()
+                        .filter(|made| !leaves_its_faces(made))
                 })
             })
     };
@@ -2296,6 +2307,13 @@ fn blend_dispatch_with_plan(
     }) {
         return Ok(halves);
     }
+    if let BlendSpec::Fillet { radius } = spec
+        && let Some(covering) = fast_path::attempt(PathId::SlidingRound, || {
+            pipeline::try_covering(body, edges, radius, t)
+        })
+    {
+        return Ok(covering);
+    }
     if let Some(result) = pipeline::try_blend(body, edges, spec, plan, t)? {
         return Ok(result);
     }
@@ -2317,6 +2335,14 @@ fn blend_dispatch_with_plan(
         })
     {
         return Ok(rounded);
+    }
+    if declined
+        && let (BlendSpec::Fillet { radius }, &[edge]) = (spec, edges)
+        && let Some(slid) = fast_path::attempt(PathId::SlidingRound, || {
+            pipeline::try_slid(body, edge, radius, t)
+        })
+    {
+        return Ok(slid);
     }
     if declined
         && matches!(spec, BlendSpec::Chamfer(_))
@@ -2376,7 +2402,7 @@ fn leaves_its_faces(body: &Body) -> bool {
         };
         let (from, to) = geometry.range;
         !geometry.degenerated
-            && [0.3, 0.5, 0.8].iter().any(|part| {
+            && [0.0, 0.3, 0.5, 0.8, 1.0].iter().any(|part| {
                 let Ok(point) = geometry.curve.point(from + part * (to - from)) else {
                     return false;
                 };

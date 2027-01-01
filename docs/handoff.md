@@ -81,11 +81,17 @@
 - 整个在内的实体, 重合棱按实测距离合并, 空腔按有向体积判定, 射线与样条面不再漏交. `thread-runout-m12` 与 `sweeps-twisted` 全过.
 - 全部 4575 例重跑, 通过 4483, 未通过的由 95 降到 92, 无退步.
 
-## 本批 (§252)
+## 已推送 (§252), `2e6b1d9`
 
 - 交线的节点落在两张面上, 跨接缝的边界不再漏交, 光滑链上的倒角 (`chains/bevelled.rs`), 折成零度的棱, 偏移后消失的面.
 - 全部 4575 例重跑, 通过 4507, 未通过的由 92 降到 68: 24 例变好, 无退步.
-- 下一步: 屋檐斜交. 接触点在棱的半途滚到相切的下一张面上, 照 springrep `blend/rolling.rs` 的 `Slide` 在 `chains/rolled.rs` 里加一种半途的断点.
+
+## 本批 (§253)
+
+- 球滑到相邻面上的圆角 (`chains/slid.rs`), 埋进墙里的圆角 (`chains/sunk.rs`), 先并面再倒圆, 棱擦着样条面时的切点.
+- 全部 4575 例重跑, 通过 4518, 未通过的由 68 降到 57: 11 例变好, 无退步. 门禁已通过.
+- 教训: `sunk` 第一版漏了参考实现的检查, 又排在最前, 使约 80 例退步, 靠全套重跑才发现. 新构造要排在已有构造之后, 提交前必须跑全套.
+- 下一步: 圆角旁的倒角 (`beside-a-fillet-at-a-sharp-corner` 2 例) 与曲面对 (`surface-pair-matrix` 圆角 3 例, 倒角 1 例), 先读 springrep `blend/rolled_mixed.rs`; 斜墙圆角的耗时 (11 至 20 秒).
 
 ## 剩下的功能缺口 (圆角与倒角)
 
@@ -93,9 +99,9 @@
 |---|---|---|
 | `down-the-crease-of-two-earlier-rounds` | 2 | 套件自身的错误, 见上 |
 | `crowned-bar-on-a-hub` | 2 | 只宽一丝 (1e-5), 见 `tolerance-cases.md` |
-| `posts-on-a-ball` | 3 | 2 例是后来的切割漏交, 1 例半径须在转角前就缩小 |
-| `onto-an-earlier-round/prism`, `eave-askew-over-a-rounded-rim` | 3 + 3 | 另一条棱穿过圆角 |
-| `post-sunk-into-a-leaning-wall`, `post-hole-in-a-leaning-wall` | 2 + 2 | 斜墙: 两条带在折痕上高度不同, 斜接只会收于同一点 (`vertices.rs` 的 `mitre`) |
+| `posts-on-a-ball` | 2 | 1 例是后来的切割漏交, 1 例半径须在转角前就缩小 |
+| `beside-a-fillet-at-a-sharp-corner` (倒角) | 2 | 只支持直棱 |
+| `surface-pair-matrix` | 圆角 3, 倒角 1 | 环与圆柱, 锥形旋转面与球等; 圆角中 1 例是套件输入的问题 |
 
 其余多为缝隙类: `spline-walls-at-a-sharp-corner`, `rim-round-ending-at-a-cusp`, 以及 `helical-sweep`, `revolve`, `long-chains`.
 

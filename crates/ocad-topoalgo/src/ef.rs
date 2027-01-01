@@ -358,10 +358,90 @@ fn generic_edge_face_parts(
         }
         candidates.push((t, d, uv));
     }
-    candidates
+    let mut met: Vec<(f64, (f64, f64))> = candidates
         .into_iter()
-        .map(|(t, _, uv)| crossing_part(curve, surface, t, uv, tol))
+        .map(|(t, _, uv)| settled(curve, surface, (t, uv), (lo, hi), accept))
+        .collect();
+    met.sort_by(|a, b| a.0.total_cmp(&b.0));
+    met.dedup_by(|b, a| b.0 - a.0 <= 1.0e-9 * span);
+    met.into_iter()
+        .map(|(t, uv)| crossing_part(curve, surface, t, uv, tol))
         .collect()
+}
+
+/// A crossing moved to where the curve only touches the surface, if its dip
+/// past it there is within `accept`: rounding alone puts the crossings of so
+/// shallow a dip far from the touching point, and where the slope vanishes
+/// tells it better than any distance.
+fn settled(
+    curve: &Curve3,
+    surface: &Surface,
+    found: (f64, (f64, f64)),
+    (lo, hi): (f64, f64),
+    accept: f64,
+) -> (f64, (f64, f64)) {
+    const SHALLOW: f64 = 0.02;
+    let speed = curve.derivative(found.0).map_or(0.0, |way| way.norm());
+    if speed <= 1.0e-12 {
+        return found;
+    }
+    // The foot of the curve's point, its height over that, and the sine at
+    // which the curve rises.
+    let over = |t: f64, (mut u, mut v): (f64, f64)| {
+        let p = curve.point(t).ok()?;
+        for _ in 0..12 {
+            let (at, du, dv) = surface.point_and_derivatives_extended(u, v).ok()?;
+            let gap = p - at;
+            let (a, b, c) = (du.dot(&du), du.dot(&dv), dv.dot(&dv));
+            let det = a * c - b * b;
+            if det <= 1.0e-18 * a * c {
+                return None;
+            }
+            let (x, y) = (gap.dot(&du), gap.dot(&dv));
+            let step = ((c * x - b * y) / det, (a * y - b * x) / det);
+            (u, v) = (u + step.0, v + step.1);
+            if (du * step.0 + dv * step.1).norm() <= 1.0e-13 * (1.0 + p.coords.norm()) {
+                break;
+            }
+        }
+        let (at, du, dv) = surface.point_and_derivatives_extended(u, v).ok()?;
+        let normal = du.cross(&dv).try_normalize(f64::MIN_POSITIVE)?;
+        let rise = curve.derivative(t).ok()?.dot(&normal) / speed;
+        Some(((u, v), (p - at).dot(&normal), rise))
+    };
+    let touch = || {
+        let (mut uv, _, mut rise) = over(found.0, found.1)?;
+        if rise.abs() > SHALLOW {
+            return None;
+        }
+        let step = 1.0e-5 / speed;
+        let (mut t, mut height) = (found.0, 0.0);
+        for _ in 0..12 {
+            let (.., after) = over(t + step, uv)?;
+            let (.., before) = over(t - step, uv)?;
+            let bend = (after - before) / (2.0 * step);
+            // Along a straight run only rounding tells one place from another.
+            if bend.abs() <= 1.0e-4 * speed {
+                return None;
+            }
+            let moved = rise / bend;
+            t -= moved;
+            (uv, height, rise) = over(t, uv)?;
+            if moved.abs() * speed <= 1.0e-12 {
+                break;
+            }
+        }
+        // The range may end on the touching point, which rounding puts past it.
+        let within = t.clamp(lo, hi);
+        if within != t {
+            if (t - within).abs() * speed > accept {
+                return None;
+            }
+            (uv, height, _) = over(within, uv)?;
+        }
+        (height.abs() <= accept).then_some((within, uv))
+    };
+    touch().unwrap_or(found)
 }
 
 /// The part of a curve within the tolerance of a surface it goes through at
@@ -427,7 +507,23 @@ fn line_surface_parts(
         }
         roots.push((t, u, v));
     }
+    let carrier = Curve3::Line(line.clone());
+    for root in &mut roots {
+        let (t, (u, v)) = settled(
+            &carrier,
+            surface,
+            (root.0, (root.1, root.2)),
+            (lo, hi),
+            accept,
+        );
+        *root = (t, u, v);
+    }
     roots.sort_by(|a, b| a.0.total_cmp(&b.0));
+    roots.dedup_by(|b, a| {
+        b.0 - a.0 <= 1.0e-9 * span
+            && (b.1 - a.1).abs() <= 1.0e-8 * (1.0 + a.1.abs())
+            && (b.2 - a.2).abs() <= 1.0e-8 * (1.0 + a.2.abs())
+    });
     let dir = line.derivative();
     let mut parts = Vec::with_capacity(roots.len());
     for (t, u, v) in roots {

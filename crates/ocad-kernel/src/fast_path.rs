@@ -285,6 +285,13 @@ registry! {
     /// passes between curved faces, cut where its contacts cross from one face
     /// to the next (§252).
     SmoothChainBevel = "smooth-chain-bevel", Construction, on;
+    /// `ocad-modeling` `blend::pipeline`: a round whose ball slides off the
+    /// face beside its edge onto the next one, which touches it (§253).
+    SlidingRound = "sliding-round", Construction, on;
+    /// `ocad-modeling` `blend::pipeline`: rounds each made a solid of its own,
+    /// run on into the walls that close round its ends, and joined to the body
+    /// or cut from it one after another (§253).
+    SunkRounds = "sunk-rounds", Construction, on;
     /// `ocad-modeling` `blend::opened`: every edge of a convex polyhedron
     /// rounded by one ball, its corners of any number of edges, from the
     /// polyhedron its centre can reach (§226).
