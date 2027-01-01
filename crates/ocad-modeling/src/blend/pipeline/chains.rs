@@ -19,6 +19,8 @@
 
 mod rolled;
 
+pub(in crate::blend) use rolled::{Narrower, narrower};
+
 use super::assemble::{close, head, tail};
 use super::sections::{Arc, Size, arcs_strip};
 use super::*;
@@ -1058,7 +1060,7 @@ fn share_out(chain: &mut Chain, radii: &BTreeMap<EdgeId, f64>) -> Option<()> {
 
 /// Rounds `edges` where they run in chains round plane faces and at least one
 /// passes from wall to wall. `None` for any other request.
-pub(super) fn try_chains(
+pub(in crate::blend) fn try_chains(
     body: &Body,
     edges: &[EdgeId],
     radius: f64,
@@ -1447,7 +1449,7 @@ fn add_edges(
             continue;
         }
         // Both sections of a turn start in one point of the floor.
-        let turn = |k: &usize| chain.lost(*k);
+        let turn = |k: &usize| work.laid[*k].floor.is_none();
         let twin = (0..chain.pieces.len())
             .filter(turn)
             .map(|k| [false, true].map(|last| chain.joint_of(k, last)))

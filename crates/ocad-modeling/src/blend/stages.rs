@@ -17,10 +17,23 @@ pub(super) fn in_stages(
     if !whole || named.len() < 6 {
         return None;
     }
-    let caps = caps(body, &named)?;
+    // A block is a prism three ways, and may be too narrow for the ball in one.
+    caps(body, &named)
+        .into_iter()
+        .find_map(|caps| between(body, &named, caps, radius, t))
+}
+
+/// The prism between two caps.
+fn between(
+    body: &Body,
+    named: &BTreeSet<EdgeId>,
+    caps: [Cap; 2],
+    radius: f64,
+    t: &Tolerances,
+) -> Option<Body> {
     let beside = sides(body);
     let mut uprights = [Vec::new(), Vec::new()];
-    for &edge in &named {
+    for &edge in named {
         if !caps.iter().any(|(_, rim)| rim.contains(&edge)) {
             let convex = turns_out(body, edge, &beside)?;
             uprights[usize::from(convex)].push(middle_of(body, edge).ok()?);
@@ -64,9 +77,12 @@ fn outline(body: &Body, face: FaceId) -> Option<&[EdgeUse]> {
     }
 }
 
-/// Two plane faces with nothing in common whose outlines are named and hold
-/// every corner of the solid.
-fn caps(body: &Body, named: &BTreeSet<EdgeId>) -> Option<[(FaceId, BTreeSet<EdgeId>); 2]> {
+/// A plane face and its outline.
+type Cap = (FaceId, BTreeSet<EdgeId>);
+
+/// Every two plane faces with nothing in common whose outlines are named and
+/// hold every corner of the solid.
+fn caps(body: &Body, named: &BTreeSet<EdgeId>) -> Vec<[Cap; 2]> {
     let topo = body.topo();
     let ends = |rim: &BTreeSet<EdgeId>| -> BTreeSet<VertexId> {
         let both = |&edge: &EdgeId| [topo.edge_start(edge), topo.edge_end(edge)];
@@ -84,13 +100,13 @@ fn caps(body: &Body, named: &BTreeSet<EdgeId>) -> Option<[(FaceId, BTreeSet<Edge
         })
         .collect();
     let pairs = (0..rims.len()).flat_map(|a| (a + 1..rims.len()).map(move |b| (a, b)));
-    for (a, b) in pairs {
-        let ((one, rim_a, at_a), (two, rim_b, at_b)) = (&rims[a], &rims[b]);
-        if at_a.is_disjoint(at_b) && at_a.len() + at_b.len() == topo.len_vertices() {
-            return Some([(*one, rim_a.clone()), (*two, rim_b.clone())]);
-        }
-    }
-    None
+    pairs
+        .filter_map(|(a, b)| {
+            let ((one, rim_a, at_a), (two, rim_b, at_b)) = (&rims[a], &rims[b]);
+            let whole = at_a.is_disjoint(at_b) && at_a.len() + at_b.len() == topo.len_vertices();
+            whole.then(|| [(*one, rim_a.clone()), (*two, rim_b.clone())])
+        })
+        .collect()
 }
 
 /// Whether the loop's `k`th edge is named, or a named one runs on to it

@@ -82,7 +82,13 @@ impl Reader<'_> {
     /// ball of `radius`. `None` where it does not pass, or
     /// ends on more than one face.
     pub(super) fn rolled(&self, edge: EdgeId, radius: f64, t: &Tolerances) -> Option<Work> {
-        let course = self.course(edge)?;
+        // Where the ball only turns, its one contact is on the first side.
+        [false, true]
+            .into_iter()
+            .find_map(|swapped| self.rolled_along(self.course(edge, swapped)?, radius, t))
+    }
+
+    fn rolled_along(&self, course: Course, radius: f64, t: &Tolerances) -> Option<Work> {
         let (steps, places) = (&course.steps, &course.places);
         let n = steps.len();
         let joints = places.len();
@@ -210,10 +216,13 @@ impl Reader<'_> {
         })
     }
 
-    /// The chain through `edge`, both ways to its ends or once round.
-    fn course(&self, edge: EdgeId) -> Option<Course> {
-        let &[a, b] = &self.faces.get(&edge)?[..] else {
-            return None;
+    /// The chain through `edge`, both ways to its ends or once round,
+    /// with the edge's faces in either order.
+    fn course(&self, edge: EdgeId, swapped: bool) -> Option<Course> {
+        let [a, b] = match self.faces.get(&edge)?[..] {
+            [a, b] if swapped => [b, a],
+            [a, b] => [a, b],
+            _ => return None,
         };
         let mut uses = self.body.topo().face_loops(a)?.iter().flat_map(|l| &l.uses);
         let first = Step {
@@ -285,10 +294,26 @@ impl Reader<'_> {
         (self.fellow(b, step.sides[1]) == Some(across)).then_some(Place::End(across, [a, b]))
     }
 
+    /// [`Self::end_of`], the way square to the normals of the edge's faces: an
+    /// edge fitted to where they cross runs there less surely.
+    fn way_of(&self, use_: &EdgeUse, last: bool) -> Option<(Point3<f64>, Vector3<f64>)> {
+        let (point, along) = self.end_of(use_, last)?;
+        let way = || {
+            let &[a, b] = &self.faces.get(&use_.edge)?[..] else {
+                return None;
+            };
+            let across = self.outward(a, point)?.cross(&self.outward(b, point)?);
+            let way = across.try_normalize(1.0e-3)?;
+            let way = way * way.dot(&along).signum();
+            (way.angle(&along) < 1.0e-3).then_some(way)
+        };
+        Some((point, way().unwrap_or(along)))
+    }
+
     /// The step after one, or none where the chain ends, and what is between.
     fn ahead(&self, step: &Step) -> Option<(Option<Step>, Place)> {
         let vertex = head(self.body, &step.use_)?;
-        let (point, along) = self.end_of(&step.use_, true)?;
+        let (point, along) = self.way_of(&step.use_, true)?;
         let mut next: Option<Step> = None;
         let mut others = Vec::new();
         for &edge in self.around.get(&vertex)? {
@@ -301,7 +326,7 @@ impl Reader<'_> {
                 sense: Sense::from_bool(forward),
             };
             let runs_on = self
-                .end_of(&use_, false)
+                .way_of(&use_, false)
                 .is_some_and(|(_, way)| way.angle(&along) < SMOOTH);
             if !runs_on {
                 others.push(edge);
@@ -435,15 +460,41 @@ impl Reader<'_> {
             Some((gap, Resting { center, contacts }))
         };
         let (mut low, mut below) = (0.0, at(0.0)?.0);
-        let mut high = (1..=PARTS).find_map(|k| {
+        let (mut nearest, sign) = ((0.0, below.abs()), below.signum());
+        let passed = (1..=PARTS).find_map(|k| {
             let x = f64::from(k) / f64::from(PARTS);
             let gap = at(x)?.0;
             if gap * below <= 0.0 {
                 return Some(x);
             }
+            if gap.abs() < nearest.1 {
+                nearest = (x, gap.abs());
+            }
             (low, below) = (x, gap);
             None
-        })?;
+        });
+        // A ball that all but fills the other face fits on a short stretch.
+        let mut high = match passed {
+            Some(x) => x,
+            None => {
+                let part = 1.0 / f64::from(PARTS);
+                low = (nearest.0 - part).max(0.0);
+                let (mut from, mut to) = (low, (nearest.0 + part).min(1.0));
+                for _ in 0..80 {
+                    let third = (to - from) / 3.0;
+                    if at(from + third)?.0 * sign < at(to - third)?.0 * sign {
+                        to -= third;
+                    } else {
+                        from += third;
+                    }
+                }
+                let x = 0.5 * (from + to);
+                if at(x)?.0 * sign > 0.0 {
+                    return None;
+                }
+                x
+            }
+        };
         for _ in 0..80 {
             let middle = 0.5 * (low + high);
             if at(middle)?.0 * below > 0.0 {
@@ -456,8 +507,14 @@ impl Reader<'_> {
     }
 
     /// The part of a ball that touches a step's faces all along without going
-    /// anywhere.
-    fn turning(&self, [from, to]: [Resting; 2], convex: bool, radius: f64) -> Option<Laid> {
+    /// anywhere, or turns on one spot of the first.
+    fn turning(
+        &self,
+        [from, to]: [Resting; 2],
+        convex: bool,
+        radius: f64,
+        still: f64,
+    ) -> Option<Laid> {
         let center = nalgebra::center(&from.center, &to.center);
         let way = |p: Point3<f64>| (p - center).normalize();
         let rail = |side: usize| {
@@ -477,7 +534,11 @@ impl Reader<'_> {
         Some(Laid {
             surface: Surface::Sphere(ball),
             sense: convex,
-            floor: Some(rail(0)?),
+            floor: if (to.contacts[0] - from.contacts[0]).norm() > still {
+                Some(rail(0)?)
+            } else {
+                None
+            },
             wall: rail(1)?,
         })
     }
@@ -580,7 +641,7 @@ impl Reader<'_> {
         if let [Some(from), Some(to)] = ends.map(Stop::ball)
             && (to.center - from.center).norm() <= slack(t)
         {
-            let laid = self.turning([*from, *to], rim.convex, radius)?;
+            let laid = self.turning([*from, *to], rim.convex, radius, slack(t))?;
             return Some((laid, [None, None]));
         }
         let reach = if rim.convex { -radius } else { radius };
@@ -659,6 +720,98 @@ impl Reader<'_> {
         };
         rails.iter().all(|[a, b]| a < b).then_some((laid, cuts))
     }
+}
+
+/// Earlier rounds a chain runs on over whose radius its ball does not fit in.
+pub(in crate::blend) struct Narrower {
+    pub(in crate::blend) faces: BTreeSet<FaceId>,
+    pub(in crate::blend) radius: f64,
+    /// A point on each edge the ball does fit along.
+    pub(in crate::blend) wide: Vec<Point3<f64>>,
+    pub(in crate::blend) convex: bool,
+}
+
+/// The narrower rounds, all of one radius, between the steps of the chains
+/// through `edges`. `None` where there are none.
+pub(in crate::blend) fn narrower(
+    body: &Body,
+    edges: &[EdgeId],
+    radius: f64,
+    t: &Tolerances,
+) -> Option<Narrower> {
+    let reader = Reader::new(body)?;
+    let mut found: Option<(f64, bool)> = None;
+    let (mut faces, mut wide, mut seen) = (BTreeSet::new(), Vec::new(), BTreeSet::new());
+    for &edge in edges {
+        if seen.contains(&edge) {
+            continue;
+        }
+        let course = reader.course(edge, false)?;
+        for (k, step) in course.steps.iter().enumerate() {
+            seen.insert(step.use_.edge);
+            let geometry = body.edge(step.use_.edge).ok()?;
+            let middle = 0.5 * (geometry.range.0 + geometry.range.1);
+            let point = geometry.curve.point(middle).ok()?;
+            let inner = course.closed || (k > 0 && k + 1 < course.steps.len());
+            let along = geometry.curve.derivative(middle).ok()?;
+            let along = if step.use_.sense.is_forward() {
+                along
+            } else {
+                -along
+            };
+            let [a, b] = step.sides.map(|face| reader.outward(face, point));
+            let outs = [a?, b?];
+            let convex = outs[0].cross(&along).dot(&outs[1]) < 0.0;
+            let inward = if convex { -1.0 } else { 1.0 };
+            let tight = (0..2).filter(|_| inner).find_map(|side| {
+                let face = step.sides[side];
+                let own = round_at(body, face, point, outs[side] * inward, t)?;
+                (own + slack(t) < radius).then_some((face, own))
+            });
+            let Some((face, own)) = tight else {
+                wide.push(point);
+                continue;
+            };
+            let same =
+                |&(known, way): &(f64, bool)| way == convex && (known - own).abs() <= slack(t);
+            if !same(found.get_or_insert((own, convex))) {
+                return None;
+            }
+            faces.insert(face);
+        }
+    }
+    let (radius, convex) = found?;
+    Some(Narrower {
+        faces,
+        radius,
+        wide,
+        convex,
+    })
+}
+
+/// The radius of the round a face is, where the ball that made it lies
+/// `inward` of `point`.
+fn round_at(
+    body: &Body,
+    face: FaceId,
+    point: Point3<f64>,
+    inward: Vector3<f64>,
+    t: &Tolerances,
+) -> Option<f64> {
+    let (radius, off) = match &body.face(face).ok()?.surface {
+        Surface::Cylinder(wall) => {
+            let arm = point + inward * wall.radius() - wall.origin();
+            (wall.radius(), arm.cross(&wall.axis()).norm())
+        }
+        Surface::Torus(ring) => {
+            let arm = point + inward * ring.minor_radius() - ring.center();
+            let high = arm.dot(&ring.z_dir());
+            let level = (arm - ring.z_dir() * high).norm();
+            (ring.minor_radius(), high.hypot(level - ring.major_radius()))
+        }
+        _ => return None,
+    };
+    (off <= slack(t)).then_some(radius)
 }
 
 /// A smooth curve through the points, over `[0, 1]`.

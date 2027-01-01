@@ -493,6 +493,21 @@ const CORPUS: &[Case] = &[
         }),
     },
     Case {
+        name: "narrow-round-last",
+        quick: false,
+        run: narrow_round_last,
+        truth: Some(|| {
+            let class = |(_, inside): &([f64; 3], bool)| {
+                if *inside {
+                    ocad_topoalgo::PointClass::Inside as u8
+                } else {
+                    ocad_topoalgo::PointClass::Outside as u8
+                }
+            };
+            Truth::Classes(CROWNED_BAR_POINTS.iter().map(class).collect())
+        }),
+    },
+    Case {
         name: "l-prism-all-edges",
         quick: true,
         run: l_prism_all_edges,
@@ -1080,6 +1095,56 @@ fn l_prism(t: &Tolerances) -> Result<Body, String> {
 fn round_onto_round(t: &Tolerances) -> Result<Answer, String> {
     let one = round_at(&l_prism(t)?, [7.0, 6.0, 2.0], 1.8, t)?;
     round_at(&one, [10.0, 6.0, 2.0], 1.2, t).map(Answer::Body)
+}
+
+/// Beside the crowned bar's rounds of 1, the side edges' and, where they run on
+/// down it, the end's: what they take off, and what they leave.
+const CROWNED_BAR_POINTS: [([f64; 3], bool); 7] = [
+    ([7.0, 1.48, 5.05], false),
+    ([7.0, -1.48, 5.05], false),
+    ([13.98, 1.48, 1.0], false),
+    ([13.98, -1.48, 1.0], false),
+    ([13.5, 1.0, 1.0], true),
+    ([13.5, -1.0, 1.0], true),
+    ([13.7, 0.0, 5.0], true),
+];
+
+/// A bar whose top is a cylinder of 3, its end's top edge rounded by 0.8 and
+/// then its side edges by 1, which does not fit in that.
+fn narrow_round_last(t: &Tolerances) -> Result<Answer, String> {
+    let high = 2.5 + 6.75_f64.sqrt();
+    let turned = Rigid3::new(
+        Matrix3::new(0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0),
+        Vector3::new(-1.0, 0.0, 2.5),
+    );
+    let crown = ocad_build::transformed_body(&rod([0.0; 3], 3.0, 16.0)?, &turned);
+    let post = block([0.0, -1.5, 0.0], [14.0, 3.0, 7.0])?;
+    let top = built(ocad_modeling::boolean_with_builder(
+        BoolOp::Common,
+        &post,
+        &crown,
+        t,
+    ))?;
+    let foot = block([0.0, -1.5, 0.0], [14.0, 3.0, 2.5])?;
+    let bar = built(ocad_modeling::boolean_with_builder(
+        BoolOp::Fuse,
+        &top,
+        &foot,
+        t,
+    ))?;
+    let bar = round_at(&bar, [14.0, 0.0, 5.5], 0.8, t)?;
+    let sides = [1.5, -1.5].map(|y| {
+        let edge = ocad_topoalgo::edge_at(&bar, Point3::new(7.0, y, high), 1.0e-6);
+        built(edge)?.ok_or("no edge there".to_string())
+    });
+    let [one, two] = sides;
+    let made = built(ocad_modeling::fillet(&bar, &[one?, two?], 1.0, t))?;
+    let class = |(at, _): &([f64; 3], bool)| {
+        let class = ocad_topoalgo::classify_point(&made, SolidId(0), Point3::from(*at), t);
+        built(class).map(|class| class as u8)
+    };
+    let classes: Result<_, String> = CROWNED_BAR_POINTS.iter().map(class).collect();
+    classes.map(Answer::Classes)
 }
 
 /// Every edge of it rounded.

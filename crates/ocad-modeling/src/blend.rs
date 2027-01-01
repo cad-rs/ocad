@@ -51,6 +51,7 @@ use ocad_math::Tolerances;
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, ShellId, SolidId, VertexId};
 
 mod faces;
+mod narrow_last;
 mod onto_round;
 mod opened;
 mod pipeline;
@@ -1240,6 +1241,11 @@ pub fn fillet(
     }
     if let Some(ridden) = riding::try_riding(body, edges, radius, tolerances) {
         return Ok(ridden);
+    }
+    if let Some(made) = fast_path::attempt(PathId::NarrowRoundLast, || {
+        narrow_last::narrow_last(body, edges, radius, tolerances)
+    }) {
+        return Ok(made);
     }
     let result = fillet_on_faces(body, edges, radius, tolerances);
     if result.as_ref().is_ok_and(|made| !leaves_its_faces(made)) {
@@ -16482,12 +16488,19 @@ fn patch_rail_intersection(
     let scale = 1.0 + start_a.coords.norm();
     let contact_tol = 100.0 * tol.max(1.0e-7 * scale);
     let solve_from = |mut ta: f64, mut tb: f64| -> Option<(f64, f64, Point3<f64>)> {
+        // Near enough is taken only once it comes no nearer.
+        let mut best = contact_tol;
+        let mut found = None;
         for _ in 0..80 {
             let (pa, da) = curve_eval_extended(rail_a, range_a, ta).ok()?;
             let (pb, db) = curve_eval_extended(rail_b, range_b, tb).ok()?;
             let residual = pa - pb;
-            if residual.norm() <= contact_tol {
-                return Some((ta, tb, Point3::from(0.5 * (pa.coords + pb.coords))));
+            let miss = residual.norm();
+            if miss < best || (found.is_none() && miss <= best) {
+                best = miss;
+                found = Some((ta, tb, Point3::from(0.5 * (pa.coords + pb.coords))));
+            } else if found.is_some() {
+                return found;
             }
             let a = da.dot(&da);
             let b = -da.dot(&db);
@@ -16496,7 +16509,7 @@ fn patch_rail_intersection(
             let rhs1 = db.dot(&residual);
             let det = a * c - b * b;
             if !det.is_finite() || det.abs() <= 1.0e-18 * (a * c).max(1.0) {
-                return None;
+                return found;
             }
             let mut dta = (rhs0 * c - b * rhs1) / det;
             let mut dtb = (a * rhs1 - b * rhs0) / det;
@@ -16509,22 +16522,19 @@ fn patch_rail_intersection(
             ta += dta;
             tb += dtb;
             if !ta.is_finite() || !tb.is_finite() {
-                return None;
+                return found;
             }
             if ta < min_a.min(corner_a) - 0.5 || ta > max_a.max(corner_a) + 0.5 {
-                return None;
+                return found;
             }
             if tb < min_b.min(corner_b) - 0.5 || tb > max_b.max(corner_b) + 0.5 {
-                return None;
+                return found;
             }
             if dta.abs() + dtb.abs() <= 1.0e-13 {
                 break;
             }
         }
-        let (pa, _) = curve_eval_extended(rail_a, range_a, ta).ok()?;
-        let (pb, _) = curve_eval_extended(rail_b, range_b, tb).ok()?;
-        ((pa - pb).norm() <= contact_tol)
-            .then(|| (ta, tb, Point3::from(0.5 * (pa.coords + pb.coords))))
+        found
     };
     let mut candidates = Vec::new();
     if let Some(result) = solve_from(corner_a, corner_b) {
@@ -16633,12 +16643,19 @@ fn patch_rail_side_contact(
         .map(|(parameter, _)| *parameter)
         .fold(f64::NEG_INFINITY, f64::max);
     let solve_from = |mut u: f64, mut v: f64| -> Option<(f64, f64, Point3<f64>)> {
+        // Near enough is taken only once it comes no nearer.
+        let mut best = contact_tol;
+        let mut found = None;
         for _ in 0..80 {
             let (rail_point, rail_derivative) = curve_eval_extended(rail, rail_range, u).ok()?;
             let (side_point, side_derivative) = curve_eval_extended(side, side_range, v).ok()?;
             let residual = rail_point - side_point;
-            if residual.norm() <= contact_tol {
-                return Some((u, v, side_point));
+            let miss = residual.norm();
+            if miss < best || (found.is_none() && miss <= best) {
+                best = miss;
+                found = Some((u, v, side_point));
+            } else if found.is_some() {
+                return found;
             }
             let a = rail_derivative.dot(&rail_derivative);
             let b = -rail_derivative.dot(&side_derivative);
@@ -16647,7 +16664,7 @@ fn patch_rail_side_contact(
             let rhs1 = side_derivative.dot(&residual);
             let det = a * c - b * b;
             if !det.is_finite() || det.abs() <= 1.0e-18 * (a * c).max(1.0) {
-                return None;
+                return found;
             }
             let mut du = (rhs0 * c - b * rhs1) / det;
             let mut dv = (a * rhs1 - b * rhs0) / det;
@@ -16665,18 +16682,16 @@ fn patch_rail_side_contact(
             u += du;
             v += dv;
             if !u.is_finite() || !v.is_finite() {
-                return None;
+                return found;
             }
             if u < rail_lo - 0.5 || u > rail_hi + 0.5 || v < side_lo - 0.1 || v > side_hi + 0.1 {
-                return None;
+                return found;
             }
             if du.abs() + dv.abs() <= 1.0e-13 {
                 break;
             }
         }
-        let (rail_point, _) = curve_eval_extended(rail, rail_range, u).ok()?;
-        let (side_point, _) = curve_eval_extended(side, side_range, v).ok()?;
-        ((rail_point - side_point).norm() <= contact_tol).then_some((u, v, side_point))
+        found
     };
     let mut candidates = Vec::new();
     if let Some(result) = solve_from(rail_near, side_vertex_t) {

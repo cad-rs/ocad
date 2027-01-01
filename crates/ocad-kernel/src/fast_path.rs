@@ -292,6 +292,10 @@ registry! {
     /// not, with concave uprights: those rounded first, then the convex
     /// ones, then the loops round its caps (§233).
     PrismInStages = "prism-in-stages", Construction, on;
+    /// `ocad-modeling` `blend::narrow_last`: a round whose chain runs on over
+    /// an earlier, narrower one that its ball does not fit in: that one taken
+    /// off, and made again last (§240).
+    NarrowRoundLast = "narrow-round-last", Construction, on;
     /// `ocad-modeling` `blend::swallowed`: a solid blended without its
     /// voids, which are cut out again, or without the holes the blend takes
     /// off whole (§233).
