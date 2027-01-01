@@ -4,6 +4,7 @@ use super::*;
 
 /// A chain of edges between two faces, smooth along its run: closed, so a
 /// strip along it has no ends, or run from one end face to another.
+#[derive(Clone)]
 pub(super) struct Rim {
     pub pieces: Vec<Piece>,
     /// What stops it at its start and at its end; nothing where it closes.
@@ -166,6 +167,7 @@ pub(super) fn beyond(surface: &Surface, outward: f64, p: Point3<f64>) -> Option<
 }
 
 /// One edge of a rim, its arc length measured panel by panel.
+#[derive(Clone)]
 pub(super) struct Piece {
     pub edge: EdgeId,
     curve: Curve3,
@@ -178,6 +180,7 @@ pub(super) struct Piece {
 
 /// A seam of one side's face that ends on the rim. The rail crosses it, and
 /// the result keeps it up to there.
+#[derive(Clone)]
 pub(super) struct Spoke {
     pub side: usize,
     pub edge: EdgeId,
@@ -187,6 +190,7 @@ pub(super) struct Spoke {
 }
 
 /// One of a rim's two faces.
+#[derive(Clone)]
 pub(super) struct Side {
     pub face: FaceId,
     pub surface: Surface,
@@ -197,6 +201,12 @@ pub(super) struct Side {
 }
 
 impl Side {
+    /// The point of the surface nearest `point`.
+    pub(super) fn at_foot(&self, point: Point3<f64>) -> Option<Point3<f64>> {
+        let (u, v) = ocad_topoalgo::surface_to_uv(&self.surface, point).ok()?;
+        self.surface.point(u, v).ok()
+    }
+
     pub fn normal(&self, uv: (f64, f64)) -> Option<Vector3<f64>> {
         let (_, du, dv) = self.partials(uv)?;
         Some(du.cross(&dv).try_normalize(1.0e-12)? * self.outward)
@@ -371,6 +381,23 @@ impl Rim {
             length,
         };
         rim.convex = convexity(&rim, t)?;
+        Some(rim)
+    }
+
+    /// The edges of `runs`, single stretches that run smoothly one into the
+    /// next, as one edge between the faces of the `home` one of them.
+    pub fn joined(runs: &[&Rim], home: usize) -> Option<Rim> {
+        let mut rim = (*runs.get(home)?).clone();
+        rim.pieces.clear();
+        let mut length = 0.0;
+        for run in runs {
+            let piece = run.pieces.first()?;
+            let (curve, range) = (piece.curve.clone(), piece.range);
+            let piece = Piece::new(piece.edge, curve, range, piece.forward, length)?;
+            length = piece.end();
+            rim.pieces.push(piece);
+        }
+        rim.length = length;
         Some(rim)
     }
 
@@ -989,8 +1016,8 @@ fn run_on(curve: &Curve3) -> Curve3 {
     }
 }
 
-/// Whether the rim is convex, or `None` where its faces meet smoothly or it
-/// turns from convex to concave.
+/// Whether the rim is convex, or `None` where its faces run smoothly into
+/// each other or it turns from convex to concave.
 fn convexity(rim: &Rim, t: &Tolerances) -> Option<bool> {
     const SAMPLES: usize = 24;
     let mut convex = None;
@@ -998,8 +1025,23 @@ fn convexity(rim: &Rim, t: &Tolerances) -> Option<bool> {
         let (point, tangent) = rim.at(k as f64 / SAMPLES as f64)?;
         let into = rim.toward_face(0, point, tangent)?;
         let uv = ocad_topoalgo::surface_to_uv(&rim.sides[1].surface, point).ok()?;
-        let rise = into.dot(&rim.sides[1].normal(uv)?);
-        if rise.abs() <= t.angular.max(1.0e-6) || convex.is_some_and(|c| c != (rise < 0.0)) {
+        let normal = rim.sides[1].normal(uv)?;
+        let mut rise = into.dot(&normal);
+        if rise.abs() <= t.angular.max(1.0e-6) {
+            // Folded back on each other, one face leaves the other at once
+            // though they are tangent: the side it takes tells.
+            let back = rim.toward_face(1, point, tangent)?;
+            if into.dot(&back) <= 0.0 {
+                return None;
+            }
+            let step = 1.0e-2 * rim.length;
+            let out = rim.sides[0].at_foot(point + into * step)?;
+            rise = beyond(&rim.sides[1].surface, rim.sides[1].outward, out)?;
+            if rise.abs() <= t.linear {
+                return None;
+            }
+        }
+        if convex.is_some_and(|c| c != (rise < 0.0)) {
             return None;
         }
         convex = Some(rise < 0.0);

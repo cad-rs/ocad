@@ -281,6 +281,10 @@ registry! {
     /// `ocad-modeling` `blend::pipeline`: a smooth chain round a plane face
     /// rounded by cylinders, tori, balls and pipes, wall by wall (§210).
     SmoothChainRound = "smooth-chain-round", Construction, on;
+    /// `ocad-modeling` `blend::pipeline`: a chamfer along a smooth chain that
+    /// passes between curved faces, cut where its contacts cross from one face
+    /// to the next (§252).
+    SmoothChainBevel = "smooth-chain-bevel", Construction, on;
     /// `ocad-modeling` `blend::opened`: every edge of a convex polyhedron
     /// rounded by one ball, its corners of any number of edges, from the
     /// polyhedron its centre can reach (§226).

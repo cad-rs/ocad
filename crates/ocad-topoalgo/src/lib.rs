@@ -27,6 +27,7 @@ pub mod projection;
 pub mod query;
 pub mod resolution;
 mod ruled;
+mod seated;
 pub mod shrink;
 mod turned;
 

@@ -42,6 +42,10 @@ pub(super) fn offset_closing(
         };
         (made.topo().len_solids() == 1 && volume_of(&made, t).ok()? > 0.0).then_some(made)
     };
+    // A section run on drops the pieces that close by itself.
+    if let Some(made) = super::revolved::sharp_revolved(body, &moves, t) {
+        return Some(made);
+    }
     let mut closed = Vec::new();
     for (&face, &d) in &moves {
         if closes(body, face, d, t)? {
@@ -52,9 +56,8 @@ pub(super) fn offset_closing(
         let (left, moves) = without(body, &closed, &moves, t)?;
         return plain(&left, &moves).or_else(|| in_groups(&left, &moves, &plain, t));
     }
-    let kept = super::revolved::sharp_revolved(body, &moves, t)
-        .or_else(|| put_on_offsets(body, &moves, options, t));
-    kept.or_else(|| in_groups(body, &moves, &plain, t))
+    put_on_offsets(body, &moves, options, t)
+        .or_else(|| in_groups(body, &moves, &plain, t))
         .or_else(|| {
             let faces = body.topo().len_faces() as u32;
             (0..faces.min(TRIED)).map(FaceId).find_map(|face| {

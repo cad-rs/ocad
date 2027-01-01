@@ -149,7 +149,12 @@ impl Strip {
     /// strip, with that place.
     pub fn outward(&self, convex: bool) -> Option<(f64, Vector3<f64>)> {
         let station = &self.stations[self.stations.len() / 2];
-        let out = self.surface.point(station.x, 0.5).ok()? - station.center;
+        let out = if self.flat {
+            let [a, b] = station.contacts;
+            station.edge_point - nalgebra::center(&a, &b)
+        } else {
+            self.surface.point(station.x, 0.5).ok()? - station.center
+        };
         Some((station.x, if convex { out } else { -out }))
     }
 
@@ -559,7 +564,8 @@ fn opening(rim: &Rim, size: Size, start: f64) -> Option<[(f64, f64); 2]> {
         Size::Tapered(_) => return None,
         Size::Ball(radius) | Size::Smooth { offset: radius, .. } => {
             let half = 0.5 * into[0].dot(&into[1]).clamp(-1.0, 1.0).acos();
-            [radius / half.tan().max(1.0e-3); 2]
+            let straight = radius / half.tan().max(1.0e-3);
+            [folded_reach(rim, point, into, radius, straight).unwrap_or(straight); 2]
         }
     };
     let uv = |side: usize| {
@@ -568,10 +574,50 @@ fn opening(rim: &Rim, size: Size, start: f64) -> Option<[(f64, f64); 2]> {
     Some([uv(0)?, uv(1)?])
 }
 
+/// How far from an edge whose faces fold back on each other a ball touches
+/// them: about where they stand its breadth apart. `None` where that is
+/// farther than `straight`, as between the tangent planes.
+fn folded_reach(
+    rim: &Rim,
+    point: Point3<f64>,
+    into: [Vector3<f64>; 2],
+    radius: f64,
+    straight: f64,
+) -> Option<f64> {
+    if into[0].dot(&into[1]) < 0.99 {
+        return None;
+    }
+    let gap = |far: f64| {
+        let feet = [0, 1].map(|side| rim.sides[side].at_foot(point + into[side] * far));
+        feet[0].zip(feet[1]).map(|(a, b)| (a - b).norm())
+    };
+    let (mut near, mut far) = (0.0, radius);
+    while gap(far)? < 2.0 * radius {
+        (near, far) = (far, 1.5 * far);
+        if far > straight {
+            return None;
+        }
+    }
+    for _ in 0..20 {
+        let middle = 0.5 * (near + far);
+        if gap(middle)? < 2.0 * radius {
+            near = middle;
+        } else {
+            far = middle;
+        }
+    }
+    Some(far)
+}
+
 fn between(a: &Station, b: &Station, x: f64) -> [(f64, f64); 2] {
     let f = (x - a.x) / (b.x - a.x);
     let mix = |p: (f64, f64), q: (f64, f64)| (p.0 + (q.0 - p.0) * f, p.1 + (q.1 - p.1) * f);
     [mix(a.uv[0], b.uv[0]), mix(a.uv[1], b.uv[1])]
+}
+
+/// The contacts of the section at `x`.
+pub(super) fn contacts_at(rim: &Rim, size: Size, x: f64) -> Option<[Point3<f64>; 2]> {
+    solve(rim, size, 0.0, x, opening(rim, size, x)?).map(|station| station.contacts)
 }
 
 /// The section `x` turns past `start`, by Newton from `seed`.

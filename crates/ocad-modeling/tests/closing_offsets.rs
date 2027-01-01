@@ -64,6 +64,23 @@ fn rounds_that_close_leave_sharp_corners() {
     close(offset(&rounded, -1.0, |_| true), 7.0 * 5.0 * 3.0);
 }
 
+/// A stem on a foot with a round at its root, grown by more than the round.
+#[test]
+fn a_root_round_closes_as_its_stem_grows() {
+    let (foot, stem, round, by) = (7.0, 2.5, 1.5, 2.0);
+    let low = prim::cylinder_solid(foot, 3.0).unwrap();
+    let high = prim::cylinder_solid(stem, 9.0).unwrap();
+    let plain = boolean_with_builder(BoolOp::Fuse, &low, &high, &TOL).unwrap();
+    let root = Point3::new(0.0, stem, 3.0);
+    let root = ocad_topoalgo::edge_at(&plain, root, 1.0e-6)
+        .unwrap()
+        .unwrap();
+    let rounded = ocad_modeling::fillet(&plain, &[root], round, &TOL).unwrap();
+    let (foot, stem) = (foot + by, stem + by);
+    let want = PI * (foot * foot * (3.0 + 2.0 * by) + stem * stem * 6.0);
+    close(offset(&rounded, by, |_| true), want);
+}
+
 /// A hole's wall faces its axis: moved inward it widens, even by its own
 /// radius or more.
 #[test]

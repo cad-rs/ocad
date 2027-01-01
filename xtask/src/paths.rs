@@ -516,16 +516,13 @@ const CORPUS: &[Case] = &[
         name: "narrow-round-last",
         quick: false,
         run: narrow_round_last,
-        truth: Some(|| {
-            let class = |(_, inside): &([f64; 3], bool)| {
-                if *inside {
-                    ocad_topoalgo::PointClass::Inside as u8
-                } else {
-                    ocad_topoalgo::PointClass::Outside as u8
-                }
-            };
-            Truth::Classes(CROWNED_BAR_POINTS.iter().map(class).collect())
-        }),
+        truth: Some(|| held(&CROWNED_BAR_POINTS)),
+    },
+    Case {
+        name: "obround-post-chamfer",
+        quick: false,
+        run: obround_post_chamfer,
+        truth: Some(|| held(&OBROUND_POST_POINTS)),
     },
     Case {
         name: "l-prism-all-edges",
@@ -1147,6 +1144,57 @@ fn round_onto_round(t: &Tolerances) -> Result<Answer, String> {
     round_at(&one, [10.0, 6.0, 2.0], 1.2, t).map(Answer::Body)
 }
 
+/// Whether each of the points lies in the solid.
+fn held(points: &[([f64; 3], bool)]) -> Truth {
+    let class = |(_, inside): &([f64; 3], bool)| {
+        if *inside {
+            ocad_topoalgo::PointClass::Inside as u8
+        } else {
+            ocad_topoalgo::PointClass::Outside as u8
+        }
+    };
+    Truth::Classes(points.iter().map(class).collect())
+}
+
+fn classes(body: &Body, points: &[([f64; 3], bool)], t: &Tolerances) -> Result<Answer, String> {
+    let class = |(at, _): &([f64; 3], bool)| {
+        let class = ocad_topoalgo::classify_point(body, SolidId(0), Point3::from(*at), t);
+        built(class).map(|class| class as u8)
+    };
+    let classes: Result<_, String> = points.iter().map(class).collect();
+    classes.map(Answer::Classes)
+}
+
+/// A few hundredths on either side of the middle of the chamfer's section,
+/// beside the post and at its outer end.
+const OBROUND_POST_POINTS: [([f64; 3], bool); 6] = [
+    ([6.09, 1.78, 19.25], true),
+    ([6.09, 1.82, 19.31], false),
+    ([6.09, -1.78, 19.25], true),
+    ([6.09, -1.82, 19.31], false),
+    ([10.73, 0.0, 17.14], true),
+    ([10.78, 0.0, 17.19], false),
+];
+
+/// An obround post on a ball of 20, its foot chamfered by 0.6.
+fn obround_post_chamfer(t: &Tolerances) -> Result<Answer, String> {
+    let outline = vec![
+        segment([3.0, -1.5], [9.0, -1.5])?,
+        arc([9.0, 0.0], 1.5, -FRAC_PI_2, PI)?,
+        segment([9.0, 1.5], [3.0, 1.5])?,
+        arc([3.0, 0.0], 1.5, FRAC_PI_2, PI)?,
+    ];
+    let post = extruded(vec![outline], 30.0, t)?;
+    let ball = built(ocad_build::prim::sphere_solid(20.0))?;
+    let solid = ocad_modeling::boolean_with_builder(BoolOp::Fuse, &ball, &post, t);
+    let solid = built(solid)?;
+    let foot = Point3::new(6.0, 1.5, (400.0_f64 - 36.0 - 2.25).sqrt());
+    let edge = built(ocad_topoalgo::edge_at(&solid, foot, 1.0e-6))?.ok_or("no edge there")?;
+    let size = ocad_modeling::ChamferSpec::Symmetric(0.6);
+    let made = built(ocad_modeling::chamfer(&solid, &[edge], size, t))?;
+    classes(&made, &OBROUND_POST_POINTS, t)
+}
+
 /// Beside the crowned bar's rounds of 1, the side edges' and, where they run on
 /// down it, the end's: what they take off, and what they leave.
 const CROWNED_BAR_POINTS: [([f64; 3], bool); 7] = [
@@ -1189,12 +1237,7 @@ fn narrow_round_last(t: &Tolerances) -> Result<Answer, String> {
     });
     let [one, two] = sides;
     let made = built(ocad_modeling::fillet(&bar, &[one?, two?], 1.0, t))?;
-    let class = |(at, _): &([f64; 3], bool)| {
-        let class = ocad_topoalgo::classify_point(&made, SolidId(0), Point3::from(*at), t);
-        built(class).map(|class| class as u8)
-    };
-    let classes: Result<_, String> = CROWNED_BAR_POINTS.iter().map(class).collect();
-    classes.map(Answer::Classes)
+    classes(&made, &CROWNED_BAR_POINTS, t)
 }
 
 /// Every edge of it rounded.

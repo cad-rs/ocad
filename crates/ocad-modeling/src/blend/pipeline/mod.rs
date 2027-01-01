@@ -41,7 +41,7 @@ mod setbacks;
 mod unfit;
 mod vertices;
 
-pub(super) use chains::{Narrower, narrower, try_chains, try_sized};
+pub(super) use chains::{Narrower, narrower, try_bevelled, try_chains, try_sized};
 pub(super) use seams::reseamed;
 
 /// Blends `edges` through the stages, or `None` where one does not cover

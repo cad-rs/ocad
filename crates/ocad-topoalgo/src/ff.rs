@@ -666,6 +666,14 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
                     if passes(pv, |uv| uv.1) {
                         (bb.2, bb.3) = (v0, v1);
                     }
+                    for (axis, period, sides) in [(0, pu, (u0, u1)), (1, pv, (v0, v1))] {
+                        if period > 0.0 {
+                            boundary_arcs = boundary_arcs
+                                .iter()
+                                .flat_map(|arc| parted_at_seam(arc, axis, sides))
+                                .collect();
+                        }
+                    }
                 }
                 (bb.0, bb.1, bb.2, bb.3)
             };
@@ -682,6 +690,44 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
             })
         }
     }
+}
+
+/// An edge's samples on a surface that closes on itself between `sides` of a
+/// parameter, in parts that do not pass the seam. A sample on the seam reads
+/// as either side of it, and a line from there to the next sample would cross
+/// the whole surface.
+fn parted_at_seam(arc: &[(f64, f64)], axis: usize, (lo, hi): (f64, f64)) -> Vec<Vec<(f64, f64)>> {
+    let period = hi - lo;
+    let read = |at: (f64, f64)| [at.0, at.1];
+    let mut parts = Vec::new();
+    let mut part: Vec<(f64, f64)> = Vec::with_capacity(arc.len());
+    for &sample in arc {
+        if let Some(&last) = part.last() {
+            let (a, b) = (read(last), read(sample));
+            let step = b[axis] - a[axis];
+            if step.abs() > 0.5 * period {
+                let (leaves, enters) = if step < 0.0 { (hi, lo) } else { (lo, hi) };
+                let whole = step - period * step.signum();
+                let share = if whole == 0.0 {
+                    0.0
+                } else {
+                    ((leaves - a[axis]) / whole).clamp(0.0, 1.0)
+                };
+                let on = |side: f64| {
+                    let mut at = a;
+                    at[axis] = side;
+                    at[1 - axis] += share * (b[1 - axis] - a[1 - axis]);
+                    (at[0], at[1])
+                };
+                part.push(on(leaves));
+                parts.push(std::mem::replace(&mut part, vec![on(enters)]));
+            }
+        }
+        part.push(sample);
+    }
+    parts.push(part);
+    parts.retain(|part| part.windows(2).any(|pair| pair[0] != pair[1]));
+    parts
 }
 
 /// The UV window of a torus face: both torus axes are periodic, so the
@@ -1917,9 +1963,14 @@ fn spline_section_curves(
     let eps_uv = 1.0e-7f64.max(my_tol * 0.5);
     let mut curves = Vec::new();
     for sc in &source_curves {
-        let Some(fc) = ff_curve_of(sc) else {
+        let Some(mut fc) = ff_curve_of(sc) else {
             continue;
         };
+        if let FfCurve::Spline(fit) = &mut fc {
+            if let Some(better) = crate::seated::seated(fit, surface1, surface2) {
+                *fit = better;
+            }
+        }
         if fc.param_range(world).is_none() {
             continue;
         }
@@ -2483,6 +2534,11 @@ pub(crate) fn run_ff(engine: &mut SplitEngine) {
             let Some(mut fc) = ff_curve_of(sc) else {
                 continue;
             };
+            if let FfCurve::Spline(fit) = &mut fc {
+                if marched && let Some(better) = crate::seated::seated(fit, &surface1, &surface2) {
+                    *fit = better;
+                }
+            }
             if plane_pair && plane_line_rejected_by_boundary(&fc, &d1, &d2, my_tol) {
                 continue;
             }
@@ -2612,6 +2668,21 @@ mod tests {
             (actual - expected).abs() <= expected.abs() * 1.0e-12,
             "resolution {actual:e} != reference {expected:e}"
         );
+    }
+
+    #[test]
+    fn samples_part_where_they_pass_a_seam() {
+        let sides = (0.0, 1.0);
+        let from_the_seam = [(0.0, 0.0), (0.98, 0.1), (0.95, 0.2)];
+        let parts = parted_at_seam(&from_the_seam, 0, sides);
+        assert_eq!(parts, [vec![(1.0, 0.0), (0.98, 0.1), (0.95, 0.2)]]);
+        let over_it = [(0.9, 0.0), (0.97, 0.1), (0.01, 0.2), (0.1, 0.3)];
+        let parts = parted_at_seam(&over_it, 0, sides);
+        let ends = parts.iter().map(|part| (part[0].0, part[part.len() - 1].0));
+        assert_eq!(ends.collect::<Vec<_>>(), [(0.9, 1.0), (0.0, 0.1)]);
+        assert!((parts[0][2].1 - 0.175).abs() < 1.0e-12);
+        let along_it = [(1.0, 0.0), (1.0, 0.1), (1.0, 0.2)];
+        assert_eq!(parted_at_seam(&along_it, 0, sides), [along_it.to_vec()]);
     }
 
     #[test]

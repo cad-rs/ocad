@@ -2318,6 +2318,14 @@ fn blend_dispatch_with_plan(
     {
         return Ok(rounded);
     }
+    if declined
+        && matches!(spec, BlendSpec::Chamfer(_))
+        && let Some(bevelled) = fast_path::attempt(PathId::SmoothChainBevel, || {
+            pipeline::try_bevelled(body, edges, spec, plan, t)
+        })
+    {
+        return Ok(bevelled);
+    }
     if (overrun || declined)
         && let Ok(Some(open)) = pipeline::try_open(body, edges, spec, plan, t)
     {

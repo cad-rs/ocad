@@ -8,7 +8,7 @@
 
 use super::super::assemble::{head, tail};
 use super::super::classify::{End, Rim, Side, Wall};
-use super::super::sections::{Size, strip};
+use super::super::sections::{Size, Strip, strip};
 use super::super::vertices::cut as cut_at;
 use super::*;
 
@@ -36,14 +36,14 @@ pub(super) enum Place {
 }
 
 /// The chain, with the places its steps start at and, if open, its last end.
-struct Course {
-    steps: Vec<Step>,
-    places: Vec<Place>,
-    closed: bool,
+pub(super) struct Course {
+    pub(super) steps: Vec<Step>,
+    pub(super) places: Vec<Place>,
+    pub(super) closed: bool,
 }
 
 impl Course {
-    fn vertex(&self, body: &Body, joint: usize) -> Option<VertexId> {
+    pub(super) fn vertex(&self, body: &Body, joint: usize) -> Option<VertexId> {
         match self.steps.get(joint) {
             Some(step) => tail(body, &step.use_),
             None => head(body, &self.steps.last()?.use_),
@@ -164,12 +164,31 @@ impl Reader<'_> {
                 }
             }
         }
+        self.gathered(&course, &resting, (laid, met), convex, radius, t, |ball| {
+            arc_of(ball, radius)
+        })
+    }
+
+    /// The chain with its strips `laid`, and the joints `met` where a face
+    /// cuts it off; `section` is what two strips meet in.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn gathered(
+        &self,
+        course: &Course,
+        stops: &[Stop],
+        (laid, mut met): (Vec<Laid>, Vec<Option<Joint>>),
+        convex: bool,
+        size: f64,
+        t: &Tolerances,
+        section: impl Fn(&Resting) -> Option<Joint>,
+    ) -> Option<Work> {
+        let (steps, places) = (&course.steps, &course.places);
         let mut cut = Vec::new();
-        for (k, (place, stop)) in places.iter().zip(&resting).enumerate() {
+        for (k, (place, stop)) in places.iter().zip(stops).enumerate() {
             let vertex = course.vertex(self.body, k)?;
             match (place, stop) {
                 (Place::Cuts(cuts), Stop::Ball(ball)) => {
-                    met[k] = Some(arc_of(ball, radius)?);
+                    met[k] = Some(section(ball)?);
                     cut.extend(cuts.iter().map(|&(edge, side)| (edge, vertex, k, side)));
                 }
                 (Place::End(_, edges), _) => {
@@ -197,7 +216,7 @@ impl Reader<'_> {
                     path: Path::Rolled,
                     lean: 0.0,
                     ends: [tail(self.body, &step.use_)?, head(self.body, &step.use_)?],
-                    radii: [radius; 2],
+                    radii: [size; 2],
                 })
             })
             .collect::<Option<Vec<_>>>()?;
@@ -219,7 +238,7 @@ impl Reader<'_> {
 
     /// The chain through `edge`, both ways to its ends or once round,
     /// with the edge's faces in either order.
-    fn course(&self, edge: EdgeId, swapped: bool) -> Option<Course> {
+    pub(super) fn course(&self, edge: EdgeId, swapped: bool) -> Option<Course> {
         let [a, b] = match self.faces.get(&edge)?[..] {
             [a, b] if swapped => [b, a],
             [a, b] => [a, b],
@@ -637,8 +656,6 @@ impl Reader<'_> {
         radius: f64,
         t: &Tolerances,
     ) -> Option<(Laid, [Option<Joint>; 2])> {
-        // Of the ends, to the strip's own first and last contacts.
-        let near = 10.0 * slack(t);
         if let [Some(from), Some(to)] = ends.map(Stop::ball)
             && (to.center - from.center).norm() <= slack(t)
         {
@@ -650,6 +667,22 @@ impl Reader<'_> {
         let rim = rim.led_by(centres)?;
         let mut strip = strip(&rim, Size::Ball(radius), t).ok()??;
         strip.on_tangents();
+        self.settled(strip, &rim, ends, step, steps, t)
+    }
+
+    /// The strip of one step between its stops, and what an end face cuts it
+    /// off in. `None` where it leaves the step's faces or runs into an edge.
+    pub(super) fn settled(
+        &self,
+        strip: Strip,
+        rim: &Rim,
+        ends: [&Stop; 2],
+        step: Step,
+        steps: &[Step],
+        t: &Tolerances,
+    ) -> Option<(Laid, [Option<Joint>; 2])> {
+        // Of the ends, to the strip's own first and last contacts.
+        let near = 10.0 * slack(t);
         let last = strip.stations.len() - 1;
         let mut cuts = [None, None];
         let mut rails = [[0.0, 1.0]; 2];

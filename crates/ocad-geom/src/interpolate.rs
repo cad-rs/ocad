@@ -10,7 +10,7 @@
 //! chord-length parameters instead, because its vertices are unevenly
 //! spaced on the carriers.
 
-use nalgebra::{Matrix5, Matrix5x4, Vector4, Vector5};
+use nalgebra::{Matrix5, Matrix5x4, Vector3, Vector4, Vector5};
 
 use crate::spline::{basis_funs, span};
 use crate::{BSplineCurve, GeomError};
@@ -71,11 +71,34 @@ pub fn interpolate_curve_chord(
     // solidcore's Hermite): the end derivative follows the polyline's
     // local end tangent at the chord-length speed.
     if n >= 4 {
-        if let Some(curve) = interpolate_clamped(points, &params, total, span_) {
+        if let Some(curve) = interpolate_clamped(points, &params, total, span_, [None; 2]) {
             return Ok(curve);
         }
     }
     interpolate_with_params(points, &params, 3)
+}
+
+/// A cubic through `points` at the increasing `params`, near their chord
+/// lengths, that leaves and arrives along the unit directions of `ends`. An
+/// end without one follows the points nearest it.
+pub fn interpolate_curve_held(
+    points: &[Vector4<f64>],
+    params: &[f64],
+    ends: [Option<Vector3<f64>>; 2],
+) -> Result<BSplineCurve, GeomError> {
+    if points.len() != params.len()
+        || points.len() < 4
+        || !params.windows(2).all(|pair| pair[0] < pair[1])
+    {
+        return Err(GeomError::CountsMismatch);
+    }
+    let span_ = params[params.len() - 1] - params[0];
+    validate(points, (params[0], params[params.len() - 1]))?;
+    let total = points
+        .windows(2)
+        .map(|pair| (pair[1] - pair[0]).norm())
+        .sum();
+    interpolate_clamped(points, params, total, span_, ends).ok_or(GeomError::NonFinite)
 }
 
 /// Cubic B-spline through `points` at chord-length `params` with clamped
@@ -87,6 +110,7 @@ fn interpolate_clamped(
     params: &[f64],
     total: f64,
     span_: f64,
+    ends: [Option<Vector3<f64>>; 2],
 ) -> Option<BSplineCurve> {
     const DEGREE: usize = 3;
     const WIDTH: usize = 3;
@@ -131,8 +155,17 @@ fn interpolate_clamped(
         (norm > 0.0 && norm.is_finite())
             .then(|| Vector4::new(d.x / norm, d.y / norm, d.z / norm, 0.0))
     };
-    let d0 = unit_xyz(end_tangent(points, params, &keep, true))? * speed;
-    let d1 = unit_xyz(end_tangent(points, params, &keep, false))? * speed;
+    let end = |at_start: bool, held: Option<Vector3<f64>>| {
+        let own = end_tangent(points, params, &keep, at_start);
+        match held {
+            Some(way) if own.xyz().dot(&way) > 0.0 => {
+                let pace = own.xyz().dot(&way);
+                Some(Vector4::new(way.x, way.y, way.z, 0.0) * pace)
+            }
+            _ => unit_xyz(own).map(|way| way * speed),
+        }
+    };
+    let (d0, d1) = (end(true, ends[0])?, end(false, ends[1])?);
 
     let mut matrix = vec![vec![0.0f64; 2 * WIDTH + 1]; size];
     let mut rhs = vec![Vector4::<f64>::zeros(); size];

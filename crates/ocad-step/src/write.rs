@@ -2488,6 +2488,26 @@ enum SurfaceParts {
     Spline(BSplineSurfaceGroups),
 }
 
+/// The part of a spline an edge runs along, in the spline's own parameter,
+/// where that is not all of it. A reader takes an edge from where its first
+/// vertex lies on the curve to where its second does; a curve that comes by
+/// a vertex again elsewhere would leave it a choice.
+fn own_stretch(edge: &ocad_brep::EdgeGeometry) -> Option<Curve3> {
+    let Curve3::Spline(spline) = &edge.curve else {
+        return None;
+    };
+    let (from, to) = spline.domain();
+    let (start, end) = (
+        edge.range.0.min(edge.range.1).max(from),
+        edge.range.0.max(edge.range.1).min(to),
+    );
+    let slack = 1.0e-9 * (to - from);
+    if start <= from + slack && end >= to - slack {
+        return None;
+    }
+    spline.segment(start, end).ok().map(Curve3::Spline)
+}
+
 struct BodyWriter<'a> {
     builder: &'a mut Builder,
     context_2d: u64,
@@ -2601,7 +2621,10 @@ impl<'a> BodyWriter<'a> {
             let end = topo
                 .edge_end(edge_id)
                 .ok_or(WriteError::Missing("edge end"))?;
-            let base_curve = self.write_curve(&geometry.curve)?;
+            let base_curve = match own_stretch(geometry) {
+                Some(stretch) => self.write_curve(&stretch)?,
+                None => self.write_curve(&geometry.curve)?,
+            };
             let curve = match pcurves.get(&edge_id) {
                 Some(entries) if !entries.is_empty() => {
                     let refs_text = refs(&entries.iter().map(|e| e.pcurve).collect::<Vec<_>>());

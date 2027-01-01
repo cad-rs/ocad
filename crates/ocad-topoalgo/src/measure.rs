@@ -2220,15 +2220,18 @@ fn torus_loop_integral(
     };
     // The same integral, halved where the halves disagree with the whole: a
     // section turns sharply where its cutter all but touches the tube.
+    // Beside the axis `u` turns fast, and its rate is known to fewer digits.
+    let sizes = (0..8).map(|k| pot(f64::from(k) * tau / 8.0).abs());
+    let least = 1.0e-12 * tau * sizes.fold(0.0, f64::max);
     let stretch = |curve: &Curve3, from: f64, to: f64, near: f64| -> Result<f64, MeasureError> {
-        const DEEPEST: usize = 7;
+        const DEEPEST: usize = HALVINGS;
         let mut sum = 0.0;
         let mut open = vec![(from, to, gauss(curve, from, to, near)?, 0)];
         while let Some((from, to, whole, depth)) = open.pop() {
             let mid = 0.5 * (from + to);
             let halves = (gauss(curve, from, mid, near)?, gauss(curve, mid, to, near)?);
             let both = halves.0 + halves.1;
-            if depth == DEEPEST || (both - whole).abs() <= 1.0e-9 * both.abs() {
+            if depth == DEEPEST || (both - whole).abs() <= least.max(1.0e-9 * both.abs()) {
                 sum += both;
             } else {
                 open.push((mid, to, halves.1, depth + 1));

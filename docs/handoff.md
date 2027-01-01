@@ -76,11 +76,16 @@
 - 全部 4575 例重跑, 通过 4480, 未通过的由 99 降到 95, 无退步.
 - **工作要求** (用户, 2027-01-01): 动手写或调整机制之前, 先查至少两家开源实现, 不要自己想. 源码在 `temp/refs` (`fetch-refs*.sh` 取得): springrep, geop, truck, usd-brep, manifold 可参照; popkern, SISL, GoTools, OCCT, solvespace 只读核对. 本批第一版有三处自定的做法, 使 8 例退步, 照参考重做后全部恢复.
 
-## 本批 (§251)
+## 已推送 (§251), `569adb5`
 
 - 整个在内的实体, 重合棱按实测距离合并, 空腔按有向体积判定, 射线与样条面不再漏交. `thread-runout-m12` 与 `sweeps-twisted` 全过.
 - 全部 4575 例重跑, 通过 4483, 未通过的由 95 降到 92, 无退步.
-- 下一步: 行进得到的交线拟合后离曲面 1e-7 至 1e-6 (`helices`, `slabs`, `torus-parallel-cuts` 等), 正照 springrep `geom/intersection.rs` 的 `fit_near` 把节点拉回两张面上并加密; 然后是下表.
+
+## 本批 (§252)
+
+- 交线的节点落在两张面上, 跨接缝的边界不再漏交, 光滑链上的倒角 (`chains/bevelled.rs`), 折成零度的棱, 偏移后消失的面.
+- 全部 4575 例重跑, 通过 4507, 未通过的由 92 降到 68: 24 例变好, 无退步.
+- 下一步: 屋檐斜交. 接触点在棱的半途滚到相切的下一张面上, 照 springrep `blend/rolling.rs` 的 `Slide` 在 `chains/rolled.rs` 里加一种半途的断点.
 
 ## 剩下的功能缺口 (圆角与倒角)
 
@@ -88,7 +93,7 @@
 |---|---|---|
 | `down-the-crease-of-two-earlier-rounds` | 2 | 套件自身的错误, 见上 |
 | `crowned-bar-on-a-hub` | 2 | 只宽一丝 (1e-5), 见 `tolerance-cases.md` |
-| `posts-on-a-ball` | 3 + 2 | 2 例是后来的切割漏交, 1 例半径须在转角前就缩小; 冠面上的叶片倒角 2 例 |
+| `posts-on-a-ball` | 3 | 2 例是后来的切割漏交, 1 例半径须在转角前就缩小 |
 | `onto-an-earlier-round/prism`, `eave-askew-over-a-rounded-rim` | 3 + 3 | 另一条棱穿过圆角 |
 | `post-sunk-into-a-leaning-wall`, `post-hole-in-a-leaning-wall` | 2 + 2 | 斜墙: 两条带在折痕上高度不同, 斜接只会收于同一点 (`vertices.rs` 的 `mitre`) |
 

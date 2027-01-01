@@ -17,9 +17,11 @@
 //! its size along an arc between them, evenly at both ends of it, and leaves
 //! the envelope of the balls on the way.
 
+mod bevelled;
 mod ridden;
 mod rolled;
 
+pub(in crate::blend) use bevelled::try_bevelled;
 pub(in crate::blend) use rolled::{Narrower, narrower};
 
 use super::assemble::{close, head, run_on, tail};

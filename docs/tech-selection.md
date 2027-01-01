@@ -4832,3 +4832,17 @@ solidcore, cadrs, scx, Workpiece, brepkit, vcad 因网络中断没有下载到, 
 - **效果**: 128 圈的杆, 并集由 37 秒降到 4 毫秒; 走一般算法要 3.2 秒, 答案也对. 语料 `thread-within-a-block` 快 10.6 倍.
 - 全部 4575 例重跑, 通过 4483, 无退步.
 - 核对: `twisted_sections.rs` (斜放的盒与 12 圈的杆, 并, 交, 两个方向的差对闭式), `pierce.rs` 三项.
+
+## 252. 交线落在两张面上, 跨接缝的边界, 光滑链上的倒角 (2027-01-02)
+
+起因: 行进得到的交线拟合后离曲面 1e-7 至 1e-6 (`helices`, `slabs`, `torus-parallel-cuts`); 螺旋杆与直杆的差默默得到错误的体积; 叶片根部的倒角不支持. 参考版本同 §251.
+
+- **交线的节点落在两张面上** (`seated.rs`): 拟合后的节点逐个投到两张面上, 中间偏离的地方加密, 直到离两张面都在容差内; 端点固定 (`interpolate.rs` 的 `interpolate_curve_held`). 照 springrep `geom/intersection.rs` 的 `fit_near`, `within`, `refine_to` 和 `boolean/march.rs` 的 `touching_point`; truck `decorators/intersection_curve.rs` 的 `double_projection` 也是双向投影. 两张面沿整条线相切时, 投影没有定向, 保留原来的交线 (半数以上节点的夹角正弦太小即认定为相切, 对应 `march.rs` 的 `tilt`).
+- **跨接缝的边界** (`ff.rs` 的 `parted_at_seam`): 闭合样条面的边界取样, 落在接缝上的点读作哪一侧都行, 相邻两点可能相隔整个周期, 连成一条横穿全面的线, 真正的穿越就漏掉. 现在在接缝处断开. springrep `boolean/domain.rs` 的 `polyline` 是让每个像点接着上一个续走, 目的相同.
+- **环面上的回路积分** (`measure.rs`): 细分层数由 7 加到 20, 停止的下限按被积函数的尺度取. 下限取得太小会白白细分到底, 一例由 0.27 秒变成 7.5 秒.
+- **STEP 写出** (`write.rs` 的 `own_stretch`): 棱只用到样条的一段时, 只写出这一段. 照 springrep `step/write.rs` 的 `edge_spline`.
+- **折成零度的棱** (`classify.rs`, `sections.rs`): 两面在棱上贴在一起 (夹角为零) 时, 凸凹从棱脚旁判断. springrep 中没有找到对应的例子, 这一处是自行推导的, 以闭式体积核对.
+- **偏移后消失的面** (`offset/closing.rs`): 先在原实体上尝试删去旋转面的尖边, 再偏移. 照 springrep `edit/tweak.rs` 的 `offset_faces_traced`.
+- **光滑链上的倒角** (`chains/bevelled.rs`, 快路径 `smooth-chain-bevel`): 链从一张面走到相切的下一张面时, 每个截面取在与棱垂直的平面内, 两端各自落在当时所在的面上; 触点越过两面相切的线时, 条带在那里断开. 链上不切断任何面的顶点 (如球面的接缝端点) 照常取截面. 分段的做法照 springrep `blend/rolling.rs` 的 `Shape::Bevel`; 缝合与圆角链 (`chains/rolled.rs`) 共用.
+- **核对**: `seated_sections.rs` (环在喉部切开, 含 STEP 往返; 螺旋杆被直杆切, 体积恒等式), `folded_edges.rs` (零度棱的圆角与倒角对闭式), `chained_chamfers.rs` (球上长圆柱脚与长圆孔口, 截面端点由曲面方程独立求出, 97 处都落在实体表面上), `closing_offsets.rs`. 语料新增 `obround-post-chamfer`.
+- 全部 4575 例重跑, 通过 4507 (此前 4483), 24 例变好, 无退步.
