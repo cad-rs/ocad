@@ -1987,6 +1987,81 @@ fn march_pair_win(
     win_a: Option<(f64, f64, f64, f64)>,
     win_b: Option<(f64, f64, f64, f64)>,
 ) -> Result<SurfacePairResult, IntersectError> {
+    let mut found = walk_pair_win(a, b, t, win_a, win_b)?;
+    if let SurfacePairResult::Curves(curves) | SurfacePairResult::Mixed { curves, .. } = &mut found
+    {
+        for curve in curves {
+            if let SectionCurve::Spline(walked) = curve
+                && let Some(closer) = held_to_both(walked, a, b, 0.05 * t.linear)
+            {
+                *curve = closer;
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// A walked section put through more points, until its middles between them
+/// lie within `reach` of both surfaces. `None` where they do already, or the
+/// surfaces run too near to parallel to say where it belongs.
+fn held_to_both(
+    walked: &ocad_geom::BSplineCurve,
+    a: &AnalyticSurface,
+    b: &AnalyticSurface,
+    reach: f64,
+) -> Option<SectionCurve> {
+    const MOST: usize = 1024;
+    let (on_a, on_b) = (ImplicitOf::of(a)?, ImplicitOf::of(b)?);
+    let onto = |mut p: Point3<f64>| {
+        for _ in 0..4 {
+            let [(off_a, na), (off_b, nb)] = [&on_a, &on_b].map(|surface| {
+                let slope = surface.gradient(p);
+                let steep = slope.norm();
+                (surface.value(p) / steep, slope / steep)
+            });
+            let lean = na.dot(&nb);
+            let apart = 1.0 - lean * lean;
+            if !apart.is_finite() || apart < 1.0e-6 {
+                return None;
+            }
+            p -= na * ((off_a - lean * off_b) / apart) + nb * ((off_b - lean * off_a) / apart);
+        }
+        Some(p)
+    };
+    let mut curve = walked.clone();
+    let mut closer = false;
+    loop {
+        let (from, to) = curve.domain();
+        let mut at = curve.knots().to_vec();
+        at.retain(|t| (from..=to).contains(t));
+        at.dedup();
+        let mut points = vec![curve.point(from).ok()?];
+        let mut worst = 0.0_f64;
+        for pair in at.windows(2) {
+            let middle = curve.point(0.5 * (pair[0] + pair[1])).ok()?;
+            let held = onto(middle)?;
+            worst = worst.max((held - middle).norm());
+            points.push(held);
+            let end = curve.point(pair[1]).ok()?;
+            points.push(if pair[1] == to { end } else { onto(end)? });
+        }
+        if worst <= reach || points.len() > MOST {
+            return closer.then_some(SectionCurve::Spline(curve));
+        }
+        let Some(SectionCurve::Spline(next)) = polyline_to_spline(&points) else {
+            return None;
+        };
+        (curve, closer) = (next, true);
+    }
+}
+
+fn walk_pair_win(
+    a: &AnalyticSurface,
+    b: &AnalyticSurface,
+    t: &Tolerances,
+    win_a: Option<(f64, f64, f64, f64)>,
+    win_b: Option<(f64, f64, f64, f64)>,
+) -> Result<SurfacePairResult, IntersectError> {
     // The parametric side of the reference's implicit-parametric tier is
     // the non-quadric carrier (the torus), with the plane as the level
     // function; the torus parameter map covers the spindle branch.

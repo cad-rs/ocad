@@ -251,8 +251,8 @@ registry! {
     /// `ocad-modeling` `builder::boolean_with_builder`: a solid clipped by
     /// a one-face half-space on a plane.
     HalfSpaceClip = "half-space-clip", Construction, on;
-    /// `ocad-modeling` `builder::boolean_with_builder`: operands on one
-    /// sphere carrier through the region pipeline.
+    /// `ocad-modeling` `builder::boolean_with_builder`: operands of
+    /// spheres and planes on one sphere carrier, through the region pipeline.
     SharedSphereCarrier = "shared-sphere-carrier", Construction, on;
     /// `ocad-modeling` `offset::drilled`: a convex block drilled through by
     /// round holes, grown round in closed form (§190).

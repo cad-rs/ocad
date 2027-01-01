@@ -269,11 +269,23 @@ fn fast_boolean(op: BoolOp, a: &Body, b: &Body, t: &Tolerances) -> Result<Option
         return Ok(Some(body));
     }
     Ok(fast_path::attempt(PathId::SharedSphereCarrier, || {
-        if !crate::boolean::shares_sphere_carrier(a, b) {
+        if !(balls_and_planes(a) && balls_and_planes(b))
+            || !crate::boolean::shares_sphere_carrier(a, b)
+        {
             return None;
         }
         crate::boolean::boolean(op, a, b, t).ok()
     }))
+}
+
+/// Whether spheres and planes are all that bounds `body`: the region pipeline
+/// spends seconds on other walls before it gives up.
+fn balls_and_planes(body: &Body) -> bool {
+    (0..body.topo().len_faces() as u32).all(|face| {
+        body.face(FaceId(face)).is_ok_and(|geometry| {
+            matches!(geometry.surface, Surface::Sphere(_) | Surface::Plane(_))
+        })
+    })
 }
 
 /// A solid clipped by a one-face half-space on a plane, either operand

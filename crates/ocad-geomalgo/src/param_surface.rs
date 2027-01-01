@@ -3892,7 +3892,14 @@ fn drop_covered_lines(lines: &mut Vec<Vec<Point3<f64>>>, ends: &mut Vec<(bool, b
             continue;
         }
         let line_k = &lines[k];
-        if line_k.len() < 4 || polyline_length(line_k) <= 2.0 * cover {
+        let length = polyline_length(line_k);
+        // Another line's reach, its point spacing, takes in all of a shorter
+        // line beside it.
+        let in_reach = ends[k] == (true, true)
+            && lines
+                .iter()
+                .any(|other| other.len() > line_k.len() && length <= 2.0 * mean_spacing(other));
+        if line_k.len() < 4 || length <= 2.0 * cover || in_reach {
             // A sliver shorter than the coverage diameter is covered by an
             // endpoint neighborhood alone; the reference keeps those seam
             // slivers as separate section pieces.
@@ -5251,6 +5258,73 @@ fn refine_pair_crossings(joint: &Joint<'_>, raw: &[Crossing], tol: f64, seeds: &
     }
 }
 
+/// Where a line that stopped at `x` on a seam goes on: the same place as the
+/// far side of the seam names it, and the way the walk runs from there.
+/// `None` where a side of either window that is no seam stops it too.
+fn past_seam(
+    joint: &Joint<'_>,
+    windows: &[(f64, f64); 4],
+    periods: &[Option<f64>; 4],
+    mut x: [f64; 4],
+) -> Option<([f64; 4], f64)> {
+    let mut inward = [0.0f64; 4];
+    for k in 0..4 {
+        let (lo, hi) = windows[k];
+        let slack = 1.0e-9 * (hi - lo);
+        let (at_lo, at_hi) = (x[k] - lo < slack, hi - x[k] < slack);
+        if !(at_lo || at_hi) {
+            continue;
+        }
+        periods[k].filter(|period| hi - lo >= period * (1.0 - 1.0e-9))?;
+        (x[k], inward[k]) = if at_lo { (hi, -1.0) } else { (lo, 1.0) };
+    }
+    let (_, _, d) = joint.eval(&x)?;
+    let across = d[0].cross(&d[1]).cross(&d[2].cross(&d[3]));
+    let along = pair_velocity(&d, &across.try_normalize(1.0e-30)?)?;
+    let enters = |way: f64| (0..4).all(|k| inward[k] == 0.0 || way * along[k] * inward[k] > 0.0);
+    [1.0, -1.0]
+        .into_iter()
+        .find(|&way| enters(way))
+        .map(|way| (x, way))
+}
+
+/// Points put between those of a line too short to carry a spline.
+fn fill_short_line(
+    joint: &Joint<'_>,
+    line: &mut Vec<Point3<f64>>,
+    line_x: &mut Vec<[f64; 4]>,
+    line_m: &mut Vec<f64>,
+    tol: f64,
+) {
+    const ENOUGH: usize = 5;
+    while (2..ENOUGH).contains(&line.len()) {
+        let gaps = line.windows(2).map(|w| (w[1] - w[0]).norm());
+        let Some((at, _)) = gaps.enumerate().max_by(|a, b| a.1.total_cmp(&b.1)) else {
+            return;
+        };
+        let Some(along) = (line[at + 1] - line[at]).try_normalize(1.0e-30) else {
+            return;
+        };
+        let mut x: [f64; 4] = std::array::from_fn(|k| 0.5 * (line_x[at][k] + line_x[at + 1][k]));
+        let Some((near, _, _)) = joint.eval(&x) else {
+            return;
+        };
+        if !joint.correct(&mut x, &along, &near, tol, None) {
+            return;
+        }
+        let Some((p, _, d)) = joint.eval(&x) else {
+            return;
+        };
+        line.insert(at + 1, p);
+        line_x.insert(at + 1, x);
+        line_m.insert(at + 1, tangency_metric(&d));
+    }
+}
+
+/// The size, as a part of the pair's extent, under which a walked line is a
+/// numerical loop at a touch rather than a section curve.
+const MICRO: f64 = 2.0e-3;
+
 fn march_param_pair_impl(
     a: &dyn ParamSurface,
     b: &dyn ParamSurface,
@@ -5522,10 +5596,36 @@ fn march_param_pair_impl(
             .zip(indices.iter())
             .any(|(line, index)| index.near(line, p, floor))
     };
-    for seed in &seeds {
+    // A walk stops at every seam, and the stretch beyond has a seed of its
+    // own only by luck: what no other line takes up there is walked on from
+    // the far side.
+    let around = [a.u_period(), a.v_period(), b.u_period(), b.v_period()];
+    let joined = extent * 1.0e-5;
+    let mut seam_ends: Vec<(Point3<f64>, [f64; 4])> = Vec::new();
+    let mut fresh = seeds.iter().copied();
+    let mut passed = 0usize;
+    loop {
         if step_budget == 0 {
             break;
         }
+        let (seed, only) = if let Some(seed) = fresh.next() {
+            (seed, None)
+        } else if let Some(&(end, x)) = seam_ends.get(passed) {
+            passed += 1;
+            let meets = |p: &Point3<f64>| (p - end).norm() <= joined;
+            let here = lines.iter().flat_map(|line| [line.first(), line.last()]);
+            let bridged = |bridge: &BridgeRequest| meets(&bridge.from_pt) || meets(&bridge.to_pt);
+            if here.flatten().filter(|p| meets(p)).count() > 1 || bridges.iter().any(bridged) {
+                continue;
+            }
+            match past_seam(&joint, &windows, &around, x) {
+                Some((seed, way)) => (seed, Some(way)),
+                None => continue,
+            }
+        } else {
+            break;
+        };
+        let seed = &seed;
         let (Some((pa, _, _)),) = (joint.eval(seed),) else {
             continue;
         };
@@ -5535,7 +5635,7 @@ fn march_param_pair_impl(
         // spacing supplies the reach, so a seed beyond a walk's end is not
         // swallowed by the deflection budget.
         let seed_cover = (extent * 1.0e-5).max(tol);
-        if covered(&lines, &indices, pa, seed_cover) {
+        if only.is_none() && covered(&lines, &indices, pa, seed_cover) {
             continue;
         }
         let metric = tangency_metric;
@@ -5573,6 +5673,14 @@ fn march_param_pair_impl(
             }
             if step_budget == 0 {
                 break;
+            }
+            if only.is_some_and(|way| way != direction) {
+                if direction > 0.0 {
+                    (tail_hard, tail_border, tail_seam) = (true, true, true);
+                } else {
+                    (head_hard, head_border, head_seam) = (true, true, true);
+                }
+                continue;
             }
             let (sink, sink_m, sink_x) = if direction > 0.0 {
                 (&mut forward, &mut forward_m, &mut forward_x)
@@ -6366,6 +6474,16 @@ fn march_param_pair_impl(
             }
         }
         refine_tangent_minima(&joint, &mut line, &mut line_x, &mut line_m);
+        // From one border to the next a line may be as short as it likes.
+        let crosses = head_border
+            && tail_border
+            && line
+                .first()
+                .zip(line.last())
+                .is_some_and(|(a, b)| (a - b).norm() > joined);
+        if crosses {
+            fill_short_line(&joint, &mut line, &mut line_x, &mut line_m, tol);
+        }
         // A closed loop cut at the same periodic border point from both
         // directions is the reference's boundary-split closed WLine: keep
         // its two seed-to-border arcs separate (the reference returns one
@@ -6424,7 +6542,15 @@ fn march_param_pair_impl(
                         seed_idx = Some(idx);
                     }
                 }
-                if let Some(idx) = seed_idx.filter(|_| best <= extent * 1.0e-3) {
+                // Begun next to the seam, the loop stays whole: the scrap
+                // between the two would be dropped as too small.
+                let scrap = |piece: &[Point3<f64>]| {
+                    let (lo, hi) = polyline_bbox(piece);
+                    (hi - lo).norm() < extent * MICRO
+                };
+                if let Some(idx) = seed_idx.filter(|&idx| {
+                    best <= extent * 1.0e-3 && !scrap(&line[..=idx]) && !scrap(&line[idx..])
+                }) {
                     for (lo, hi) in [(0usize, idx), (idx, line.len() - 1)] {
                         if hi <= lo {
                             continue;
@@ -6494,13 +6620,22 @@ fn march_param_pair_impl(
             }
         }
         let unsplitted = !border_split && assembled_whole;
+        for (seam, x, end) in [
+            (tail_seam, tail_x, line.last()),
+            (head_seam, head_x, line.first()),
+        ] {
+            if seam && let (Some(x), Some(&end)) = (x, end) {
+                seam_ends.push((end, x));
+            }
+        }
         for segment in segments {
             let piece = segment.points;
             let (lo, hi) = polyline_bbox(&piece);
             let is_micro = segment.single
+                && !crosses
                 && piece.len() >= 8
                 && piece.iter().all(|p| p.iter().all(|c| c.is_finite()))
-                && (hi - lo).norm() < extent * 2.0e-3;
+                && (hi - lo).norm() < extent * MICRO;
             let splined = polyline_to_spline(&piece).is_some();
             if splined && !is_micro {
                 boxes.push(polyline_bbox(&piece));
@@ -6532,7 +6667,7 @@ fn march_param_pair_impl(
                 let (lo, hi) = polyline_bbox(&piece);
                 let is_micro = piece.len() >= 8
                     && piece.iter().all(|p| p.iter().all(|c| c.is_finite()))
-                    && (hi - lo).norm() < extent * 2.0e-3;
+                    && (hi - lo).norm() < extent * MICRO;
                 if polyline_to_spline(&piece).is_some() && !is_micro {
                     replacement.push(WalkSegment {
                         points: piece,
@@ -6653,7 +6788,7 @@ fn march_param_pair_impl(
                 let is_micro = face_face
                     && piece.len() >= 8
                     && piece.iter().all(|p| p.iter().all(|c| c.is_finite()))
-                    && (hi - lo).norm() < extent * 2.0e-3;
+                    && (hi - lo).norm() < extent * MICRO;
                 if !face_face || !is_micro {
                     if polyline_to_spline(&piece).is_some() {
                         boxes.push((lo, hi));

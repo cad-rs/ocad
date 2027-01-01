@@ -6620,16 +6620,24 @@ fn ring_uv_area(surface: &Surface, pieces: &[UvPiece]) -> f64 {
 
 /// A ring's signed uv area as `-∮ v du` along its curves. `None` leaves the
 /// ring to the chords between its vertices: a plane's circles are corrected
-/// exactly there, `v` has no branch-free value where it is periodic, and a
-/// ring open in `u` lacks the side that would close it.
+/// exactly there, `v` names one place where it is periodic only while each
+/// piece begins where the last ended, and a ring open in `u` lacks the side
+/// that would close it.
 ///
 /// `du` along a piece depends neither on its period copy nor on its place in
 /// the ring, which `seam_fix_pieces` reorders. A long section can bow past
 /// its chord far enough to turn the sign, so the samples are doubled until
 /// the area clears the change the last doubling made.
 fn ring_line_integral(surface: &Surface, pieces: &[UvPiece]) -> Option<f64> {
+    let chained = || {
+        let ends = pieces.iter().zip(pieces.iter().cycle().skip(1));
+        ends.into_iter().all(|(piece, next)| {
+            let (from, to) = (piece.uv.1, next.uv.0);
+            (from.0 - to.0).hypot(from.1 - to.1) <= 1.0e-5
+        })
+    };
     if matches!(surface, Surface::Plane(_))
-        || ocad_topoalgo::projection::surface_periods(surface).1 > 0.0
+        || (ocad_topoalgo::projection::surface_periods(surface).1 > 0.0 && !chained())
     {
         return None;
     }
@@ -7703,8 +7711,10 @@ fn group_cycles(
             holes.push(index);
         }
     }
+    // A circle is one in the parameters, too, only on a plane.
+    let flat = matches!(surface, Surface::Plane(_));
     let circle_uv = |cycle: &Cycle| -> Option<((f64, f64), f64)> {
-        if cycle.uses.len() != 1 {
+        if !flat || cycle.uses.len() != 1 {
             return None;
         }
         let (piece, _) = cycle.uses[0];
@@ -7734,7 +7744,7 @@ fn group_cycles(
                 (circle_uv(&cycles[hole]), circle_uv(&cycles[outer]))
             {
                 (hc.0 - oc.0).hypot(hc.1 - oc.1) + hr <= or + t.linear
-            } else if cycles[outer].uses.len() == 1 {
+            } else if flat && cycles[outer].uses.len() == 1 {
                 let (piece, _) = cycles[outer].uses[0];
                 let up = &pieces[piece];
                 if up.ends.0 == up.ends.1

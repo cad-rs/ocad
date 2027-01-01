@@ -63,7 +63,13 @@
 
 - 微小折角处的圆角与倒角 (`slight-chain-kinks` 14 例全过), 节点很多的样条面的积分, 最近点与截面, 大半径圆柱面的网格, 首尾相接的母线被切时丢失的一段 (`ff.rs`).
 - 全部 4575 例重跑, 未通过的由 126 降到 108. 变差的只有 `deleted-dome-rounds` 的 `9a16f051159a7779`: 删面要 40 至 60 秒, 满载时超过 60 秒的上限. 不是这一批造成的.
-- 下一步: 查清 `delete_faces` 删圆顶边圆角为何这么慢; "an intersection was missed" 一类的漏交 (`random-chains`, `sphere-clusters`, `paraboloid-tips`, `thread-runout`, `chamfered-threaded-rod`, `post-feet-on-a-ball`, `sweeps-twisted`, 约 8 例); 然后是下表.
+
+## 本批 (§248, §249)
+
+- 环, 圆柱, 圆锥, 球, 盒的任意相交: 接缝间的短段, 接缝另一侧的续走, 稀疏交线的重拟合, 近圆柱圆锥的双曲线范围, 球面极点旁与两条边的环面片的分面; 删圆顶边圆角由 10 秒降到 0.2 秒.
+- 随机摆放的九组基本体共 1080 对, 体积对随机取点计数与恒等式, 全部正确 (改动前约 1% 出错, 有的默默得 0).
+- 全部 4575 例重跑, 通过 4476, 未通过的由 108 降到 99, 无退步.
+- 下一步: 仍报 "an intersection was missed" 的 (`thread-runout` 两例, `chamfered-threaded-rod`, `post-feet-on-a-ball` 两例, `sweeps-twisted` 一例), 螺纹与扭转扫掠的超时 (5 例), 然后是下表.
 
 ## 剩下的功能缺口 (圆角与倒角)
 

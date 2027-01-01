@@ -228,12 +228,21 @@ impl BSplineCurve {
         (self.knots[self.degree], self.knots[self.controls.len()])
     }
 
+    /// `t` on the domain. A parameter worked out as the domain's own end can
+    /// round a step past it, and means the end.
+    fn in_domain(&self, t: f64) -> Result<f64, GeomError> {
+        let (t0, t1) = self.domain();
+        let slack = 4.0 * f64::EPSILON * t0.abs().max(t1.abs());
+        if t >= t0 - slack && t <= t1 + slack {
+            Ok(t.clamp(t0, t1))
+        } else {
+            Err(GeomError::OutOfDomain)
+        }
+    }
+
     /// Evaluates the curve point at `t`.
     pub fn point(&self, t: f64) -> Result<Point3<f64>, GeomError> {
-        let (t0, t1) = self.domain();
-        if !(t0..=t1).contains(&t) {
-            return Err(GeomError::OutOfDomain);
-        }
+        let t = self.in_domain(t)?;
         let p = self.degree;
         let k = span(&self.knots, self.controls.len(), p, t);
         if p < BASIS_STACK {
@@ -262,10 +271,7 @@ impl BSplineCurve {
 
     /// Position and first derivative at `t` in one basis pass.
     pub fn point_and_derivative(&self, t: f64) -> Result<(Point3<f64>, Vector3<f64>), GeomError> {
-        let (t0, t1) = self.domain();
-        if !(t0..=t1).contains(&t) {
-            return Err(GeomError::OutOfDomain);
-        }
+        let t = self.in_domain(t)?;
         self.point_and_derivative_extended(t)
     }
 
@@ -352,10 +358,7 @@ impl BSplineCurve {
     /// Position, first and second derivative at `t` in one basis pass;
     /// rational weights ride through the homogeneous quotient rule.
     pub fn point_derivatives(&self, t: f64) -> Result<PointAndPartials, GeomError> {
-        let (t0, t1) = self.domain();
-        if !(t0..=t1).contains(&t) {
-            return Err(GeomError::OutOfDomain);
-        }
+        let t = self.in_domain(t)?;
         self.point_derivatives_extended(t)
     }
 
@@ -408,10 +411,7 @@ impl BSplineCurve {
     /// chain as the second derivative (A3.3 one level further):
     /// the numerator A3 minus the weight terms, over W.
     pub fn third_derivative(&self, t: f64) -> Result<Vector3<f64>, GeomError> {
-        let (t0, t1) = self.domain();
-        if !(t0..=t1).contains(&t) {
-            return Err(GeomError::OutOfDomain);
-        }
+        let t = self.in_domain(t)?;
         if self.degree < 3 {
             return Ok(Vector3::zeros());
         }

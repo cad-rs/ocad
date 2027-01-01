@@ -710,6 +710,7 @@ fn torus_face_window(
                 continue;
             };
             let mut samples: Vec<(f64, f64)> = Vec::new();
+            let mut places: Vec<f64> = Vec::new();
             if geom.degenerated {
                 if let Some(vertex) = body.topo().edge_start(item.edge) {
                     if let Ok(p) = body.point(vertex) {
@@ -737,6 +738,7 @@ fn torus_face_window(
                                 v = 0.0;
                             }
                             samples.push((u, v));
+                            places.push(t);
                         }
                     }
                 }
@@ -785,6 +787,21 @@ fn torus_face_window(
             for &v in &vs {
                 v_lo = v_lo.min(v);
                 v_hi = v_hi.max(v);
+            }
+            // The edge bows past its samples where it turns back.
+            let walked: Vec<(f64, (f64, f64))> = places
+                .iter()
+                .zip(us.iter().zip(&vs))
+                .map(|(&t, (&u, &v))| (t, (u, v)))
+                .collect();
+            let turns = crate::projection::boundary_turns(&walked, (TAU, TAU), |t, near| {
+                let (u, v) = surface_to_uv(surface, geom.curve.point(t).ok()?).ok()?;
+                let beside = |x: f64, near: f64| x + ((near - x) / TAU).round() * TAU;
+                Some((beside(u, near.0), beside(v, near.1)))
+            });
+            for (u, v) in turns {
+                (u_lo, u_hi) = (u_lo.min(u), u_hi.max(u));
+                (v_lo, v_hi) = (v_lo.min(v), v_hi.max(v));
             }
             prev = Some((*us.last().unwrap_or(&us[0]), *vs.last().unwrap_or(&vs[0])));
             any = true;
@@ -956,6 +973,9 @@ impl FfCurve {
     fn param_range(&self, world: (Point3<f64>, Point3<f64>)) -> Option<(f64, f64)> {
         let (lo, hi) = world;
         let diag = (hi - lo).norm().max(1.0);
+        // How far along a curve without ends the box may still be met: it can
+        // lie far from the curve's own centre.
+        let far = |center: Point3<f64>| 4.0 * diag + (center - nalgebra::center(&lo, &hi)).norm();
         match self {
             FfCurve::Line(line) => {
                 let o = line.origin();
@@ -991,14 +1011,11 @@ impl FfCurve {
             }
             FfCurve::Parabola(par) => {
                 let center = par.vertex();
+                let far = far(center);
                 let mut t = 1.0f64;
                 for _ in 0..80 {
-                    let ok_pos = self
-                        .point(t)
-                        .is_some_and(|p| (p - center).norm() > diag * 4.0);
-                    let ok_neg = self
-                        .point(-t)
-                        .is_some_and(|p| (p - center).norm() > diag * 4.0);
+                    let ok_pos = self.point(t).is_some_and(|p| (p - center).norm() > far);
+                    let ok_neg = self.point(-t).is_some_and(|p| (p - center).norm() > far);
                     if ok_pos && ok_neg {
                         return Some((-t, t));
                     }
@@ -1008,14 +1025,11 @@ impl FfCurve {
             }
             FfCurve::Hyperbola(hyper) => {
                 let center = hyper.center();
+                let far = far(center);
                 let mut t = 1.0f64;
                 for _ in 0..80 {
-                    let ok_pos = self
-                        .point(t)
-                        .is_some_and(|p| (p - center).norm() > diag * 4.0);
-                    let ok_neg = self
-                        .point(-t)
-                        .is_some_and(|p| (p - center).norm() > diag * 4.0);
+                    let ok_pos = self.point(t).is_some_and(|p| (p - center).norm() > far);
+                    let ok_neg = self.point(-t).is_some_and(|p| (p - center).norm() > far);
                     if ok_pos && ok_neg {
                         return Some((-t, t));
                     }
