@@ -2180,8 +2180,15 @@ pub(crate) fn curve_extent_box(curve: &Curve3, range: (f64, f64)) -> Result<Boun
         // The control polygon bounds the curve; a degree-one conversion
         // collapses to its exact endpoint box.
         let mut poles = Bounds::void();
-        for c in spline.controls() {
-            poles.add_point(Point3::new(c.x, c.y, c.z));
+        let (lo, hi) = (range.0.min(range.1), range.0.max(range.1));
+        for arc in ocad_geom::ParamCurve3::arcs(spline, (lo, hi)) {
+            poles.add_point(arc.low);
+            poles.add_point(arc.high);
+        }
+        if poles.is_void() {
+            for c in spline.controls() {
+                poles.add_point(Point3::new(c.x, c.y, c.z));
+            }
         }
         return Ok(poles);
     }

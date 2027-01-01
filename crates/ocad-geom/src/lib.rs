@@ -36,5 +36,5 @@ pub use offset::{
     offset_principal_curvatures, offset_principal_curvatures_with_tolerance, offset_surface_map,
     offset_surface_map_with_tolerance, principal_curvatures, shape_operator,
 };
-pub use port::{CurveKind, ParamCurve2, ParamCurve3, Reversed};
+pub use port::{CurveArc, CurveKind, ParamCurve2, ParamCurve3, Reversed};
 pub use spline::{BSplineCurve, BSplineSurface};

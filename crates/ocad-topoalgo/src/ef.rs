@@ -548,7 +548,22 @@ fn grid_counts(surface: &Surface, window: UvWindow) -> (usize, usize) {
     };
     let nu = scaled(base_u, window.0.0, window.0.1, natural.0, natural.1);
     let nv = scaled(base_v, window.1.0, window.1.1, natural.2, natural.3);
-    (nu, nv)
+    let Surface::Spline(spline) = surface else {
+        return (nu, nv);
+    };
+    // A strip of many turns has many spans, and each bends its own way.
+    let halves = |knots: &[f64], (lo, hi): (f64, f64)| {
+        let inside: Vec<f64> = knots
+            .iter()
+            .copied()
+            .filter(|knot| *knot > lo && *knot < hi)
+            .collect();
+        2 * distinct_knots(&inside)
+    };
+    (
+        nu.max(halves(spline.knots_u(), window.0)),
+        nv.max(halves(spline.knots_v(), window.1)),
+    )
 }
 
 fn distinct_knots(knots: &[f64]) -> usize {

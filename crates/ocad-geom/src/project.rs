@@ -11,7 +11,11 @@
 use nalgebra::Point3;
 use ocad_kernel::fast_path::{self, PathId};
 
-use crate::{CurveKind, GeomError, ParamCurve3};
+use crate::{CurveArc, CurveKind, GeomError, ParamCurve3};
+
+/// A curve of more arcs than this is searched arc by arc: a uniform sweep
+/// would step over whole turns of it.
+const MANY_ARCS: usize = 24;
 
 /// The bounded closest point of `point` on `curve` over `domain`:
 /// `(parameter, distance)`.
@@ -40,6 +44,10 @@ pub fn curve_closest_point(
         return Ok(foot);
     }
     let (lo, hi) = domain;
+    let arcs = curve.arcs(domain);
+    if arcs.len() > MANY_ARCS {
+        return closest_of_arcs(curve, &arcs, point);
+    }
     // Sample initialization: the closest of a uniform sweep.
     const STEPS: usize = 64;
     let mut best_t = lo;
@@ -136,6 +144,38 @@ mod tests {
             1.0,
         )
         .unwrap()
+    }
+
+    /// Of 32 turns a few even samples fall on the wrong one, or miss a
+    /// crossing.
+    #[test]
+    fn every_turn_of_a_long_coil_is_found() {
+        const TURNS: usize = 32;
+        const STEPS: usize = 24;
+        let count = TURNS * STEPS;
+        let at = |turn: f64| {
+            let angle = std::f64::consts::TAU * turn;
+            Point3::new(3.0 * cos(angle), 3.0 * sin(angle), 1.25 * turn)
+        };
+        let places: Vec<_> = (0..=count)
+            .map(|k| {
+                let p = at(k as f64 / STEPS as f64);
+                nalgebra::Vector4::new(p.x, p.y, p.z, 1.0)
+            })
+            .collect();
+        let coil = crate::interpolate::interpolate_curve(&places, (0.0, TURNS as f64)).unwrap();
+        for k in 0..57 {
+            let turn = 0.3 + 0.55 * f64::from(k);
+            let on = coil.point(turn).unwrap();
+            let out = Vector3::new(on.x, on.y, 0.0).normalize();
+            let (found, off) = curve_closest_point(&coil, coil.domain(), on + 0.1 * out).unwrap();
+            assert!((found - turn).abs() < 1.0e-4, "{found} against {turn}");
+            assert!((off - 0.1).abs() < 1.0e-5, "{off}");
+        }
+        // Up one side: once a turn.
+        let up = Line3::try_new(at(0.25) - Vector3::z(), Vector3::z()).unwrap();
+        let met = curves_crossings(&coil, coil.domain(), &up, (0.0, 50.0), 1.0e-6);
+        assert_eq!(met.len(), TURNS);
     }
 
     #[test]
@@ -246,6 +286,70 @@ mod tests {
     }
 }
 
+/// [`curve_closest_point`] on a curve of many arcs: nearest boxes first, until
+/// none is nearer than what has been found.
+fn closest_of_arcs(
+    curve: &dyn ParamCurve3,
+    arcs: &[CurveArc],
+    point: Point3<f64>,
+) -> Result<(f64, f64), GeomError> {
+    const STEPS: usize = 4;
+    let mut queue: Vec<(f64, (f64, f64))> = arcs
+        .iter()
+        .map(|arc| {
+            let off = |k: usize| (arc.low[k] - point[k]).max(point[k] - arc.high[k]).max(0.0);
+            (off(0).hypot(off(1)).hypot(off(2)), arc.range)
+        })
+        .collect();
+    queue.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.0.total_cmp(&b.1.0)));
+    let mut best = (arcs[0].range.0, f64::INFINITY);
+    for (bound, (lo, hi)) in queue {
+        if bound > best.1 {
+            break;
+        }
+        let mut near = (lo, f64::INFINITY);
+        for step in 0..=STEPS {
+            let t = if step == STEPS {
+                hi
+            } else {
+                lo + (hi - lo) * step as f64 / STEPS as f64
+            };
+            let distance = (curve.value(t)? - point).norm();
+            if distance < near.1 {
+                near = (t, distance);
+            }
+        }
+        // Nearest at an end, and going away from it, it has no foot inside.
+        let leaving =
+            |t: f64| -> Result<f64, GeomError> { Ok((curve.value(t)? - point).dot(&curve.d1(t)?)) };
+        let at_an_end =
+            (near.0 == lo && leaving(lo)? >= 0.0) || (near.0 == hi && leaving(hi)? <= 0.0);
+        let mut t = near.0;
+        for _ in 0..if at_an_end { 0 } else { 24 } {
+            let offset = curve.value(t)? - point;
+            let along = curve.d1(t)?;
+            let slope = along.dot(&along) + offset.dot(&curve.d2(t)?);
+            if slope.abs() < 1.0e-30 {
+                break;
+            }
+            let next = (t - offset.dot(&along) / slope).clamp(lo, hi);
+            let step = (next - t).abs();
+            t = next;
+            let distance = (curve.value(t)? - point).norm();
+            if distance <= near.1 {
+                near = (t, distance);
+            }
+            if step < 1.0e-14 * (hi - lo) {
+                break;
+            }
+        }
+        if near.1 < best.1 {
+            best = near;
+        }
+    }
+    Ok(best)
+}
+
 /// The transversal crossing parameters of two curve carriers over their
 /// domains: `(a_parameter, b_parameter)` pairs where the carriers meet
 /// within `tol`. Endpoint touches come from closest-point projections;
@@ -293,6 +397,34 @@ pub fn curves_crossings(
             }
         }
     }
+    let arcs = [a.arcs(da), b.arcs(db)];
+    if arcs.iter().any(|arcs| arcs.len() > MANY_ARCS) {
+        let ([arcs_a, arcs_b], swapped) = if arcs[0].len() > MANY_ARCS {
+            (arcs, false)
+        } else {
+            let [arcs_a, arcs_b] = arcs;
+            ([arcs_b, arcs_a], true)
+        };
+        let (along, other) = if swapped {
+            ((b, db, arcs_a), (a, da, arcs_b))
+        } else {
+            ((a, da, arcs_a), (b, db, arcs_b))
+        };
+        for (u, v) in crossings_of_arcs(along, other, tol) {
+            let pair = if swapped { (v, u) } else { (u, v) };
+            let close = |p: Result<Point3<f64>, GeomError>, q: Result<Point3<f64>, GeomError>| {
+                p.and_then(|p| Ok((p - q?).norm() <= tol)).unwrap_or(false)
+            };
+            let known = out.iter().any(|&(x, y)| {
+                close(a.value(x), a.value(pair.0)) && close(b.value(y), b.value(pair.1))
+            });
+            if !known {
+                out.push(pair);
+            }
+        }
+        out.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+        return out;
+    }
     // Interior crossings: sweep a's parameter, project onto b, and
     // refine every near basin with the two-parameter Newton.
     const SWEEPS: usize = 48;
@@ -329,6 +461,94 @@ pub fn curves_crossings(
     }
     out.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
     out
+}
+
+/// A curve, its range and the arcs it is searched by.
+type Arced<'a> = (&'a dyn ParamCurve3, (f64, f64), Vec<CurveArc>);
+
+/// The crossings of two curves, the first of many arcs: the distance to the
+/// second is sampled over each arc whose box comes near a box of the second,
+/// and each least of it refined. A least beside a sample within the tolerance
+/// lies inside a stretch where the two run together, which has ends and no
+/// crossing.
+fn crossings_of_arcs(
+    (a, da, arcs_a): Arced<'_>,
+    (b, db, arcs_b): Arced<'_>,
+    tol: f64,
+) -> Vec<(f64, f64)> {
+    const STEPS: usize = 8;
+    let arcs_b = if arcs_b.is_empty() {
+        swept_arcs(b, db, 64)
+    } else {
+        arcs_b
+    };
+    let near = |p: &CurveArc| {
+        arcs_b
+            .iter()
+            .any(|q| (0..3).all(|k| p.low[k] <= q.high[k] + tol && q.low[k] <= p.high[k] + tol))
+    };
+    let count = arcs_a.len() * STEPS;
+    let at = |k: usize| {
+        let (lo, hi) = arcs_a[(k / STEPS).min(arcs_a.len() - 1)].range;
+        if k == count {
+            hi
+        } else {
+            lo + (hi - lo) * (k % STEPS) as f64 / STEPS as f64
+        }
+    };
+    let mut wanted = vec![false; count + 1];
+    for (k, arc) in arcs_a.iter().enumerate() {
+        if near(arc) {
+            wanted[k * STEPS..=(k + 1) * STEPS].fill(true);
+        }
+    }
+    let mut samples: Vec<Option<(f64, f64)>> = vec![None; count + 1];
+    let mut sample = |k: usize| -> (f64, f64) {
+        *samples[k].get_or_insert_with(|| {
+            a.value(at(k))
+                .and_then(|p| closest_of_arcs(b, &arcs_b, p))
+                .unwrap_or((db.0, f64::INFINITY))
+        })
+    };
+    let mut found = Vec::new();
+    for k in (0..=count).filter(|&k| wanted[k]) {
+        let (v, off) = sample(k);
+        let beside = [k.checked_sub(1), (k < count).then_some(k + 1)];
+        let beside = beside.map(|k| k.map(|k| sample(k).1));
+        if beside.iter().flatten().all(|&d| off <= d && d > tol) {
+            found.extend(refine_crossing(a, da, b, db, at(k), v, tol));
+        }
+    }
+    found
+}
+
+/// A curve over `range` in `count` arcs, each boxed by its ends and middle
+/// and by as much again as the middle stands off the chord.
+fn swept_arcs(curve: &dyn ParamCurve3, range: (f64, f64), count: usize) -> Vec<CurveArc> {
+    let (lo, hi) = range;
+    let at = |k: usize| {
+        if k == count {
+            hi
+        } else {
+            lo + (hi - lo) * k as f64 / count as f64
+        }
+    };
+    (0..count)
+        .filter_map(|k| {
+            let (from, to) = (at(k), at(k + 1));
+            let [p, m, q] = [from, 0.5 * (from + to), to].map(|t| curve.value(t).ok());
+            let (p, m, q) = (p?, m?, q?);
+            let bow = (m - nalgebra::center(&p, &q)).norm();
+            let edge = |pick: fn(f64, f64) -> f64, grow: f64| {
+                Point3::from([0, 1, 2].map(|k| pick(pick(p[k], m[k]), q[k]) + grow))
+            };
+            Some(CurveArc {
+                range: (from, to),
+                low: edge(f64::min, -bow),
+                high: edge(f64::max, bow),
+            })
+        })
+        .collect()
 }
 
 /// Gauss-Newton minimization of the carrier-pair distance: three

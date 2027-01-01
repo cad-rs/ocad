@@ -163,7 +163,8 @@ registry! {
     /// general curve/curve common parts.
     SplineEdgesMeet = "spline-edges-meet", ClosedForm, on;
     /// `ocad-topoalgo` `ruled::rulings_through`: a quadric cut by the
-    /// rulings of an extruded wall, or a sphere by a cylinder's or cone's,
+    /// rulings of an extruded wall or of a spline surface straight one way,
+    /// as a thread's flank is, or a sphere by a cylinder's or cone's,
     /// at the roots of a quadratic, instead of a marched section.
     RuledQuadricSection = "ruled-quadric-section", ClosedForm, on;
     /// `ocad-topoalgo` `turned::revolution_cylinder_curves`: a turned surface

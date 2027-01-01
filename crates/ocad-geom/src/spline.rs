@@ -1826,6 +1826,34 @@ impl BSplineSurface {
         Ok(self.point_from_bases(u_start, v_start, &basis_u, &basis_v))
     }
 
+    /// The box of each patch's controls, which with positive weights holds
+    /// the patch.
+    pub fn patch_boxes(&self) -> Vec<(Point3<f64>, Point3<f64>)> {
+        let spans = |knots: &[f64], degree: usize, count: usize| -> Vec<usize> {
+            (degree..count)
+                .filter(|&k| knots[k] < knots[k + 1])
+                .collect()
+        };
+        let along_u = spans(&self.knots_u, self.degree_u, self.n_u);
+        let mut boxes = Vec::new();
+        for kv in spans(&self.knots_v, self.degree_v, self.n_v) {
+            for &ku in &along_u {
+                let mut lo = Point3::from([f64::INFINITY; 3]);
+                let mut hi = Point3::from([f64::NEG_INFINITY; 3]);
+                for j in kv - self.degree_v..=kv {
+                    let row = j * self.n_u;
+                    for c in &self.controls[row + ku - self.degree_u..=row + ku] {
+                        let c = Point3::new(c[0], c[1], c[2]);
+                        lo = lo.inf(&c);
+                        hi = hi.sup(&c);
+                    }
+                }
+                boxes.push((lo, hi));
+            }
+        }
+        boxes
+    }
+
     /// Samples `(u, v, squared distance)` to start a projection of `p` from,
     /// nearest first, on a surface of many patches; `None` where the surface
     /// has few enough for an even grid over its domain to tell them apart.

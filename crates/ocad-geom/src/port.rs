@@ -73,6 +73,23 @@ pub trait ParamCurve3 {
     fn bounds(&self) -> (f64, f64);
     /// The carrier kind behind this view.
     fn kind(&self) -> CurveKind;
+    /// The curve over `range`, parted into boxed arcs wherever its formula
+    /// changes. Empty where the carrier is one formula, or knows no box.
+    fn arcs(&self, range: (f64, f64)) -> Vec<CurveArc> {
+        let _ = range;
+        Vec::new()
+    }
+}
+
+/// A stretch of a curve and a box that holds it.
+#[derive(Debug, Clone, Copy)]
+pub struct CurveArc {
+    /// The parameters the stretch runs between.
+    pub range: (f64, f64),
+    /// The box's least corner.
+    pub low: Point3<f64>,
+    /// The box's greatest corner.
+    pub high: Point3<f64>,
 }
 
 /// The parametric 2D curve port (the pcurve twin of [`ParamCurve3`]): the
@@ -222,6 +239,34 @@ impl ParamCurve3 for BSplineCurve {
 
     fn kind(&self) -> CurveKind {
         CurveKind::Spline
+    }
+
+    fn arcs(&self, range: (f64, f64)) -> Vec<CurveArc> {
+        let (degree, knots, controls) = (self.degree(), self.knots(), self.controls());
+        if controls.iter().any(|c| c.w <= 0.0) {
+            return Vec::new();
+        }
+        let mut arcs = Vec::new();
+        for i in degree..controls.len() {
+            let (from, to) = (knots[i].max(range.0), knots[i + 1].min(range.1));
+            if from >= to {
+                continue;
+            }
+            // A span lies in the hull of the controls that shape it.
+            let (mut low, mut high) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+            for c in &controls[i - degree..=i] {
+                for (axis, x) in [c.x, c.y, c.z].into_iter().enumerate() {
+                    low[axis] = low[axis].min(x);
+                    high[axis] = high[axis].max(x);
+                }
+            }
+            arcs.push(CurveArc {
+                range: (from, to),
+                low: Point3::from(low),
+                high: Point3::from(high),
+            });
+        }
+        arcs
     }
 }
 

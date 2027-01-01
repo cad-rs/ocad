@@ -627,6 +627,10 @@ pub struct SplineRayGrid {
     points: Vec<Point3<f64>>,
     lo: Point3<f64>,
     hi: Point3<f64>,
+    /// The boxes of the rows of cells at each step of the first parameter,
+    /// or of the second where `strips_along_v`.
+    strips: Vec<(Point3<f64>, Point3<f64>)>,
+    strips_along_v: bool,
 }
 
 impl SplineRayGrid {
@@ -645,10 +649,26 @@ impl SplineRayGrid {
         const MOST: usize = 64;
         let wanted = [spline.n_u(), spline.n_v()].map(|n| (4 * n).max(LEAST));
         let spare = |other: usize| MOST * MOST / other.min(MOST);
-        let cells = [
+        let mut cells = [
             wanted[0].min(spare(wanted[1])),
             wanted[1].min(spare(wanted[0])),
         ];
+        // One straight across that turns too far within a cell, as a thread's
+        // flank does, needs few cells there, and the rest along its turns.
+        const TURN: f64 = 0.25;
+        const ACROSS: usize = 4;
+        const LONGEST: usize = MOST * MOST / ACROSS;
+        let straight = [
+            spline.n_u() == 2 && spline.degree_u() == 1,
+            spline.n_v() == 2 && spline.degree_v() == 1,
+        ];
+        for along in 0..2 {
+            let turns = || (turning(spline, along) / TURN).ceil() as usize;
+            if straight[1 - along] && wanted[along] > cells[along] && turns() > cells[along] {
+                cells[along] = wanted[along].min(LONGEST);
+                cells[1 - along] = ACROSS;
+            }
+        }
         let mut points = Vec::with_capacity((cells[0] + 1) * (cells[1] + 1));
         let mut lo = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
         let mut hi = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -665,6 +685,33 @@ impl SplineRayGrid {
                 points.push(p);
             }
         }
+        let strips_along_v = cells[1] > cells[0];
+        let row = cells[1] + 1;
+        let (long, across) = if strips_along_v {
+            (cells[1], cells[0])
+        } else {
+            (cells[0], cells[1])
+        };
+        let strips = (0..long)
+            .map(|k| {
+                let corners = (0..=across).flat_map(|m| [(k, m), (k + 1, m)]);
+                corners
+                    .map(|(k, m)| {
+                        if strips_along_v {
+                            points[m * row + k]
+                        } else {
+                            points[k * row + m]
+                        }
+                    })
+                    .fold(
+                        (
+                            Point3::from([f64::INFINITY; 3]),
+                            Point3::from([f64::NEG_INFINITY; 3]),
+                        ),
+                        |(lo, hi), p| (lo.inf(&p), hi.sup(&p)),
+                    )
+            })
+            .collect();
         Some(Self {
             u_range: (u0, u1),
             v_range: (v0, v1),
@@ -672,6 +719,8 @@ impl SplineRayGrid {
             points,
             lo,
             hi,
+            strips,
+            strips_along_v,
         })
     }
 
@@ -682,6 +731,20 @@ impl SplineRayGrid {
             self.v_range.0 + (self.v_range.1 - self.v_range.0) * j as f64 / self.cells[1] as f64;
         (u, v)
     }
+}
+
+/// How far the first row of a surface's controls turns in all, one way or the
+/// other.
+fn turning(spline: &ocad_geom::BSplineSurface, way: usize) -> f64 {
+    let (count, stride) = [(spline.n_u(), 1), (spline.n_v(), spline.n_u())][way];
+    let row = spline.controls().iter().step_by(stride).take(count);
+    let places: Vec<_> = row.map(|c| c.xyz()).collect();
+    let steps: Vec<_> = places
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .filter(|step| step.norm() > 1.0e-12)
+        .collect();
+    steps.windows(2).map(|pair| pair[0].angle(&pair[1])).sum()
 }
 
 /// How often a cell the ray meets is quartered when its crossing is not found.
@@ -741,7 +804,6 @@ fn spline_ray_hits(
         let w = p - origin;
         [w.dot(&ep), w.dot(&eq)]
     };
-    let shadow: Vec<[f64; 2]> = grid.points.iter().map(|p| q2(*p)).collect();
     let size_hint = (grid.hi - grid.lo).norm().max(1.0);
     let tol_res = (1.0e-7 * size_hint).max(t.linear);
     let mut grazing = false;
@@ -804,13 +866,25 @@ fn spline_ray_hits(
         let pad = 0.25 * cell + tol_res;
         lo[0] - pad <= 0.0 && hi[0] + pad >= 0.0 && lo[1] - pad <= 0.0 && hi[1] + pad >= 0.0
     };
-    for i in 0..grid.cells[0] {
-        for j in 0..grid.cells[1] {
+    let shadow = |i: usize, j: usize| q2(grid.points[i * row + j]);
+    for (k, &(lo, hi)) in grid.strips.iter().enumerate() {
+        // No cell of the strip reaches farther than this beyond its corners.
+        let pad = 0.25 * (hi - lo).norm() + 2.0 * tol_res;
+        if !line_meets_box(origin, direction, lo, hi, pad) {
+            continue;
+        }
+        let across = if grid.strips_along_v {
+            grid.cells[0]
+        } else {
+            grid.cells[1]
+        };
+        for m in 0..across {
+            let (i, j) = if grid.strips_along_v { (m, k) } else { (k, m) };
             let shadows = [
-                shadow[i * row + j],
-                shadow[(i + 1) * row + j],
-                shadow[(i + 1) * row + j + 1],
-                shadow[i * row + j + 1],
+                shadow(i, j),
+                shadow(i + 1, j),
+                shadow(i + 1, j + 1),
+                shadow(i, j + 1),
             ];
             if meets(&shadows) {
                 cells.push(([grid.uv(i, j), grid.uv(i + 1, j + 1)], shadows, 0));
@@ -1114,36 +1188,28 @@ impl FaceReach {
 /// The tables a spline face's queries reuse.
 struct SplineFaceTables {
     grid: Option<SplineRayGrid>,
-    /// The box of the control points: positive weights keep the patch in
-    /// their convex hull, so a point farther than the tolerance from this
-    /// box is farther than that from the face.
-    hull: (Point3<f64>, Point3<f64>),
+    /// The boxes of the patches' control points: positive weights keep each
+    /// patch in their convex hull, so a point farther than the tolerance from
+    /// every box is farther than that from the face.
+    hulls: Vec<(Point3<f64>, Point3<f64>)>,
 }
 
 impl SplineFaceTables {
     fn new(spline: &ocad_geom::BSplineSurface) -> Self {
-        let mut lo = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
-        let mut hi = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-        for c in spline.controls() {
-            lo = Point3::new(lo.x.min(c.x), lo.y.min(c.y), lo.z.min(c.z));
-            hi = Point3::new(hi.x.max(c.x), hi.y.max(c.y), hi.z.max(c.z));
-        }
         Self {
             grid: SplineRayGrid::new(spline),
-            hull: (lo, hi),
+            hulls: spline.patch_boxes(),
         }
     }
 
-    /// Whether `p` lies farther than `reach` from the control-net box (a
-    /// box that is not finite rules nothing out).
+    /// Whether `p` lies farther than `reach` from every patch's box (a box
+    /// that is not finite rules nothing out).
     fn beyond(&self, p: Point3<f64>, reach: f64) -> bool {
-        let (lo, hi) = self.hull;
-        let mut gap_squared = 0.0;
-        for axis in 0..3 {
-            let gap = (lo[axis] - p[axis]).max(p[axis] - hi[axis]).max(0.0);
-            gap_squared += gap * gap;
-        }
-        gap_squared.is_finite() && gap_squared > reach * reach
+        self.hulls.iter().all(|(lo, hi)| {
+            let gap = (lo - p).sup(&(p - hi)).sup(&Vector3::zeros());
+            let gap_squared = gap.norm_squared();
+            gap_squared.is_finite() && gap_squared > reach * reach
+        })
     }
 }
 

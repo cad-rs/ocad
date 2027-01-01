@@ -1851,6 +1851,14 @@ fn spline_section_curves(
             crate::ruled::extrusion_quadric_curves(wall, window, quadric, &tols)
         })
         .or_else(|| {
+            let (wall, quadric) = match (surface1, &a1, surface2, &a2) {
+                (ocad_brep::Surface::Spline(wall), None, _, Some(quadric))
+                | (_, Some(quadric), ocad_brep::Surface::Spline(wall), None) => (wall, quadric),
+                _ => return None,
+            };
+            crate::ruled::straight_spline_quadric_curves(wall, quadric, &tols)
+        })
+        .or_else(|| {
             let (wall, window, tube) = match (surface1, &a1, surface2, &a2) {
                 (
                     ocad_brep::Surface::Revolution(wall),

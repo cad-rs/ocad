@@ -14,6 +14,9 @@ use crate::predicates::{angle_between, chord_step_angle, point_segment_distance}
 use crate::{TessError, TessellationParams};
 
 const MAX_DEPTH: usize = 28;
+/// A curve of more knots than this was fitted closely, and they say nothing
+/// of how it bends.
+const MANY_KNOTS: usize = 64;
 
 /// Sample parameters of one edge curve over its range, ascending.
 pub(crate) fn sample_parameters(
@@ -104,7 +107,54 @@ fn adaptive_parameters(
             out.push(b);
         }
     }
+    if cuts.len() > MANY_KNOTS {
+        return thinned(curve, &out, params);
+    }
     Ok(out)
+}
+
+/// The samples a curve needs of those it has: each chord goes on as long as
+/// the samples under it stay near and the curve has not turned too far.
+fn thinned(
+    curve: &Curve3,
+    samples: &[f64],
+    params: &TessellationParams,
+) -> Result<Vec<f64>, TessError> {
+    let places = samples
+        .iter()
+        .map(|&t| {
+            let point = curve.point(t).map_err(|_| TessError::Evaluation)?;
+            let along = curve.derivative(t).map_err(|_| TessError::Evaluation)?;
+            Ok((point, along))
+        })
+        .collect::<Result<Vec<_>, TessError>>()?;
+    let middles = samples
+        .windows(2)
+        .map(|pair| curve.point(0.5 * (pair[0] + pair[1])))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| TessError::Evaluation)?;
+    let reaches = |from: usize, to: usize| {
+        let near =
+            |p| point_segment_distance(p, places[from].0, places[to].0) <= params.linear_deflection;
+        let along = places[from].1;
+        places[from + 1..=to]
+            .iter()
+            .all(|&(_, turned)| angle_between(along, turned) <= params.angular_deflection)
+            && places[from + 1..to].iter().all(|&(p, _)| near(p))
+            && middles[from..to].iter().all(|&p| near(p))
+    };
+    let last = samples.len() - 1;
+    let mut kept = vec![samples[0]];
+    let mut from = 0;
+    while from < last {
+        let mut to = from + 1;
+        while to < last && reaches(from, to + 1) {
+            to += 1;
+        }
+        kept.push(samples[to]);
+        from = to;
+    }
+    Ok(kept)
 }
 
 #[allow(clippy::too_many_arguments)]

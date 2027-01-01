@@ -8,13 +8,13 @@
 
 use nalgebra::{Point3, Vector3};
 use ocad_brep::{Curve3, ExtrusionSurface, Surface};
-use ocad_geom::AnalyticSurface;
+use ocad_geom::{AnalyticSurface, BSplineSurface};
 use ocad_geomalgo::{QuadricForm, SectionCurve};
 use ocad_kernel::fast_path::{self, PathId};
 use ocad_math::Tolerances;
 
 use crate::domain::{DomainError, crossings_between};
-use crate::paired::{Pair, carrier_domain, paired_curves};
+use crate::paired::{Followed, Pair, carrier_domain, followed_curves};
 
 /// Exact section curves between a linear extrusion and a plane: an affine
 /// slice of the extrusion basis when the plane crosses the extrusion
@@ -501,6 +501,77 @@ pub(crate) fn extrusion_quadric_curves(
     rulings_through(&wall.basis, domain, &ruling, quadric, t)
 }
 
+/// The curves in which a cylinder, cone or sphere cuts a spline surface that
+/// is straight one way, such as the flank of a thread, as
+/// [`extrusion_quadric_curves`].
+pub(crate) fn straight_spline_quadric_curves(
+    wall: &BSplineSurface,
+    quadric: &AnalyticSurface,
+    t: &Tolerances,
+) -> Option<Vec<SectionCurve>> {
+    /// How far past the wall, in its widths, still counts as beside it.
+    const BESIDE: f64 = 0.05;
+    let ((u0, u1), (v0, v1)) = wall.domain();
+    let straight = |degree: usize, knots: &[f64]| degree == 1 && knots.len() == 4;
+    let (near, far) = if straight(wall.degree_u(), wall.knots_u()) {
+        (wall.iso_curve_u(u0).ok()?, wall.iso_curve_u(u1).ok()?)
+    } else if straight(wall.degree_v(), wall.knots_v()) {
+        (wall.iso_curve_v(v0).ok()?, wall.iso_curve_v(v1).ok()?)
+    } else {
+        return None;
+    };
+    let span = |at: f64| {
+        let base = near.point(at).ok()?;
+        let along = far.point(at).ok()? - base;
+        let length = along.norm();
+        (length > t.linear).then(|| (base, along / length, length))
+    };
+    let domain = near.domain();
+    let carrier = Curve3::Spline(near.clone());
+    let ruling = |at: f64| span(at).map(|(base, along, _)| (base, along));
+    let found = followed_through(&carrier, domain, &ruling, quadric, t)?;
+    // Each ruling goes on past the wall and may meet the quadric out there,
+    // turn after turn.
+    let mut kept = Vec::new();
+    for followed in found {
+        let curve = &followed.curve;
+        let (lo, hi) = curve.domain();
+        let mut places = curve.knots().to_vec();
+        places.retain(|at| (lo..=hi).contains(at));
+        places.dedup();
+        let mut sides = Vec::with_capacity(places.len());
+        for &at in &places {
+            let (base, along, length) = span(followed.carrier_at(at))?;
+            let reached = (curve.point(at).ok()? - base).dot(&along) / length;
+            sides.push(if reached < -BESIDE {
+                -1
+            } else {
+                i32::from(reached > 1.0 + BESIDE)
+            });
+        }
+        let beside = |k: usize| sides[k] == sides[k + 1] && sides[k] != 0;
+        let mut k = 0;
+        while k + 1 < places.len() {
+            if beside(k) {
+                k += 1;
+                continue;
+            }
+            let from = k;
+            while k + 1 < places.len() && !beside(k) {
+                k += 1;
+            }
+            kept.push(SectionCurve::Spline(
+                if from == 0 && k + 1 == places.len() {
+                    curve.clone()
+                } else {
+                    curve.segment(places[from], places[k]).ok()?
+                },
+            ));
+        }
+    }
+    Some(kept)
+}
+
 /// The curves in which a sphere cuts a whole cylinder or cone, as
 /// [`extrusion_quadric_curves`].
 pub(crate) fn round_sphere_curves(
@@ -555,6 +626,19 @@ fn rulings_through(
     quadric: &AnalyticSurface,
     t: &Tolerances,
 ) -> Option<Vec<SectionCurve>> {
+    let followed = followed_through(carrier, domain, ruling, quadric, t)?;
+    let curves = followed.into_iter().map(|f| SectionCurve::Spline(f.curve));
+    Some(curves.collect())
+}
+
+/// [`rulings_through`], each section with its place on the carrier.
+fn followed_through(
+    carrier: &Curve3,
+    domain: (f64, f64),
+    ruling: &dyn Fn(f64) -> Option<(Point3<f64>, Vector3<f64>)>,
+    quadric: &AnalyticSurface,
+    t: &Tolerances,
+) -> Option<Vec<Followed>> {
     /// Below this a ruling's far root is too far off to be placed well.
     const LEVEL: f64 = 1.0e-6;
     let form = QuadricForm::of(quadric)?;
@@ -573,7 +657,7 @@ fn rulings_through(
         })
     };
     fast_path::attempt(PathId::RuledQuadricSection, || {
-        paired_curves(carrier, domain, &place, t)
+        followed_curves(carrier, domain, &place, t)
     })
 }
 

@@ -46,6 +46,24 @@ pub(crate) fn carrier_domain(carrier: &Curve3, window: (f64, f64)) -> Option<(f6
     (domain.0.is_finite() && domain.1.is_finite() && domain.1 > domain.0).then_some(domain)
 }
 
+/// A section and the way it was followed.
+pub(crate) struct Followed {
+    pub(crate) curve: BSplineCurve,
+    way: Way,
+    lap: Option<(f64, f64)>,
+}
+
+impl Followed {
+    /// Where on the carrier the section is at its own parameter.
+    pub(crate) fn carrier_at(&self, s: f64) -> f64 {
+        let (v, _) = self.way.at(s);
+        match self.lap {
+            Some((hi, period)) if v > hi => v - period,
+            _ => v,
+        }
+    }
+}
+
 /// How a stretch of the section is followed along the carrier.
 enum Way {
     /// Round, by an angle, between two turns.
@@ -114,6 +132,18 @@ pub(crate) fn paired_curves(
     place: &dyn Fn(f64) -> Option<Pair>,
     t: &Tolerances,
 ) -> Option<Vec<SectionCurve>> {
+    let followed = followed_curves(carrier, domain, place, t)?;
+    let curves = followed.into_iter().map(|f| SectionCurve::Spline(f.curve));
+    Some(curves.collect())
+}
+
+/// [`paired_curves`], each with its place on the carrier.
+pub(crate) fn followed_curves(
+    carrier: &Curve3,
+    domain: (f64, f64),
+    place: &dyn Fn(f64) -> Option<Pair>,
+    t: &Tolerances,
+) -> Option<Vec<Followed>> {
     // A carrier may end in a turn, so the ends are judged by what is just
     // inside them.
     let (lo, hi) = domain;
@@ -193,7 +223,11 @@ pub(crate) fn paired_curves(
                 let (v, side) = way.at(s);
                 Some(place(v)?.point(side))
             };
-            curves.push(SectionCurve::Spline(joined(&ends, &at)?));
+            curves.push(Followed {
+                curve: joined(&ends, &at)?,
+                way,
+                lap: period.map(|period| (hi, period)),
+            });
         }
     }
     Some(curves)

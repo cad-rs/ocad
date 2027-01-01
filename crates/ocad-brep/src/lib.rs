@@ -451,6 +451,13 @@ impl ParamCurve3 for Curve3 {
             Curve3::Offset(_) => CurveKind::Offset,
         }
     }
+
+    fn arcs(&self, range: (f64, f64)) -> Vec<ocad_geom::CurveArc> {
+        match self {
+            Curve3::Spline(c) => c.arcs(range),
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// The 3D offset evaluation (the reference's offset-curve formula):

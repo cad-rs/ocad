@@ -509,6 +509,36 @@ impl<'a> SurfaceEval<'a> {
         p: Point3<f64>,
         hint: Option<(f64, f64)>,
     ) -> Result<(f64, f64), TessError> {
+        // A surface of many patches is searched patch by patch: a few even
+        // seeds can all fall on other turns of it.
+        let near = s.samples_near(&p).filter(|near| !near.is_empty());
+        let Some(mut near) = near else {
+            return self.project_spline_from(s, p, hint);
+        };
+        near.sort_by(|a, b| a.2.total_cmp(&b.2));
+        let seeds = hint
+            .into_iter()
+            .chain(near.into_iter().take(3).map(|(u, v, _)| (u, v)));
+        let mut best: Option<((f64, f64), f64)> = None;
+        for seed in seeds {
+            let uv = self.project_spline_from(s, p, Some(seed))?;
+            let off = self.distance_sq_natural(s, uv.0, uv.1, p);
+            if best.is_none_or(|(_, least)| off < least) {
+                best = Some((uv, off));
+            }
+            if off <= 1.0e-12 {
+                break;
+            }
+        }
+        best.map(|(uv, _)| uv).ok_or(TessError::Evaluation)
+    }
+
+    fn project_spline_from(
+        &self,
+        s: &BSplineSurface,
+        p: Point3<f64>,
+        hint: Option<(f64, f64)>,
+    ) -> Result<(f64, f64), TessError> {
         let ((u0, u1), (v0, v1)) = s.domain();
         let (u_period, v_period) = self.periods_natural();
         let open_clamp = |x: f64, lo: f64, hi: f64, period: Option<f64>| {

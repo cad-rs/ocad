@@ -4766,7 +4766,7 @@ fn collect_regions(
         // face's regions (a drilled plate's face holds one per hole).
         let domains = std::cell::RefCell::new(ocad_topoalgo::FaceDomainCache::new());
         for face in faces_of(own) {
-            let (pieces, raw_loop_sign) = face_uv_pieces(own, side, face, split, t)?;
+            let (mut pieces, raw_loop_sign) = face_uv_pieces(own, side, face, split, t)?;
             if pieces.is_empty() {
                 continue;
             }
@@ -4791,6 +4791,7 @@ fn collect_regions(
             let branch_nodes = closed_wall
                 || pieces.iter().any(|p| p.pcurve_backed)
                 || (sheet_own && closed_branch);
+            leave_past_gaps(&mut pieces, split.sections.len(), &face_surface);
             let cycles = wire_walk_dcel(
                 &format!("{side:?} face {face:?}"),
                 &pieces,
@@ -5183,6 +5184,47 @@ fn image_nodes(pieces: &[UvPiece], periods: (f64, f64)) -> Vec<(ImageNode, Image
         .iter()
         .map(|p| (node(p.ends.0, p.uv.0), node(p.ends.1, p.uv.1)))
         .collect()
+}
+
+/// Gives a section that ends beside its vertex, not on it, the direction it
+/// has once well past the gap. Where a face is narrow, a gap within tolerance
+/// is wide in the parameters, and the section's own tangent there can point
+/// to the wrong side of the edges it has to be sorted among.
+fn leave_past_gaps(pieces: &mut [UvPiece], sections: usize, surface: &Surface) {
+    const NOTICED: f64 = 1.0e-4;
+    const WELL_PAST: f64 = 8.0;
+    let apart = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).hypot(a.1 - b.1);
+    let corners: Vec<(usize, (f64, f64))> = pieces
+        .iter()
+        .filter(|p| p.piece >= sections)
+        .flat_map(|p| [(p.ends.0, p.uv.0), (p.ends.1, p.uv.1)])
+        .collect();
+    for piece in pieces.iter_mut().filter(|p| p.piece < sections) {
+        let chord = apart(piece.uv.0, piece.uv.1);
+        let leaving = |vertex: usize, uv: (f64, f64), last: bool| {
+            let (corner, gap) = corners
+                .iter()
+                .filter(|(at, _)| *at == vertex)
+                .map(|&(_, place)| (place, apart(place, uv)))
+                .min_by(|a, b| a.1.total_cmp(&b.1))?;
+            if gap <= NOTICED * chord || WELL_PAST * gap >= chord {
+                return None;
+            }
+            let mut along = piece_uv_samples(piece, surface, 8);
+            if last {
+                along.reverse();
+            }
+            let past = along
+                .into_iter()
+                .find(|&uv| apart(uv, corner) >= WELL_PAST * gap)?;
+            let reach = apart(past, corner);
+            Some(((past.0 - corner.0) / reach, (past.1 - corner.1) / reach))
+        };
+        let from = leaving(piece.ends.0, piece.uv.0, false);
+        let to = leaving(piece.ends.1, piece.uv.1, true);
+        piece.dir = from.unwrap_or(piece.dir);
+        piece.dir_to = to.map_or(piece.dir_to, |(u, v)| (-u, -v));
+    }
 }
 
 /// Moves each hole of a periodic face by whole periods to where the outer
