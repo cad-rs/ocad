@@ -6,7 +6,9 @@
 //! floor, and goes on along the second wall. How high it touches the upright
 //! changes on the way, and mostly falls first and rises again: the strip is
 //! parted at the lowest place, and the upright is an edge of both parts from
-//! there up to where a wall begins.
+//! there up to where a wall begins. Over a flat floor square to the upright it
+//! touches one point all the way, and the strip comes down to that point: a
+//! part of a horn torus.
 //!
 //! Edges may ask for balls of their own. The ball then changes its size on
 //! its way round the upright, evenly at both ends of it.
@@ -27,7 +29,8 @@ pub(super) struct Segment {
 #[derive(Default)]
 pub(super) struct Rides {
     pub segments: Vec<Segment>,
-    /// The segments along the upright that a piece round it is bounded by.
+    /// The segments along the upright that a piece round it is bounded by:
+    /// none where it comes down to one point.
     pub rails: BTreeMap<usize, Vec<(usize, Sense)>>,
     /// The segments between a wall's rail and what is left of the upright, by
     /// the piece, and whether at its end.
@@ -123,15 +126,20 @@ impl Corner<'_> {
     }
 
     /// Where it touches the upright lowest, if that is not at an end of its
-    /// way. The outer `None` where it touches one place more than twice, or
-    /// stays at one height.
+    /// way and it does not stay at one height. The outer `None` where it
+    /// touches one place more than twice.
     fn lowest(&self, slack: f64) -> Option<Option<(f64, f64)>> {
         const PARTS: u32 = 64;
+        /// What rounding leaves of a height that does not change.
+        const STILL: f64 = 1.0e-10;
         let place = |k: u32| f64::from(k) / f64::from(PARTS);
         let high = |x: f64| self.at(x).map(|ball| ball.high);
         let highs = (0..=PARTS)
             .map(|k| high(place(k)))
             .collect::<Option<Vec<f64>>>()?;
+        if highs.iter().all(|high| (high - highs[0]).abs() <= STILL) {
+            return Some(None);
+        }
         let least = (0..highs.len()).min_by(|&a, &b| highs[a].total_cmp(&highs[b]))?;
         let falls = highs[..=least].windows(2).all(|pair| pair[0] > pair[1]);
         let rises = highs[least..].windows(2).all(|pair| pair[0] < pair[1]);
@@ -510,7 +518,7 @@ impl Work {
             self.rides.rails.insert(a, one);
             self.rides.rails.insert(low, two);
         } else {
-            self.rides.rails.insert(a, vec![first?]);
+            self.rides.rails.insert(a, first.into_iter().collect());
         }
         match between {
             Some(between) if from.1 < to.1 => {

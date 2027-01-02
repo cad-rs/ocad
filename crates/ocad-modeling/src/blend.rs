@@ -2385,6 +2385,11 @@ fn blend_dispatch_with_plan(
     {
         return Ok(plain);
     }
+    if overrun && result.as_ref().is_ok_and(edges_cross) {
+        return Err(BlendError::Unsupported(
+            "another edge of the solid runs through the round".to_string(),
+        ));
+    }
     result.map_err(|error| match error {
         BlendError::Unsupported(_) => pipeline::declined(body, edges, spec, error, t),
         error => error,
@@ -2411,6 +2416,98 @@ fn faces_touch_at_an_end(
             .zip(normal(*b))
             .is_some_and(|(a, b)| a.angle(&b) < 1.0e-6)
     })
+}
+
+/// Whether two edges of a face cross between their ends: a round that runs
+/// over an edge it does not know of leaves such a face.
+fn edges_cross(body: &Body) -> bool {
+    (0..body.topo().len_faces() as u32).map(FaceId).any(|face| {
+        let loops = body.topo().face_loops(face).unwrap_or(&[]);
+        let edges: BTreeSet<EdgeId> = loops
+            .iter()
+            .flat_map(|loop_| loop_.uses.iter().map(|use_| use_.edge))
+            .collect();
+        let edges = Vec::from_iter(edges);
+        (1..edges.len()).any(|k| {
+            edges[..k]
+                .iter()
+                .any(|&other| cross(body, [edges[k], other]))
+        })
+    })
+}
+
+fn cross(body: &Body, edges: [EdgeId; 2]) -> bool {
+    const PARTS: usize = 48;
+    const ROUNDS: usize = 40;
+    let [Ok(one), Ok(two)] = edges.map(|edge| body.edge(edge)) else {
+        return false;
+    };
+    if one.degenerated || two.degenerated {
+        return false;
+    }
+    let places = |geometry: &ocad_brep::EdgeGeometry| -> Vec<(f64, Point3<f64>)> {
+        let (a, b) = geometry.range;
+        (0..=PARTS)
+            .map(|k| a + (b - a) * k as f64 / PARTS as f64)
+            .filter_map(|s| Some((s, geometry.curve.point(s).ok()?)))
+            .collect()
+    };
+    let ends: Vec<Point3<f64>> = [one, two]
+        .iter()
+        .flat_map(|geometry| [geometry.range.0, geometry.range.1].map(|s| geometry.curve.point(s)))
+        .flatten()
+        .collect();
+    let (first, second) = (places(one), places(two));
+    let reach = |places: &[(f64, Point3<f64>)]| {
+        let steps = places.windows(2).map(|pair| (pair[1].1 - pair[0].1).norm());
+        steps.fold(0.0, f64::max)
+    };
+    let near = reach(&first) + reach(&second);
+    // Rails are fitted, some of them loosely.
+    let allowed = 1.0e-4 * near;
+    let clear = 1.0e-3 * near;
+    // Where the two meet, from wherever a place of the first comes nearest
+    // the second.
+    let met = |mut s: f64, mut u: f64| -> Option<Point3<f64>> {
+        let (from, to) = (one.range, two.range);
+        for _ in 0..ROUNDS {
+            let (p, q) = (one.curve.point(s).ok()?, two.curve.point(u).ok()?);
+            let (v, w) = (one.curve.derivative(s).ok()?, two.curve.derivative(u).ok()?);
+            let off = p - q;
+            if off.norm() <= allowed {
+                return Some(p);
+            }
+            let (vv, ww, vw) = (v.norm_squared(), w.norm_squared(), v.dot(&w));
+            let size = vv * ww - vw * vw;
+            if size <= 1.0e-12 * vv * ww {
+                return None;
+            }
+            let (dv, dw) = (off.dot(&v), off.dot(&w));
+            let step = |by: f64, (a, b): (f64, f64)| {
+                let most = 2.0 * (b - a).abs() / PARTS as f64;
+                by.clamp(-most, most)
+            };
+            s = (s + step((vw * dw - ww * dv) / size, from)).clamp(from.0, from.1);
+            u = (u + step((vv * dw - vw * dv) / size, to)).clamp(to.0, to.1);
+        }
+        None
+    };
+    let away: Vec<(f64, f64)> = first
+        .iter()
+        .map(|(_, p)| {
+            let off = second.iter().map(|&(u, q)| ((p - q).norm(), u));
+            off.fold((f64::INFINITY, 0.0), |a, b| if b.0 < a.0 { b } else { a })
+        })
+        .collect();
+    (0..away.len())
+        .filter(|&k| {
+            let here = away[k].0;
+            here <= near
+                && (k == 0 || here <= away[k - 1].0)
+                && away.get(k + 1).is_none_or(|next| here <= next.0)
+        })
+        .filter_map(|k| met(first[k].0, away[k].1))
+        .any(|p| ends.iter().all(|end| (end - p).norm() > clear))
 }
 
 /// Whether an edge runs clear of a face it bounds. The older constructions end

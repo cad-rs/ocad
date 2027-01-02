@@ -31,6 +31,7 @@ pub mod port;
 mod push;
 mod reshape;
 pub(crate) mod revolve;
+mod same_solid;
 pub mod section;
 mod settle;
 pub(crate) mod skin;

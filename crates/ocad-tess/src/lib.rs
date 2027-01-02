@@ -34,6 +34,7 @@ mod predicates;
 mod prepared;
 mod sag;
 mod sampling;
+mod scatter;
 mod silhouette;
 mod two_gen;
 mod uncross;

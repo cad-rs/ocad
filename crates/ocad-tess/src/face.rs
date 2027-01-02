@@ -19,10 +19,11 @@ use ocad_topo::{EdgeId, FaceId};
 use crate::TessError;
 use crate::TessellationParams;
 use crate::cancel::CancelToken;
-use crate::cdt::{BOX, Cdt, Located, NONE};
+use crate::cdt::{BOX, Cdt, Located, Measure, NONE};
 use crate::mapping::{SurfaceEval, pcurve_uv, unwrap_periodic};
 use crate::predicates::distance3;
 use crate::predicates::{Vec2, circumcenter, orient, point_segment_distance, segments_cross};
+use crate::scatter::scattered;
 
 /// Sample parameters and global vertex ids of one edge polyline.
 #[derive(Debug, Clone, Default)]
@@ -387,6 +388,17 @@ impl CdtBuilder {
         if eval.is_plane() {
             return Ok(());
         }
+        if let Some(measure) = self.cdt.measure() {
+            self.sow(measure, eval, pool, cancel)?;
+        }
+        // What the middle of the parameters strays by along the surface is no
+        // deflection, and far from a ball's equator most of it.
+        let measured = self.cdt.measure().is_some();
+        let shared = pool.base.len() as u32;
+        let stray = |chord: Point3<f64>, uv: Vec2| match eval.height(chord) {
+            Some(height) if measured => Some(height),
+            _ => Some(distance3(eval.point(uv.x, uv.y).ok()?, chord)),
+        };
         let mut queued = self.inside.clone();
         let mut queue: Vec<u32> = (0..self.cdt.tri.len() as u32)
             .filter(|&t| self.inside.get(t as usize).copied().unwrap_or(false))
@@ -480,6 +492,7 @@ impl CdtBuilder {
                 }
             }
             let uvs = [uv0, uv1, uv2];
+            let gid_of = [g0, g1, g2];
             let poss = [p0, p1, p2];
             // Sides.
             for k in 0..3 {
@@ -497,16 +510,20 @@ impl CdtBuilder {
                 let dev = match self.side_strays.get(&key) {
                     Some(&dev) => dev,
                     None => {
-                        let Ok(mid_pos) = eval.point(mid.x, mid.y) else {
+                        let chord_mid = Point3::from((poss[k].coords + poss[j].coords) * 0.5);
+                        let Some(dev) = stray(chord_mid, mid) else {
                             continue;
                         };
-                        let chord_mid = Point3::from((poss[k].coords + poss[j].coords) * 0.5);
-                        let dev = distance3(mid_pos, chord_mid);
                         self.side_strays.insert(key, dev);
                         dev
                     }
                 };
                 let mut score = dev / params.linear_deflection;
+                // The face beyond may join the same two points of the edges.
+                // Parting them afterwards would mesh all of a large face anew.
+                if measured && gid_of[k].max(gid_of[j]) < shared {
+                    score = score.max(2.0);
+                }
                 if let (Some(n_k), Some(n_j)) = (normals[k], normals[j]) {
                     // The normal turn is taken across the step between the
                     // corners: a step no longer than the deflection cannot
@@ -531,9 +548,8 @@ impl CdtBuilder {
             }
             // Centroid.
             let cuv = (uv0 + uv1 + uv2) / 3.0;
-            if let Ok(c_pos) = eval.point(cuv.x, cuv.y) {
-                let centroid = Point3::from((p0.coords + p1.coords + p2.coords) / 3.0);
-                let dev = distance3(c_pos, centroid);
+            let centroid = Point3::from((p0.coords + p1.coords + p2.coords) / 3.0);
+            if let Some(dev) = stray(centroid, cuv) {
                 let score = dev / params.linear_deflection;
                 if score > worst_score {
                     worst_score = score;
@@ -544,7 +560,12 @@ impl CdtBuilder {
             if worst_score <= 1.0 {
                 continue;
             }
-            let mut inserted = self.add_interior_point(pool, eval, t, worst_uv);
+            let mut inserted = self
+                .measured_center(tri)
+                .and_then(|uv| self.add_interior_point(pool, eval, t, uv));
+            if inserted.is_none() {
+                inserted = self.add_interior_point(pool, eval, t, worst_uv);
+            }
             if inserted.is_none() {
                 inserted = self.add_interior_point(pool, eval, t, cuv);
             }
@@ -582,6 +603,72 @@ impl CdtBuilder {
         }
         self.unflatten();
         Ok(())
+    }
+
+    /// Lays rows of points a triangle's side apart over a face whose plane has a
+    /// measure of its own, which takes far fewer than triangles halved until
+    /// they fit, and far less time.
+    fn sow(
+        &mut self,
+        measure: Measure,
+        eval: &SurfaceEval<'_>,
+        pool: &mut FacePoints<'_>,
+        cancel: &CancelToken,
+    ) -> Result<(), TessError> {
+        /// From a row to the next, of a side.
+        const ROWS: f64 = 0.866;
+        /// The closest a point comes to one there already, of a side.
+        const CLEAR: f64 = 0.55;
+        let corners = self.cdt.p.iter().skip(BOX as usize);
+        let (lo, hi) = corners.fold(
+            (Vec2::repeat(f64::INFINITY), Vec2::repeat(f64::NEG_INFINITY)),
+            |(lo, hi), p| (lo.inf(p), hi.sup(p)),
+        );
+        let mut places = Vec::new();
+        let mut y = lo.y;
+        for row in 0u32.. {
+            let weight = measure.weight(Vec2::new(lo.x, y)).map(f64::sqrt);
+            y += ROWS / weight.y;
+            if y.is_nan() || y >= hi.y || places.len() > 4_000_000 {
+                break;
+            }
+            let round = measure.weight(Vec2::new(lo.x, y)).x.sqrt();
+            let count = ((hi.x - lo.x) * round).ceil().max(1.0);
+            let first = if row % 2 == 0 { 0.25 } else { 0.75 };
+            places.extend((0..count as u32).map(|k| {
+                let x = (f64::from(k) + first) / count;
+                Vec2::new(lo.x + (hi.x - lo.x) * x, y)
+            }));
+        }
+        let mut near = self.cdt.hint();
+        for (k, place) in scattered(places, lo, hi).into_iter().enumerate() {
+            if k.is_multiple_of(256) {
+                cancel.check()?;
+            }
+            // Places off the face come one after another as well.
+            let (found, end) = self.cdt.walk(near, place);
+            near = end;
+            let (Located::Inside(t) | Located::OnEdge(t, _)) = found else {
+                continue;
+            };
+            let drawn = measure.weight(place).map(f64::sqrt);
+            let clear = self.cdt.tri[t as usize].iter().all(|&v| {
+                let away = (self.cdt.at(v) - place).component_mul(&drawn);
+                v < BOX || away.norm() >= CLEAR
+            });
+            if clear {
+                self.add_interior_point(pool, eval, t, self.to_uv(place));
+            }
+        }
+        Ok(())
+    }
+
+    /// As far from a triangle's corners as can be, where the plane has a
+    /// measure of its own.
+    fn measured_center(&self, tri: [u32; 3]) -> Option<Vec2> {
+        let drawn = self.cdt.drawn(tri)?;
+        let [a, b, c] = tri.map(|v| self.cdt.at(v).component_mul(&drawn));
+        Some(self.to_uv(circumcenter(a, b, c)?.component_div(&drawn)))
     }
 
     /// A triangle's height over its longest side in space, and that side.
@@ -1682,6 +1769,7 @@ fn build_boundary_cdt(
     let scaled_lo = Vec2::new(lo.x * scale.x, lo.y * scale.y);
     let scaled_hi = Vec2::new(hi.x * scale.x, hi.y * scale.y);
     let mut builder = CdtBuilder::new(scaled_lo, scaled_hi, scale);
+    builder.cdt = builder.cdt.measured(measure(eval, lo, hi, scale, params));
     let mut constraints: Vec<(u32, u32)> = Vec::new();
     for boundary in boundaries {
         let cdt_ids = builder.insert_boundary(boundary).inspect_err(|_| {
@@ -1842,6 +1930,12 @@ fn unfold_folded(triangles: Vec<[u32; 3]>) -> Vec<[u32; 3]> {
         let k = (0..3).min_by_key(|&k| g[k]).unwrap_or(0);
         [g[k], g[(k + 1) % 3], g[(k + 2) % 3]]
     };
+    let mut points: Vec<[u32; 3]> = triangles.clone();
+    points.iter_mut().for_each(|g| g.sort_unstable());
+    points.sort_unstable();
+    if points.windows(2).all(|pair| pair[0] != pair[1]) {
+        return triangles;
+    }
     let mut open: BTreeMap<[u32; 3], Vec<usize>> = BTreeMap::new();
     let mut folded = vec![false; triangles.len()];
     for (i, &g) in triangles.iter().enumerate() {
@@ -2107,6 +2201,67 @@ fn along_rulings(
     } else {
         Vec2::new(1.0, squeeze)
     }
+}
+
+/// How to measure the plane of a ball or cone that takes very many points: one
+/// scale for all of it would crowd the points wherever the parameters run
+/// together.
+fn measure(
+    eval: &SurfaceEval<'_>,
+    lo: Vec2,
+    hi: Vec2,
+    scale: Vec2,
+    params: &TessellationParams,
+) -> Option<Measure> {
+    /// Points of a face worth the trouble.
+    const MANY: f64 = 2.0e4;
+    /// What is left of the longest side a triangle on a ball may have, as its
+    /// sides do not all come out even.
+    const SHORT: f64 = 0.85;
+    /// Points of a cone, whose triangles may be long along its rulings.
+    const ENOUGH: f64 = 2.0e5;
+    if eval.is_transposed() {
+        return None;
+    }
+    let (span, deflection) = (hi - lo, params.linear_deflection);
+    if let Some(radius) = eval.ball_radius() {
+        let points = span.x * span.y * radius / (8.0 * deflection);
+        let step = SHORT * (6.0 * radius * deflection).sqrt();
+        return (points > MANY).then(|| Measure::Ball {
+            round: radius / (step * scale.x),
+            up: radius / (step * scale.y),
+            turn: 1.0 / scale.y,
+        });
+    }
+    let half = eval.cone_half_angle()?;
+    // The radius is even along the rulings; across them the cone is curved by
+    // less than a circle of it.
+    let cosine = deterministic::cos(half).abs();
+    let at = |v: f64| {
+        let (a, b) = (
+            eval.point(lo.x, v).ok()?,
+            eval.point(lo.x + 1.0e-3, v).ok()?,
+        );
+        Some(distance3(a, b) / 1.0e-3)
+    };
+    let (low, high) = (at(lo.y)?, at(hi.y)?);
+    let tall = distance3(eval.point(lo.x, lo.y).ok()?, eval.point(lo.x, hi.y).ok()?);
+    // Turns a step round takes, squared, by the radius.
+    let share = cosine / (8.0 * deflection);
+    let mean = 0.5 * (low + high);
+    let step = (mean / share).sqrt();
+    let points = span.x * (mean * share).sqrt() * (tall / step);
+    if !points.is_finite() || points <= MANY {
+        return None;
+    }
+    let long = (step * (points / ENOUGH).max(1.0)).min(tall);
+    let rate = (high - low) / span.y;
+    let round = share / scale.x.powi(2);
+    Some(Measure::Cone {
+        at: round * (low - rate * lo.y),
+        rate: round * rate / scale.y,
+        along: tall / (span.y * long * scale.y),
+    })
 }
 
 fn metric_scale(

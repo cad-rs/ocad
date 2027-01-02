@@ -1349,12 +1349,13 @@ fn fit(
             for v in [0.0, 0.3, 0.7, 1.0] {
                 // The edge's tangent is less exact than its points, so a
                 // section can stand a little further along: that slides
-                // within the strip and is no error of it.
+                // within the strip and is no error of it. A strip that comes
+                // down to a point has no way on there.
                 let (p, along, _) = surface
                     .point_and_derivatives(x, v)
                     .map_err(|_| BlendError::Missing)?;
                 let off = p - section_point(&rows, v);
-                let along = along.try_normalize(1.0e-12).ok_or(BlendError::Missing)?;
+                let along = along.try_normalize(1.0e-12).unwrap_or_default();
                 miss = miss.max((off - along * off.dot(&along)).norm());
             }
             error = error.max(miss);

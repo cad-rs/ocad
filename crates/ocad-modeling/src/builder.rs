@@ -272,9 +272,11 @@ fn holds_up(op: BoolOp, a: &Body, b: &Body, made: &Body, t: &Tolerances) -> bool
 /// The boolean of two solids, neither empty, as they stand.
 fn combined(op: BoolOp, a: &Body, b: &Body, t: &Tolerances) -> Result<Body, BoolError> {
     let turned = (
-        crate::ball_frame::turned_clear_of(a, b),
+        crate::ball_frame::turned_clear_of(a, b)
+            .or_else(|| crate::ball_frame::turned_off_crossing_of(a, b)),
         crate::ball_frame::turned_clear_of(b, a)
-            .or_else(|| crate::ball_frame::turned_to_meridian_of(b, a)),
+            .or_else(|| crate::ball_frame::turned_to_meridian_of(b, a))
+            .or_else(|| crate::ball_frame::turned_off_crossing_of(b, a)),
     );
     let (a, b) = (
         turned.0.as_ref().unwrap_or(a),
@@ -370,6 +372,13 @@ fn fast_boolean(op: BoolOp, a: &Body, b: &Body, t: &Tolerances) -> Result<Option
         fast_path::attempt_result(PathId::HalfSpaceClip, || half_space_clip(op, a, b, t))?
     {
         return Ok(Some(body));
+    }
+    let same = || crate::same_solid::same_solid(a, b, t).then_some(());
+    if fast_path::attempt(PathId::SameSolid, same).is_some() {
+        return Ok(Some(match op {
+            BoolOp::Fuse | BoolOp::Common => a.clone(),
+            BoolOp::Cut => Body::new(),
+        }));
     }
     if let Some(body) = fast_path::attempt(PathId::SolidWithin, || solid_within(op, a, b, t)) {
         return Ok(Some(body));

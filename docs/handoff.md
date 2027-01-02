@@ -101,12 +101,18 @@
 
 - 远离原点的体积 (`measure.rs`). 门禁已通过. 通过 4528, 未通过的由 52 降到 47, 无退步.
 
-## 本批 (§256)
+## 已推送 (§256), `9c98529`
 
 - 差一丝的两张面先贴合再布尔 (`settle.rs`), 贴着走的样条墙不再产生乱真交线 (`ruled.rs`), 沿线接触的距离 (`query.rs`).
 - 全部 4575 例重跑, 通过 4545, 未通过的由 47 降到 30: 17 例变好, 无退步. 仍未过的差一丝用例及原因见 `tolerance-cases.md`.
-- 下一步 (§257): `shaft-off-bore` 2 例的根源已找到: `ef.rs` 的 `circle_quadric` 把落在容差带里的样点直接当作交点, 壁几乎平行时偏出 0.02 mm; 另需把接缝转开 (`ball_frame.rs`, 照 springrep `boolean/mod.rs` 的 `reseamed`). 之后是 `spline-walls-at-a-sharp-corner` 4 例 (体积偏 0.007 至 0.02, 不报错).
 - 斜墙圆角的耗时 (11 至 20 秒) 还没有查; 门禁里斜墙的测试在调试版下要好几分钟.
+
+## 本批 (§257)
+
+- 绕尖棱摆动的圆角 (`chains/ridden.rs`), 差几微米的轴与孔 (`ef.rs`, `ball_frame.rs`), 很大的球面与锥面的网格 (`ocad-tess`), 结果的边相交就拒绝 (`blend.rs` 的 `edges_cross`), 两个实体相同时直接作答 (`same_solid.rs`).
+- 自由曲线棱的圆角先走新流程 (`pipeline/mod.rs`), `across-a-repeated-knot` 全过.
+- 套件全量 (`fa`, 选用的五组共 4575 例): 4558 通过, 11 失败, 3 拒绝, 2 不支持, 1 超时; 与 §256 相比多过 13 例, 无丢失.
+- 下一步: 其余都是零散的一两例. 先看 `box-past-cylinder-top`, `crowned-bar`, `posts-on-a-ball`.
 
 ## 剩下的功能缺口 (圆角与倒角)
 
@@ -115,9 +121,10 @@
 | `down-the-crease-of-two-earlier-rounds` | 2 | 套件自身的错误, 见上 |
 | `crowned-bar-on-a-hub` | 2 | 只宽一丝 (1e-5), 见 `tolerance-cases.md` |
 | `posts-on-a-ball` | 2 | 1 例是后来的切割漏交, 1 例半径须在转角前就缩小 |
+| `analytic-pairs-off-axis` | 1 | `17cb8f62`: 倒锥坑口沿的圆角越过坑底, 现在拒绝; 要球骑着坑底的圆滚, 且坑壁的接缝把口沿与坑底连成一圈, 一圈上有两处 |
 | `surface-pair-matrix` | 圆角 1 | 套件输入的问题 (`27ef7435`), 不改 |
 
-其余多为缝隙类: `spline-walls-at-a-sharp-corner`, `rim-round-ending-at-a-cusp`, 以及 `helical-sweep`, `revolve`, `long-chains`.
+其余各一两例: `random-chains` 1 (时间), `revolve-tangent-to-axis` 1 (管子贴着自己的轴, 网格失败), 以及 `tolerance-cases.md` 里的容差类.
 
 ## 怎样重跑
 

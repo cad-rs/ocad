@@ -161,6 +161,38 @@ impl<'a> SurfaceEval<'a> {
         }
     }
 
+    /// The radius, when the surface is a sphere.
+    pub(crate) fn ball_radius(&self) -> Option<f64> {
+        match self.surface {
+            Surface::Sphere(ball) => Some(ball.radius()),
+            _ => None,
+        }
+    }
+
+    /// How far a place near a sphere or cone is from it.
+    pub(crate) fn height(&self, p: Point3<f64>) -> Option<f64> {
+        match self.surface {
+            Surface::Sphere(ball) => Some(((p - ball.center()).norm() - ball.radius()).abs()),
+            Surface::Cone(cone) => {
+                let away = p - cone.apex();
+                let up = away.dot(&cone.axis());
+                let out = (away - cone.axis() * up).norm();
+                let half = cone.semi_angle();
+                let (sine, cosine) = (deterministic::sin(half), deterministic::cos(half));
+                Some((out * cosine - up.abs() * sine).abs())
+            }
+            _ => None,
+        }
+    }
+
+    /// The angle between rulings and axis, when the surface is a cone.
+    pub(crate) fn cone_half_angle(&self) -> Option<f64> {
+        match self.surface {
+            Surface::Cone(cone) => Some(cone.semi_angle()),
+            _ => None,
+        }
+    }
+
     /// Whether a carrier's surface is curved (planes need no interior
     /// refinement).
     pub(crate) fn is_plane(&self) -> bool {

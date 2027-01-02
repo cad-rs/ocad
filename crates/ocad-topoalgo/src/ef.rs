@@ -1820,49 +1820,59 @@ fn circle_quadric(
     let mut out = Vec::new();
     const STEPS: usize = 128;
     let samples = samples_with_turns(f, range, STEPS, tol);
-    let mut in_band = false;
     let span = range.1 - range.0;
-    for pair in samples.windows(2) {
-        let ((prev_t, prev_v), (t, v)) = (pair[0], pair[1]);
-        if prev_v.abs() <= tol && !in_band {
-            in_band = true;
-            let p = circle.point(prev_t);
-            if let Some((u, v2)) = quadric.uv(&p) {
-                if domain(u, v2) {
-                    let tangent = circle.derivative(prev_t);
-                    let slope = tangent.dot(&surface_gradient(quadric, &p)).abs();
-                    out.push(EfPart::Point {
-                        t: prev_t,
-                        window: crossing_window(prev_t, slope, tol),
-                    });
-                }
+    let crossing = |mut lo: f64, mut hi: f64| {
+        for _ in 0..60 {
+            let mid = 0.5 * (lo + hi);
+            if f(lo) * f(mid) <= 0.0 {
+                hi = mid;
+            } else {
+                lo = mid;
             }
-        } else if prev_v * v < 0.0 {
-            in_band = false;
-            let (mut lo, mut hi) = (prev_t, t);
-            for _ in 0..60 {
-                let mid = 0.5 * (lo + hi);
-                if f(lo) * f(mid) <= 0.0 {
-                    hi = mid;
-                } else {
-                    lo = mid;
-                }
-            }
-            let tc = 0.5 * (lo + hi);
-            let p = circle.point(tc);
-            if let Some((u, v2)) = quadric.uv(&p) {
-                if domain(u, v2) {
-                    let tangent = circle.derivative(tc);
-                    let slope = tangent.dot(&surface_gradient(quadric, &p)).abs();
-                    out.push(EfPart::Point {
-                        t: tc,
-                        window: crossing_window(tc, slope, tol),
-                    });
-                }
-            }
-        } else {
-            in_band = false;
         }
+        0.5 * (lo + hi)
+    };
+    let mut met = |t: f64| {
+        let p = circle.point(t);
+        if quadric.uv(&p).is_some_and(|(u, v)| domain(u, v)) {
+            let slope = circle.derivative(t).dot(&surface_gradient(quadric, &p));
+            out.push(EfPart::Point {
+                t,
+                window: crossing_window(t, slope.abs(), tol),
+            });
+        }
+    };
+    let mut k = 0;
+    while k + 1 < samples.len() {
+        let (t, v) = samples[k];
+        let near = samples[k..].iter().take_while(|s| s.1.abs() <= tol).count();
+        if near == 0 {
+            let (next, w) = samples[k + 1];
+            if v * w < 0.0 && w.abs() > tol {
+                met(crossing(t, next));
+            }
+            k += 1;
+            continue;
+        }
+        // Where the circle runs all but along the surface, it is near it for
+        // far longer than any tolerance around the place it crosses.
+        let before = k.checked_sub(1).map(|k| samples[k]);
+        match (before, samples.get(k + near)) {
+            (Some(before), Some(after)) if before.1 * after.1 < 0.0 => {
+                met(crossing(before.0, after.0));
+            }
+            _ => {
+                met(t);
+                let from = k.saturating_sub(1);
+                let to = (k + near + 1).min(samples.len());
+                for pair in samples[from..to].windows(2) {
+                    if pair[0].1 * pair[1].1 < 0.0 {
+                        met(crossing(pair[0].0, pair[1].0));
+                    }
+                }
+            }
+        }
+        k += near;
     }
     // Tangential contacts touch zero without a sign change: refine every
     // local minimum of |f| and keep touches within the tolerance band

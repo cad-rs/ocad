@@ -13,7 +13,10 @@ names its source in its header.
   section weights of `src/blend/shaped.rs` (the curvature-continuous set-back
   corner) in `crates/ocad-modeling/src/blend/smooth_corner.rs`;
   `src/boolean/csi.rs` (a line against a spline surface) and the Bézier patch of
-  `src/geom/nurbs.rs` in `crates/ocad-topoalgo/src/pierce.rs`
+  `src/geom/nurbs.rs` in `crates/ocad-topoalgo/src/pierce.rs`; the insertion
+  order of `src/mesh/face.rs` in `crates/ocad-tess/src/scatter.rs`;
+  `src/boolean/same.rs` (whether two solids are one) in
+  `crates/ocad-modeling/src/same_solid.rs`
 
 ```text
 MIT License

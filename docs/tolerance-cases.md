@@ -15,14 +15,15 @@
 | 盒子与自己转过约 4e-7 至 3e-5 弧度的副本: 并集或交集得 0 (不报错). 几个 1e-6 的固定下限互相冲突, 其一是 `phases.rs` 里棱与面的交点离面的边界不足 2e-6 时被拒 | 整个体积 | `booleans/tolerance/box-faces-a-hair-apart` 余下的 4 例, 如 `5151dfb5f8554325`; 见 §244 |
 | 高度场板的并集, 样条面的边界偏离曲面 | 1e-9..1.3e-6 | `constructions/height-field-slab` 的 6 例, 如 `slabs-4d2fbdf067f6d133` |
 
-## §256 之后仍未过的 (2027-01-02)
+## §257 之后仍未过的 (2027-01-02)
 
 | 用例 | 偏差 | 原因 |
 |---|---|---|
-| `shaft-off-bore-f6d2a4afa8d713bb`, `shaft-off-bore-559caea5666131f3` | 棱的缝隙 5e-6, 1.4e-7 | 等径的轴与孔差 1e-5 左右, 公共的月牙要保留 (不能并成同轴). 偏移方向使两条交线落在接缝旁 2.5e-6 处, 顶点被并掉. 设想: 先把接缝转开 |
 | `box-past-cylinder-top-521c1b623f76aa8a`, `box-past-cylinder-top-15684594eb6b5938` | 2e-7 | 盒面高出圆柱顶 2e-7, 被当作接触; 挪到相切则边界点偏 2e-7 |
 | `spheres-touching-2c3479c6d6e4b73e` | 1.9e-7 | 内切点正好在接缝上. 误差不来自圆与二次曲面求切点的那一步 (改用斜率定位后一位未变) |
-| `spline-prisms-728540b3a715d6f2` | 体积 1.5e-3 | 转过 1e-4 弧度. 移动后才需要第二级贴合, 于是与原位的结果不同 |
+| `lemons-and-apples-14d3f9eb32553577` | 体积为负 | 柠檬的尖端伸进盒子 1e-4, 交是体积 1.86e-12 的小锥; 体积积分在这里的误差约 1e-11, 于是报方向颠倒. 积分在 `measure.rs` 的闭合轮廓旋转面一支, 误差来源未查清 |
+| `shaft-off-bore-559caea5666131f3` | 平面切片失败 | 轴与孔差约 1e-5, 布尔已对 (§257); 平面再切那片 1e-5 厚的月牙时重建失败 |
+| `spline-prisms-728540b3a715d6f2` | 体积 1.5e-3 | 转过 1e-4 弧度. 常规布尔的体积是对的 (90.715189), 但两交点之间两墙相距最多 6.4e-7, 被并成一条边, 检查报缝隙 6.4e-7, 于是改用第二级贴合, 体积偏 1.5e-3. 并边的判据在 `phases.rs` 的 `pieces_coincide` 一类, 顶点容差被相切处放大 |
 
 ## 套件基线 (2026-12-30, run m)
 
@@ -40,7 +41,6 @@
 | `constructions/spline-prism` | 5 | `spline-prisms-5047af56fefb81d4` |
 | `booleans/sequences/stacked-boxes` | 5 | `stacked-boxes-bb91c2ec45b5746c` |
 | `constructions/extrude` | 5 | `extrusions-269ce632e00e1093` |
-| `booleans/spheroids` | 5 | `spheroids-bd46f6929f7eb475` |
 | `fillets/rim-round-ending-at-a-cusp` | 4 | `fillet-rim-round-ending-at-a-cusp-39dffe61f58e6e24` |
 | `booleans/tolerance/key-in-its-own-pocket` | 4 | `key-in-pocket-c07da60a10d4f2fd` |
 | `fillets/crowned-bar-on-a-hub` | 4 | `fillet-crowned-bar-on-a-hub-in-one-call-60b4ea9105e03a42` |

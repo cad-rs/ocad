@@ -559,13 +559,16 @@ fn shared_chord_splits(
             }
             let corners = [n0, n1, n2];
             for k in 0..3 {
+                let (ga, gc) = (gids[k], gids[(k + 1) % 3]);
+                if ga.max(gc) as usize >= base_count {
+                    continue;
+                }
                 let a = tri[k];
                 let c = tri[(k + 1) % 3];
                 let local = if a < c { (a, c) } else { (c, a) };
                 if boundary[fi].contains(&local) {
                     continue;
                 }
-                let (ga, gc) = (gids[k], gids[(k + 1) % 3]);
                 let gids = if ga < gc { (ga, gc) } else { (gc, ga) };
                 *counts.entry(gids).or_default() += 1;
                 inner[fi].push(Inner {
@@ -595,9 +598,6 @@ fn shared_chord_splits(
         let periods = eval.periods();
         let seen = seen.entry(fi).or_default();
         for edge in edges {
-            if edge.gids.0 as usize >= base_count || edge.gids.1 as usize >= base_count {
-                continue;
-            }
             if counts.get(&edge.gids).copied().unwrap_or(0) <= 2 {
                 continue;
             }

@@ -85,17 +85,21 @@ pub fn outward_face_flips(mesh: &crate::BodyMesh) -> Vec<bool> {
     // Directed segments of each face that no triangle of the face runs back.
     let mut owner: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
     for (index, range) in mesh.faces.iter().enumerate() {
-        let mut directed: BTreeMap<(u32, u32), i32> = BTreeMap::new();
+        // By the segment's ends, lower first, and whether it runs upwards.
+        let mut segments: Vec<(u32, u32, i32)> = Vec::with_capacity(3 * range.count);
         for triangle in mesh.triangles.iter().skip(range.start).take(range.count) {
             for k in 0..3 {
                 let (a, b) = (triangle[k], triangle[(k + 1) % 3]);
-                *directed.entry((a, b)).or_insert(0) += 1;
-                *directed.entry((b, a)).or_insert(0) -= 1;
+                segments.push((a.min(b), a.max(b), (b > a) as i32 - (b < a) as i32));
             }
         }
-        for ((a, b), net) in directed {
-            if net > 0 {
-                owner.entry((a, b)).or_default().push(index);
+        segments.sort_unstable();
+        for group in segments.chunk_by(|one, two| (one.0, one.1) == (two.0, two.1)) {
+            let (a, b, _) = group[0];
+            let net: i32 = group.iter().map(|segment| segment.2).sum();
+            if net != 0 {
+                let way = if net > 0 { (a, b) } else { (b, a) };
+                owner.entry(way).or_default().push(index);
             }
         }
     }

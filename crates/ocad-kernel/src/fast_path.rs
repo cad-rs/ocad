@@ -238,6 +238,9 @@ registry! {
     /// `ocad-modeling` `boolean::boolean` stage 0: operands proved apart
     /// or one inside the other settle the operation without sections.
     BooleanRelation = "boolean-relation", Shortcut, on;
+    /// `ocad-modeling` `builder::boolean_with_builder`: two solids whose
+    /// vertices, edges and faces all coincide are one, without sections.
+    SameSolid = "same-solid", Shortcut, on;
     /// `ocad-modeling` `builder::boolean_with_builder`: a solid whose faces
     /// all keep clear of the other's, and which lies inside it, settles by
     /// one point of each, without sections.

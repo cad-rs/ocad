@@ -4,8 +4,13 @@
 //! segments are recovered by flipping the crossed edges in the proven
 //! incremental Delaunay form. The first four vertices form a box around
 //! every inserted point so point insertion always lands inside a triangle.
+//!
+//! The plane may be measured differently from place to place: an edge is then
+//! Delaunay by the mean of its four corners' measures.
 
 use std::collections::VecDeque;
+
+use ocad_math::deterministic;
 
 use crate::predicates::{Vec2, in_circle, orient};
 
@@ -28,6 +33,32 @@ pub(crate) enum Located {
     Blocked,
 }
 
+/// How long a step along either axis counts about a place of the plane, on a
+/// surface whose first axis runs round it and whose second square to that: one
+/// is as long as a triangle's side may be.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Measure {
+    /// Lengths on a ball: `round` on its equator and `up` along its
+    /// meridians, and by `turn` what a step of the second axis turns through.
+    Ball { round: f64, up: f64, turn: f64 },
+    /// Steps round a cone by what its radius there allows, `at + rate · y`,
+    /// and along its rulings by `along`.
+    Cone { at: f64, rate: f64, along: f64 },
+}
+
+impl Measure {
+    /// The squares of the two lengths about `q`.
+    pub(crate) fn weight(self, q: Vec2) -> Vec2 {
+        match self {
+            Self::Ball { round, up, turn } => {
+                let round = round * deterministic::cos(turn * q.y);
+                Vec2::new(round * round, up * up)
+            }
+            Self::Cone { at, rate, along } => Vec2::new((at + rate * q.y).abs(), along * along),
+        }
+    }
+}
+
 /// A constrained Delaunay triangulation.
 #[derive(Clone, Debug)]
 pub(crate) struct Cdt {
@@ -42,6 +73,9 @@ pub(crate) struct Cdt {
     /// One triangle incident to each vertex.
     vt: Vec<u32>,
     hint: u32,
+    measure: Option<Measure>,
+    /// By the vertex, where the plane has a measure.
+    weights: Vec<Vec2>,
 }
 
 fn nx(k: usize) -> usize {
@@ -65,7 +99,32 @@ impl Cdt {
             fixed: vec![[false; 3]; 2],
             vt: vec![0, 0, 0, 1],
             hint: 0,
+            measure: None,
+            weights: Vec::new(),
         }
+    }
+
+    /// The same, the plane measured by `measure`.
+    pub(crate) fn measured(mut self, measure: Option<Measure>) -> Self {
+        self.measure = measure;
+        self.weights = measure.map_or(Vec::new(), |_| vec![Vec2::new(1.0, 1.0); BOX as usize]);
+        self
+    }
+
+    pub(crate) fn measure(&self) -> Option<Measure> {
+        self.measure
+    }
+
+    /// What to draw the axes out by among the vertices for plain lengths to be
+    /// those of the measure. `None` where the plane has none.
+    pub(crate) fn drawn<const N: usize>(&self, vertices: [u32; N]) -> Option<Vec2> {
+        self.measure?;
+        let mut sum = Vec2::zeros();
+        for v in vertices.into_iter().filter(|&v| v >= BOX) {
+            sum += self.weights.get(v as usize)?;
+        }
+        let drawn = Vec2::new(sum.x.sqrt(), sum.y.sqrt());
+        (drawn.x > 0.0 && drawn.y > 0.0).then_some(drawn)
     }
 
     /// Position of vertex `v`.
@@ -196,12 +255,17 @@ impl Cdt {
     /// Walks from `start` to the triangle holding `q`, never across a
     /// constraint.
     pub(crate) fn locate(&self, start: u32, q: Vec2) -> Located {
+        self.walk(start, q).0
+    }
+
+    /// [`Self::locate`], and the triangle the walk ends in.
+    pub(crate) fn walk(&self, start: u32, q: Vec2) -> (Located, u32) {
         if self.p.len() < 4 {
-            return Located::Blocked;
+            return (Located::Blocked, start);
         }
         let (lo, hi) = (self.p[0], self.p[2]);
         if !(q.x > lo.x && q.x < hi.x && q.y > lo.y && q.y < hi.y) {
-            return Located::Blocked;
+            return (Located::Blocked, start);
         }
         let mut t = if (start as usize) < self.tri.len() {
             start
@@ -215,14 +279,14 @@ impl Cdt {
             for i in 0..3 {
                 let k = (i + off) % 3;
                 let Some(tri) = self.tri.get(t as usize) else {
-                    return Located::Blocked;
+                    return (Located::Blocked, t);
                 };
                 let (a, b) = (tri[k], tri[nx(k)]);
                 if orient(self.at(a), self.at(b), q) < 0.0 {
                     let n = self.nbr.get(t as usize).map_or(NONE, |row| row[k]);
                     let is_fixed = self.fixed.get(t as usize).is_none_or(|row| row[k]);
                     if n == NONE || is_fixed {
-                        return Located::Blocked;
+                        return (Located::Blocked, t);
                     }
                     t = n;
                     moved = true;
@@ -230,10 +294,10 @@ impl Cdt {
                 }
             }
             if !moved {
-                return self.classify_in(t, q);
+                return (self.classify_in(t, q), t);
             }
         }
-        Located::Blocked
+        (Located::Blocked, t)
     }
 
     fn classify_in(&self, t: u32, q: Vec2) -> Located {
@@ -282,6 +346,9 @@ impl Cdt {
                 self.vt.push(t);
                 self.split_triangle(t, v);
             }
+        }
+        if let Some(measure) = self.measure {
+            self.weights.push(measure.weight(q));
         }
         self.legalize_around(v);
         if let Some(&first) = self.vt.get(v as usize) {
@@ -410,7 +477,13 @@ impl Cdt {
         else {
             return false;
         };
-        in_circle(self.at(a), self.at(b), self.at(c), self.at(d))
+        let corners = [a, b, c, d];
+        let drawn = self.drawn(corners);
+        let [a, b, c, d] = corners.map(|v| {
+            let p = self.at(v);
+            drawn.map_or(p, |drawn| p.component_mul(&drawn))
+        });
+        in_circle(a, b, c, d)
     }
 
     /// Lawson flips of the edges opposite a new vertex, spreading as they

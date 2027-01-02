@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use ocad_brep::{Body, Curve3, Surface};
 use ocad_kernel::fast_path::{self, PathId};
 use ocad_math::Tolerances;
-use ocad_topo::{EdgeUse, FaceUse, SolidId};
+use ocad_topo::{EdgeId, EdgeUse, FaceUse, SolidId};
 
 use crate::domain::{
     DomainError, loop_uv_signed_area, loop_uv_signed_area_sampled, planar_loop_area_along,
@@ -1395,10 +1395,19 @@ pub fn solid_volume(body: &Body, solid: SolidId, t: &Tolerances) -> Result<f64, 
     // Cones about the origin far larger than the body cancel to its volume
     // and leave their rounding.
     const FAR: f64 = 100.0;
-    let bounds = crate::bounds::body_bounds(body).filter(crate::bounds::BodyBounds::is_valid);
-    if let Some(bounds) = bounds {
-        let middle = nalgebra::center(&bounds.min, &bounds.max).coords;
-        if middle.norm() > FAR * (bounds.max - bounds.min).norm() {
+    // The edges tell a small piece of a large surface from all of it.
+    let edges = (0..body.topo().len_edges() as u32).filter_map(|edge| body.edge(EdgeId(edge)).ok());
+    let places = edges.flat_map(|edge| {
+        let (from, to) = edge.range;
+        [0.0, 0.25, 0.5, 0.75, 1.0].map(|k| edge.curve.point(from + (to - from) * k).ok())
+    });
+    let bounds = places.flatten().fold(None, |bounds, p| match bounds {
+        None => Some((p, p)),
+        Some((low, high)) => Some((p.inf(&low), p.sup(&high))),
+    });
+    if let Some((low, high)) = bounds {
+        let middle = nalgebra::center(&low, &high).coords;
+        if middle.norm() > FAR * (high - low).norm() {
             let shift = ocad_math::Rigid3::new(nalgebra::Matrix3::identity(), -middle);
             return volume_about_origin(&ocad_build::transformed_body(body, &shift), solid, t);
         }

@@ -185,3 +185,27 @@ fn a_rod_lying_on_a_face_is_no_way_off() {
         }
     }
 }
+
+/// A tube's bore and a shaft of its radius, a few microns aside: the shaft
+/// goes past the bore by a crescent, whose edges lie beside both seams when
+/// the shaft is moved square to them.
+#[test]
+fn a_shaft_a_few_microns_off_its_bore() {
+    let (radius, height) = (2.0_f64, 10.0);
+    let ring = boolean_with_builder(
+        BoolOp::Cut,
+        &prim::cylinder_solid(5.0, height).unwrap(),
+        &prim::cylinder_solid(radius, height).unwrap(),
+        &T,
+    )
+    .unwrap();
+    let shaft = prim::cylinder_solid(radius, height + 2.0).unwrap();
+    for apart in [5.0e-6, 1.0e-5] {
+        for way in [0.0_f64, 0.5, 0.25] {
+            let (y, x) = (way * PI).sin_cos();
+            let low = Vector3::new(apart * x, apart * y, -1.0);
+            let shaft = transformed_body(&shaft, &Rigid3::new(Matrix3::identity(), low));
+            share(&ring, &shaft, 2.0 * radius * apart * height, 1.0e-7);
+        }
+    }
+}

@@ -3447,7 +3447,7 @@ fn face_uv_on_branch(body: &Body, face: FaceId, point: Point3<f64>) -> Option<(f
     Some((u, v))
 }
 
-fn inside_face(body: &Body, face: FaceId, point: Point3<f64>, t: &Tolerances) -> bool {
+pub(crate) fn inside_face(body: &Body, face: FaceId, point: Point3<f64>, t: &Tolerances) -> bool {
     inside_face_gate(body, face, point, t.linear)
 }
 
@@ -9228,7 +9228,11 @@ fn face_bounds(body: &Body, face: FaceId, t: &Tolerances) -> Option<(Point3<f64>
 /// edges (`None` for a wireless face — the carrier's natural window is
 /// the honest reach there). The swept faces project through the domain
 /// mapper; the analytic ones answer through their closed uv forms.
-fn face_uv_window(body: &Body, face: FaceId, t: &Tolerances) -> Option<(f64, f64, f64, f64)> {
+pub(crate) fn face_uv_window(
+    body: &Body,
+    face: FaceId,
+    t: &Tolerances,
+) -> Option<(f64, f64, f64, f64)> {
     let geometry = body.face(face).ok()?;
     let loops = body.topo().face_loops(face)?;
     let bordered = loops.iter().any(|uses| !uses.uses.is_empty());

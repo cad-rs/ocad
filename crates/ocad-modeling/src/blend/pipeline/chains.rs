@@ -1563,6 +1563,12 @@ fn add_edges(
             None => None,
         };
         let wall = match work.rides.rails.get(&k) {
+            Some(run) if run.is_empty() => vec![EdgeUse {
+                edge: builder
+                    .add_degenerated_edge(from[1], t)
+                    .map_err(map_build_error)?,
+                sense: Sense::Forward,
+            }],
             Some(run) => run
                 .iter()
                 .map(|&(segment, sense)| EdgeUse {
@@ -1638,7 +1644,8 @@ fn add_faces(
                 iso(builder, face, edge, [at, 0.0], [0.0, 1.0])?;
             }
         }
-        if tips != [None; 2] {
+        let still = work.rides.rails.get(&k).is_some_and(Vec::is_empty);
+        if still || tips != [None; 2] {
             iso(builder, face, back, [0.0, 0.0], [1.0, 0.0])?;
             iso(builder, face, wall, [0.0, 1.0], [1.0, 0.0])?;
         }

@@ -9,7 +9,7 @@
 
 use nalgebra::{Point3, Rotation3, Unit, Vector3};
 use ocad_brep::{Body, Curve3, RevolutionSurface, Surface};
-use ocad_geom::Sphere;
+use ocad_geom::{Cylinder, Sphere};
 use ocad_math::{Rigid3, deterministic};
 use ocad_topo::{FaceId, SolidId};
 
@@ -113,6 +113,64 @@ pub(crate) fn turned_to_meridian_of(body: &Body, other: &Body) -> Option<Body> {
     let turn = Rotation3::from_axis_angle(&Unit::try_new(dir, 0.0)?, angle);
     let motion = Rigid3::new(turn.into_inner(), origin.coords - turn * origin.coords);
     Some(ocad_build::transformed_body(body, &motion))
+}
+
+/// `body` turned about the axis of a cylindrical wall whose seam lies beside a
+/// line where it crosses a wall of `other` that runs along it a little aside:
+/// the ends of the two are then too near to tell apart. The seam goes where
+/// the walls are farthest from each other. `None` when no turn is due or a
+/// turn would change the body.
+pub(crate) fn turned_off_crossing_of(body: &Body, other: &Body) -> Option<Body> {
+    /// The axes' distance, against the radius, above which a seam is told from
+    /// a crossing wherever it lies.
+    const ASIDE: f64 = 1.0e-3;
+    /// How near the crossing, as an angle, a seam is turned away.
+    const BESIDE: f64 = 0.1;
+    let walls = |of: &Body| -> Vec<(FaceId, Cylinder)> {
+        (0..of.topo().len_faces() as u32)
+            .filter_map(|face| match &of.face(FaceId(face)).ok()?.surface {
+                Surface::Cylinder(wall) => Some((FaceId(face), wall.clone())),
+                _ => None,
+            })
+            .collect()
+    };
+    let theirs = walls(other);
+    let reach = ocad_topoalgo::body_bounds(body).map(|b| (b.max - b.min).norm())?;
+    walls(body).into_iter().find_map(|(face, wall)| {
+        let (dir, radius) = (wall.axis(), wall.radius());
+        let aside = theirs.iter().find_map(|other| {
+            let between = other.1.origin() - wall.origin();
+            let across = between - dir * between.dot(&dir);
+            let apart = across.norm();
+            (other.1.axis().cross(&dir).norm() <= ALIGNED
+                && apart > ALIGNED * reach.max(1.0)
+                && apart <= ASIDE * radius
+                && (other.1.radius() - radius).abs() < apart)
+                .then(|| (across / apart, apart, other.1.radius()))
+        });
+        let (way, apart, theirs) = aside?;
+        let uses = body.topo().face_loops(face)?.iter().flat_map(|l| &l.uses);
+        let uses: Vec<_> = uses.map(|use_| use_.edge).collect();
+        let seam = uses
+            .iter()
+            .find(|edge| uses.iter().filter(|other| other == edge).count() == 2)?;
+        let geometry = body.edge(*seam).ok()?;
+        let foot = geometry.curve.point(geometry.range.0).ok()? - wall.origin();
+        let out = (foot - dir * foot.dot(&dir)).try_normalize(ALIGNED)?;
+        // The walls cross where this is the cosine from the way across.
+        let crossing = (radius * radius - theirs * theirs + apart * apart) / (2.0 * apart * radius);
+        if (out.dot(&way) - crossing).abs() > BESIDE
+            || !goes_all_round(body, wall.origin(), dir, reach)
+        {
+            return None;
+        }
+        let to = if crossing > 0.0 { -way } else { way };
+        let angle = deterministic::atan2(out.cross(&to).dot(&dir), out.dot(&to));
+        let turn = Rotation3::from_axis_angle(&Unit::try_new(dir, 0.0)?, angle);
+        let origin = wall.origin().coords;
+        let motion = Rigid3::new(turn.into_inner(), origin - turn * origin);
+        Some(ocad_build::transformed_body(body, &motion))
+    })
 }
 
 /// Whether a turn about the axis leaves the solid what it is: each edge is a

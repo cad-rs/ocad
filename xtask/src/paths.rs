@@ -429,6 +429,15 @@ const CORPUS: &[Case] = &[
         }),
     },
     Case {
+        name: "rod-meets-itself",
+        quick: true,
+        run: rod_meets_itself,
+        truth: Some(|| Truth::Measures {
+            volume: 4.0 * PI * 5.0,
+            area: Some(2.0 * 4.0 * PI + 4.0 * PI * 5.0),
+        }),
+    },
+    Case {
         name: "box-inside-box-cut",
         quick: true,
         run: box_inside_box_cut,
@@ -946,6 +955,11 @@ fn boxes_apart_fuse(t: &Tolerances) -> Result<Answer, String> {
     let a = block([0.0; 3], [1.0, 1.0, 1.0])?;
     let b = block([3.0, 0.0, 0.0], [1.0, 1.0, 1.0])?;
     boolean(BoolOp::Fuse, &a, &b, t)
+}
+
+fn rod_meets_itself(t: &Tolerances) -> Result<Answer, String> {
+    let rod = built(ocad_build::prim::cylinder_solid(2.0, 5.0))?;
+    boolean(BoolOp::Common, &rod, &rod, t)
 }
 
 fn box_inside_box_cut(t: &Tolerances) -> Result<Answer, String> {

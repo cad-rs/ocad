@@ -73,12 +73,15 @@ pub(super) fn try_blend(
     // Rims with ends come to [`try_open`] once the older constructions, which
     // know more kinds of ends, have declined them.
     if rims.iter().any(|rim| rim.ends.is_some()) {
-        // They fit corners between free-form edges more coarsely.
+        // They fit free-form edges, and corners between them, more coarsely.
         let free = |rim: &classify::Rim| rim.pieces.iter().any(classify::Piece::is_free);
         let corners = classify::meet(&mut rims)
             && rims.iter().any(classify::Rim::meets)
             && rims.iter().any(free)
             && stand_apart(&rims);
+        if !corners && matches!(spec, BlendSpec::Fillet { .. }) && rims.iter().all(free) {
+            return Ok(try_open(body, edges, spec, plan, t).ok().flatten());
+        }
         let Some(sizes) = asked(&rims, spec, plan).filter(|_| corners) else {
             return Ok(None);
         };
