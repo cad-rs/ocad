@@ -8,9 +8,8 @@
 
 use super::super::assemble::{head, tail};
 use super::super::classify::{End, Rim, Side, Wall};
-use super::super::sections::{Size, Strip, strip};
+use super::super::sections::{Size, Strip, ball_beside, strip};
 use super::super::vertices::cut as cut_at;
-use super::slid::ball_beside;
 use super::*;
 
 /// Angle within which faces touch, and edges run on.

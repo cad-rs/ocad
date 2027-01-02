@@ -286,7 +286,14 @@ pub(super) fn cut(
         let Some(touch) = touching(strip, wall, last, graze.side as f64) else {
             return Ok(None);
         };
-        through(|s| beside(strip, wall, last, spread(s), touch), t)?
+        // A straight section leaves the touching point at a slant, so the cut
+        // runs off from there as a square root of the place across it.
+        let place = |s: f64| match (strip.flat, graze.side) {
+            (false, _) => spread(s),
+            (true, 0) => s * s,
+            (true, _) => s * (2.0 - s),
+        };
+        through(|s| beside(strip, wall, last, place(s), touch), t)?
     } else {
         through(|s| crossing(strip, wall, last, spread(s)), t)?
     };

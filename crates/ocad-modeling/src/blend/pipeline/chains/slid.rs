@@ -9,6 +9,7 @@
 
 use super::super::assemble::{head, tail};
 use super::super::classify::{End, Side, Wall};
+use super::super::sections::ball_beside;
 use super::super::vertices::through;
 use super::rolled::{Course, Place, Resting, Step, Stop, arc_of};
 use super::*;
@@ -514,37 +515,6 @@ pub(super) fn common(
     };
     let (curve, _) = through(find, t).ok()??;
     Some((curve, (0.0, 1.0)))
-}
-
-/// The centre of the ball that touches both sides in the plane through
-/// `point` square to `along`.
-pub(super) fn ball_beside(
-    sides: &[Side; 2],
-    point: Point3<f64>,
-    along: Vector3<f64>,
-    reach: f64,
-) -> Option<Point3<f64>> {
-    let normal = |side: &Side, q: Point3<f64>| {
-        let uv = ocad_topoalgo::surface_to_uv(&side.surface, q).ok()?;
-        Some((side.partials(uv)?.0, side.normal(uv)?))
-    };
-    let (a, b) = (normal(&sides[0], point)?.1, normal(&sides[1], point)?.1);
-    let mut q = point + (a + b) * (reach / (1.0 + a.dot(&b)));
-    for _ in 0..50 {
-        let ((p, a), (r, b)) = (normal(&sides[0], q)?, normal(&sides[1], q)?);
-        let rows = nalgebra::Matrix3::from_rows(&[a.transpose(), b.transpose(), along.transpose()]);
-        let rest = Vector3::new(
-            reach - (q - p).dot(&a),
-            reach - (q - r).dot(&b),
-            (point - q).dot(&along),
-        );
-        let moved = rows.lu().solve(&rest)?;
-        q += moved;
-        if moved.norm() < 1.0e-13 * (1.0 + q.coords.norm()) {
-            return Some(q);
-        }
-    }
-    None
 }
 
 /// An edge, and the vertices it runs between.

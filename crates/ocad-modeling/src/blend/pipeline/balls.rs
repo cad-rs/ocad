@@ -8,22 +8,26 @@ use ocad_math::deterministic;
 
 /// The sine of the least angle a ball's loops stand off its seam and its poles.
 const CLEAR: f64 = 0.26;
+/// The same where no frame does better, as round a hole as wide as the ball.
+const LEAST: f64 = 0.05;
 
-/// A ball with loops, and the frame that keeps its seam and its poles clear of
+/// A ball or a torus with loops, and the frame that keeps its seam and its poles clear of
 /// them.
 pub(super) struct Ball {
-    face: FaceId,
-    sphere: ocad_geom::Sphere,
+    pub(super) face: FaceId,
+    pub(super) surface: Surface,
+    /// Where on a torus's tube the seam round its axis runs.
+    pub(super) across: f64,
     /// Whether the loops run round the holes as the surface's normal has it.
-    forward: bool,
-    rings: Vec<Vec<EdgeUse>>,
+    pub(super) forward: bool,
+    pub(super) rings: Vec<Vec<EdgeUse>>,
     /// The seam and the poles' edges.
-    old: BTreeSet<EdgeId>,
-    joints: Vec<Joint>,
+    pub(super) old: BTreeSet<EdgeId>,
+    pub(super) joints: Vec<Joint>,
 }
 
 /// Two pieces of one circle that only the old seam kept apart.
-struct Joint {
+pub(super) struct Joint {
     kept: EdgeId,
     gone: EdgeId,
     range: (f64, f64),
@@ -75,7 +79,8 @@ impl Ball {
             let off = paths.iter().flatten().map(|p| off_seam(p, frame));
             off.fold(f64::INFINITY, f64::min)
         };
-        if clearance([sphere.x_dir(), sphere.z_dir()]) > CLEAR {
+        let now = clearance([sphere.x_dir(), sphere.z_dir()]);
+        if now > CLEAR {
             return None;
         }
         let circulation = |path: &Vec<Vector3<f64>>| -> Option<f64> {
@@ -98,14 +103,15 @@ impl Ball {
             .filter(|&frame| clearance(frame) > CLEAR)
             .or_else(|| {
                 let best = frames().max_by(|&a, &b| clearance(a).total_cmp(&clearance(b)));
-                best.filter(|&frame| clearance(frame) > CLEAR)
+                best.filter(|&frame| clearance(frame) > LEAST.max(1.5 * now))
             })?;
         let sphere =
             ocad_geom::Sphere::try_new(center, seam, up.cross(&seam), up, sphere.radius()).ok()?;
         let joints = joints(body, &rings, &old, t)?;
         Some(Ball {
             face,
-            sphere,
+            surface: Surface::Sphere(sphere),
+            across: 0.0,
             forward,
             rings,
             old,
@@ -156,7 +162,18 @@ impl Ball {
             };
             map.insert(edge, added.map_err(map_build_error)?);
         }
-        let skin = self.skin(&mut builder, t)?;
+        let mut uses = match &self.surface {
+            Surface::Sphere(sphere) => skin(sphere, &mut builder, t),
+            Surface::Torus(torus) => super::tori::skin(torus, self.across, &mut builder, t),
+            _ => Err(BlendError::Missing),
+        }?;
+        if !self.forward {
+            uses.reverse();
+            for use_ in &mut uses {
+                use_.sense = use_.sense.flipped();
+            }
+        }
+        let skin = Loop { uses };
 
         let renamed = |uses: &[EdgeUse]| -> Result<Loop, BlendError> {
             let uses = uses.iter().filter(|use_| !gone.contains_key(&use_.edge));
@@ -175,8 +192,7 @@ impl Ball {
                 let holes = self.rings.iter().map(|ring| renamed(ring));
                 let loops = std::iter::once(Ok(skin.clone())).chain(holes);
                 let loops = loops.collect::<Result<Vec<_>, _>>()?;
-                let surface = Surface::Sphere(self.sphere.clone());
-                let added = builder.add_face(surface, geometry.sense, loops, t);
+                let added = builder.add_face(self.surface.clone(), geometry.sense, loops, t);
                 faces.push(added.map_err(map_build_error)?);
                 continue;
             }
@@ -215,46 +231,43 @@ impl Ball {
         }
         Ok((result, map))
     }
+}
 
-    /// The loop round the whole ball, out along the seam and back.
-    fn skin(&self, builder: &mut BodyBuilder, t: &Tolerances) -> Result<Loop, BlendError> {
-        use std::f64::consts::PI;
-        let (center, radius) = (self.sphere.center(), self.sphere.radius());
-        let up = self.sphere.z_dir();
-        let north = builder.add_vertex(center + up * radius);
-        let south = builder.add_vertex(center - up * radius);
-        let meridian = Circle3::try_new(center, self.sphere.x_dir(), up, radius)
-            .map_err(|_| BlendError::Degenerate("a ball without a seam".to_string()))?;
-        let top = builder
-            .add_degenerated_edge(north, t)
-            .map_err(map_build_error)?;
-        let seam = builder
-            .add_edge(
-                Curve3::Circle(meridian),
-                (1.5 * PI, 2.5 * PI),
-                south,
-                north,
-                t,
-            )
-            .map_err(map_build_error)?;
-        let bottom = builder
-            .add_degenerated_edge(south, t)
-            .map_err(map_build_error)?;
-        let way = |edge, sense| EdgeUse { edge, sense };
-        let mut uses = vec![
-            way(top, Sense::Reversed),
-            way(seam, Sense::Reversed),
-            way(bottom, Sense::Forward),
-            way(seam, Sense::Forward),
-        ];
-        if !self.forward {
-            uses.reverse();
-            for use_ in &mut uses {
-                use_.sense = use_.sense.flipped();
-            }
-        }
-        Ok(Loop { uses })
-    }
+/// The loop round the whole ball, out along the seam and back.
+fn skin(
+    sphere: &ocad_geom::Sphere,
+    builder: &mut BodyBuilder,
+    t: &Tolerances,
+) -> Result<Vec<EdgeUse>, BlendError> {
+    use std::f64::consts::PI;
+    let (center, radius) = (sphere.center(), sphere.radius());
+    let up = sphere.z_dir();
+    let north = builder.add_vertex(center + up * radius);
+    let south = builder.add_vertex(center - up * radius);
+    let meridian = Circle3::try_new(center, sphere.x_dir(), up, radius)
+        .map_err(|_| BlendError::Degenerate("a ball without a seam".to_string()))?;
+    let top = builder
+        .add_degenerated_edge(north, t)
+        .map_err(map_build_error)?;
+    let seam = builder
+        .add_edge(
+            Curve3::Circle(meridian),
+            (1.5 * PI, 2.5 * PI),
+            south,
+            north,
+            t,
+        )
+        .map_err(map_build_error)?;
+    let bottom = builder
+        .add_degenerated_edge(south, t)
+        .map_err(map_build_error)?;
+    let way = |edge, sense| EdgeUse { edge, sense };
+    Ok(vec![
+        way(top, Sense::Reversed),
+        way(seam, Sense::Reversed),
+        way(bottom, Sense::Forward),
+        way(seam, Sense::Forward),
+    ])
 }
 
 /// The sine of the angle from a direction to the seam that runs from one pole
@@ -319,7 +332,7 @@ fn frames() -> impl Iterator<Item = [Vector3<f64>; 2]> {
 
 /// The places where the old seam alone parts a circle in two. `None` where
 /// its end cannot be taken away.
-fn joints(
+pub(super) fn joints(
     body: &Body,
     rings: &[Vec<EdgeUse>],
     old: &BTreeSet<EdgeId>,

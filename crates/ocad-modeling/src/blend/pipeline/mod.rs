@@ -38,6 +38,7 @@ pub(super) mod flips;
 mod seams;
 mod sections;
 mod setbacks;
+mod tori;
 mod unfit;
 mod vertices;
 
@@ -45,6 +46,7 @@ pub(super) use chains::{
     Narrower, narrower, try_bevelled, try_chains, try_covering, try_sized, try_slid, try_sunk,
 };
 pub(super) use seams::reseamed;
+pub(super) use tori::seams_aside;
 
 /// Blends `edges` through the stages, or `None` where one does not cover
 /// the request yet.

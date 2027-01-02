@@ -537,6 +537,12 @@ const CORPUS: &[Case] = &[
         truth: Some(|| held(&leaning_wall_points())),
     },
     Case {
+        name: "round-over-a-torus-seam-crossing",
+        quick: true,
+        run: round_over_a_torus_seam_crossing,
+        truth: Some(|| held(&torus_rod_points())),
+    },
+    Case {
         name: "l-prism-all-edges",
         quick: true,
         run: l_prism_all_edges,
@@ -1235,6 +1241,39 @@ fn eave_onto_a_rim(t: &Tolerances) -> Result<Answer, String> {
     let rimmed = round_at(&built(solid)?, [4.0, -2.9, 3.0], 0.4, t)?;
     let made = round_at(&rimmed, [4.0, -2.0, 3.0], 0.7, t)?;
     classes(&made, &EAVE_POINTS, t)
+}
+
+/// A thousandth on either side of the middle of a round of 0.15 above and
+/// below a rod, across the torus's tube. There the ball touches the tube's
+/// circle and a line of the rod.
+fn torus_rod_points() -> Vec<([f64; 3], bool)> {
+    let (ball, far): (f64, f64) = (0.15, 1.15);
+    let mut points = Vec::new();
+    for (height, to_rod) in [(0.8_f64, -1.0), (-0.1, 1.0)] {
+        let along = (far * far - height * height).sqrt();
+        let way = Vector2::new(-along / far, -height / far + to_rod).normalize();
+        for (reach, inside) in [(ball + 1.0e-3, true), (ball - 1.0e-3, false)] {
+            let p = Vector2::new(3.0 + along, height) + way * reach;
+            points.push(([p.x, 0.0, p.y], inside));
+        }
+    }
+    points
+}
+
+/// A rod of 0.3 that stands out of a torus, its axis 0.35 above the middle
+/// plane. The round between them covers the point where the seams cross.
+fn round_over_a_torus_seam_crossing(t: &Tolerances) -> Result<Answer, String> {
+    let torus = built(ocad_build::prim::torus_solid(3.0, 1.0))?;
+    let rod = built(ocad_build::prim::cylinder_solid(0.3, 3.5))?;
+    let along = Matrix3::from_columns(&[Vector3::y(), Vector3::z(), Vector3::x()]);
+    let at = Vector3::new(2.5, 0.0, 0.35);
+    let rod = ocad_build::transformed_body(&rod, &Rigid3::new(along, at));
+    let solid = ocad_modeling::boolean_with_builder(BoolOp::Fuse, &torus, &rod, t);
+    let (y, z) = (0.3 * 0.3_f64.cos(), 0.35 + 0.3 * 0.3_f64.sin());
+    let reach = 3.0 + (1.0 - z * z).sqrt();
+    let foot = [(reach * reach - y * y).sqrt(), y, z];
+    let made = round_at(&built(solid)?, foot, 0.15, t)?;
+    classes(&made, &torus_rod_points(), t)
 }
 
 /// The slope, back from its foot, of a wall with a hole of radius 2 half sunk

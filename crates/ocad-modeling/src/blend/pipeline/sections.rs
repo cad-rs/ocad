@@ -292,7 +292,7 @@ pub(super) fn strip(rim: &Rim, size: Size, t: &Tolerances) -> Result<Option<Stri
     check_bends(rim, size, start, &stations)?;
     check_advance(rim, start, &stations)?;
     let mut strip = fit(size, rim.ends.is_none(), stations, t, |a, b, x| {
-        solve(rim, size, start, x, between(a, b, x))
+        settled(rim, size, start, x, between(a, b, x))
     })?;
     strip.crossings = crossings;
     Ok(Some(strip))
@@ -337,6 +337,22 @@ fn march_to_ends(rim: &Rim, size: Size) -> Option<Vec<Station>> {
     Some(stations.into())
 }
 
+/// The same parameters on the branch nearest `near`.
+fn unrolled(surface: &Surface, uv: (f64, f64), near: (f64, f64)) -> (f64, f64) {
+    let periods = ocad_topoalgo::projection::surface_periods(surface);
+    let unroll = |x: f64, period: f64, near: f64| {
+        if period > 0.0 {
+            x + ((near - x) / period).round() * period
+        } else {
+            x
+        }
+    };
+    (
+        unroll(uv.0, periods.0, near.0),
+        unroll(uv.1, periods.1, near.1),
+    )
+}
+
 /// The section where the rim's faces touch: a point.
 fn closed(rim: &Rim, size: Size, x: f64, near: [(f64, f64); 2]) -> Option<Station> {
     let Size::Ball(radius) = size.here(rim, x)? else {
@@ -352,15 +368,7 @@ fn closed(rim: &Rim, size: Size, x: f64, near: [(f64, f64); 2]) -> Option<Statio
     let uv = |side: usize| {
         let surface = &rim.sides[side].surface;
         let (u, v) = ocad_topoalgo::surface_to_uv(surface, point).ok()?;
-        let (pu, pv) = ocad_topoalgo::projection::surface_periods(surface);
-        let unrolled = |x: f64, period: f64, near: f64| {
-            if period > 0.0 {
-                x + ((near - x) / period).round() * period
-            } else {
-                x
-            }
-        };
-        Some((unrolled(u, pu, near[side].0), unrolled(v, pv, near[side].1)))
+        Some(unrolled(surface, (u, v), near[side]))
     };
     Some(Station {
         x,
@@ -375,9 +383,10 @@ fn closed(rim: &Rim, size: Size, x: f64, near: [(f64, f64); 2]) -> Option<Statio
 /// Whether both contacts stand off the edge into their faces: a distance from
 /// the edge is kept on its other side as well.
 fn goes_in(rim: &Rim, size: Size, start: f64, station: &Station) -> bool {
-    if !matches!(size, Size::Setbacks(_) | Size::Conic { .. }) {
-        return true;
-    }
+    !matches!(size, Size::Setbacks(_) | Size::Conic { .. }) || stands_in(rim, start, station)
+}
+
+fn stands_in(rim: &Rim, start: f64, station: &Station) -> bool {
     rim.at(start + station.x).is_some_and(|(point, tangent)| {
         (0..2).all(|side| {
             let into = rim.toward_face(side, point, tangent);
@@ -391,7 +400,8 @@ fn march(rim: &Rim, size: Size, start: f64) -> Result<Option<Vec<Station>>, Blen
     if rim.dies().contains(&true) {
         return Ok(march_to_ends(rim, size));
     }
-    let Some(first) = opening(rim, size, start).and_then(|seed| solve(rim, size, start, 0.0, seed))
+    let Some(first) =
+        opening(rim, size, start).and_then(|seed| settled(rim, size, start, 0.0, seed))
     else {
         return Err(BlendError::Degenerate(
             "no blend section where the edge starts".to_string(),
@@ -410,13 +420,17 @@ fn march(rim: &Rim, size: Size, start: f64) -> Result<Option<Vec<Station>>, Blen
                 [on(before.uv[0], last.uv[0]), on(before.uv[1], last.uv[1])]
             }
         };
-        let at = |seed| solve(rim, size, start, x, seed).filter(|q| goes_in(rim, size, start, q));
-        let Some(station) = at(seed)
+        let at = |seed| settled(rim, size, start, x, seed).filter(|q| goes_in(rim, size, start, q));
+        let Some(mut station) = at(seed)
             .or_else(|| at(last.uv))
             .or_else(|| at(opening(rim, size, start + x)?))
         else {
             return Ok(None);
         };
+        // Steps past a pole may have gone round it any number of times.
+        for (side, near) in last.uv.iter().enumerate() {
+            station.uv[side] = unrolled(&rim.sides[side].surface, station.uv[side], *near);
+        }
         stations.push(station);
     }
     if rim.ends.is_some() {
@@ -618,6 +632,78 @@ fn between(a: &Station, b: &Station, x: f64) -> [(f64, f64); 2] {
 /// The contacts of the section at `x`.
 pub(super) fn contacts_at(rim: &Rim, size: Size, x: f64) -> Option<[Point3<f64>; 2]> {
     solve(rim, size, 0.0, x, opening(rim, size, x)?).map(|station| station.contacts)
+}
+
+/// The centre of the ball that touches both sides in the plane through
+/// `point` square to `along`.
+pub(super) fn ball_beside(
+    sides: &[classify::Side; 2],
+    point: Point3<f64>,
+    along: Vector3<f64>,
+    reach: f64,
+) -> Option<Point3<f64>> {
+    let normal = |side: &classify::Side, q: Point3<f64>| {
+        let uv = ocad_topoalgo::surface_to_uv(&side.surface, q).ok()?;
+        Some((side.partials(uv)?.0, side.normal(uv)?))
+    };
+    let (a, b) = (normal(&sides[0], point)?.1, normal(&sides[1], point)?.1);
+    let mut q = point + (a + b) * (reach / (1.0 + a.dot(&b)));
+    for _ in 0..50 {
+        let ((p, a), (r, b)) = (normal(&sides[0], q)?, normal(&sides[1], q)?);
+        let rows = nalgebra::Matrix3::from_rows(&[a.transpose(), b.transpose(), along.transpose()]);
+        let rest = Vector3::new(
+            reach - (q - p).dot(&a),
+            reach - (q - r).dot(&b),
+            (point - q).dot(&along),
+        );
+        let moved = rows.lu().solve(&rest)?;
+        q += moved;
+        if moved.norm() < 1.0e-13 * (1.0 + q.coords.norm()) {
+            return Some(q);
+        }
+    }
+    None
+}
+
+/// The section [`solve`] finds from `seed` if its ball touches the faces on
+/// their side of the edge, or else the one found by way of its centre: where
+/// a contact passes a pole, steps in the parameters lead to another ball.
+fn settled(rim: &Rim, size: Size, start: f64, x: f64, seed: [(f64, f64); 2]) -> Option<Station> {
+    let found = solve(rim, size, start, x, seed);
+    let kept = |q: &Station| rim.of_centres || stands_in(rim, start, q);
+    if found.as_ref().is_some_and(kept) {
+        return found;
+    }
+    let by_centre = || {
+        let Size::Ball(radius) = size.here(rim, start + x)? else {
+            return None;
+        };
+        let (point, tangent) = rim.at(start + x)?;
+        let reach = if rim.convex { -radius } else { radius };
+        let center = ball_beside(&rim.sides, point, tangent, reach)?;
+        let mut uv = seed;
+        let mut contacts = [point; 2];
+        for side in 0..2 {
+            let face = &rim.sides[side];
+            let on = |p: Point3<f64>| ocad_topoalgo::surface_to_uv(&face.surface, p).ok();
+            let contact = center - face.normal(on(center)?)? * reach;
+            uv[side] = unrolled(&face.surface, on(contact)?, seed[side]);
+            contacts[side] = face.partials(uv[side])?.0;
+            if (contacts[side] - contact).norm() > 1.0e-9 * (1.0 + contact.coords.norm()) {
+                return None;
+            }
+        }
+        let station = Station {
+            x,
+            edge_point: point,
+            uv,
+            contacts,
+            center,
+            bends: [Vector3::zeros(); 2],
+        };
+        kept(&station).then_some(station)
+    };
+    by_centre().or(found)
 }
 
 /// The section `x` turns past `start`, by Newton from `seed`.
@@ -945,7 +1031,7 @@ fn spoke_crossing(rim: &Rim, size: Size, spoke: &Spoke, coarse: &[Station]) -> O
         if x <= low.x || x >= high.x {
             break;
         }
-        let middle = solve(rim, size, 0.0, x, between(&low, &high, x))?;
+        let middle = settled(rim, size, 0.0, x, between(&low, &high, x))?;
         if (past(&middle) <= 0.0) == below {
             low = middle;
         } else {

@@ -209,13 +209,15 @@ pub(crate) fn check_self_touching(
 }
 
 /// Refuses a chamfer whose cut line lies off a planar face all along a
-/// straight edge.
+/// straight edge. Pieces of one line between the same faces are one edge: the
+/// last of them may run out beside an earlier blend.
 pub(crate) fn check_chamfer_contacts(
     body: &Body,
     requests: &[ChamferRequest],
     t: &Tolerances,
 ) -> Result<(), BlendError> {
     let faces = faces_of_edges(body);
+    let mut judged: Vec<(FlatEdge, [bool; 2])> = Vec::new();
     for request in requests {
         let Some(edge) = flat_edge(body, request.edge, &faces, t) else {
             continue;
@@ -224,9 +226,24 @@ pub(crate) fn check_chamfer_contacts(
         let Some(distances) = chamfer_distances(request, sides) else {
             continue;
         };
-        for (side, distance) in distances.into_iter().enumerate() {
-            let judged = distance.is_finite() && distance > 0.0;
-            if judged && contact_off_face(body, &edge, side, distance, t) {
+        let off = [0, 1].map(|side| {
+            let distance = distances[side];
+            let sound = distance.is_finite() && distance > 0.0;
+            sound && contact_off_face(body, &edge, side, distance, t)
+        });
+        judged.push((edge, off));
+    }
+    let one_line = |a: &FlatEdge, b: &FlatEdge| {
+        let aside = (b.start - a.start).cross(&a.along).norm();
+        a.sides[0].0 == b.sides[0].0
+            && a.sides[1].0 == b.sides[1].0
+            && a.along.cross(&b.along).norm() <= 1.0e-9
+            && aside <= t.linear
+    };
+    for (edge, off) in &judged {
+        for side in 0..2 {
+            let mut line = judged.iter().filter(|(other, _)| one_line(edge, other));
+            if off[side] && line.all(|(_, off)| off[side]) {
                 return Err(BlendError::InvalidInput(
                     "the chamfer distance is wider than a face it cuts".to_string(),
                 ));

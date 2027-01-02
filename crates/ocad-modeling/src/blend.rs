@@ -2278,6 +2278,30 @@ fn blend_dispatch(
     blend_dispatch_with_plan(body, edges, spec, None, t)
 }
 
+/// What `blend` makes of the edges on the solid whose seams were moved.
+fn on_moved<R>(
+    (body, map): &(Body, BTreeMap<EdgeId, EdgeId>),
+    edges: &[EdgeId],
+    plan: Option<&ChamferPlan>,
+    blend: impl FnOnce(&Body, &[EdgeId], Option<&ChamferPlan>) -> Result<R, BlendError>,
+) -> Result<R, BlendError> {
+    let to = |edge: &EdgeId| map.get(edge).copied().ok_or(BlendError::Missing);
+    // Edges a seam parted may be one now.
+    let edges = edges.iter().map(to).collect::<Result<BTreeSet<_>, _>>()?;
+    let edges = Vec::from_iter(edges);
+    let plan = plan
+        .map(|plan| {
+            let entries = plan
+                .entries
+                .iter()
+                .map(|(edge, &entry)| Ok((to(edge)?, entry)));
+            let entries = entries.collect::<Result<_, BlendError>>()?;
+            Ok::<_, BlendError>(ChamferPlan { entries })
+        })
+        .transpose()?;
+    blend(body, &edges, plan.as_ref())
+}
+
 fn blend_dispatch_with_plan(
     body: &Body,
     edges: &[EdgeId],
@@ -2285,22 +2309,10 @@ fn blend_dispatch_with_plan(
     plan: Option<&ChamferPlan>,
     t: &Tolerances,
 ) -> Result<Body, BlendError> {
-    if let Some((body, map)) = pipeline::reseamed(body, edges, t)? {
-        let to = |edge: &EdgeId| map.get(edge).copied().ok_or(BlendError::Missing);
-        // Edges a seam parted may be one now.
-        let edges = edges.iter().map(to).collect::<Result<BTreeSet<_>, _>>()?;
-        let edges = Vec::from_iter(edges);
-        let plan = plan
-            .map(|plan| {
-                let entries = plan
-                    .entries
-                    .iter()
-                    .map(|(edge, &entry)| Ok((to(edge)?, entry)));
-                let entries = entries.collect::<Result<_, BlendError>>()?;
-                Ok::<_, BlendError>(ChamferPlan { entries })
-            })
-            .transpose()?;
-        return blend_dispatch_with_plan(&body, &edges, spec, plan.as_ref(), t);
+    if let Some(moved) = pipeline::reseamed(body, edges, t)? {
+        return on_moved(&moved, edges, plan, |body, edges, plan| {
+            blend_dispatch_with_plan(body, edges, spec, plan, t)
+        });
     }
     if let Some(halves) = fast_path::attempt(PathId::TurningEdge, || {
         pipeline::flips::halves(body, edges, spec, t)
@@ -2316,6 +2328,15 @@ fn blend_dispatch_with_plan(
     }
     if let Some(result) = pipeline::try_blend(body, edges, spec, plan, t)? {
         return Ok(result);
+    }
+    if let Some(clear) = fast_path::attempt(PathId::TorusSeamsAside, || {
+        let moved = pipeline::seams_aside(body, edges, t)?;
+        on_moved(&moved, edges, plan, |body, edges, plan| {
+            pipeline::try_blend(body, edges, spec, plan, t)
+        })
+        .ok()?
+    }) {
+        return Ok(clear);
     }
     let result = blend_dispatch_by_shape(body, edges, spec, plan, t);
     // They read only the faces' surfaces, not what else lies on them.

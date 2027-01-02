@@ -73,7 +73,7 @@ pub(super) fn clear(
                     }
                 }
             }
-            let others = other_edge_points(body, face, rim, &bites[index])?;
+            let others = other_edge_points(body, face, rim, strip, &bites[index])?;
             let mut contacts = Vec::new();
             for ((other, strip), cuts) in rims.iter().zip(strips).zip(cuts).skip(index + 1) {
                 for s in (0..2).filter(|&s| other.sides[s].face == face) {
@@ -106,13 +106,13 @@ pub(super) fn crosses(
         |&q: &Point3<f64>| strip.swallows(q) && !(rim.ends.is_some() && strip.ends_before(q));
     for edge in (0..body.topo().len_edges() as u32).map(EdgeId) {
         let known = rim.touches(edge) || bites.iter().any(|bite| bite.touches(edge));
-        if !known && edge_points(body, edge)?.iter().any(swallows) {
+        if !known && points_beside(body, edge, strip)?.iter().any(swallows) {
             return Ok(true);
         }
     }
     // On a straight wall those points are on the wedge's own side.
     for side in 0..2 {
-        let others = other_edge_points(body, rim.sides[side].face, rim, bites)?;
+        let others = other_edge_points(body, rim.sides[side].face, rim, strip, bites)?;
         if others.iter().any(|&q| strip.covers(side, q)) {
             return Ok(true);
         }
@@ -161,14 +161,53 @@ fn other_edge_points(
     body: &Body,
     face: FaceId,
     rim: &Rim,
+    strip: &Strip,
     bites: &[Bite],
 ) -> Result<Vec<Point3<f64>>, BlendError> {
     let mut points = Vec::new();
     for loop_ in body.topo().face_loops(face).ok_or(BlendError::Missing)? {
         for use_ in &loop_.uses {
             if !rim.touches(use_.edge) && !bites.iter().any(|bite| bite.touches(use_.edge)) {
-                points.extend(edge_points(body, use_.edge)?);
+                points.extend(points_beside(body, use_.edge, strip)?);
             }
+        }
+    }
+    Ok(points)
+}
+
+/// [`edge_points`], so close together where the strip may reach the edge that
+/// it cannot pass between two of them.
+fn points_beside(body: &Body, edge: EdgeId, strip: &Strip) -> Result<Vec<Point3<f64>>, BlendError> {
+    /// Steps over the width of the strip.
+    const STEPS: f64 = 8.0;
+    /// A chord's share of its arc, at the least.
+    const CHORD: f64 = 0.9;
+    let mut points = edge_points(body, edge)?;
+    let wide = strip
+        .stations
+        .iter()
+        .flat_map(|q| q.contacts.map(|c| (c - q.edge_point).norm()))
+        .fold(0.0, f64::max);
+    if points.is_empty() || wide <= 0.0 {
+        return Ok(points);
+    }
+    let geometry = body.edge(edge).map_err(|_| BlendError::Missing)?;
+    let (a, b) = geometry.range;
+    let away = |p: Point3<f64>| {
+        let off = strip.stations.iter().map(|q| (p - q.edge_point).norm());
+        off.fold(f64::INFINITY, f64::min)
+    };
+    let last = points.len() - 1;
+    for k in 0..last {
+        let arc = (points[k + 1] - points[k]).norm() / CHORD;
+        if arc * STEPS <= wide || away(points[k]) > wide + arc {
+            continue;
+        }
+        let parts = (arc * STEPS / wide).ceil().min(4096.0) as usize;
+        for n in 1..parts {
+            let along = (k as f64 + n as f64 / parts as f64) / last as f64;
+            let point = geometry.curve.point(a + (b - a) * along);
+            points.push(point.map_err(|_| BlendError::Missing)?);
         }
     }
     Ok(points)

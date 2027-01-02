@@ -292,6 +292,10 @@ registry! {
     /// run on into the walls that close round its ends, and joined to the body
     /// or cut from it one after another (§253).
     SunkRounds = "sunk-rounds", Construction, on;
+    /// `ocad-modeling` `blend::pipeline`: a blend beside a torus whose seams
+    /// run into its holes, on the same torus with its seams clear of them
+    /// (§254).
+    TorusSeamsAside = "torus-seams-aside", Construction, on;
     /// `ocad-modeling` `blend::opened`: every edge of a convex polyhedron
     /// rounded by one ball, its corners of any number of edges, from the
     /// polyhedron its centre can reach (§226).
