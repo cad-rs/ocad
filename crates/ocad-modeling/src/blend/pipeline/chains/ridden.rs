@@ -10,8 +10,9 @@
 //! touches one point all the way, and the strip comes down to that point: a
 //! part of a horn torus.
 //!
-//! Edges may ask for balls of their own. The ball then changes its size on
-//! its way round the upright, evenly at both ends of it.
+//! Edges may ask for balls of their own. The smaller one then rolls round the
+//! upright, and grows along the wider round's edge: a ball that grows while it
+//! turns so sharply leaves a strip that folds.
 
 use super::super::classify::{End, Wall};
 use super::super::sections::{Arc, arcs_strip};
@@ -50,7 +51,7 @@ struct Corner<'a> {
     /// it turns.
     start: Vector3<f64>,
     turn: f64,
-    radii: [f64; 2],
+    radius: f64,
     convex: bool,
     /// How high the ball touches the upright at either end.
     ends: [f64; 2],
@@ -64,25 +65,13 @@ struct Ridden {
 }
 
 impl Corner<'_> {
-    /// The ball's radius, and how fast it changes: level at both ends, and
-    /// mostly near the wider one, where the slope of the floor would otherwise
-    /// lift the ball first.
-    fn radius(&self, x: f64) -> (f64, f64) {
-        let [from, to] = self.radii;
-        let early = |x: f64| x * x * (6.0 - x * (8.0 - 3.0 * x));
-        let rate = |x: f64| 12.0 * x * (1.0 - x) * (1.0 - x);
-        let (grown, rate) = if to < from {
-            (early(x), rate(x))
-        } else {
-            (1.0 - early(1.0 - x), rate(1.0 - x))
-        };
-        (from + (to - from) * grown, (to - from) * rate)
-    }
-
     fn at(&self, x: f64) -> Option<Ridden> {
-        let (radius, _) = self.radius(x);
-        let reach = if self.convex { -radius } else { radius };
-        let away = turned(self.start, self.up, self.turn * x) * radius;
+        let reach = if self.convex {
+            -self.radius
+        } else {
+            self.radius
+        };
+        let away = turned(self.start, self.up, self.turn * x) * self.radius;
         let side = self.reader.side(self.floor, Sense::Forward)?;
         let mut high = self.ends[0] + (self.ends[1] - self.ends[0]) * x;
         for _ in 0..40 {
@@ -108,20 +97,10 @@ impl Corner<'_> {
 
     /// Where the ball touches the next one on its way.
     fn arc(&self, x: f64) -> Option<Arc> {
-        const STEP: f64 = 1.0e-3;
-        let Ridden {
-            center, contacts, ..
-        } = self.at(x)?;
-        let (radius, rate) = self.radius(x);
-        if rate == 0.0 {
-            return Some(Arc { center, contacts });
-        }
-        let apart = |step: f64| Some(self.at(x + step)?.center - self.at(x - step)?.center);
-        let speed = (apart(STEP)? * 8.0 - apart(2.0 * STEP)?) / (12.0 * STEP);
-        // In a circle square to its way.
+        let ball = self.at(x)?;
         Some(Arc {
-            center: center - speed * (radius * rate / speed.norm_squared()),
-            contacts,
+            center: ball.center,
+            contacts: ball.contacts,
         })
     }
 
@@ -166,7 +145,7 @@ impl Corner<'_> {
 
     fn strip(&self, [from, to]: [f64; 2], t: &Tolerances) -> Option<Laid> {
         let arc = |x: f64| self.arc(from + (to - from) * x);
-        let strip = arcs_strip(self.radii[0], arc, t)?;
+        let strip = arcs_strip(self.radius, arc, t)?;
         let (p, du, dv) = strip.surface.point_and_derivatives(0.5, 0.5).ok()?;
         let out = (p - arc(0.5)?.center).dot(&du.cross(&dv)) > 0.0;
         let [floor, wall] = strip.rails;
@@ -261,26 +240,24 @@ impl Reader<'_> {
         let corners = (0..n - usize::from(!row.closed))
             .map(|k| {
                 let next = (k + 1) % n;
-                let radii = [row.edges[k].1, row.edges[next].1];
-                self.corner([steps[k], steps[next]], radii, convex, t)
+                let radius = row.edges[k].1.min(row.edges[next].1);
+                self.corner([steps[k], steps[next]], radius, convex, t)
             })
             .collect::<Option<Vec<_>>>()?;
-        let stop = |k: usize, last: bool| {
-            let corner = match (last, k) {
-                (true, _) => corners.get(k),
-                (false, 0) if !row.closed => None,
-                (false, _) => corners.get((k + n - 1) % n),
-            };
-            let Some(corner) = corner else {
-                return self
-                    .stop(&steps[k], last, row.edges[k].1)
-                    .map(|(stop, _)| stop);
-            };
-            let ball = corner.corner.at(f64::from(u8::from(!last)))?;
-            Some(Stop::Ball(Resting {
+        let corner = |k: usize, last: bool| match (last, k) {
+            (true, _) => corners.get(k),
+            (false, 0) if !row.closed => None,
+            (false, _) => corners.get((k + n - 1) % n),
+        };
+        // The ball at a corner, before it grows to its edge's.
+        let small = |k: usize, last: bool| {
+            let corner = &corner(k, last)?.corner;
+            let ball = corner.at(f64::from(u8::from(!last)))?;
+            let ball = Resting {
                 center: ball.center,
                 contacts: ball.contacts,
-            }))
+            };
+            Some((ball, corner.radius))
         };
 
         let mut work = Work {
@@ -302,7 +279,22 @@ impl Reader<'_> {
         let mut places = Vec::with_capacity(corners.len());
         for (k, rim) in rims.into_iter().enumerate() {
             let (step, radius) = (steps[k], row.edges[k].1);
-            let ends = [stop(k, false)?, stop(k, true)?];
+            let swells = self.swells(&step, radius, [small(k, false), small(k, true)], convex)?;
+            let stop = |last: bool| {
+                if let Some(swell) = &swells[usize::from(last)] {
+                    return swell.ball(1.0).map(Stop::Ball);
+                }
+                match small(k, last) {
+                    Some((ball, _)) => Some(Stop::Ball(ball)),
+                    None => self.stop(&step, last, radius).map(|(stop, _)| stop),
+                }
+            };
+            let ends = [stop(false)?, stop(true)?];
+            if let Some(swell) = &swells[0] {
+                work.joints.push(swell.joint(0.0)?);
+                let laid = self.swollen(swell, &step, false, t)?;
+                work.push(step.use_.edge, [&step, &step], self.body, laid)?;
+            }
             let (laid, met) =
                 self.roll(rim, [&ends[0], &ends[1]], step, (&steps, None), radius, t)?;
             let joint = |which: usize, met: Option<Joint>| match &ends[which] {
@@ -312,12 +304,19 @@ impl Reader<'_> {
             let [tail_met, head_met] = met;
             work.joints.push(joint(0, tail_met)?);
             work.push(step.use_.edge, [&step, &step], self.body, laid)?;
+            let mut head = joint(1, head_met)?;
+            if let Some(swell) = &swells[1] {
+                work.joints.push(head);
+                let laid = self.swollen(swell, &step, true, t)?;
+                work.push(step.use_.edge, [&step, &step], self.body, laid)?;
+                head = swell.joint(0.0)?;
+            }
             if let Some(Round {
                 corner, upright, ..
             }) = corners.get(k)
             {
                 let starts = work.joints.len();
-                work.joints.push(joint(1, head_met)?);
+                work.joints.push(head);
                 let next = &steps[(k + 1) % n];
                 let low = corner.lowest(slack(t))?;
                 let parts = match low {
@@ -335,7 +334,7 @@ impl Reader<'_> {
                 }
                 places.push((starts, low));
             } else {
-                work.joints.push(joint(1, head_met)?);
+                work.joints.push(head);
             }
         }
         let count = work.joints.len();
@@ -398,7 +397,7 @@ impl Reader<'_> {
     fn corner(
         &self,
         [step, next]: [Step; 2],
-        radii: [f64; 2],
+        radius: f64,
         convex: bool,
         t: &Tolerances,
     ) -> Option<Round<'_>> {
@@ -417,9 +416,8 @@ impl Reader<'_> {
         if self.outward(next.sides[1], foot)?.dot(&along) * sign <= 1.0e-3 {
             return None;
         }
-        let rest =
-            |step: &Step, radius: f64| self.touching(upright, vertex, 1, step, sign * radius);
-        let [from, to] = [rest(&step, radii[0])?, rest(&next, radii[1])?];
+        let rest = |step: &Step| self.touching(upright, vertex, 1, step, sign * radius);
+        let [from, to] = [rest(&step)?, rest(&next)?];
         let up = (from.contacts[1] - foot).try_normalize(t.linear)?;
         let away = |ball: &Resting| (ball.center - ball.contacts[1]).normalize();
         let (start, end) = (away(&from), away(&to));
@@ -432,7 +430,7 @@ impl Reader<'_> {
             up,
             start,
             turn,
-            radii,
+            radius,
             convex,
             ends: [high(&from), high(&to)],
         };

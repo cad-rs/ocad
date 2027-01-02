@@ -107,12 +107,18 @@
 - 全部 4575 例重跑, 通过 4545, 未通过的由 47 降到 30: 17 例变好, 无退步. 仍未过的差一丝用例及原因见 `tolerance-cases.md`.
 - 斜墙圆角的耗时 (11 至 20 秒) 还没有查; 门禁里斜墙的测试在调试版下要好几分钟.
 
-## 本批 (§257)
+## 已推送 (§257), `7a42162`
 
 - 绕尖棱摆动的圆角 (`chains/ridden.rs`), 差几微米的轴与孔 (`ef.rs`, `ball_frame.rs`), 很大的球面与锥面的网格 (`ocad-tess`), 结果的边相交就拒绝 (`blend.rs` 的 `edges_cross`), 两个实体相同时直接作答 (`same_solid.rs`).
 - 自由曲线棱的圆角先走新流程 (`pipeline/mod.rs`), `across-a-repeated-knot` 全过.
 - 套件全量 (`fa`, 选用的五组共 4575 例): 4558 通过, 11 失败, 3 拒绝, 2 不支持, 1 超时; 与 §256 相比多过 13 例, 无丢失.
-- 下一步: 其余都是零散的一两例. 先看 `box-past-cylinder-top`, `crowned-bar`, `posts-on-a-ball`.
+
+## 本批 (§258)
+
+- 已知的棱代表两面的接触 (`ocad-topoalgo/shared_edges.rs`, `param_surface.rs` 的 `KnownCurves`), 立柱两侧不等的圆角 (`chains/swelling.rs`), 细长三角形的种子搜索, 贴着自己轴的管子的网格, 内切点.
+- 套件全量 (`fc`, 4575 例): 4563 通过, 9 失败, 2 拒绝, 1 不支持; 与 §257 相比多过 5 例, 无丢失.
+- **工作要求** (用户, 2027-01-02): 不要陷入局部打补丁, 要有全局和通用的视角. 同一个失败需要第二个特例或新阈值时就停下, 先按根因归类, 对照参考改通用机制.
+- 下一步: (1) 余下的容差类合起来定一套策略 (`tolerance-cases.md`); (2) 平面与二次曲面之间的求交也用上已知的棱; (3) `17cb8f62` 的骑边滚球.
 
 ## 剩下的功能缺口 (圆角与倒角)
 
@@ -120,11 +126,10 @@
 |---|---|---|
 | `down-the-crease-of-two-earlier-rounds` | 2 | 套件自身的错误, 见上 |
 | `crowned-bar-on-a-hub` | 2 | 只宽一丝 (1e-5), 见 `tolerance-cases.md` |
-| `posts-on-a-ball` | 2 | 1 例是后来的切割漏交, 1 例半径须在转角前就缩小 |
 | `analytic-pairs-off-axis` | 1 | `17cb8f62`: 倒锥坑口沿的圆角越过坑底, 现在拒绝; 要球骑着坑底的圆滚, 且坑壁的接缝把口沿与坑底连成一圈, 一圈上有两处 |
 | `surface-pair-matrix` | 圆角 1 | 套件输入的问题 (`27ef7435`), 不改 |
 
-其余各一两例: `random-chains` 1 (时间), `revolve-tangent-to-axis` 1 (管子贴着自己的轴, 网格失败), 以及 `tolerance-cases.md` 里的容差类.
+其余是 `tolerance-cases.md` 里的容差类.
 
 ## 怎样重跑
 

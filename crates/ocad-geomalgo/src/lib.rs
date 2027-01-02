@@ -28,7 +28,8 @@ pub use offset::{
     offset_bspline_with_options,
 };
 pub use param_surface::{
-    ParamSurface, march_imp_param, march_imp_param_in, march_param_pair, march_param_pair_from,
+    KnownCurves, KnownMeeting, ParamSurface, march_imp_param, march_imp_param_beside,
+    march_imp_param_in, march_param_pair, march_param_pair_beside, march_param_pair_from,
 };
 pub use profile_blend::{
     Chamfer2d, Fillet2d, ProfileBlendError, ProfileEdge2, ProfileKind2, chamfer_profile_2d,

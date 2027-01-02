@@ -1202,6 +1202,94 @@ pub fn march_imp_param(
     march_imp_param_in(imp, ps, t, None)
 }
 
+/// A point where two surfaces meet along a curve the caller knows already.
+#[derive(Clone, Copy, Debug)]
+pub struct KnownMeeting {
+    /// The place on the known curve.
+    pub foot: Point3<f64>,
+    /// The nearer end of the known curve.
+    pub end: Point3<f64>,
+}
+
+/// Curves known to be part of an intersection before it is walked. They stand
+/// for the meeting: walked lines give up what runs along them, and begin or
+/// end on them.
+pub trait KnownCurves {
+    /// The known place a point of the intersection belongs to, where the
+    /// surfaces are not told apart between the two.
+    fn meeting(&self, p: Point3<f64>) -> Option<KnownMeeting>;
+
+    /// The end of a known curve that the surfaces still meet all the way to
+    /// from `p`, where a walk has stopped.
+    fn end_reached(&self, p: Point3<f64>) -> Option<Point3<f64>>;
+}
+
+/// [`march_imp_param`] beside curves known to be part of the intersection.
+pub fn march_imp_param_beside(
+    imp: &AnalyticSurface,
+    ps: &dyn ParamSurface,
+    t: &Tolerances,
+    known: &dyn KnownCurves,
+) -> Result<SurfacePairResult, crate::IntersectError> {
+    march_imp_param_impl(imp, ps, t, None, Some(known))
+}
+
+/// Parts the walked lines from the known curves they run along.
+fn part_from_known(
+    lines: &mut Vec<Vec<Point3<f64>>>,
+    ends: &mut Vec<(bool, bool)>,
+    known: &dyn KnownCurves,
+) {
+    let (walked, walked_ends) = (std::mem::take(lines), std::mem::take(ends));
+    for (line, hard) in walked.into_iter().zip(walked_ends) {
+        let met: Vec<Option<KnownMeeting>> = line.iter().map(|p| known.meeting(*p)).collect();
+        let closed = line.first() == line.last();
+        // The branch leaves between the last point on the known curve and the
+        // first off it: at the curve's end where that lies in between.
+        let parting = |on: usize, off: usize| {
+            met[on].map(|m| {
+                let step = (line[off] - line[on]).norm();
+                if (m.end - line[on]).norm() <= step {
+                    m.end
+                } else {
+                    m.foot
+                }
+            })
+        };
+        let mut at = 0;
+        while at < line.len() {
+            if met[at].is_some() {
+                at += 1;
+                continue;
+            }
+            let from = at;
+            while at < line.len() && met[at].is_none() {
+                at += 1;
+            }
+            let stopped = |p: Point3<f64>| (!closed).then(|| known.end_reached(p)).flatten();
+            let head = match from.checked_sub(1) {
+                Some(on) => parting(on, from),
+                None => stopped(line[from]),
+            };
+            let tail = if at < line.len() {
+                parting(at, at - 1)
+            } else {
+                stopped(line[at - 1])
+            };
+            ends.push((
+                head.is_some() || (from == 0 && hard.0),
+                tail.is_some() || (at == line.len() && hard.1),
+            ));
+            lines.push(
+                head.into_iter()
+                    .chain(line[from..at].iter().copied())
+                    .chain(tail)
+                    .collect(),
+            );
+        }
+    }
+}
+
 /// Lines across the window along `u` and `v`, a few to each patch, of a
 /// surface with more patches than the sample ladder has steps.
 fn fine_lines(ps: &dyn ParamSurface, win: Window) -> Option<[Vec<f64>; 2]> {
@@ -1409,6 +1497,16 @@ pub fn march_imp_param_in(
     ps: &dyn ParamSurface,
     t: &Tolerances,
     imp_window: Option<(f64, f64, f64, f64)>,
+) -> Result<SurfacePairResult, crate::IntersectError> {
+    march_imp_param_impl(imp, ps, t, imp_window, None)
+}
+
+fn march_imp_param_impl(
+    imp: &AnalyticSurface,
+    ps: &dyn ParamSurface,
+    t: &Tolerances,
+    imp_window: Option<(f64, f64, f64, f64)>,
+    known: Option<&dyn KnownCurves>,
 ) -> Result<SurfacePairResult, crate::IntersectError> {
     let Some(view) = ImplicitView::of(imp) else {
         return Err(crate::IntersectError::UnsupportedPair {
@@ -2426,6 +2524,9 @@ pub fn march_imp_param_in(
         }
     }
 
+    if let Some(known) = known {
+        part_from_known(&mut lines, &mut ends, known);
+    }
     stitch(&mut lines, &mut ends, extent * 5.0e-4);
     drop_covered_lines(&mut lines, &mut ends, extent * 1.0e-5);
     if lines.is_empty() && boundary_curves.is_empty() {
@@ -4269,7 +4370,17 @@ pub fn march_param_pair(
     b: &dyn ParamSurface,
     t: &Tolerances,
 ) -> Result<SurfacePairResult, crate::IntersectError> {
-    march_param_pair_impl(a, b, t, None, false)
+    march_param_pair_impl(a, b, t, None, false, None)
+}
+
+/// [`march_param_pair`] beside curves known to be part of the intersection.
+pub fn march_param_pair_beside(
+    a: &dyn ParamSurface,
+    b: &dyn ParamSurface,
+    t: &Tolerances,
+    known: &dyn KnownCurves,
+) -> Result<SurfacePairResult, crate::IntersectError> {
+    march_param_pair_impl(a, b, t, None, false, Some(known))
 }
 
 /// The walk started from an approximate intersection parameter quadruple
@@ -4281,7 +4392,7 @@ pub fn march_param_pair_from(
     t: &Tolerances,
     start: [f64; 4],
 ) -> Result<SurfacePairResult, crate::IntersectError> {
-    march_param_pair_impl(a, b, t, Some(start), false)
+    march_param_pair_impl(a, b, t, Some(start), false, None)
 }
 
 /// Joint walker variant that splits a walked line at exact tangency
@@ -4292,7 +4403,7 @@ pub(crate) fn march_param_pair_split(
     b: &dyn ParamSurface,
     t: &Tolerances,
 ) -> Result<SurfacePairResult, crate::IntersectError> {
-    march_param_pair_impl(a, b, t, None, true)
+    march_param_pair_impl(a, b, t, None, true, None)
 }
 
 /// Normalized cross product of the two carriers' normals: zero where their
@@ -5331,6 +5442,7 @@ fn march_param_pair_impl(
     t: &Tolerances,
     forced_seed: Option<[f64; 4]>,
     split_tangencies: bool,
+    known: Option<&dyn KnownCurves>,
 ) -> Result<SurfacePairResult, crate::IntersectError> {
     let box_ = work_box(a, b, None);
     let (win_a, win_b) = bounded_windows(a, b, &box_);
@@ -5400,9 +5512,14 @@ fn march_param_pair_impl(
             // and the piece assembly) must be deterministic run to run.
             let mut buckets: std::collections::BTreeMap<(i64, i64, i64), Vec<usize>> =
                 std::collections::BTreeMap::new();
-            for (idx, tri) in tris_b.iter().enumerate() {
-                let (lo, hi) = tri.bbox();
-                let (k0, k1) = (key(lo), key(hi));
+            let reaches: Vec<_> = tris_b
+                .iter()
+                .map(|tri| {
+                    let (lo, hi) = tri.bbox();
+                    (key(lo), key(hi))
+                })
+                .collect();
+            for (idx, &(k0, k1)) in reaches.iter().enumerate() {
                 for x in k0.0..=k1.0 {
                     for y in k0.1..=k1.1 {
                         for z in k0.2..=k1.2 {
@@ -5422,11 +5539,24 @@ fn march_param_pair_impl(
                 }
                 let (k0, k1) = (key(lo), key(hi));
                 let mut cands: Vec<usize> = Vec::new();
-                for x in k0.0..=k1.0 {
-                    for y in k0.1..=k1.1 {
-                        for z in k0.2..=k1.2 {
-                            if let Some(list) = buckets.get(&(x, y, z)) {
-                                cands.extend_from_slice(list);
+                let over = |low: i64, high: i64| (high - low) as f64 + 1.0;
+                let cells = over(k0.0, k1.0) * over(k0.1, k1.1) * over(k0.2, k1.2);
+                if cells > tris_b.len() as f64 {
+                    // A triangle far larger than the second mesh's own covers
+                    // more cells than there are triangles in them.
+                    cands.extend((0..tris_b.len()).filter(|&k| {
+                        let (l0, l1) = reaches[k];
+                        (k0.0 <= l1.0 && l0.0 <= k1.0)
+                            && (k0.1 <= l1.1 && l0.1 <= k1.1)
+                            && (k0.2 <= l1.2 && l0.2 <= k1.2)
+                    }));
+                } else {
+                    for x in k0.0..=k1.0 {
+                        for y in k0.1..=k1.1 {
+                            for z in k0.2..=k1.2 {
+                                if let Some(list) = buckets.get(&(x, y, z)) {
+                                    cands.extend_from_slice(list);
+                                }
                             }
                         }
                     }
@@ -6854,6 +6984,9 @@ fn march_param_pair_impl(
             lines.push(side);
             ends.push((true, true));
         }
+    }
+    if let Some(known) = known {
+        part_from_known(&mut lines, &mut ends, known);
     }
     stitch(&mut lines, &mut ends, extent * 5.0e-4);
     drop_covered_lines(&mut lines, &mut ends, extent * 1.0e-5);

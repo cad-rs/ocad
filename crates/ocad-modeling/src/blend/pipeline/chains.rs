@@ -22,6 +22,7 @@ mod ridden;
 mod rolled;
 mod slid;
 mod sunk;
+mod swelling;
 
 pub(in crate::blend) use bevelled::try_bevelled;
 pub(in crate::blend) use rolled::{Narrower, narrower};
@@ -1311,15 +1312,16 @@ fn rebuilt(body: &Body, works: &[Work], t: &Tolerances) -> Result<Option<Body>, 
         .map(|work| add_edges(&mut builder, work, &vertices, t))
         .collect::<Result<Vec<_>, _>>()?;
 
-    let chained: BTreeMap<EdgeId, (usize, usize)> = works
-        .iter()
-        .enumerate()
-        .flat_map(|(w, work)| {
-            let pieces = work.chain.pieces.iter().enumerate();
-            let pieces = pieces.filter(|(k, _)| !work.rides.rails.contains_key(k));
-            pieces.map(move |(k, piece)| (piece.edge, (w, k)))
-        })
-        .collect();
+    // The first and the last piece along each edge.
+    let mut chained: BTreeMap<EdgeId, (usize, [usize; 2])> = BTreeMap::new();
+    for (w, work) in works.iter().enumerate() {
+        for (k, piece) in work.chain.pieces.iter().enumerate() {
+            if !work.rides.rails.contains_key(&k) {
+                let along = chained.entry(piece.edge).or_insert((w, [k, k]));
+                along.1[1] = k;
+            }
+        }
+    }
     let mut edges = BTreeMap::new();
     let mut shortened = BTreeSet::new();
     for edge in (0..body.topo().len_edges() as u32).map(EdgeId) {
@@ -1400,30 +1402,32 @@ fn rebuilt(body: &Body, works: &[Work], t: &Tolerances) -> Result<Option<Body>, 
                     });
                     continue;
                 }
-                if let Some(&(w, k)) = chained.get(&use_.edge) {
-                    let (floor, wall) = &added[w].rails[k];
-                    if works[w].chain.pieces[k].floor == face {
+                if let Some(&(w, [first, last])) = chained.get(&use_.edge) {
+                    let rails = &added[w].rails;
+                    if works[w].chain.pieces[first].floor == face {
                         let rides = &works[w].rides.rails;
-                        let after = (k + 1..).take_while(|next| rides.contains_key(next));
-                        let floors = after.filter_map(|next| added[w].rails[next].0);
-                        uses.extend(floor.iter().copied().chain(floors).map(|edge| EdgeUse {
+                        let after = (last + 1..).take_while(|next| rides.contains_key(next));
+                        let floors = (first..=last).chain(after).filter_map(|k| rails[k].0);
+                        uses.extend(floors.map(|edge| EdgeUse {
                             edge,
                             sense: Sense::Forward,
                         }));
                     } else {
-                        let beside = |last: bool| {
-                            let segment = works[w].rides.beside.get(&(k, last))?;
+                        let beside = |k: usize, at_end: bool| {
+                            let segment = works[w].rides.beside.get(&(k, at_end))?;
                             Some(EdgeUse {
                                 edge: added[w].segments[*segment],
                                 sense: Sense::Reversed,
                             })
                         };
-                        uses.extend(beside(true));
-                        uses.extend(wall.iter().rev().map(|use_| EdgeUse {
+                        uses.extend(beside(last, true));
+                        let walls = rails[first..=last].iter().rev();
+                        let walls = walls.flat_map(|(_, wall)| wall.iter().rev());
+                        uses.extend(walls.map(|use_| EdgeUse {
                             sense: use_.sense.flipped(),
                             ..*use_
                         }));
-                        uses.extend(beside(false));
+                        uses.extend(beside(first, false));
                     }
                     continue;
                 }

@@ -1577,6 +1577,28 @@ fn samples_with_turns(
     out
 }
 
+/// Where the slope of `f` changes sign in the range, if it does. Rounding hides
+/// how low a least value is for a long way around it, but not which way `f`
+/// runs on either side.
+fn turning_point(f: impl Fn(f64) -> f64, (mut lo, mut hi): (f64, f64)) -> Option<f64> {
+    let step = 1.0e-3 * (hi - lo);
+    let rise = |t: f64| f(t + step) - f(t - step);
+    (lo, hi) = (lo + step, hi - step);
+    let falls = rise(lo) < 0.0;
+    if falls == (rise(hi) < 0.0) {
+        return None;
+    }
+    for _ in 0..60 {
+        let middle = 0.5 * (lo + hi);
+        if (rise(middle) < 0.0) == falls {
+            lo = middle;
+        } else {
+            hi = middle;
+        }
+    }
+    Some(0.5 * (lo + hi))
+}
+
 /// Where `f` is least between `lo` and `hi`, by golden section, and its value
 /// there.
 fn least(f: impl Fn(f64) -> f64, mut lo: f64, mut hi: f64) -> (f64, f64) {
@@ -1912,7 +1934,14 @@ fn circle_quadric(
         if vi > samples[i - 1].1.abs() || vi > samples[i + 1].1.abs() {
             continue;
         }
-        let (tm, fm) = refine_min(samples[i - 1].0, samples[i + 1].0);
+        let around = (samples[i - 1].0, samples[i + 1].0);
+        let (mut tm, mut fm) = refine_min(around.0, around.1);
+        if let Some(turn) = turning_point(f, around) {
+            let there = f(turn).abs();
+            if there <= tol {
+                (tm, fm) = (turn, there);
+            }
+        }
         if fm > tol {
             continue;
         }
@@ -1978,6 +2007,27 @@ mod tests {
                 panic!("{k}: {parts:?}");
             };
             assert!((t - 9.0).abs() < 1.0e-8, "{k}: {t}");
+        }
+    }
+
+    #[test]
+    fn a_circle_touches_a_ball_inside_it_once() {
+        for (radius, inner) in [
+            (7.378_302_832_393_317_5, 6.467_569_810_377_453),
+            (9.404_228_208_994_128, 5.500_813_617_437_609),
+            (3.3, 3.2),
+        ] {
+            let circle = Circle3::try_new(ORIGIN, Vector3::x(), Vector3::y(), radius).unwrap();
+            let middle = ORIGIN + Vector3::x() * (radius - inner);
+            let [x, y, z] = [Vector3::x(), Vector3::y(), Vector3::z()];
+            let ball = Sphere::try_new(middle, x, y, z, inner).unwrap();
+            let half = std::f64::consts::FRAC_PI_2;
+            let quadric = Quadric::Sphere(ball);
+            let parts = circle_quadric(&circle, (-half, half), 1.0e-7, &quadric, &inside_all);
+            let [EfPart::Point { t, .. }] = parts[..] else {
+                panic!("{radius}: {parts:?}");
+            };
+            assert!(t.abs() < 1.0e-9, "{radius}: {t}");
         }
     }
 

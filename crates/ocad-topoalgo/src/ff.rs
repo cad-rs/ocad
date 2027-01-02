@@ -1928,6 +1928,7 @@ fn spline_section_curves(
     let is_exact = exact.is_some();
     let fitted = if is_exact { 0.0 } else { 5.0e-6 };
     let curve_tol = tol1.max(tol2).max(fitted);
+    let shared = crate::shared_edges::SharedEdges::of(engine, (f1, f2), surfaces, my_tol);
     let result = match (a1, a2) {
         _ if exact.is_some() => Ok(ocad_geomalgo::SurfacePairResult::Curves(
             exact.unwrap_or_default(),
@@ -1949,9 +1950,9 @@ fn spline_section_curves(
                 (height_of(d1), height_of(d2)),
             )
         }
-        (Some(p1), None) => ocad_geomalgo::march_imp_param(&p1, &port2, &tols),
-        (None, Some(p2)) => ocad_geomalgo::march_imp_param(&p2, &port1, &tols),
-        (None, None) => ocad_geomalgo::march_param_pair(&port1, &port2, &tols),
+        (Some(p1), None) => ocad_geomalgo::march_imp_param_beside(&p1, &port2, &tols, &shared),
+        (None, Some(p2)) => ocad_geomalgo::march_imp_param_beside(&p2, &port1, &tols, &shared),
+        (None, None) => ocad_geomalgo::march_param_pair_beside(&port1, &port2, &tols, &shared),
     };
     let source_curves: Vec<ocad_geomalgo::SectionCurve> = match result {
         Ok(ocad_geomalgo::SurfacePairResult::Curves(cs)) => cs,

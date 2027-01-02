@@ -2131,7 +2131,14 @@ fn intersect_circle_circle(
         }
         let along = (r_a * r_a - r_b * r_b + dist * dist) / (2.0 * dist);
         let h_sq = r_a * r_a - along * along;
-        let h = if h_sq < 0.0 {
+        // Circles that touch meet twice by rounding alone, as far apart as its
+        // root; the nearer their centres, the more of it there is.
+        let places = c1.center().coords.norm() + c2.center().coords.norm();
+        let squares = r_a * r_a + r_b * r_b + dist * dist + places * dist;
+        let rounding = 4.0 * f64::EPSILON * squares / dist;
+        let h = if h_sq.abs() <= 2.0 * r_a * rounding {
+            0.0
+        } else if h_sq < 0.0 {
             if -h_sq > tol * tol {
                 return out;
             }

@@ -28,7 +28,8 @@ pub mod query;
 pub mod resolution;
 mod ruled;
 mod seated;
-pub mod shrink;
+pub mod shared_edges;
+mod shrink;
 mod turned;
 
 pub use crate::domain::{
