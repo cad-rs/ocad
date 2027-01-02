@@ -104,11 +104,9 @@ pub fn face_volume(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, 
         Surface::Extrusion(e) => e.as_cylinder(),
         _ => None,
     } {
-        let mut uv_area = 0.0;
-        for loop_index in 0..loops.len() {
-            uv_area += signed_uv_area(body, use_.face, loop_index)?;
-        }
-        return Ok(cyl.radius() * cyl.radius() * uv_area / 3.0);
+        let (uv_area, vector_area) = cylinder_boundary_integrals(body, use_.face, &cyl)?;
+        let r = cyl.radius();
+        return Ok((cyl.origin().coords.dot(&vector_area) + r * r * uv_area) / 3.0);
     }
     match surface {
         Surface::Cone(s) => cone_loop_volume(body, use_.face, s),
@@ -1394,6 +1392,21 @@ fn cylinder_boundary_integrals(
 /// faces are oriented outwards; void shells subtract their cavity magnitude,
 /// so the result follows the outer shell's orientation.
 pub fn solid_volume(body: &Body, solid: SolidId, t: &Tolerances) -> Result<f64, MeasureError> {
+    // Cones about the origin far larger than the body cancel to its volume
+    // and leave their rounding.
+    const FAR: f64 = 100.0;
+    let bounds = crate::bounds::body_bounds(body).filter(crate::bounds::BodyBounds::is_valid);
+    if let Some(bounds) = bounds {
+        let middle = nalgebra::center(&bounds.min, &bounds.max).coords;
+        if middle.norm() > FAR * (bounds.max - bounds.min).norm() {
+            let shift = ocad_math::Rigid3::new(nalgebra::Matrix3::identity(), -middle);
+            return volume_about_origin(&ocad_build::transformed_body(body, &shift), solid, t);
+        }
+    }
+    volume_about_origin(body, solid, t)
+}
+
+fn volume_about_origin(body: &Body, solid: SolidId, t: &Tolerances) -> Result<f64, MeasureError> {
     let data = body.solid(solid).map_err(|_| MeasureError::Missing)?;
     let outer = body
         .topo()

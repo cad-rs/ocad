@@ -4873,3 +4873,9 @@ solidcore, cadrs, scx, Workpiece, brepkit, vcad 因网络中断没有下载到, 
 - **倒角收在端面相切处** (`vertices.rs` 的 `cut`): 端面与条带一侧相切时, 截线从切点按平方根离开, 等距取点拟合不住; 改为按平方取点. springrep 按弧长取点并加密 (`geom/intersection.rs` 的 `fit_near`, `refine_to`), 起同样的作用.
 - **同一条直线的几段合起来判** (`blend_fit.rs` 的 `check_chamfer_contacts`): 早先圆角留下的短尾段单独看放不下倒角. 没有找到参考.
 - **核对**: `torus_seams.rs` (圆角在管截面上是圆与直线之间的弧; 杆绕环轴转到别处体积不变, 两项都对出了旧做法的错), `dimples.rs` (圆柱与圆锥壁上的坑, 球心由到壁与到坑心的距离解出, 逐方位查弧的两侧; §253 的程序 12 组中 7 组失败, 另有 2 组体积偏 0.005 与 0.014 而不报错), `up_to_a_round.rs` 增倒角. 语料新增 `round-over-a-torus-seam-crossing`.
+
+## 255. 远离原点的体积 (2027-01-02)
+
+- **体积以物体自身的中心为参考点** (`measure.rs` 的 `solid_volume`): 散度定理以世界原点为锥顶时, 离原点 7e5 mm 的盒子各面的贡献约 1e7, 相消后体积错 0.66 至 5 mm³. 包围盒中心离原点超过对角线的 100 倍时, 先平移到原点再积分. 照 springrep `measure.rs` 的 `face_volume(b, f, apex)`, 锥顶由调用者给出; 本仓库的矩积分 (`query.rs` 的 `moments_about_bounds`) 早已这样做. 差别: 近处不平移, 免得改动已有结果的末位.
+- 圆柱形拉伸面的旧分支漏了轴线位置一项. 平时它先化为圆柱而走不到, 只在关闭快路径作对照时会错; 改用同一公式.
+- **核对**: `far_volumes.rs`, 五种基本体转过任意角并移出 7e5 mm, 体积对闭式.
