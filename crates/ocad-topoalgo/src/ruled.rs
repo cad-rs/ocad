@@ -271,6 +271,8 @@ struct Meeting {
     gap: f64,
     /// Whether the profiles touch there rather than cross.
     touching: bool,
+    /// Whether the arc it was found on lies on the other profile throughout.
+    lying: bool,
 }
 
 /// Where two profiles come nearest each other near the middles of two arcs.
@@ -294,6 +296,7 @@ fn nearest(
                 parameters: (s, u),
                 gap,
                 touching: sine <= 1.0e-3,
+                lying: false,
             });
         }
         // Least squares, held back a little where the arcs run parallel.
@@ -369,6 +372,7 @@ fn side_changes(
     let nearest = sides
         .iter()
         .fold(f64::INFINITY, |d, side| d.min(side.abs()));
+    let lying = sides.iter().all(|side| side.abs() <= tol);
     let turned = sides.iter().any(|side| (*side > 0.0) != (sides[0] > 0.0));
     if !turned && nearest > 2.0 * (a.bow + b.bow) + tol {
         return Some(Vec::new());
@@ -395,6 +399,7 @@ fn side_changes(
                 parameters: (s, u),
                 gap: (p.at(s, along)?.0 - at).norm(),
                 touching,
+                lying,
             })
         })
         .collect()
@@ -408,6 +413,8 @@ fn meetings(
     windows: ((f64, f64), (f64, f64)),
     tol: f64,
 ) -> Option<Vec<Meeting>> {
+    /// Lines that cross at a small angle lie together for an arc or two.
+    const MOST_LYING: usize = 3;
     let finite = |w: (f64, f64)| w.0.is_finite() && w.1.is_finite() && w.1 > w.0;
     if !finite(windows.0) || !finite(windows.1) {
         return None;
@@ -415,7 +422,9 @@ fn meetings(
     let left = arcs(profiles.0, along, windows.0, tol)?;
     let right = arcs(profiles.1, along, windows.1, tol)?;
     let mut met: Vec<Meeting> = Vec::new();
+    let mut lying = 0;
     for a in &left {
+        let mut lies = false;
         for b in &right {
             if (0..3).any(|k| a.low[k] > b.high[k] || b.low[k] > a.high[k]) {
                 continue;
@@ -431,6 +440,7 @@ fn meetings(
                 if found.gap > tol {
                     continue;
                 }
+                lies |= found.lying;
                 // Arcs that touch stay within the tolerance for some way.
                 let near = if found.touching {
                     (b.high - b.low).norm() * 0.1
@@ -451,6 +461,11 @@ fn meetings(
                 }
             }
         }
+        lying += usize::from(lies);
+    }
+    // Which side a line lies of one it runs along is down to rounding.
+    if lying > MOST_LYING {
+        met.retain(|found| !found.lying);
     }
     // Smooth lines touch at a point or two; more is one lying on the other,
     // which is no meeting.

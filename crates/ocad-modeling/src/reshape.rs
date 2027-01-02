@@ -35,7 +35,7 @@ pub(crate) fn move_faces(body: &Body, faces: &[FaceId], by: &Rigid3, t: &Toleran
     for &face in named(body, faces)? {
         moved.insert(face, surface_of(body, face)?.transformed(by));
     }
-    Reshape::new(body, &moved, Some(by), t)
+    Reshape::new(body, &moved, Some(by), t, false)
         .and_then(|reshape| reshape.build())
         .map_err(|refused| {
             if runs_through(body, &moved) {
@@ -49,7 +49,16 @@ pub(crate) fn move_faces(body: &Body, faces: &[FaceId], by: &Rigid3, t: &Toleran
 /// `body` with faces put on the surfaces `anew`, the faces round them run on,
 /// or cut back, to meet them.
 pub(crate) fn put_on(body: &Body, anew: &BTreeMap<FaceId, Surface>, t: &Tolerances) -> Made<Body> {
-    Reshape::new(body, anew, None, t)?.build()
+    Reshape::new(body, anew, None, t, false)?.build()
+}
+
+/// [`put_on`] for surfaces a hair from the old ones, swept walls among them.
+pub(crate) fn settle_on(
+    body: &Body,
+    anew: &BTreeMap<FaceId, Surface>,
+    t: &Tolerances,
+) -> Made<Body> {
+    Reshape::new(body, anew, None, t, true)?.build()
 }
 
 /// Whether one planar face alone is moved so far in that all of `body` lies
@@ -113,7 +122,7 @@ pub(crate) fn draft(
         tilted.insert(face, Surface::Plane(plane));
         outward.insert(face, (hinge, normal));
     }
-    let kept = Reshape::new(body, &tilted, None, t)?.build();
+    let kept = Reshape::new(body, &tilted, None, t, false)?.build();
     kept.or_else(|refused| {
         let above = |face: FaceId| {
             samples_of(body, face, t)
@@ -196,6 +205,8 @@ struct Reshape<'a> {
     /// The motion that carries all the moved faces, if it is one.
     by: Option<&'a Rigid3>,
     t: &'a Tolerances,
+    /// Whether walls swept along a line are moved too, each to one beside it.
+    sweeps: bool,
     size: f64,
     /// Each edge's faces, one twice for a seam.
     users: Vec<Vec<FaceId>>,
@@ -208,6 +219,7 @@ impl<'a> Reshape<'a> {
         moved: &'a BTreeMap<FaceId, Surface>,
         by: Option<&'a Rigid3>,
         t: &'a Tolerances,
+        sweeps: bool,
     ) -> Made<Self> {
         let topo = body.topo();
         let bounds =
@@ -223,6 +235,7 @@ impl<'a> Reshape<'a> {
             moved,
             by,
             t,
+            sweeps,
             size: (bounds.max - bounds.min).norm(),
             users,
             points: Vec::new(),
@@ -236,6 +249,22 @@ impl<'a> Reshape<'a> {
     /// How far a rebuilt point may lie from a surface it is on.
     fn near(&self) -> f64 {
         1.0e-10 * self.size.max(1.0)
+    }
+
+    /// How far `p` stands off `s`, on which side.
+    fn height(&self, s: &Surface, p: Point3<f64>) -> Option<f64> {
+        height(s, p).or_else(|| {
+            let Surface::Extrusion(swept) = s else {
+                return None;
+            };
+            if !self.sweeps {
+                return None;
+            }
+            let (u, v) = surface_to_uv(s, p).ok()?;
+            let foot = ocad_topoalgo::uv_to_surface_point(s, u, v).ok()?;
+            let out = swept.basis.derivative(u).ok()?.cross(&swept.dir);
+            Some((p - foot).dot(&out.try_normalize(0.0)?))
+        })
     }
 
     fn surface(&self, face: FaceId) -> Made<&Surface> {
@@ -295,8 +324,10 @@ impl<'a> Reshape<'a> {
             .collect::<Made<_>>()?;
         // A face the motion slides along itself holds the moved corner too,
         // tangent to a moved one or not.
-        let holds =
-            |s: &&Surface| height(s, carried).is_some_and(|h| h.abs() <= 0.01 * self.near());
+        let holds = |s: &&Surface| {
+            self.height(s, carried)
+                .is_some_and(|h| h.abs() <= 0.01 * self.near())
+        };
         if surfaces.iter().all(holds) {
             return Ok(carried);
         }
@@ -304,9 +335,31 @@ impl<'a> Reshape<'a> {
     }
 
     /// The point of the wall's surface square off `p`.
-    fn onto(&self, wall: FaceId, p: Point3<f64>) -> Made<Point3<f64>> {
-        let Surface::Cylinder(cylinder) = self.surface(wall)? else {
-            return Ok(p);
+    fn onto(&self, wall: FaceId, mut p: Point3<f64>) -> Made<Point3<f64>> {
+        let cylinder = match self.surface(wall)? {
+            Surface::Cylinder(cylinder) => {
+                // A seam goes across with the axis, and so stays on one it
+                // was on.
+                if let (None, Surface::Cylinder(old)) = (self.by, surface_of(self.body, wall)?) {
+                    let axis = cylinder.axis();
+                    let across = cylinder.origin() - old.origin();
+                    if axis.cross(&old.axis()).norm() <= 1.0e-9 {
+                        p += across - axis * across.dot(&axis);
+                    }
+                }
+                cylinder
+            }
+            // The same place on a section that runs beside the old one.
+            Surface::Extrusion(swept) => {
+                let (u, _) = surface_to_uv(surface_of(self.body, wall)?, p)
+                    .map_err(|_| unsupported("a seam off its wall"))?;
+                let q = swept
+                    .basis
+                    .point(u)
+                    .map_err(|_| unsupported("a seam off its wall"))?;
+                return Ok(q + swept.dir * (p - q).dot(&swept.dir));
+            }
+            _ => return Ok(p),
         };
         let off = p - cylinder.origin();
         let flat = off - cylinder.axis() * off.dot(&cylinder.axis());
@@ -371,13 +424,13 @@ impl<'a> Reshape<'a> {
     fn meeting(&self, surfaces: &[&Surface], from: Point3<f64>) -> Made<Point3<f64>> {
         let apart = || unsupported("the faces round a corner no longer meet in one point");
         let read = |s: &Surface, p: Point3<f64>| {
-            let value = height(s, p)?;
+            let value = self.height(s, p)?;
             let step = 1.0e-5 * self.size;
             let mut slope = Vector3::zeros();
             for k in 0..3 {
                 let mut d = Vector3::zeros();
                 d[k] = step;
-                slope[k] = (height(s, p + d)? - height(s, p - d)?) / (2.0 * step);
+                slope[k] = (self.height(s, p + d)? - self.height(s, p - d)?) / (2.0 * step);
             }
             Some((value, slope.try_normalize(0.0)?))
         };
@@ -406,7 +459,7 @@ impl<'a> Reshape<'a> {
         }
         let off = surfaces
             .iter()
-            .map(|s| height(s, p).map_or(f64::INFINITY, f64::abs))
+            .map(|s| self.height(s, p).map_or(f64::INFINITY, f64::abs))
             .fold(0.0, f64::max);
         if off <= self.near() {
             Ok(p)
@@ -472,7 +525,9 @@ impl<'a> Reshape<'a> {
                 .map_err(|_| unsupported("a rebuilt edge has no point"))?;
             for &face in users {
                 if carried.is_none()
-                    && height(self.surface(face)?, p).is_none_or(|h| h.abs() > self.near())
+                    && self
+                        .height(self.surface(face)?, p)
+                        .is_none_or(|h| h.abs() > self.near())
                 {
                     return Err(unsupported(
                         "an edge between the moved faces and those round them is neither straight nor a circle",
@@ -481,6 +536,59 @@ impl<'a> Reshape<'a> {
             }
         }
         Ok(made)
+    }
+
+    /// An edge between a plane and a swept wall square to it: the wall's
+    /// section there, run through as before. `None` for other edges.
+    fn section(
+        &self,
+        edge: EdgeId,
+        geometry: &EdgeGeometry,
+        users: &[FaceId],
+        (from, to): (Point3<f64>, Point3<f64>),
+    ) -> Made<Option<(Curve3, (f64, f64))>> {
+        let (mut plane, mut wall) = (None, None);
+        for &face in users {
+            match self.surface(face)? {
+                Surface::Plane(p) => plane = Some(p),
+                Surface::Extrusion(s) if self.sweeps => wall = Some(s),
+                _ => return Ok(None),
+            }
+        }
+        let (Some(plane), Some(wall)) = (plane, wall) else {
+            return Ok(None);
+        };
+        let refused = || unsupported("an edge that does not follow its wall's section");
+        let n = plane.normal();
+        if n.cross(&wall.dir).norm() > 1.0e-9 {
+            return Err(refused());
+        }
+        let (lo, hi) = geometry.range;
+        let foot = wall.basis.point(lo).map_err(|_| refused())?;
+        let rise = wall.dir * ((plane.origin() - foot).dot(&n) / wall.dir.dot(&n));
+        let curve = wall
+            .basis
+            .transformed(&Rigid3::new(Matrix3::identity(), rise));
+        let (start, end) = self.ends(edge)?;
+        let range = if start == end {
+            (lo, hi)
+        } else {
+            let near = |p: Point3<f64>, at: f64| {
+                let slack = 1.0e-3 * (hi - lo).abs();
+                ocad_geom::project::curve_closest_point(&curve, (at - slack, at + slack), p)
+                    .map(|(at, _)| at)
+                    .map_err(|_| refused())
+            };
+            (near(from, lo)?, near(to, hi)?)
+        };
+        let meets = |at: f64, p: Point3<f64>| {
+            let q = curve.point(at).map_err(|_| refused())?;
+            Ok((q - p).norm() <= 10.0 * self.near())
+        };
+        if !(meets(range.0, from)? && meets(range.1, to)?) {
+            return Err(refused());
+        }
+        Ok(Some((curve, range)))
     }
 
     /// A circular edge between a plane and a cylinder square to it.
@@ -496,6 +604,9 @@ impl<'a> Reshape<'a> {
                 "moving a curved edge that is not between a plane and a cylinder square to it",
             )
         };
+        if let Some(made) = self.section(edge, geometry, users, (from, to))? {
+            return Ok(made);
+        }
         let mut basis = &geometry.curve;
         while let Curve3::Trimmed(trimmed) = basis {
             if !trimmed.sense {
@@ -528,9 +639,19 @@ impl<'a> Reshape<'a> {
         if let Some(by) = self.by.filter(|_| self.moved.contains_key(&wall)) {
             (x, y) = (by.apply_vector(x), by.apply_vector(y));
         }
-        let made = Circle3::try_new(centre, x, y, cylinder.radius()).map_err(|_| refused())?;
         let (mut lo, mut hi) = geometry.range;
         let (start, end) = self.ends(edge)?;
+        if start == end {
+            // A whole circle starts where its vertex went.
+            let v = from - centre;
+            let turn = v.dot(&y).atan2(v.dot(&x)) - lo;
+            let (sin, cos) = (
+                ocad_math::deterministic::sin(turn),
+                ocad_math::deterministic::cos(turn),
+            );
+            (x, y) = (x * cos + y * sin, y * cos - x * sin);
+        }
+        let made = Circle3::try_new(centre, x, y, cylinder.radius()).map_err(|_| refused())?;
         if start != end {
             let turn = |p: Point3<f64>, old: f64| {
                 let v = p - centre;
@@ -588,7 +709,7 @@ impl<'a> Reshape<'a> {
                     .any(|u| changed.contains(&u.edge));
             if anew {
                 // Its edges' images follow from its closed form.
-                if height(surface, Point3::origin()).is_none() {
+                if self.height(surface, Point3::origin()).is_none() {
                     return Err(unsupported(
                         "a face beside the moved ones has no closed form",
                     ));

@@ -220,7 +220,8 @@ pub fn distance(a: &Body, b: &Body, tolerances: &Tolerances) -> Result<f64, Quer
             let settled = d - next <= 1.0e-14 * (1.0 + d);
             d = d.min(next);
             if (settled || step % DISTANCE_REFINES == 0)
-                && let (Some(uv_a), Some(uv_b)) = (foot_a.uv, foot_b.uv)
+                && let Some(uv_a) = foot_a.uv.or_else(|| place_on(a, FaceId(fa), p))
+                && let Some(uv_b) = foot_b.uv.or_else(|| place_on(b, FaceId(fb), q))
                 && let Some((on_a, on_b)) = crate::nearest::common_normal(
                     (a, FaceId(fa), uv_a),
                     (b, FaceId(fb), uv_b),
@@ -247,6 +248,12 @@ pub fn distance(a: &Body, b: &Body, tolerances: &Tolerances) -> Result<f64, Quer
     } else {
         least
     })
+}
+
+/// Where a point on a face's boundary lies on its surface. Faces that touch
+/// along a line do so at their edges as well.
+fn place_on(body: &Body, face: FaceId, point: Point3<f64>) -> Option<(f64, f64)> {
+    crate::domain::surface_to_uv(&body.face(face).ok()?.surface, point).ok()
 }
 
 /// The gap between two faces along the line from a ball's centre to the other

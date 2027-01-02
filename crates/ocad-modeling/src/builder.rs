@@ -20,6 +20,7 @@ use ocad_topoalgo::{
 };
 
 use crate::boolean::{BoolError, BoolOp, Side, all_regions, split_table_to_split};
+use crate::settle::Reach;
 
 /// The builder stages in execution order. The labels are the reference
 /// stage names — the alignment contract's interface literals.
@@ -197,8 +198,79 @@ pub fn boolean_with_builder(
         }
         return Ok(body);
     }
-    let settled = crate::settle::settled_on(b, a, t);
-    let b = settled.as_ref().unwrap_or(b);
+    // Whichever of the two can be moved without the other.
+    let settled = |reach: Reach| {
+        let moved = crate::settle::settled_on(b, a, reach, t).map(|moved| (None, Some(moved)));
+        moved.or_else(|| crate::settle::settled_on(a, b, reach, t).map(|moved| (Some(moved), None)))
+    };
+    let near = settled(Reach::Hair).unwrap_or_default();
+    let (near_a, near_b) = (near.0.as_ref().unwrap_or(a), near.1.as_ref().unwrap_or(b));
+    let made = combined(op, near_a, near_b, t);
+    let Some(wide) = settled(Reach::Grazing) else {
+        return made;
+    };
+    let holds = |body: &Body| holds_up(op, a, b, body, t);
+    if made.as_ref().is_ok_and(holds) {
+        return made;
+    }
+    let (wide_a, wide_b) = (wide.0.as_ref().unwrap_or(a), wide.1.as_ref().unwrap_or(b));
+    match combined(op, wide_a, wide_b, t) {
+        Ok(body) if holds(&body) => Ok(body),
+        _ => made,
+    }
+}
+
+/// Whether `made` has no defects, and as much of it in common to both as a
+/// grid of points finds.
+fn holds_up(op: BoolOp, a: &Body, b: &Body, made: &Body, t: &Tolerances) -> bool {
+    const PARTS: usize = 10;
+    let options = ocad_healing::HealingOptions::new(*t);
+    if !ocad_healing::analyze(made, &options).is_valid() {
+        return false;
+    }
+    let volume = |body: &Body| -> Option<f64> {
+        (0..body.topo().len_solids() as u32)
+            .map(|solid| ocad_topoalgo::solid_volume(body, SolidId(solid), t).ok())
+            .sum()
+    };
+    let (Some(of_a), Some(of_b), Some(of_made)) = (volume(a), volume(b), volume(made)) else {
+        return true;
+    };
+    let common = match op {
+        BoolOp::Fuse => of_a + of_b - of_made,
+        BoolOp::Common => of_made,
+        BoolOp::Cut => of_a - of_made,
+    };
+    let bounds = [a, b].map(ocad_topoalgo::body_bounds_tight);
+    let [Some(one), Some(two)] = bounds else {
+        return true;
+    };
+    let (low, high) = (one.min.sup(&two.min), one.max.inf(&two.max));
+    let sides = high - low;
+    if sides.min() <= 0.0 {
+        return true;
+    }
+    let mut caches = [ClassifyCache::new(), ClassifyCache::new()];
+    let mut inside = 0;
+    for k in 0..PARTS.pow(3) {
+        let place = [k % PARTS, k / PARTS % PARTS, k / PARTS.pow(2)];
+        let at = |n: usize| low[n] + sides[n] * (place[n] as f64 + 0.5) / PARTS as f64;
+        let p = Point3::new(at(0), at(1), at(2));
+        let both = [a, b].iter().zip(&mut caches).all(|(body, cache)| {
+            ocad_topoalgo::classify_point_in_body(body, p, t, cache) == Ok(PointClass::Inside)
+        });
+        inside += usize::from(both);
+    }
+    let all = sides.x * sides.y * sides.z;
+    let count = PARTS.pow(3) as f64;
+    let share = inside as f64 / count;
+    // Three deviations of as many random points, and a few points more.
+    let spread = 3.0 * (share * (1.0 - share) / count).sqrt() + 4.0 / count;
+    (common - share * all).abs() <= spread * all
+}
+
+/// The boolean of two solids, neither empty, as they stand.
+fn combined(op: BoolOp, a: &Body, b: &Body, t: &Tolerances) -> Result<Body, BoolError> {
     let turned = (
         crate::ball_frame::turned_clear_of(a, b),
         crate::ball_frame::turned_clear_of(b, a)
